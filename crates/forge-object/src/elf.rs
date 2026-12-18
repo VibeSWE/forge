@@ -22,7 +22,7 @@ use std::borrow::Cow;
 
 use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
-use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
+use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection, WritableBuffer};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
 };
@@ -60,12 +60,19 @@ fn elf_array_type(name: &str) -> Option<u32> {
     }
 }
 
-pub(crate) fn write(
+struct ElfBuilt<'a> {
+    obj: Object<'a>,
+    addrsig_syms: rustc_hash::FxHashSet<SymbolId>,
+    all_syms: Vec<SymbolId>,
+    dwarf_local_syms: usize,
+}
+
+fn build<'a>(
     triple: &Triple,
-    decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
+    decls: &'a ModuleDecls,
+    funcs: &'a [(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
-) -> Result<Vec<u8>, ObjectError> {
+) -> Result<ElfBuilt<'a>, ObjectError> {
     let x86 = match triple.arch {
         Arch::Aarch64 => false,
         Arch::X86_64 => true,
@@ -82,6 +89,7 @@ pub(crate) fn write(
         obj.flags = object::FileFlags::Elf { os_abi: elf::ELFOSABI_GNU, abi_version: 0, e_flags: 0 };
     }
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
+    let mut all_syms: Vec<SymbolId> = Vec::with_capacity(funcs.len() + decls.datas.len());
 
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
     let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
@@ -126,6 +134,7 @@ pub(crate) fn write(
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
                 });
+                all_syms.push(sym);
                 syms.funcs[id.index()] = Some(sym);
                 obj.set_symbol_data(sym, func_sec[rep], func_off[rep], cf.code.len() as u64);
                 func_sec.push(func_sec[rep]);
@@ -150,6 +159,7 @@ pub(crate) fn write(
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
+        all_syms.push(sym);
         syms.funcs[id.index()] = Some(sym);
         if rep != k {
             // Folded: an alias of the representative.
@@ -204,6 +214,8 @@ pub(crate) fn write(
             // functions. The two directions also keep section GC paired.
             let code = obj.section_symbol(sec);
             let tables = obj.section_symbol(ro);
+            all_syms.push(code);
+            all_syms.push(tables);
             let flags = RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 };
             for table in &cf.jump_tables {
                 let base = obj.append_section_data(ro, &vec![0; 4 * table.targets.len()], 4);
@@ -275,7 +287,9 @@ pub(crate) fn write(
             } else {
                 obj.append_section_data(sec, d.bytes.as_slice(), align)
             };
-            syms.datas[i] = Some(obj.section_symbol(sec));
+            let sec_sym = obj.section_symbol(sec);
+            all_syms.push(sec_sym);
+            syms.datas[i] = Some(sec_sym);
             section_symbol_data[i] = true;
             data_sec[i] = Some(sec);
             continue;
@@ -292,6 +306,7 @@ pub(crate) fn write(
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
+        all_syms.push(sym);
         syms.datas[i] = Some(sym);
         if let Some(name) = d.section.as_deref() {
             if tls {
@@ -374,6 +389,7 @@ pub(crate) fn write(
             section: SymbolSection::Section(sec),
             flags: SymbolFlags::None,
         });
+        all_syms.push(sym);
         if let Some(import_id) = decls.data_by_name(&alias.name)
             && !decls.datas[import_id.index()].linkage.is_definition()
         {
@@ -403,6 +419,7 @@ pub(crate) fn write(
             let r_type = r_type
                 .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no ELF form", decls.func(*id).name, r.kind)))?;
             let symbol = syms.target(&mut obj, r.target);
+            all_syms.push(symbol);
             // A data object named by its section symbol moves with the offset
             // it has in the shared section.
             let addend = match r.target {
@@ -439,6 +456,7 @@ pub(crate) fn write(
                     (syms.data(&mut obj, t), r.addend.wrapping_add(base as i64))
                 }
             };
+            all_syms.push(symbol);
             // Non-anonymous data (user statics, `.init_array`, etc.) makes
             // every referenced symbol address-significant. Anonymous read-only
             // allocations (`__forge_alloc.*`, which include Rust vtables and
@@ -462,9 +480,10 @@ pub(crate) fn write(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &func_off, &fcanon, x86, split && !opts.no_unique_section_names)?;
+        eh_frame(&mut obj, decls, &mut syms, &mut all_syms, funcs, &func_sec, &func_off, &fcanon, x86, split && !opts.no_unique_section_names)?;
     }
 
+    let mut dwarf_local_syms = 0usize;
     if let Some(dbg) = &decls.debug {
         let mut at: rustc_hash::FxHashMap<forge_ir::FuncId, usize> =
             rustc_hash::FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
@@ -490,6 +509,10 @@ pub(crate) fn write(
                 })
             })
             .collect();
+        if !ranges.is_empty() {
+            let non_empty = ranges.iter().filter(|r| r.size > 0).count();
+            dwarf_local_syms = if non_empty > 1 { 3 } else { 2 };
+        }
         crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
     }
 
@@ -503,21 +526,337 @@ pub(crate) fn write(
     let addrsig_sec = obj.add_section(Vec::new(), b".llvm_addrsig".to_vec(), SectionKind::Elf(SHT_LLVM_ADDRSIG));
     obj.section_mut(addrsig_sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_EXCLUDE) };
 
+    Ok(ElfBuilt { obj, addrsig_syms, all_syms, dwarf_local_syms })
+}
+
+pub(crate) fn write(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+) -> Result<Vec<u8>, ObjectError> {
+    let built = build(triple, decls, funcs, opts)?;
     let mut wanted_addrsig: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(built.addrsig_syms.len(), Default::default());
+    for &sym_id in &built.addrsig_syms {
+        let sym = built.obj.symbol(sym_id);
+        if matches!(sym.kind, SymbolKind::Section | SymbolKind::File) || sym.name.is_empty() {
+            continue;
+        }
+        if let SymbolFlags::Elf { st_info, .. } = built.obj.symbol_flags(sym) {
+            wanted_addrsig.insert((sym.name.as_slice(), st_info, sym.is_undefined()));
+        }
+    }
+
+    let mut bytes = built.obj.write().map_err(|e| ObjectError(e.to_string()))?;
+    populate_addrsig(&mut bytes, &wanted_addrsig)?;
+    Ok(bytes)
+}
+
+pub(crate) fn write_to<W: std::io::Write>(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+    writer: &mut W,
+) -> Result<(), ObjectError> {
+    let mut built = build(triple, decls, funcs, opts)?;
+    let (payload, predicted_num_local, predicted_num_total) =
+        compute_addrsig_payload(&built.obj, &built.addrsig_syms, &mut built.all_syms, built.dwarf_local_syms)?;
+    let mut stream = ElfAddrsigStream::new(writer, payload, predicted_num_local, predicted_num_total);
+    built.obj.emit(&mut stream).map_err(|e| ObjectError(e.to_string()))?;
+    stream.finish()
+}
+
+/// Computes the ULEB128 `.llvm_addrsig` payload and expected `.symtab` counts
+/// directly from `obj` in `object::write`'s exact local-then-global symbol
+/// order so [`ElfAddrsigStream`] can stream section data without buffering
+/// the entire ELF object in memory.
+fn compute_addrsig_payload(
+    obj: &Object<'_>,
+    addrsig_syms: &rustc_hash::FxHashSet<SymbolId>,
+    all_syms: &mut Vec<SymbolId>,
+    dwarf_local_syms: usize,
+) -> Result<(Vec<u8>, u32, u64), ObjectError> {
+    all_syms.sort_unstable();
+    all_syms.dedup();
+
+    let mut wanted: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
         rustc_hash::FxHashSet::with_capacity_and_hasher(addrsig_syms.len(), Default::default());
-    for &sym_id in &addrsig_syms {
+    for &sym_id in addrsig_syms {
         let sym = obj.symbol(sym_id);
         if matches!(sym.kind, SymbolKind::Section | SymbolKind::File) || sym.name.is_empty() {
             continue;
         }
         if let SymbolFlags::Elf { st_info, .. } = obj.symbol_flags(sym) {
-            wanted_addrsig.insert((sym.name.as_slice(), st_info, sym.is_undefined()));
+            wanted.insert((sym.name.as_slice(), st_info, sym.is_undefined()));
         }
     }
 
-    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
-    populate_addrsig(&mut bytes, &wanted_addrsig)?;
-    Ok(bytes)
+    let mut payload = Vec::new();
+    let mut matched: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(wanted.len(), Default::default());
+    // Index 0 is the ELF null symbol. All local symbols follow in insertion
+    // order (including `dwarf::emit`'s section symbols appended at the end of
+    // the local range), then all non-local symbols in insertion order.
+    let mut sym_idx: u64 = 0;
+    for &sym_id in all_syms.iter() {
+        let sym = obj.symbol(sym_id);
+        if !sym.is_local() {
+            continue;
+        }
+        sym_idx += 1;
+        if !wanted.is_empty()
+            && !sym.name.is_empty()
+            && !matches!(sym.kind, SymbolKind::Section | SymbolKind::File)
+            && let SymbolFlags::Elf { st_info, .. } = obj.symbol_flags(sym)
+            && !matches!(st_info & 0x0f, elf::STT_SECTION | elf::STT_FILE)
+        {
+            let key = (sym.name.as_slice(), st_info, sym.is_undefined());
+            if wanted.contains(&key) {
+                uleb(&mut payload, sym_idx);
+                matched.insert(key);
+            }
+        }
+    }
+    sym_idx += dwarf_local_syms as u64;
+    let predicted_num_local = u32::try_from(sym_idx + 1)
+        .map_err(|_| ObjectError("ELF64 local symbol count overflow".into()))?;
+    for &sym_id in all_syms.iter() {
+        let sym = obj.symbol(sym_id);
+        if sym.is_local() {
+            continue;
+        }
+        sym_idx += 1;
+        if !wanted.is_empty()
+            && !sym.name.is_empty()
+            && !matches!(sym.kind, SymbolKind::Section | SymbolKind::File)
+            && let SymbolFlags::Elf { st_info, .. } = obj.symbol_flags(sym)
+            && !matches!(st_info & 0x0f, elf::STT_SECTION | elf::STT_FILE)
+        {
+            let key = (sym.name.as_slice(), st_info, sym.is_undefined());
+            if wanted.contains(&key) {
+                uleb(&mut payload, sym_idx);
+                matched.insert(key);
+            }
+        }
+    }
+    if matched.len() != wanted.len() {
+        return Err(ObjectError(format!(
+            "ELF64 .llvm_addrsig matched {} of {} address-significant symbols",
+            matched.len(),
+            wanted.len()
+        )));
+    }
+    let predicted_num_total = sym_idx + 1;
+    Ok((payload, predicted_num_local, predicted_num_total))
+}
+
+/// Streams an ELF64 object directly to `writer` while inserting the finalized
+/// `.llvm_addrsig` payload before the section header table and patching both
+/// `e_shoff` and `.llvm_addrsig`'s section header to match [`populate_addrsig`]
+/// byte-for-byte.
+struct ElfAddrsigStream<'a, W: std::io::Write> {
+    writer: &'a mut W,
+    payload: Vec<u8>,
+    predicted_num_local: u32,
+    predicted_num_total: u64,
+    total_size: usize,
+    pos: usize,
+    ehdr: [u8; 64],
+    e_shoff: usize,
+    e_shnum_raw: u16,
+    shdrs: Vec<u8>,
+    io_err: Option<std::io::Error>,
+    format_err: Option<ObjectError>,
+}
+
+impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
+    fn new(
+        writer: &'a mut W,
+        payload: Vec<u8>,
+        predicted_num_local: u32,
+        predicted_num_total: u64,
+    ) -> Self {
+        Self {
+            writer,
+            payload,
+            predicted_num_local,
+            predicted_num_total,
+            total_size: 0,
+            pos: 0,
+            ehdr: [0; 64],
+            e_shoff: 0,
+            e_shnum_raw: 0,
+            shdrs: Vec::new(),
+            io_err: None,
+            format_err: None,
+        }
+    }
+
+    fn finish(self) -> Result<(), ObjectError> {
+        const SHDR_SIZE: usize = 64;
+        const SYM_SIZE: u64 = 24;
+        if let Some(e) = self.io_err {
+            return Err(ObjectError(e.to_string()));
+        }
+        if let Some(e) = self.format_err {
+            return Err(e);
+        }
+        if self.pos < 64 || self.pos != self.total_size {
+            return Err(ObjectError("truncated ELF64 stream".into()));
+        }
+        let u32_at = |buf: &[u8], off: usize| -> Result<u32, ObjectError> {
+            let s: [u8; 4] = buf
+                .get(off..off + 4)
+                .ok_or_else(|| ObjectError("truncated ELF64 table".into()))?
+                .try_into()
+                .unwrap();
+            Ok(u32::from_le_bytes(s))
+        };
+        let u64_at = |buf: &[u8], off: usize| -> Result<u64, ObjectError> {
+            let s: [u8; 8] = buf
+                .get(off..off + 8)
+                .ok_or_else(|| ObjectError("truncated ELF64 table".into()))?
+                .try_into()
+                .unwrap();
+            Ok(u64::from_le_bytes(s))
+        };
+        let shnum = if self.e_shnum_raw == 0 {
+            usize::try_from(u64_at(&self.shdrs, 32)?).map_err(|_| ObjectError("ELF64 shnum overflow".into()))?
+        } else {
+            usize::from(self.e_shnum_raw)
+        };
+        let shdrs_len = shnum
+            .checked_mul(SHDR_SIZE)
+            .ok_or_else(|| ObjectError("ELF64 shdr size overflow".into()))?;
+        if self.shdrs.len() != shdrs_len {
+            return Err(ObjectError("ELF64 section header table did not end at EOF".into()));
+        }
+        let mut symtab_idx: Option<usize> = None;
+        let mut addrsig_idx: Option<usize> = None;
+        for idx in 0..shnum {
+            let sh_type = u32_at(&self.shdrs, idx * SHDR_SIZE + 4)?;
+            if sh_type == elf::SHT_SYMTAB {
+                symtab_idx = Some(idx);
+            } else if sh_type == SHT_LLVM_ADDRSIG {
+                addrsig_idx = Some(idx);
+            }
+        }
+        let symtab_idx = symtab_idx.ok_or_else(|| ObjectError("missing ELF64 .symtab section".into()))?;
+        let addrsig_idx = addrsig_idx.ok_or_else(|| ObjectError("missing ELF64 .llvm_addrsig section".into()))?;
+        let symtab_hdr = symtab_idx * SHDR_SIZE;
+        let actual_num_total = u64_at(&self.shdrs, symtab_hdr + 32)? / SYM_SIZE;
+        let actual_num_local = u32_at(&self.shdrs, symtab_hdr + 44)?;
+        if actual_num_local != self.predicted_num_local || actual_num_total != self.predicted_num_total {
+            return Err(ObjectError(format!(
+                "ELF64 streaming .symtab count mismatch: predicted ({}, {}) vs actual ({}, {})",
+                self.predicted_num_local, self.predicted_num_total, actual_num_local, actual_num_total
+            )));
+        }
+        let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
+        let mut shdrs = self.shdrs;
+        let hdr = addrsig_idx * SHDR_SIZE;
+        if self.payload.is_empty() {
+            shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
+        } else {
+            let data_off = self.e_shoff as u64;
+            self.writer.write_all(&self.payload).map_err(|e| ObjectError(e.to_string()))?;
+            let pad = (8 - (self.e_shoff + self.payload.len()) % 8) % 8;
+            if pad != 0 {
+                self.writer.write_all(&[0u8; 8][..pad]).map_err(|e| ObjectError(e.to_string()))?;
+            }
+            shdrs[hdr + 24..hdr + 32].copy_from_slice(&data_off.to_le_bytes());
+            shdrs[hdr + 32..hdr + 40].copy_from_slice(&(self.payload.len() as u64).to_le_bytes());
+            shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
+        }
+        self.writer.write_all(&shdrs).map_err(|e| ObjectError(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write> WritableBuffer for ElfAddrsigStream<'_, W> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn reserve(&mut self, size: usize) -> Result<(), ()> {
+        self.total_size = size;
+        Ok(())
+    }
+
+    #[inline]
+    fn resize(&mut self, new_len: usize) {
+        debug_assert!(self.pos <= new_len);
+        while self.pos < new_len {
+            let write_amt = (new_len - self.pos - 1) % 1024 + 1;
+            self.write_bytes(&[0; 1024][..write_amt]);
+        }
+    }
+
+    fn write_bytes(&mut self, mut val: &[u8]) {
+        if self.io_err.is_some() || self.format_err.is_some() {
+            self.pos += val.len();
+            return;
+        }
+        while !val.is_empty() {
+            if self.pos < 64 {
+                let take = val.len().min(64 - self.pos);
+                self.ehdr[self.pos..self.pos + take].copy_from_slice(&val[..take]);
+                self.pos += take;
+                val = &val[take..];
+                if self.pos == 64 {
+                    let e_shoff_u64 = u64::from_le_bytes(self.ehdr[40..48].try_into().unwrap());
+                    let Ok(e_shoff) = usize::try_from(e_shoff_u64) else {
+                        self.format_err = Some(ObjectError("ELF64 e_shoff overflow".into()));
+                        self.pos += val.len();
+                        return;
+                    };
+                    let e_shentsize = usize::from(u16::from_le_bytes(self.ehdr[58..60].try_into().unwrap()));
+                    if e_shentsize != 64 {
+                        self.format_err = Some(ObjectError(format!("unexpected ELF64 e_shentsize {e_shentsize}")));
+                        self.pos += val.len();
+                        return;
+                    }
+                    if e_shoff < 64 || e_shoff > self.total_size {
+                        self.format_err = Some(ObjectError("ELF64 section header table out of bounds".into()));
+                        self.pos += val.len();
+                        return;
+                    }
+                    self.e_shoff = e_shoff;
+                    self.e_shnum_raw = u16::from_le_bytes(self.ehdr[60..62].try_into().unwrap());
+                    self.shdrs.reserve(self.total_size - e_shoff);
+                    let new_shoff = if self.payload.is_empty() {
+                        e_shoff_u64
+                    } else {
+                        let after = e_shoff + self.payload.len();
+                        ((after + 7) & !7) as u64
+                    };
+                    self.ehdr[40..48].copy_from_slice(&new_shoff.to_le_bytes());
+                    if let Err(e) = self.writer.write_all(&self.ehdr) {
+                        self.io_err = Some(e);
+                        self.pos += val.len();
+                        return;
+                    }
+                }
+            } else if self.pos < self.e_shoff {
+                let take = val.len().min(self.e_shoff - self.pos);
+                if let Err(e) = self.writer.write_all(&val[..take]) {
+                    self.io_err = Some(e);
+                    self.pos += val.len();
+                    return;
+                }
+                self.pos += take;
+                val = &val[take..];
+            } else {
+                self.shdrs.extend_from_slice(val);
+                self.pos += val.len();
+                break;
+            }
+        }
+    }
 }
 
 /// Populates `.llvm_addrsig` with ULEB128-encoded 1-based `.symtab` indices
@@ -1029,6 +1368,7 @@ fn eh_frame<'a>(
     obj: &mut Object<'a>,
     decls: &ModuleDecls,
     syms: &mut Symbols<'_>,
+    all_syms: &mut Vec<SymbolId>,
     funcs: &'a [(FuncId, CompiledFunction)],
     func_sec: &[SectionId],
     func_off: &[u64],
@@ -1119,6 +1459,7 @@ fn eh_frame<'a>(
                 flags: SymbolFlags::None,
             }),
         };
+        all_syms.push(personality);
         let mut name = b"DW.ref.".to_vec();
         name.extend_from_slice(&obj.symbol(personality).name);
         // One slot per object; the linker binds every reference to one
@@ -1133,6 +1474,7 @@ fn eh_frame<'a>(
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
+        all_syms.push(slot);
         let slot_sec = obj.add_subsection(StandardSection::Data, &name);
         obj.add_symbol_data(slot, slot_sec, &[0; 8], 8);
         obj.add_relocation(
@@ -1145,6 +1487,7 @@ fn eh_frame<'a>(
     }
     for (at, target, addend) in relocs {
         let symbol = obj.section_symbol(target);
+        all_syms.push(symbol);
         obj.add_relocation(sec, Relocation { offset: at, symbol, addend, flags: prel32 })
             .map_err(|e| ObjectError(e.to_string()))?;
     }

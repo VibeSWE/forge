@@ -236,10 +236,51 @@ pub fn compile_module_with_stats(module: ir::Module, opts: &CompileOptions) -> R
 /// [`compile_module_with_stats`]; `after_inline` sees the module between
 /// the optimizer's two phases (see `forge_opt::optimize_module_hooked`).
 pub fn compile_module_hooked(
-    mut module: ir::Module,
+    module: ir::Module,
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
+    compile_module_inner(module, opts, after_inline, |triple, decls, funcs, object_opts| {
+        forge_object::write_object(triple, decls, funcs, object_opts)
+    })
+}
+
+/// Optimizes and compiles `module`, streaming the relocatable object file
+/// directly into `writer` without materializing the full serialized object
+/// in memory. Produces byte-for-byte identical output to [`compile_module`].
+pub fn compile_module_to<W: std::io::Write>(
+    module: ir::Module,
+    opts: &CompileOptions,
+    writer: &mut W,
+) -> Result<CompileStats, Error> {
+    compile_module_hooked_to(module, opts, None, writer)
+}
+
+/// [`compile_module_to`]; `after_inline` sees the module between the
+/// optimizer's two phases (see `forge_opt::optimize_module_hooked`).
+pub fn compile_module_hooked_to<W: std::io::Write>(
+    module: ir::Module,
+    opts: &CompileOptions,
+    after_inline: Option<&mut dyn FnMut(&ir::Module)>,
+    writer: &mut W,
+) -> Result<CompileStats, Error> {
+    compile_module_inner(module, opts, after_inline, |triple, decls, funcs, object_opts| {
+        forge_object::write_object_to(triple, decls, funcs, object_opts, writer)
+    })
+    .map(|((), stats)| stats)
+}
+
+fn compile_module_inner<T>(
+    mut module: ir::Module,
+    opts: &CompileOptions,
+    after_inline: Option<&mut dyn FnMut(&ir::Module)>,
+    emit_object: impl FnOnce(
+        &Triple,
+        &ir::ModuleDecls,
+        &[(ir::FuncId, CompiledFunction)],
+        &forge_object::ObjectOptions,
+    ) -> Result<T, forge_object::ObjectError>,
+) -> Result<(T, CompileStats), Error> {
     let isa = lookup_isa_with(&opts.triple, opts.tls, opts.frame_pointers)?;
     // `FORGE_TIME=1`: the wall time of each phase (see `ir::time`).
     let time = ir::time::enabled();
@@ -395,7 +436,14 @@ pub fn compile_module_hooked(
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
-    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref(), fast, opts.relocatable_jump_tables)?;
+    let (funcs, mut stats) = compile_functions_with_layout_consuming(
+        &*isa,
+        &mut module,
+        opts.threads,
+        pgo_layout.as_ref(),
+        fast,
+        opts.relocatable_jump_tables,
+    )?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: true,
@@ -404,15 +452,14 @@ pub fn compile_module_hooked(
         no_unique_section_names: opts.no_unique_section_names,
         function_sections: opts.function_sections,
     };
-    let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
+    let obj = emit_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
     add_phase_time(&CODEGEN_NANOS, started);
     lap("object");
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
-    // The object is written: a large module and its code are freed on
-    // another thread (55 ms for carnet's bench executable, on the thread
-    // the link waits for). If the thread cannot be started, the closure
-    // is dropped here.
+    // The object is written: remaining declarations and compiled code are
+    // freed on another thread (IR bodies were already dropped during codegen).
+    // If the thread cannot be started, the closure is dropped here.
     if funcs.len() >= 2048 {
         let _ = std::thread::Builder::new().spawn(move || drop((funcs, module)));
     } else {
@@ -648,12 +695,23 @@ pub fn compile_functions(
     compile_functions_with_layout(isa, module, threads, None, false, false)
 }
 
+/// Compiles every defined function of `module`, dropping each IR function body
+/// as soon as codegen for that function finishes while leaving `module.decls`
+/// intact for object writing.
+pub fn compile_functions_consuming(
+    isa: &dyn TargetIsa,
+    module: &mut ir::Module,
+    threads: usize,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    compile_functions_with_layout_consuming(isa, module, threads, None, false, false)
+}
+
 /// Whether function `id` is placed in a cold section under `layout`.
-fn placed_cold(module: &ir::Module, layout: Option<&forge_opt::pgo::PgoLayout>, id: ir::FuncId) -> bool {
+fn placed_cold(decls: &ir::ModuleDecls, layout: Option<&forge_opt::pgo::PgoLayout>, id: ir::FuncId) -> bool {
     match layout {
         Some(l) => l.is_cold.get(id.index()).copied().unwrap_or(false),
         None => {
-            let d = module.decls.func(id);
+            let d = decls.func(id);
             d.cold || d.noreturn
         }
     }
@@ -665,12 +723,43 @@ fn placed_cold(module: &ir::Module, layout: Option<&forge_opt::pgo::PgoLayout>, 
 /// measured hot PGO entry count overrides a static `cold` hint). Diverging
 /// (`-> !`) functions commonly host hot worker/event loops, so `noreturn`
 /// alone never skips padding.
-fn padding_cold(module: &ir::Module, layout: Option<&forge_opt::pgo::PgoLayout>, id: ir::FuncId) -> bool {
+fn padding_cold_for(
+    decls: &ir::ModuleDecls,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    id: ir::FuncId,
+    func: &ir::Function,
+) -> bool {
     match layout {
         Some(l) => l.is_cold.get(id.index()).copied().unwrap_or(false),
-        None => module.decls.func(id).cold
-            && module.body(id).is_none_or(|f| f.pgo_entry_count.is_none_or(|count| count == 0)),
+        None => decls.func(id).cold && func.pgo_entry_count.is_none_or(|count| count == 0),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_one(
+    isa: &dyn TargetIsa,
+    decls: &ir::ModuleDecls,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    cache: Option<&ir::body_cache::FunctionCache>,
+    relocatable_jump_tables: bool,
+    id: ir::FuncId,
+    f: &ir::Function,
+    ctx: &mut codegen::CodegenContext,
+) -> Result<CompiledFunction, CodegenError> {
+    let key = cache.and_then(|c| c.key(f, decls));
+    if let (Some(c), Some(key)) = (cache, key)
+        && let Some(compiled) = c.restore(id, key)
+    {
+        return Ok(compiled);
+    }
+    ctx.relocatable_jump_tables = relocatable_jump_tables;
+    ctx.function_cold = Some(padding_cold_for(decls, layout, id, f));
+    let mut compiled = isa.compile_function(decls, f, ctx)?;
+    compiled.align = compiled.align.max(decls.func(id).align);
+    if let (Some(c), Some(key)) = (cache, key) {
+        c.record(id, key, &compiled);
+    }
+    Ok(compiled)
 }
 
 /// Compiles every defined function of `module`, emitting them in `layout.order`
@@ -707,19 +796,7 @@ fn compile_functions_with_layout(
     };
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
-        let key = cache.as_ref().and_then(|c| c.key(f, decls));
-        if let (Some(c), Some(key)) = (&cache, key)
-            && let Some(compiled) = c.restore(id, key) {
-            return Ok(compiled);
-        }
-        ctx.relocatable_jump_tables = relocatable_jump_tables;
-        ctx.function_cold = Some(padding_cold(module, layout, id));
-        let mut compiled = isa.compile_function(decls, f, ctx)?;
-        compiled.align = compiled.align.max(decls.func(id).align);
-        if let (Some(c), Some(key)) = (&cache, key) {
-            c.record(id, key, &compiled);
-        }
-        Ok(compiled)
+        compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, f, ctx)
     };
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
@@ -759,11 +836,112 @@ fn compile_functions_with_layout(
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
         let mut cf = r.unwrap()?;
-        cf.cold = placed_cold(module, layout, work[k].0);
+        cf.cold = placed_cold(decls, layout, work[k].0);
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
     if let Some(c) = cache { c.publish(); }
+    Ok((funcs, stats))
+}
+
+/// Like [`compile_functions_with_layout`], but takes `module.bodies` up front
+/// and drops each IR function body immediately after compiling it (and
+/// updating any `FunctionCache` entry) so IR memory is freed during codegen
+/// rather than held through object emission.
+fn compile_functions_with_layout_consuming(
+    isa: &dyn TargetIsa,
+    module: &mut ir::Module,
+    threads: usize,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    fast: bool,
+    relocatable_jump_tables: bool,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let cache = if layout.is_some() {
+        None
+    } else {
+        isa.cache_features().and_then(|features| {
+            ir::body_cache::FunctionCache::open(module, "codegen", || {
+                (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables)
+            })
+        })
+    };
+    let (ids, sizes): (Vec<ir::FuncId>, Vec<usize>) = match layout {
+        Some(l) => l
+            .order
+            .iter()
+            .filter_map(|&id| module.body(id).map(|f| (id, f.num_live_insts())))
+            .unzip(),
+        None => module
+            .defined_funcs()
+            .map(|(id, f)| (id, f.num_live_insts()))
+            .unzip(),
+    };
+    let total: usize = sizes.iter().sum();
+    let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
+    let nthreads = max_threads.min(ids.len()).min(1 + total / 2000).max(1);
+    let mut stats = CompileStats { functions: ids.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
+    let mut raw_bodies = std::mem::take(&mut module.bodies);
+    let decls = &module.decls;
+    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..ids.len()).map(|_| None).collect();
+    if nthreads <= 1 {
+        let mut ctx = codegen::CodegenContext::new();
+        ctx.fast = fast;
+        for (k, result) in out.iter_mut().enumerate() {
+            let id = ids[k];
+            let f = raw_bodies[id.index()].take().unwrap();
+            let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, &f, &mut ctx);
+            drop(f);
+            *result = Some(compiled);
+        }
+        drop(raw_bodies);
+    } else {
+        // Biggest functions first for better load balance.
+        let mut order: Vec<usize> = (0..ids.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        let slots: Vec<std::sync::Mutex<Option<ir::Function>>> = ids
+            .iter()
+            .map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take()))
+            .collect();
+        drop(raw_bodies);
+        let next = AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(Vec::with_capacity(ids.len()));
+        let worker = || {
+            let mut ctx = codegen::CodegenContext::new();
+            ctx.fast = fast;
+            let mut local = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= order.len() {
+                    break;
+                }
+                let k = order[i];
+                let f = slots[k].lock().unwrap().take().unwrap();
+                let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, ids[k], &f, &mut ctx);
+                drop(f);
+                local.push((k, compiled));
+            }
+            results.lock().unwrap().append(&mut local);
+        };
+        if threads == 0 {
+            stats.threads_used = ir::threads::run(nthreads, worker);
+        } else {
+            ir::threads::run_exactly(nthreads, worker);
+        }
+        drop(slots);
+        for (k, r) in results.into_inner().unwrap() {
+            out[k] = Some(r);
+        }
+    }
+    let mut funcs = Vec::with_capacity(ids.len());
+    for (k, r) in out.into_iter().enumerate() {
+        let mut cf = r.unwrap()?;
+        cf.cold = placed_cold(decls, layout, ids[k]);
+        stats.machine_insts += cf.num_insts as usize;
+        funcs.push((ids[k], cf));
+    }
+    if let Some(c) = cache {
+        c.publish();
+    }
     Ok((funcs, stats))
 }
 
@@ -1461,5 +1639,161 @@ block0(x: i64):
                 assert_eq!(obj_false, obj_true, "{triple} {level:?}: fast_o0 must not perturb O1+ output");
             }
         }
+    }
+
+    fn build_large_test_module(with_debug: bool) -> ir::Module {
+        let mut src = String::new();
+        if with_debug {
+            src.push_str("debug \"forge\" \"unit.rs\" \"/src\"\ndfile \"unit.rs\"\n");
+            for i in 0..24 {
+                src.push_str(&format!("dfunc @f{i} \"f{i}\" 0 {}\n", 10 + i));
+            }
+        }
+        src.push_str("data @table export rodata align 8 zero 8 reloc 0 @f0\n");
+        for i in 0..24 {
+            let attr = if i == 23 { " cold" } else { "" };
+            src.push_str(&format!("func @f{i}(i64, i64) -> i64 export{attr} {{\nblock0(x: i64, y: i64):\n"));
+            let mut acc = "x".to_string();
+            // ~120 live instructions per function (~2880 total) so multi-threaded codegen runs >1 worker.
+            for step in 0..40 {
+                let c = (i * 41 + step + 3) as i64;
+                if with_debug && step % 10 == 0 {
+                    src.push_str(&format!("  loc 0 {} 1\n", 10 + i + step));
+                }
+                src.push_str(&format!(
+                    "  k{step} = iconst.i64 {c}\n  a{step} = iadd {acc}, k{step}\n  b{step} = bxor a{step}, y\n"
+                ));
+                acc = format!("b{step}");
+            }
+            src.push_str(&format!("  return {acc}\n}}\n"));
+        }
+        ir::parse::parse_module(&src).unwrap()
+    }
+
+    #[test]
+    fn consuming_compile_drops_bodies_and_matches_non_consuming_byte_for_byte() {
+        for with_debug in [false, true] {
+            let base = build_large_test_module(with_debug);
+            for triple in [
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "aarch64-apple-darwin",
+            ] {
+                let isa = lookup_isa(triple).unwrap();
+                let obj_opts = forge_object::ObjectOptions {
+                    unwind_info: true,
+                    fold_identical: true,
+                    ..Default::default()
+                };
+
+                let (borrowed_1, stats_b1) = compile_functions(&*isa, &base, 1).unwrap();
+                let expected_obj = forge_object::write_object(isa.triple(), &base.decls, &borrowed_1, &obj_opts).unwrap();
+                assert_eq!(stats_b1.threads_used, 1);
+
+                for threads in [1usize, 4usize] {
+                    let mut m_consuming = base.clone();
+                    let (consumed, stats_c) = compile_functions_consuming(&*isa, &mut m_consuming, threads).unwrap();
+                    assert!(
+                        m_consuming.bodies.is_empty(),
+                        "{triple} dbg={with_debug} threads={threads}: IR bodies must be dropped during consuming codegen"
+                    );
+                    assert_eq!(stats_c.functions, stats_b1.functions);
+                    assert_eq!(stats_c.ir_insts, stats_b1.ir_insts);
+                    assert_eq!(stats_c.machine_insts, stats_b1.machine_insts);
+                    if threads > 1 {
+                        assert!(stats_c.threads_used > 1, "{triple}: test module must exercise multi-threaded codegen");
+                    }
+
+                    let consumed_obj = forge_object::write_object(isa.triple(), &m_consuming.decls, &consumed, &obj_opts).unwrap();
+                    assert_eq!(
+                        consumed_obj, expected_obj,
+                        "{triple} dbg={with_debug} threads={threads}: consuming compile differed from non-consuming"
+                    );
+
+                    let mut streamed_obj = Vec::new();
+                    forge_object::write_object_to(isa.triple(), &m_consuming.decls, &consumed, &obj_opts, &mut streamed_obj).unwrap();
+                    assert_eq!(
+                        streamed_obj, expected_obj,
+                        "{triple} dbg={with_debug} threads={threads}: streamed object differed from buffered"
+                    );
+                }
+
+                // End-to-end compile_module vs compile_module_to (1 thread and 4 threads).
+                let opts_1 = CompileOptions {
+                    triple: triple.to_string(),
+                    opt_level: OptLevel::O2,
+                    threads: 1,
+                    ..Default::default()
+                };
+                let opts_4 = CompileOptions { threads: 4, ..opts_1.clone() };
+                let buffered_1 = compile_module(base.clone(), &opts_1).unwrap();
+                let mut streamed_1 = Vec::new();
+                let stats_s1 = compile_module_to(base.clone(), &opts_1, &mut streamed_1).unwrap();
+                let mut streamed_4 = Vec::new();
+                let stats_s4 = compile_module_to(base.clone(), &opts_4, &mut streamed_4).unwrap();
+                assert_eq!(streamed_1, buffered_1, "{triple} dbg={with_debug}: compile_module_to(1) != compile_module(1)");
+                assert_eq!(streamed_4, buffered_1, "{triple} dbg={with_debug}: compile_module_to(4) != compile_module(1)");
+                assert_eq!(stats_s1.code_bytes, stats_s4.code_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn consuming_compile_with_cgu_body_cache_matches_fresh_and_streamed() {
+        let dir = std::env::temp_dir().join(format!("forge-pr-j-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_opts = ir::body_cache::BodyCacheOptions {
+            allow_non_whole_program: true,
+            allow_debug: true,
+            min_funcs: 1,
+            min_insts: 1,
+        };
+        for with_debug in [false, true] {
+            let base = build_large_test_module(with_debug);
+            for threads in [1usize, 4usize] {
+                let opts = CompileOptions {
+                    triple: "x86_64-unknown-linux-gnu".to_string(),
+                    opt_level: OptLevel::O2,
+                    threads,
+                    ..Default::default()
+                };
+                let cache_path = dir.join(format!("dbg{with_debug}-t{threads}.fcache"));
+
+                // Cold cache fill via streaming compile_module_to.
+                let mut cold_streamed = Vec::new();
+                let (cold_res, _) = ir::body_cache::with_body_cache_opts(Some(cache_path.clone()), cache_opts, || {
+                    compile_module_to(base.clone(), &opts, &mut cold_streamed)
+                });
+                cold_res.unwrap();
+
+                // Warm cache hit via streaming compile_module_to (FORGE_CGU_CACHE=1 path).
+                let mut warm_streamed = Vec::new();
+                let (warm_res, warm_stats) = ir::body_cache::with_body_cache_opts(Some(cache_path.clone()), cache_opts, || {
+                    compile_module_to(base.clone(), &opts, &mut warm_streamed)
+                });
+                warm_res.unwrap();
+                assert!(
+                    warm_stats.codegen.hits > 0,
+                    "dbg={with_debug} threads={threads}: expected codegen cache hits on warm run"
+                );
+
+                // Warm cache hit via buffered compile_module_hooked + fresh compare (FORGE_CGU_CACHE=verify path).
+                let (verify_cached_res, _) = ir::body_cache::with_body_cache_opts(Some(cache_path.clone()), cache_opts, || {
+                    compile_module_hooked(base.clone(), &opts, None)
+                });
+                let (verify_cached, _) = verify_cached_res.unwrap();
+                let (fresh, _) = ir::body_cache::with_body_cache(None, || {
+                    compile_module_hooked(base.clone(), &opts, None)
+                })
+                .unwrap();
+
+                assert_eq!(cold_streamed, fresh, "dbg={with_debug} threads={threads}: cold streamed != fresh");
+                assert_eq!(warm_streamed, fresh, "dbg={with_debug} threads={threads}: warm streamed != fresh");
+                assert_eq!(verify_cached, fresh, "dbg={with_debug} threads={threads}: verify cached != fresh");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

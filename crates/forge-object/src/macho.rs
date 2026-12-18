@@ -2,7 +2,7 @@
 
 use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
-use object::write::{MachOBuildVersion, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
+use object::write::{MachOBuildVersion, Object, Relocation, SectionId, StandardSection, StreamingBuffer, Symbol, SymbolId, SymbolSection, WritableBuffer};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, SymbolFlags,
     SymbolKind, SymbolScope, macho,
@@ -105,12 +105,18 @@ fn parse_section(spec: &str, data: &str) -> Result<SectionSpec, ObjectError> {
     })
 }
 
-pub(crate) fn write(
+struct MachoBuilt<'a> {
+    obj: Object<'a>,
+    eh_pc_patches: Vec<(usize, bool, u64)>,
+    eh_lsda_patches: Vec<(usize, u64)>,
+}
+
+fn build<'a>(
     triple: &Triple,
-    decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
+    decls: &'a ModuleDecls,
+    funcs: &'a [(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
-) -> Result<Vec<u8>, ObjectError> {
+) -> Result<MachoBuilt<'a>, ObjectError> {
     let x86 = triple.arch == Arch::X86_64;
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let mut obj = Object::new(BinaryFormat::MachO, arch, Endianness::Little);
@@ -994,11 +1000,39 @@ pub(crate) fn write(
         crate::dwarf::emit(&mut obj, dbg, &ranges, &cu_ranges)?;
     }
 
-    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
-    if !eh_pc_patches.is_empty() {
-        patch_macho_eh_frame(&mut bytes, &eh_pc_patches, &eh_lsda_patches)?;
+    Ok(MachoBuilt { obj, eh_pc_patches, eh_lsda_patches })
+}
+
+pub(crate) fn write(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+) -> Result<Vec<u8>, ObjectError> {
+    let built = build(triple, decls, funcs, opts)?;
+    let mut bytes = built.obj.write().map_err(|e| ObjectError(e.to_string()))?;
+    if !built.eh_pc_patches.is_empty() {
+        patch_macho_eh_frame(&mut bytes, &built.eh_pc_patches, &built.eh_lsda_patches)?;
     }
     Ok(bytes)
+}
+
+pub(crate) fn write_to<W: std::io::Write>(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+    writer: &mut W,
+) -> Result<(), ObjectError> {
+    let built = build(triple, decls, funcs, opts)?;
+    if built.eh_pc_patches.is_empty() {
+        let mut stream = StreamingBuffer::new(writer);
+        built.obj.emit(&mut stream).map_err(|e| ObjectError(e.to_string()))?;
+        return stream.result().map_err(|e| ObjectError(e.to_string()));
+    }
+    let mut stream = MachoEhFrameStream::new(writer, &built.eh_pc_patches, &built.eh_lsda_patches);
+    built.obj.emit(&mut stream).map_err(|e| ObjectError(e.to_string()))?;
+    stream.finish()
 }
 
 /// Appends an x86-64 Mach-O `__TEXT,__eh_frame` CIE. With `personality`, uses
@@ -1034,13 +1068,13 @@ fn macho_x86_64_cie(data: &mut Vec<u8>, personality: bool) -> Option<u64> {
     at
 }
 
-/// Fills in the 8-byte PC-relative `pc_begin` and `lsda` fields in Mach-O
-/// `__TEXT,__eh_frame` using the final section vmaddrs assigned by `object`.
-fn patch_macho_eh_frame(
-    bytes: &mut [u8],
+/// Computes `(file_offset, 8-byte little-endian value)` patches for Mach-O
+/// `__TEXT,__eh_frame` from the serialized Mach-O64 header and load commands.
+fn compute_macho_eh_frame_patches(
+    bytes: &[u8],
     pc_patches: &[(usize, bool, u64)],
     lsda_patches: &[(usize, u64)],
-) -> Result<(), ObjectError> {
+) -> Result<Vec<(usize, [u8; 8])>, ObjectError> {
     if bytes.len() < 32 || u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != macho::MH_MAGIC_64 {
         return Err(ObjectError("invalid Mach-O64 header while patching __eh_frame".into()));
     }
@@ -1088,22 +1122,200 @@ fn patch_macho_eh_frame(
         pos += cmdsize;
     }
     let (eh_vmaddr, eh_fileoff) = eh_loc.ok_or_else(|| ObjectError("missing __TEXT,__eh_frame section".into()))?;
+    let mut patches = Vec::with_capacity(pc_patches.len() + lsda_patches.len());
     for &(eh_off, is_cold, func_off) in pc_patches {
         let base = if is_cold { cold_vmaddr } else { text_vmaddr }
             .ok_or_else(|| ObjectError("missing __TEXT code section for __eh_frame patch".into()))?;
         let target = base + func_off;
         let field = eh_vmaddr + eh_off as u64;
         let rel = target.wrapping_sub(field) as i64;
-        bytes[eh_fileoff + eh_off..eh_fileoff + eh_off + 8].copy_from_slice(&rel.to_le_bytes());
+        patches.push((eh_fileoff + eh_off, rel.to_le_bytes()));
     }
     for &(eh_off, lsda_off) in lsda_patches {
         let base = et_vmaddr.ok_or_else(|| ObjectError("missing __TEXT,__gcc_except_tab for __eh_frame patch".into()))?;
         let target = base + lsda_off;
         let field = eh_vmaddr + eh_off as u64;
         let rel = target.wrapping_sub(field) as i64;
-        bytes[eh_fileoff + eh_off..eh_fileoff + eh_off + 8].copy_from_slice(&rel.to_le_bytes());
+        patches.push((eh_fileoff + eh_off, rel.to_le_bytes()));
+    }
+    Ok(patches)
+}
+
+/// Fills in the 8-byte PC-relative `pc_begin` and `lsda` fields in Mach-O
+/// `__TEXT,__eh_frame` using the final section vmaddrs assigned by `object`.
+fn patch_macho_eh_frame(
+    bytes: &mut [u8],
+    pc_patches: &[(usize, bool, u64)],
+    lsda_patches: &[(usize, u64)],
+) -> Result<(), ObjectError> {
+    for (off, val) in compute_macho_eh_frame_patches(bytes, pc_patches, lsda_patches)? {
+        bytes[off..off + 8].copy_from_slice(&val);
     }
     Ok(())
+}
+
+/// Streams a Mach-O64 object to `writer`, buffering only the header and load
+/// commands so `__TEXT,__eh_frame` PC-relative fields can be spliced in-flight
+/// without materializing the full object in memory.
+struct MachoEhFrameStream<'a, W: std::io::Write> {
+    writer: &'a mut W,
+    pc_patches: &'a [(usize, bool, u64)],
+    lsda_patches: &'a [(usize, u64)],
+    pos: usize,
+    cmds_end: Option<usize>,
+    header: Vec<u8>,
+    patches: Vec<(usize, [u8; 8])>,
+    patch_idx: usize,
+    io_err: Option<std::io::Error>,
+    format_err: Option<ObjectError>,
+}
+
+impl<'a, W: std::io::Write> MachoEhFrameStream<'a, W> {
+    fn new(
+        writer: &'a mut W,
+        pc_patches: &'a [(usize, bool, u64)],
+        lsda_patches: &'a [(usize, u64)],
+    ) -> Self {
+        Self {
+            writer,
+            pc_patches,
+            lsda_patches,
+            pos: 0,
+            cmds_end: None,
+            header: Vec::with_capacity(4096),
+            patches: Vec::new(),
+            patch_idx: 0,
+            io_err: None,
+            format_err: None,
+        }
+    }
+
+    fn finish(self) -> Result<(), ObjectError> {
+        if let Some(e) = self.io_err {
+            return Err(ObjectError(e.to_string()));
+        }
+        if let Some(e) = self.format_err {
+            return Err(e);
+        }
+        if self.cmds_end.is_none() || !self.header.is_empty() {
+            return Err(ObjectError("truncated Mach-O64 header while patching __eh_frame".into()));
+        }
+        if self.patch_idx != self.patches.len() {
+            return Err(ObjectError("Mach-O64 __eh_frame patch extended past EOF".into()));
+        }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write> WritableBuffer for MachoEhFrameStream<'_, W> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn reserve(&mut self, _size: usize) -> Result<(), ()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn resize(&mut self, new_len: usize) {
+        debug_assert!(self.pos <= new_len);
+        while self.pos < new_len {
+            let write_amt = (new_len - self.pos - 1) % 1024 + 1;
+            self.write_bytes(&[0; 1024][..write_amt]);
+        }
+    }
+
+    fn write_bytes(&mut self, mut val: &[u8]) {
+        if self.io_err.is_some() || self.format_err.is_some() {
+            self.pos += val.len();
+            return;
+        }
+        while !val.is_empty() {
+            if self.cmds_end.is_none() {
+                let take = val.len().min(32 - self.pos);
+                self.header.extend_from_slice(&val[..take]);
+                self.pos += take;
+                val = &val[take..];
+                if self.pos == 32 {
+                    if u32::from_le_bytes(self.header[0..4].try_into().unwrap()) != macho::MH_MAGIC_64 {
+                        self.format_err = Some(ObjectError("invalid Mach-O64 header while patching __eh_frame".into()));
+                        self.pos += val.len();
+                        return;
+                    }
+                    let sizeofcmds = u32::from_le_bytes(self.header[20..24].try_into().unwrap()) as usize;
+                    let end = 32usize.saturating_add(sizeofcmds);
+                    self.header.reserve(sizeofcmds);
+                    self.cmds_end = Some(end);
+                }
+                continue;
+            }
+            let cmds_end = self.cmds_end.unwrap();
+            if !self.header.is_empty() {
+                let take = val.len().min(cmds_end - self.pos);
+                self.header.extend_from_slice(&val[..take]);
+                self.pos += take;
+                val = &val[take..];
+                if self.pos == cmds_end {
+                    match compute_macho_eh_frame_patches(&self.header, self.pc_patches, self.lsda_patches) {
+                        Ok(mut patches) => {
+                            patches.sort_unstable_by_key(|&(off, _)| off);
+                            if patches.first().is_some_and(|&(off, _)| off < cmds_end) {
+                                self.format_err = Some(ObjectError("Mach-O64 __eh_frame patch overlaps load commands".into()));
+                                self.pos += val.len();
+                                return;
+                            }
+                            self.patches = patches;
+                        }
+                        Err(e) => {
+                            self.format_err = Some(e);
+                            self.pos += val.len();
+                            return;
+                        }
+                    }
+                    if let Err(e) = self.writer.write_all(&self.header) {
+                        self.io_err = Some(e);
+                        self.pos += val.len();
+                        return;
+                    }
+                    self.header = Vec::new();
+                }
+                continue;
+            }
+            if self.patch_idx >= self.patches.len() {
+                if let Err(e) = self.writer.write_all(val) {
+                    self.io_err = Some(e);
+                }
+                self.pos += val.len();
+                break;
+            }
+            let (p_off, p_bytes) = self.patches[self.patch_idx];
+            if self.pos < p_off {
+                let take = val.len().min(p_off - self.pos);
+                if let Err(e) = self.writer.write_all(&val[..take]) {
+                    self.io_err = Some(e);
+                    self.pos += val.len();
+                    return;
+                }
+                self.pos += take;
+                val = &val[take..];
+            } else {
+                let in_patch = self.pos - p_off;
+                let take = val.len().min(8 - in_patch);
+                if let Err(e) = self.writer.write_all(&p_bytes[in_patch..in_patch + take]) {
+                    self.io_err = Some(e);
+                    self.pos += val.len();
+                    return;
+                }
+                self.pos += take;
+                val = &val[take..];
+                if self.pos == p_off + 8 {
+                    self.patch_idx += 1;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

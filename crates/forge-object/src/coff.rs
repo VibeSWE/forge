@@ -33,7 +33,7 @@ use std::borrow::Cow;
 use forge_codegen::{Arch, CompiledFunction, CxxFuncInfo, RelocKind, RelocTarget, Triple, UnwindInfo, Win64Range};
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::pe;
-use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
+use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, StreamingBuffer, Symbol, SymbolId, SymbolSection, WritableBuffer};
 use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
 use crate::fold::{ANON_DATA_PREFIX, fold_identical_tagged};
@@ -159,12 +159,12 @@ fn retention_groups(
     group
 }
 
-pub(crate) fn write(
+fn build<'a>(
     triple: &Triple,
-    decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
+    decls: &'a ModuleDecls,
+    funcs: &'a [(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
-) -> Result<Vec<u8>, ObjectError> {
+) -> Result<(Object<'a>, rustc_hash::FxHashSet<&'a [u8]>), ObjectError> {
     let amd64 = triple.arch == Arch::X86_64;
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
@@ -826,6 +826,16 @@ pub(crate) fn write(
         }
     }
 
+    Ok((obj, weak_defaults))
+}
+
+pub(crate) fn write(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+) -> Result<Vec<u8>, ObjectError> {
+    let (obj, weak_defaults) = build(triple, decls, funcs, opts)?;
     let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
     if !weak_defaults.is_empty() {
         name_weak_defaults(&mut bytes, &weak_defaults)?;
@@ -833,16 +843,45 @@ pub(crate) fn write(
     Ok(bytes)
 }
 
+pub(crate) fn write_to<W: std::io::Write>(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+    writer: &mut W,
+) -> Result<(), ObjectError> {
+    let (obj, weak_defaults) = build(triple, decls, funcs, opts)?;
+    if weak_defaults.is_empty() {
+        let mut stream = StreamingBuffer::new(writer);
+        obj.emit(&mut stream).map_err(|e| ObjectError(e.to_string()))?;
+        return stream.result().map_err(|e| ObjectError(e.to_string()));
+    }
+    let mut stream = CoffWeakDefaultStream::new(writer, &weak_defaults);
+    obj.emit(&mut stream).map_err(|e| ObjectError(e.to_string()))?;
+    stream.finish()
+}
+
 /// `object` names a default `.weak.<name>.<anchor>` after another external
 /// in the same object. Two crates can then give the same weak external
 /// different defaults (link.exe LNK1227). Give each weak COMDAT a default
 /// keyed only by the symbol name, so ANY selection keeps one copy.
 fn name_weak_defaults(bytes: &mut Vec<u8>, weak: &rustc_hash::FxHashSet<&[u8]>) -> Result<(), ObjectError> {
-    const SYMBOL: usize = pe::IMAGE_SIZEOF_SYMBOL;
     let malformed = || ObjectError("malformed COFF symbol table".into());
     let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let symtab = u32_at(bytes, 8).ok_or_else(malformed)? as usize;
     let count = u32_at(bytes, 12).ok_or_else(malformed)? as usize;
+    name_weak_defaults_at(bytes, symtab, count, weak)
+}
+
+fn name_weak_defaults_at(
+    bytes: &mut Vec<u8>,
+    symtab: usize,
+    count: usize,
+    weak: &rustc_hash::FxHashSet<&[u8]>,
+) -> Result<(), ObjectError> {
+    const SYMBOL: usize = pe::IMAGE_SIZEOF_SYMBOL;
+    let malformed = || ObjectError("malformed COFF symbol table".into());
+    let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let strtab = symtab + count * SYMBOL;
     // `object` writes the string table last: new names go at its end.
     if u32_at(bytes, strtab).is_none_or(|len| strtab + len as usize != bytes.len()) {
@@ -887,6 +926,120 @@ fn name_weak_defaults(bytes: &mut Vec<u8>, weak: &rustc_hash::FxHashSet<&[u8]>) 
     let len = (bytes.len() - strtab) as u32;
     bytes[strtab..strtab + 4].copy_from_slice(&len.to_le_bytes());
     Ok(())
+}
+
+/// Streams a COFF object to `writer`, forwarding the header and all section
+/// and relocation bytes directly and buffering only the trailing symbol and
+/// string tables so weak COMDAT defaults can be renamed identically to
+/// [`name_weak_defaults`].
+struct CoffWeakDefaultStream<'a, W: std::io::Write> {
+    writer: &'a mut W,
+    weak: &'a rustc_hash::FxHashSet<&'a [u8]>,
+    total_size: usize,
+    pos: usize,
+    hdr: [u8; 20],
+    symtab: usize,
+    count: usize,
+    tail: Vec<u8>,
+    io_err: Option<std::io::Error>,
+    format_err: Option<ObjectError>,
+}
+
+impl<'a, W: std::io::Write> CoffWeakDefaultStream<'a, W> {
+    fn new(writer: &'a mut W, weak: &'a rustc_hash::FxHashSet<&'a [u8]>) -> Self {
+        Self {
+            writer,
+            weak,
+            total_size: 0,
+            pos: 0,
+            hdr: [0; 20],
+            symtab: 0,
+            count: 0,
+            tail: Vec::new(),
+            io_err: None,
+            format_err: None,
+        }
+    }
+
+    fn finish(mut self) -> Result<(), ObjectError> {
+        if let Some(e) = self.io_err {
+            return Err(ObjectError(e.to_string()));
+        }
+        if let Some(e) = self.format_err {
+            return Err(e);
+        }
+        if self.pos < 20 {
+            return Err(ObjectError("malformed COFF symbol table".into()));
+        }
+        name_weak_defaults_at(&mut self.tail, 0, self.count, self.weak)?;
+        self.writer.write_all(&self.tail).map_err(|e| ObjectError(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write> WritableBuffer for CoffWeakDefaultStream<'_, W> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn reserve(&mut self, size: usize) -> Result<(), ()> {
+        self.total_size = size;
+        Ok(())
+    }
+
+    #[inline]
+    fn resize(&mut self, new_len: usize) {
+        debug_assert!(self.pos <= new_len);
+        while self.pos < new_len {
+            let write_amt = (new_len - self.pos - 1) % 1024 + 1;
+            self.write_bytes(&[0; 1024][..write_amt]);
+        }
+    }
+
+    fn write_bytes(&mut self, mut val: &[u8]) {
+        if self.io_err.is_some() || self.format_err.is_some() {
+            self.pos += val.len();
+            return;
+        }
+        while !val.is_empty() {
+            if self.pos < 20 {
+                let take = val.len().min(20 - self.pos);
+                self.hdr[self.pos..self.pos + take].copy_from_slice(&val[..take]);
+                self.pos += take;
+                val = &val[take..];
+                if self.pos == 20 {
+                    self.symtab = u32::from_le_bytes(self.hdr[8..12].try_into().unwrap()) as usize;
+                    self.count = u32::from_le_bytes(self.hdr[12..16].try_into().unwrap()) as usize;
+                    if self.symtab < 20 || self.symtab > self.total_size {
+                        self.format_err = Some(ObjectError("malformed COFF symbol table".into()));
+                        self.pos += val.len();
+                        return;
+                    }
+                    self.tail.reserve(self.total_size - self.symtab);
+                    if let Err(e) = self.writer.write_all(&self.hdr) {
+                        self.io_err = Some(e);
+                        self.pos += val.len();
+                        return;
+                    }
+                }
+            } else if self.pos < self.symtab {
+                let take = val.len().min(self.symtab - self.pos);
+                if let Err(e) = self.writer.write_all(&val[..take]) {
+                    self.io_err = Some(e);
+                    self.pos += val.len();
+                    return;
+                }
+                self.pos += take;
+                val = &val[take..];
+            } else {
+                self.tail.extend_from_slice(val);
+                self.pos += val.len();
+                break;
+            }
+        }
+    }
 }
 
 /// `__CxxFrameHandler3`, the handler of functions with C++ EH tables.

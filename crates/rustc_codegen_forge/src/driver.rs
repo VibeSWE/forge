@@ -2517,6 +2517,67 @@ fn debug_parallel_batched_lowering_non_incremental_and_incremental() {
     }
 }
 
+#[test]
+fn object_stream_writer_streams_primary_and_whole_program_cache() {
+    use object::{Architecture, BinaryFormat, Endianness, write};
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir().join(format!("forge-obj-stream-writer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build a valid minimal relocatable ELF64 object so `lto::cache_get` validates it.
+    let mut obj = write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let text = obj.section_id(write::StandardSection::Text);
+    obj.append_section_data(text, &[0xc3; 32], 16);
+    obj.add_symbol(write::Symbol {
+        name: b"entry".to_vec(),
+        value: 0,
+        size: 32,
+        kind: object::SymbolKind::Text,
+        scope: object::SymbolScope::Dynamic,
+        weak: false,
+        section: write::SymbolSection::Section(text),
+        flags: object::SymbolFlags::None,
+    });
+    let expected = obj.write().unwrap();
+
+    let primary = dir.join("out.o");
+    let cache_obj = dir.join("store").join("cached.o");
+    let cache_hint = dir.join("store").join("cached.hint");
+    let mut writer = ObjectStreamWriter::new(&primary, Some((&cache_obj, &cache_hint)));
+    // Write in multiple chunks to verify incremental BLAKE3 hashing and teeing.
+    for chunk in expected.chunks(17) {
+        writer.write_all(chunk).unwrap();
+    }
+    let written = writer.finish(None).unwrap();
+    assert_eq!(written, expected.len());
+    assert_eq!(std::fs::read(&primary).unwrap(), expected);
+
+    // Restoring from the streamed whole-program cache entry must pass BLAKE3 + complete_object checks.
+    let restored = dir.join("restored.o");
+    assert_eq!(crate::lto::cache_get(&cache_obj, &restored), Some(expected.len() as u64));
+    assert_eq!(std::fs::read(&restored).unwrap(), expected);
+
+    // Abort cleans up partial primary and cache temp files.
+    let bad_primary = dir.join("aborted.o");
+    let abort_cache = dir.join("store").join("aborted.o");
+    let abort_hint = dir.join("store").join("aborted.hint");
+    let mut aborted = ObjectStreamWriter::new(&bad_primary, Some((&abort_cache, &abort_hint)));
+    aborted.write_all(b"partial").unwrap();
+    assert!(aborted.abort().is_none());
+    assert!(!bad_primary.exists());
+    assert!(!abort_cache.exists());
+
+    // Failing to create primary reports the underlying io::Error.
+    let missing = dir.join("no-such-dir").join("out.o");
+    let mut failing = ObjectStreamWriter::new(&missing, None);
+    assert!(failing.write_all(b"x").is_err());
+    assert!(failing.abort().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
 /// into an object next to the module's own. wasm32 assembly that only
@@ -2690,6 +2751,211 @@ fn ir_text(name: &str, module: &crate::backend::ir::Module) -> String {
     format!("; Forge IR of codegen unit {name} (rustc_codegen_forge emits no LLVM IR)\n{module}")
 }
 
+#[cfg(feature = "backend")]
+fn compile_module_hooked_to<W: std::io::Write>(
+    module: crate::backend::ir::Module,
+    opts: &crate::backend::CompileOptions,
+    after_inline: Option<&mut dyn FnMut(&crate::backend::ir::Module)>,
+    writer: &mut W,
+) -> Result<forge::CompileStats, forge::Error> {
+    forge::compile_module_hooked_to(module, opts, after_inline, writer)
+}
+
+#[cfg(not(feature = "backend"))]
+fn compile_module_hooked_to<W: std::io::Write>(
+    _module: crate::backend::ir::Module,
+    _opts: &crate::backend::CompileOptions,
+    _after_inline: Option<&mut dyn FnMut(&crate::backend::ir::Module)>,
+    _writer: &mut W,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Streams a compiled object directly into `rustc`'s temporary `.o` file and,
+/// when whole-program caching is active, simultaneously tees the exact bytes
+/// into a temporary cache file + BLAKE3 hasher without holding a `Vec<u8>`
+/// copy of the object in memory.
+struct ObjectStreamWriter<'a> {
+    primary_path: &'a std::path::Path,
+    primary: Option<std::io::BufWriter<std::fs::File>>,
+    primary_created: bool,
+    primary_err: Option<std::io::Error>,
+    bytes_written: usize,
+    cache_target: Option<(&'a std::path::Path, &'a std::path::Path)>,
+    cache_stream: Option<WholeProgramCacheStream>,
+    cache_failed: bool,
+}
+
+struct WholeProgramCacheStream {
+    tmp: PathBuf,
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    hasher: blake3::Hasher,
+    committed: bool,
+}
+
+impl Drop for WholeProgramCacheStream {
+    fn drop(&mut self) {
+        self.writer.take();
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl<'a> ObjectStreamWriter<'a> {
+    fn new(
+        primary_path: &'a std::path::Path,
+        cache_target: Option<(&'a std::path::Path, &'a std::path::Path)>,
+    ) -> Self {
+        Self {
+            primary_path,
+            primary: None,
+            primary_created: false,
+            primary_err: None,
+            bytes_written: 0,
+            cache_target,
+            cache_stream: None,
+            cache_failed: false,
+        }
+    }
+
+    fn ensure_open(&mut self) -> bool {
+        if self.primary.is_none() {
+            match std::fs::File::create(self.primary_path) {
+                Ok(file) => {
+                    self.primary_created = true;
+                    self.primary = Some(std::io::BufWriter::with_capacity(256 * 1024, file));
+                }
+                Err(e) => {
+                    self.primary_err = Some(e);
+                    return false;
+                }
+            }
+        }
+        if self.cache_stream.is_none() && !self.cache_failed
+            && let Some((object, _)) = self.cache_target
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let tmp = object.with_extension(format!(
+                "stmp{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let opened = object
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .ok()
+                .flatten()
+                .and_then(|()| std::fs::File::create_new(&tmp).ok());
+            if let Some(file) = opened {
+                self.cache_stream = Some(WholeProgramCacheStream {
+                    tmp,
+                    writer: Some(std::io::BufWriter::with_capacity(256 * 1024, file)),
+                    hasher: blake3::Hasher::new(),
+                    committed: false,
+                });
+            } else {
+                self.cache_failed = true;
+            }
+        }
+        true
+    }
+
+    fn abort(mut self) -> Option<std::io::Error> {
+        self.primary.take();
+        if self.primary_created {
+            let _ = std::fs::remove_file(self.primary_path);
+        }
+        self.cache_stream.take();
+        self.primary_err.take()
+    }
+
+    fn finish(mut self, drop_payload: Option<&[u8]>) -> Result<usize, std::io::Error> {
+        use std::io::Write as _;
+        if let Some(e) = self.primary_err.take() {
+            self.abort();
+            return Err(e);
+        }
+        if !self.ensure_open() {
+            let e = self.abort().expect("ensure_open records primary_err on failure");
+            return Err(e);
+        }
+        if let Some(mut primary) = self.primary.take()
+            && let Err(e) = primary.flush()
+        {
+            drop(primary);
+            let _ = std::fs::remove_file(self.primary_path);
+            self.cache_stream.take();
+            return Err(e);
+        }
+        if !self.cache_failed
+            && let (Some((object, hint)), Some(mut stream)) = (self.cache_target, self.cache_stream.take())
+        {
+            let drop_ok = match drop_payload {
+                Some(payload) => {
+                    let cache_drop = crate::lto::cache_linked_drop_path(object);
+                    crate::lto::cache_put_linked_drop(&cache_drop, payload)
+                }
+                None => true,
+            };
+            if drop_ok
+                && let Some(mut writer) = stream.writer.take()
+                && writer.write_all(stream.hasher.finalize().as_bytes()).is_ok()
+                && writer.flush().is_ok()
+            {
+                drop(writer);
+                if std::fs::rename(&stream.tmp, object).is_ok() {
+                    stream.committed = true;
+                    crate::lto::cache_note(object, hint);
+                }
+            }
+        }
+        Ok(self.bytes_written)
+    }
+}
+
+impl std::io::Write for ObjectStreamWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if self.primary_err.is_some() || !self.ensure_open() {
+            return Err(std::io::Error::other("primary object write failed"));
+        }
+        if let Err(e) = self.primary.as_mut().unwrap().write_all(buf) {
+            self.primary_err = Some(e);
+            return Err(std::io::Error::other("primary object write failed"));
+        }
+        self.bytes_written += buf.len();
+        if !self.cache_failed
+            && let Some(stream) = &mut self.cache_stream
+        {
+            stream.hasher.update(buf);
+            if stream.writer.as_mut().is_none_or(|w| w.write_all(buf).is_err()) {
+                self.cache_failed = true;
+                self.cache_stream = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(primary) = &mut self.primary
+            && let Err(e) = primary.flush()
+        {
+            if self.primary_err.is_none() {
+                self.primary_err = Some(e);
+            }
+            return Err(std::io::Error::other("primary object flush failed"));
+        }
+        Ok(())
+    }
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
     save_temps: bool,
@@ -2811,23 +3077,27 @@ fn emit_module(
     };
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     let mut obj_written = false;
-    let bytes = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
+    let (bytes, bytes_len) = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
         library = None;
         if forge_ir::time::enabled() {
             forge_ir::time::print(format_args!("{name}: reused optimized library IR"));
         }
-        bytes
+        let len = bytes.len();
+        (Some(bytes), len)
     } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| crate::lto::complete_object(b)) {
         wasm_object = None;
         if forge_ir::time::enabled() {
             forge_ir::time::print(format_args!("{name}: reused wasm object"));
         }
-        bytes
+        let len = bytes.len();
+        (Some(bytes), len)
     } else if let (true, Some(marker)) = (hooked, stub.as_deref()) {
         let mut write_stub = |m: &crate::backend::ir::Module| write_lto(m).map(|id| format!("{marker}_{id}"));
-        prof.generic_activity_with_arg("forge compile module", &*name)
+        let bytes = prof.generic_activity_with_arg("forge compile module", &*name)
             .run(|| crate::backend::compile_module_deferred_with_marker(module.module, &module.opts, &mut write_stub))
-            .map_err(|e| format!("forge failed to compile {name}: {e}"))?
+            .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+        let len = bytes.len();
+        (Some(bytes), len)
     } else {
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
@@ -2860,85 +3130,126 @@ fn emit_module(
         } else {
             (None, forge_ir::body_cache::BodyCacheOptions::default())
         };
-        let mut write_err: Option<std::io::Error> = None;
-        let overlap_write = verify_module.is_none();
-        let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
-            .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
-                let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
-                if let Ok((bytes, _)) = &res {
-                    if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-                        if let Some(payload) = drop_payload.as_deref() {
-                            let cache_drop = crate::lto::cache_linked_drop_path(object);
-                            if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
-                                crate::lto::cache_put(object, hint, bytes);
-                            }
-                        } else {
-                            crate::lto::cache_put(object, hint, bytes);
-                        }
-                    }
-                    // Overlap writing the object file to disk with any
-                    // background FunctionCache publish threads.
-                    if overlap_write {
-                        match std::fs::write(&tmp_file, bytes) {
-                            Ok(()) => obj_written = true,
-                            Err(e) => write_err = Some(e),
-                        }
-                    }
+        let need_bytes_in_memory = verify_module.is_some() || library.is_some() || wasm_object.is_some();
+        if !need_bytes_in_memory {
+            let cache_target = if is_whole_program {
+                cache.as_ref().map(|(object, hint)| (object.as_path(), hint.as_path()))
+            } else {
+                None
+            };
+            let mut stream = ObjectStreamWriter::new(&tmp_file, cache_target);
+            let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
+                .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
+                    compile_module_hooked_to(module.module, &module.opts, hook, &mut stream)
+                }));
+            if let Err(err) = compile_res {
+                if let Some(io_err) = stream.abort() {
+                    return Err(format!("error writing object file: {io_err}"));
                 }
-                res
-            }));
-        let (bytes, _) = compile_res.map_err(|e| format!("forge failed to compile {name}: {e}"))?;
-        if let Some(fresh_module) = verify_module {
-            let (fresh_bytes, _) = forge_ir::body_cache::with_body_cache(None, || {
-                crate::backend::compile_module_hooked(fresh_module, &module.opts, None)
-            })
-            .map_err(|e| format!("forge failed to compile {name} (verify fresh): {e}"))?;
-            if bytes != fresh_bytes {
-                let mut cache_files = Vec::new();
-                if let Some(cache_path) = &verify_cache_path {
-                    for ext in ["early", "bodies", "codegen"] {
-                        let p = cache_path.with_extension(ext);
-                        let _ = std::fs::remove_file(&p);
-                        cache_files.push(p.display().to_string());
-                    }
-                }
-                return Err(format!(
-                    "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes (purged cache files: {})",
-                    bytes.len(),
-                    fresh_bytes.len(),
-                    cache_files.join(", "),
+                return Err(format!("forge failed to compile {name}: {err}"));
+            }
+            let len = stream
+                .finish(drop_payload.as_deref())
+                .map_err(|e| format!("error writing object file: {e}"))?;
+            obj_written = true;
+            if cgu_cache_active && forge_ir::time::enabled() {
+                forge_ir::time::print(format_args!(
+                    "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
+                    cache_stats.early.hits,
+                    cache_stats.early.total(),
+                    cache_stats.bodies.hits,
+                    cache_stats.bodies.total(),
+                    cache_stats.codegen.hits,
+                    cache_stats.codegen.total(),
                 ));
             }
+            written?;
+            (None, len)
+        } else {
+            let mut write_err: Option<std::io::Error> = None;
+            let overlap_write = verify_module.is_none();
+            let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
+                .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
+                    let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
+                    if let Ok((bytes, _)) = &res {
+                        if let (Some((object, hint)), true) = (&cache, is_whole_program) {
+                            if let Some(payload) = drop_payload.as_deref() {
+                                let cache_drop = crate::lto::cache_linked_drop_path(object);
+                                if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
+                                    crate::lto::cache_put(object, hint, bytes);
+                                }
+                            } else {
+                                crate::lto::cache_put(object, hint, bytes);
+                            }
+                        }
+                        // Overlap writing the object file to disk with any
+                        // background FunctionCache publish threads.
+                        if overlap_write {
+                            match std::fs::write(&tmp_file, bytes) {
+                                Ok(()) => obj_written = true,
+                                Err(e) => write_err = Some(e),
+                            }
+                        }
+                    }
+                    res
+                }));
+            let (bytes, _) = compile_res.map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+            if let Some(fresh_module) = verify_module {
+                let (fresh_bytes, _) = forge_ir::body_cache::with_body_cache(None, || {
+                    crate::backend::compile_module_hooked(fresh_module, &module.opts, None)
+                })
+                .map_err(|e| format!("forge failed to compile {name} (verify fresh): {e}"))?;
+                if bytes != fresh_bytes {
+                    let mut cache_files = Vec::new();
+                    if let Some(cache_path) = &verify_cache_path {
+                        for ext in ["early", "bodies", "codegen"] {
+                            let p = cache_path.with_extension(ext);
+                            let _ = std::fs::remove_file(&p);
+                            cache_files.push(p.display().to_string());
+                        }
+                    }
+                    return Err(format!(
+                        "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes (purged cache files: {})",
+                        bytes.len(),
+                        fresh_bytes.len(),
+                        cache_files.join(", "),
+                    ));
+                }
+            }
+            if cgu_cache_active && forge_ir::time::enabled() {
+                forge_ir::time::print(format_args!(
+                    "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
+                    cache_stats.early.hits,
+                    cache_stats.early.total(),
+                    cache_stats.bodies.hits,
+                    cache_stats.bodies.total(),
+                    cache_stats.codegen.hits,
+                    cache_stats.codegen.total(),
+                ));
+            }
+            if let Some(e) = write_err {
+                return Err(format!("error writing object file: {e}"));
+            }
+            written?;
+            let len = bytes.len();
+            (Some(bytes), len)
         }
-        if cgu_cache_active && forge_ir::time::enabled() {
-            forge_ir::time::print(format_args!(
-                "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
-                cache_stats.early.hits,
-                cache_stats.early.total(),
-                cache_stats.bodies.hits,
-                cache_stats.bodies.total(),
-                cache_stats.codegen.hits,
-                cache_stats.codegen.total(),
-            ));
-        }
-        if let Some(e) = write_err {
-            return Err(format!("error writing object file: {e}"));
-        }
-        written?;
-        bytes
     };
     if let Some((entry, path)) = library {
+        let bytes = bytes.as_deref().expect("library publish keeps object bytes");
         if let Some(digest) = written_digest.get() {
-            entry.publish_with_digest(&digest, &bytes);
+            entry.publish_with_digest(&digest, bytes);
         } else {
-            entry.publish(path, &bytes);
+            entry.publish(path, bytes);
         }
     }
     if let Some(entry) = wasm_object {
-        entry.write(&[], &bytes);
+        let bytes = bytes.as_deref().expect("wasm cache publish keeps object bytes");
+        entry.write(&[], bytes);
     }
     if !obj_written {
-        std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
+        let bytes = bytes.as_deref().expect("unwritten object keeps bytes");
+        std::fs::write(&tmp_file, bytes).map_err(|e| format!("error writing object file: {e}"))?;
     }
     let drop_path = crate::lto::linked_drop_path(&tmp_file);
     if let Some(payload) = drop_payload.as_deref() {
@@ -2948,7 +3259,7 @@ fn emit_module(
     }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if forge_ir::time::enabled() {
-        forge_ir::time::print(format_args!("cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed()));
+        forge_ir::time::print(format_args!("cgu {name}: {n_funcs} fns, {bytes_len} bytes, backend {:?}", t0.elapsed()));
     }
     Ok(CompiledModule {
         name,

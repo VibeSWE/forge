@@ -109,6 +109,40 @@ pub(crate) fn pad_x86_text(obj: &mut object::write::Object<'_>, sec: object::wri
     }
 }
 
+/// Validates `decls` and `funcs` before invoking a format-specific writer.
+fn validate_object_inputs(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+) -> Result<(), ObjectError> {
+    if !matches!(triple.format, BinaryFormat::Elf | BinaryFormat::Wasm)
+        && (decls.funcs.iter().any(|f| f.linkage == forge_ir::Linkage::WeakImport)
+            || decls.datas.iter().any(|d| d.linkage == forge_ir::Linkage::WeakImport))
+    {
+        return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
+    }
+    if triple.format != BinaryFormat::Wasm {
+        check_bounds(triple, decls, funcs)?;
+    }
+    Ok(())
+}
+
+fn write_wasm(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+) -> Result<Vec<u8>, ObjectError> {
+    let (fcanon, dcanon) = if opts.fold_identical {
+        let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;
+        fold::fold_identical_tagged(decls, funcs, true, &tags)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let folding = opts.fold_identical.then_some(forge_wasm::object::Folding { funcs: &fcanon, datas: &dcanon });
+    forge_wasm::object::write(triple, decls, funcs, folding).map_err(ObjectError)
+}
+
 /// Writes an object file for `triple` containing the compiled `funcs` and
 /// every data object defined in `decls`. Function declarations absent from
 /// `funcs` become undefined (imported) symbols only when referenced;
@@ -119,28 +153,33 @@ pub fn write_object(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    if !matches!(triple.format, BinaryFormat::Elf | BinaryFormat::Wasm)
-        && (decls.funcs.iter().any(|f| f.linkage == forge_ir::Linkage::WeakImport)
-            || decls.datas.iter().any(|d| d.linkage == forge_ir::Linkage::WeakImport))
-    {
-        return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
-    }
-    if triple.format != BinaryFormat::Wasm {
-        check_bounds(triple, decls, funcs)?;
-    }
+    validate_object_inputs(triple, decls, funcs)?;
     match triple.format {
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
         BinaryFormat::Elf => elf::write(triple, decls, funcs, opts),
         BinaryFormat::Coff => coff::write(triple, decls, funcs, opts),
+        BinaryFormat::Wasm => write_wasm(triple, decls, funcs, opts),
+    }
+}
+
+/// Streams an object file for `triple` directly to `writer` without
+/// materializing the full serialized object in memory. Produces byte-for-byte
+/// identical output to [`write_object`].
+pub fn write_object_to<W: std::io::Write>(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+    writer: &mut W,
+) -> Result<(), ObjectError> {
+    validate_object_inputs(triple, decls, funcs)?;
+    match triple.format {
+        BinaryFormat::MachO => macho::write_to(triple, decls, funcs, opts, writer),
+        BinaryFormat::Elf => elf::write_to(triple, decls, funcs, opts, writer),
+        BinaryFormat::Coff => coff::write_to(triple, decls, funcs, opts, writer),
         BinaryFormat::Wasm => {
-            let (fcanon, dcanon) = if opts.fold_identical {
-                let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;
-                fold::fold_identical_tagged(decls, funcs, true, &tags)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let folding = opts.fold_identical.then_some(forge_wasm::object::Folding { funcs: &fcanon, datas: &dcanon });
-            forge_wasm::object::write(triple, decls, funcs, folding).map_err(ObjectError)
+            let bytes = write_wasm(triple, decls, funcs, opts)?;
+            writer.write_all(&bytes).map_err(|e| ObjectError(e.to_string()))
         }
     }
 }
@@ -297,5 +336,267 @@ block0(x: i32):
         assert!(folded.len() < plain.len());
         // The exported alias keeps its name.
         assert!(folded.windows(2).any(|w| w == [1, b'c']));
+        let mut streamed = Vec::new();
+        write_object_to(
+            &triple,
+            &m.decls,
+            &funcs,
+            &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() },
+            &mut streamed,
+        )
+        .unwrap();
+        assert_eq!(streamed, folded);
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use forge_codegen::{DebugFrameBase, Reloc, UnwindInfo};
+    use forge_ir::{DataKind, DebugFunc, DebugInfo, Linkage, ModuleDecls, Signature, Symbol as IrSymbol};
+
+    struct FailAfter {
+        remaining: usize,
+    }
+
+    impl std::io::Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "simulated write failure"));
+            }
+            let n = buf.len().min(self.remaining);
+            self.remaining -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Tiny chunk writer that forwards one small slice at a time to verify
+    /// streaming adapters handle arbitrary write boundaries.
+    struct ChunkedVec {
+        inner: Vec<u8>,
+        max_chunk: usize,
+    }
+
+    impl std::io::Write for ChunkedVec {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.max_chunk);
+            self.inner.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_cf(code: Vec<u8>, relocs: Vec<Reloc>, unwind: UnwindInfo, lsda: Vec<u8>, cold: bool) -> CompiledFunction {
+        CompiledFunction {
+            code,
+            relocs,
+            align: 16,
+            unwind,
+            num_insts: 4,
+            lsda,
+            lines: vec![(0, forge_ir::pack_loc(0, 10, 1))],
+            cold,
+            debug_frame_base: DebugFrameBase::Cfa,
+            debug_slots: Vec::new(),
+            jump_tables: Vec::new(),
+        }
+    }
+
+    fn sample_module(
+        triple: &Triple,
+        include_weak: bool,
+        include_addrsig: bool,
+        include_lsda: bool,
+        debug_funcs: usize,
+    ) -> (ModuleDecls, Vec<(FuncId, CompiledFunction)>) {
+        let mut decls = ModuleDecls::default();
+        let sig = Signature::new(&[], &[]);
+        let f_hot = decls.declare_func("hot_fn", sig.clone(), Linkage::Export);
+        let f_cold = decls.declare_func("cold_fn", sig.clone(), Linkage::Local);
+        let f_dup = decls.declare_func("dup_fn", sig.clone(), Linkage::Local);
+        let f_ext = decls.declare_func("ext_callee", sig.clone(), Linkage::Import);
+        let f_weak = include_weak.then(|| decls.declare_func("weak_fn", sig.clone(), Linkage::Weak));
+
+        let d_ro = decls.declare_data("static_ro", Linkage::Export, DataKind::ReadOnly);
+        let d_anon = decls.declare_data("__forge_alloc.0", Linkage::Local, DataKind::ReadOnly);
+        let d_weak = include_weak.then(|| decls.declare_data("weak_data", Linkage::Weak, DataKind::ReadOnly));
+
+        let mut ro_relocs = Vec::new();
+        if include_addrsig {
+            ro_relocs.push(forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f_hot), addend: 0 });
+            ro_relocs.push(forge_ir::DataReloc { offset: 8, target: IrSymbol::Func(f_cold), addend: 0 });
+            ro_relocs.push(forge_ir::DataReloc { offset: 16, target: IrSymbol::Func(f_ext), addend: 0 });
+            ro_relocs.push(forge_ir::DataReloc { offset: 24, target: IrSymbol::Data(d_ro), addend: 0 });
+        }
+        decls.define_data(d_ro, 8, vec![0u8; 32], ro_relocs);
+        decls.define_data(d_anon, 1, b"hello\0".to_vec(), Vec::new());
+        if let Some(dw) = d_weak {
+            decls.define_data(dw, 4, vec![1, 2, 3, 4], Vec::new());
+        }
+        if triple.format == BinaryFormat::Elf {
+            decls.data_aliases.push(forge_ir::DataAlias {
+                name: "static_ro_alias".into(),
+                linkage: Linkage::Export,
+                target: d_ro,
+            });
+        }
+
+        let (code_hot, code_cold, reloc_hot, unwind_hot, unwind_cold) = match triple.arch {
+            forge_codegen::Arch::X86_64 => {
+                // `push rbp; mov rbp, rsp; call ext_callee; pop rbp; ret`
+                let code = vec![0x55, 0x48, 0x89, 0xe5, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90];
+                let cold_code = vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3, 0x90, 0x90];
+                let r = Reloc { offset: 5, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(f_ext), addend: 0 };
+                let u = if triple.format == BinaryFormat::Coff {
+                    UnwindInfo::None
+                } else if triple.format == BinaryFormat::MachO && include_lsda {
+                    // Forces x86-64 Mach-O `__TEXT,__eh_frame` emission so
+                    // `MachoEhFrameStream` patches both `pc_begin` and `lsda`.
+                    UnwindInfo::DwarfCfi(vec![0x41, 0x0e, 0x10, 0x86, 0x02])
+                } else {
+                    UnwindInfo::CompactUnwind(0x0100_0000)
+                };
+                (code, cold_code, vec![r], u.clone(), u)
+            }
+            forge_codegen::Arch::Aarch64 => {
+                // `bl ext_callee; ret` (little-endian)
+                let mut code = Vec::new();
+                code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+                code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                let cold_code = 0xd65f_03c0u32.to_le_bytes().to_vec();
+                let r = Reloc { offset: 0, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(f_ext), addend: 0 };
+                let u = if triple.format == BinaryFormat::Coff {
+                    UnwindInfo::None
+                } else {
+                    UnwindInfo::CompactUnwind(0x0200_0000)
+                };
+                (code, cold_code, vec![r], u.clone(), u)
+            }
+            _ => unreachable!(),
+        };
+
+        let lsda = if include_lsda && triple.format != BinaryFormat::Coff {
+            // Minimal valid cleanup-only LSDA header.
+            vec![0xff, 0xff, 0x01, 0x00]
+        } else {
+            Vec::new()
+        };
+
+        let mut funcs = vec![
+            (f_hot, make_cf(code_hot, reloc_hot, unwind_hot.clone(), lsda, false)),
+            (f_cold, make_cf(code_cold.clone(), Vec::new(), unwind_cold.clone(), Vec::new(), true)),
+            (f_dup, make_cf(code_cold.clone(), Vec::new(), unwind_cold.clone(), Vec::new(), true)),
+        ];
+        if let Some(fw) = f_weak {
+            funcs.push((fw, make_cf(code_cold, Vec::new(), unwind_cold, Vec::new(), false)));
+        }
+
+        if debug_funcs > 0 {
+            let mut dfuncs = vec![DebugFunc {
+                func: f_hot,
+                name: "hot_fn".into(),
+                linkage_name: "hot_fn".into(),
+                file: 0,
+                line: 10,
+            }];
+            if debug_funcs > 1 {
+                dfuncs.push(DebugFunc {
+                    func: f_cold,
+                    name: "cold_fn".into(),
+                    linkage_name: "cold_fn".into(),
+                    file: 0,
+                    line: 20,
+                });
+            }
+            decls.debug = Some(Box::new(DebugInfo {
+                producer: "forge".into(),
+                name: "unit.rs".into(),
+                comp_dir: "/src".into(),
+                files: vec!["unit.rs".into()],
+                funcs: dfuncs,
+                vars: Vec::new(),
+            }));
+        }
+
+        (decls, funcs)
+    }
+
+    #[test]
+    fn write_object_to_matches_write_object_for_elf_macho_and_coff() {
+        let cases = [
+            ("x86_64-unknown-linux-gnu", true, true, true, 0, true),
+            ("x86_64-unknown-linux-gnu", true, true, true, 1, true),
+            ("x86_64-unknown-linux-gnu", true, true, true, 2, true),
+            ("x86_64-unknown-linux-gnu", false, false, false, 2, false),
+            ("aarch64-unknown-linux-gnu", true, true, true, 2, true),
+            ("aarch64-unknown-linux-gnu", false, false, false, 0, false),
+            ("x86_64-apple-darwin", true, true, true, 2, true),
+            ("x86_64-apple-darwin", false, false, false, 0, false),
+            ("aarch64-apple-darwin", true, true, true, 2, true),
+            ("x86_64-pc-windows-msvc", true, true, false, 2, true),
+            ("x86_64-pc-windows-msvc", false, false, false, 0, false),
+            ("x86_64-pc-windows-gnu", true, true, false, 0, true),
+            ("aarch64-pc-windows-msvc", true, true, false, 0, true),
+        ];
+
+        for (triple_str, include_weak, include_addrsig, include_lsda, debug_funcs, function_sections) in cases {
+            let triple = Triple::parse(triple_str).unwrap();
+            let (decls, funcs) = sample_module(&triple, include_weak, include_addrsig, include_lsda, debug_funcs);
+            for unwind_info in [true, false] {
+                let opts = ObjectOptions {
+                    unwind_info,
+                    fold_identical: true,
+                    function_sections,
+                    ..Default::default()
+                };
+                let expected = write_object(&triple, &decls, &funcs, &opts)
+                    .unwrap_or_else(|e| panic!("{triple_str} unwind={unwind_info}: write_object failed: {e}"));
+
+                let mut streamed = Vec::new();
+                write_object_to(&triple, &decls, &funcs, &opts, &mut streamed)
+                    .unwrap_or_else(|e| panic!("{triple_str} unwind={unwind_info}: write_object_to failed: {e}"));
+                assert_eq!(
+                    streamed, expected,
+                    "{triple_str} weak={include_weak} addrsig={include_addrsig} lsda={include_lsda} dbg={debug_funcs} unwind={unwind_info}: streamed output differed from write_object"
+                );
+
+                // Also verify chunked writes across small boundaries.
+                let mut chunked = ChunkedVec { inner: Vec::new(), max_chunk: 7 };
+                write_object_to(&triple, &decls, &funcs, &opts, &mut chunked).unwrap();
+                assert_eq!(chunked.inner, expected, "{triple_str}: chunked streamed output differed");
+            }
+        }
+    }
+
+    #[test]
+    fn write_object_to_propagates_io_errors() {
+        let targets = [
+            ("x86_64-unknown-linux-gnu", true, true, true),
+            ("x86_64-apple-darwin", false, false, true),
+            ("aarch64-apple-darwin", false, false, false),
+            ("x86_64-pc-windows-msvc", true, false, false),
+            ("x86_64-pc-windows-msvc", false, false, false),
+        ];
+        for (triple_str, include_weak, include_addrsig, include_lsda) in targets {
+            let triple = Triple::parse(triple_str).unwrap();
+            let (decls, funcs) = sample_module(&triple, include_weak, include_addrsig, include_lsda, 1);
+            let opts = ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() };
+            for limit in [0usize, 16, 64, 256] {
+                let mut writer = FailAfter { remaining: limit };
+                let err = write_object_to(&triple, &decls, &funcs, &opts, &mut writer)
+                    .expect_err("expected I/O error from failing writer");
+                assert!(
+                    err.0.contains("simulated write failure"),
+                    "{triple_str} limit={limit}: unexpected error: {err}"
+                );
+            }
+        }
     }
 }
