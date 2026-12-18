@@ -1078,6 +1078,7 @@ block7:
                     pgo: PgoMode::Off,
                     fast_o0: false,
                     relocatable_jump_tables: false,
+                    unwind_info: true,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());
@@ -1596,6 +1597,7 @@ block0(x: i64):
             verify: true,
             threads: 1,
             function_sections: false,
+            fold_identical: false,
             ..Default::default()
         };
         let hot_only = ir::parse::parse_module(&loop_fn("hot_fn", "")).unwrap();
