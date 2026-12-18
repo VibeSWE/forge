@@ -307,6 +307,7 @@ fn compile_module_inner<T>(
         codegen::BinaryFormat::Coff => Some(forge_opt::pgo::PgoTarget::Coff),
         codegen::BinaryFormat::Wasm => None,
     };
+    let is_pgo_gen = matches!(opts.pgo, PgoMode::Gen { .. });
     let pre_opt_pgo = after_inline.is_none() && !matches!(opts.pgo, PgoMode::Off);
     let mut pgo_apply_stats = None;
     if pre_opt_pgo {
@@ -360,7 +361,14 @@ fn compile_module_inner<T>(
         }
     }
     let started = phase_start();
-    forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
+    forge_opt::optimize_module_hooked_for_target_pgo(
+        &mut module,
+        opts.opt_level,
+        after_inline,
+        &opts.triple,
+        opts.inline_policy,
+        pre_opt_pgo && is_pgo_gen,
+    );
     add_phase_time(&OPT_NANOS, started);
     lap("optimize");
     if opts.verify {
@@ -467,7 +475,7 @@ fn compile_module_inner<T>(
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: opts.unwind_info,
-        fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
+        fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical && !is_pgo_gen,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
         function_sections: opts.function_sections,
@@ -920,9 +928,9 @@ fn compile_functions_with_layout_consuming(
         // Biggest functions first for better load balance.
         let mut order: Vec<usize> = (0..ids.len()).collect();
         order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
-        let slots: Vec<std::sync::Mutex<Option<ir::Function>>> = ids
+        let slots: Vec<std::sync::Mutex<Option<Box<ir::Function>>>> = ids
             .iter()
-            .map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take()))
+            .map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take().map(Box::new)))
             .collect();
         drop(raw_bodies);
         let next = AtomicUsize::new(0);

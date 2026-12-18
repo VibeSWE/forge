@@ -795,6 +795,7 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             u8::from(o.no_unique_section_names),
             u8::from(o.fold_identical),
             u8::from(o.verify),
+            u8::from(o.unwind_info),
         ],
     );
     match &o.system_alloc {
@@ -1730,6 +1731,7 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("no_unique_section_names", |m| m.opts.no_unique_section_names = true),
         ("fold_identical", |m| m.opts.fold_identical = false),
         ("verify", |m| m.opts.verify = true),
+        ("unwind_info", |m| m.opts.unwind_info = false),
     ];
     for (label, mutate) in mutations {
         let mut fm = make_base();
@@ -3111,7 +3113,10 @@ fn emit_module(
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
         let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
-        let whole_program_body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
+        let whole_program_body_cache = cache
+            .as_ref()
+            .filter(|_| is_whole_program && matches!(module.opts.pgo, crate::backend::PgoMode::Off))
+            .and_then(|(object, _)| {
             let mut key = crate::lto::Key::new();
             key.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
             key.field(module.opts.triple.as_bytes());

@@ -249,6 +249,32 @@ fn hash_value(value: &impl serde::Serialize) -> Digest {
 }
 
 fn hash_data_decl(d: &crate::DataDecl) -> Digest {
+    if d.kind == crate::DataKind::Zeroed {
+        let crate::DataDecl {
+            name,
+            linkage,
+            kind: _,
+            align,
+            bytes,
+            relocs,
+            used,
+            compiler_used,
+            section,
+        } = d;
+        // Zero-initialized data ignores contents except length; hash the length
+        // tag without allocating a full scratch copy of `bytes`.
+        return hash_value(&(
+            "forge-zeroed-data-v1",
+            name,
+            *linkage,
+            *align,
+            bytes.len() as u64,
+            relocs,
+            section.as_deref(),
+            *used,
+            *compiler_used,
+        ));
+    }
     let mut buf = Vec::with_capacity(32 + d.name.len() + d.bytes.len() + d.relocs.len() * 20);
     let mut w = crate::wire::Writer::new(&mut buf);
     crate::wire::write_data_decl(&mut w, d);
@@ -831,24 +857,26 @@ fn read_snapshot(path: &std::path::Path) -> Option<FxHashMap<FuncId, Entry>> {
     if digest != blake3::hash(payload).as_bytes() {
         return None;
     }
-    let decoded;
-    let payload = if let Some(block) = payload.strip_prefix(PACKED) {
+    if let Some(block) = payload.strip_prefix(PACKED) {
         let (size, data) = lz4_flex::block::uncompressed_size(block).ok()?;
         if size as u64 > MAX_BYTES || size > data.len().saturating_mul(255) {
             return None;
         }
-        decoded = lz4_flex::block::decompress(data, size).ok()?;
+        let decoded = lz4_flex::block::decompress(data, size).ok()?;
         if decoded.len() != size {
             return None;
         }
-        &decoded
+        drop(bytes);
+        bincode::DefaultOptions::new()
+            .with_limit(MAX_BYTES)
+            .deserialize(&decoded)
+            .ok()
     } else {
-        payload
-    };
-    bincode::DefaultOptions::new()
-        .with_limit(MAX_BYTES)
-        .deserialize(payload)
-        .ok()
+        bincode::DefaultOptions::new()
+            .with_limit(MAX_BYTES)
+            .deserialize(payload)
+            .ok()
+    }
 }
 
 #[cfg(test)]

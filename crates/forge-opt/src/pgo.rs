@@ -10,7 +10,7 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::builder::{FunctionBuilder, SsaState};
 use forge_ir::pgo::{
     FNV1A_OFFSET_BASIS, FNV1A_PRIME, FPROF_TRAILER_MAGIC, FuncMetaRecord, PgoProfile, build_meta_blob,
-    cfg_hash, fnv1a_bytes,
+    cfg_hash, cfg_hash_with_cfg, fnv1a_bytes,
 };
 use forge_ir::{
     AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall, DataId, DataKind, DataReloc, FuncId,
@@ -1350,50 +1350,103 @@ pub fn instrument_module(
 
 // ------------------------------------------------------------------ Profile Application
 
+fn apply_profile_one(f: &mut Function, name: &str, profile: &PgoProfile, stats: &mut PgoApplyStats) {
+    stats.total += 1;
+    f.pgo_entry_count = None;
+    f.pgo_block_counts.clear();
+    if f.layout.is_empty() || !profile.has_name(name) {
+        stats.missing += 1;
+        return;
+    }
+    let cfg = Cfg::compute(f);
+    let hash = cfg_hash_with_cfg(f, &cfg);
+    let Some(entry) = profile.get(name, hash) else {
+        stats.mismatched += 1;
+        return;
+    };
+    let mst = CfgMst::build_with_cfg(f, &cfg);
+    if entry.num_counters != mst.num_counters || entry.counters.len() != mst.num_counters as usize {
+        stats.mismatched += 1;
+        return;
+    }
+    let (entry_count, mut block_counts, _) = mst.reconstruct_counts(f.blocks.len(), &entry.counters);
+    for c in &mut block_counts {
+        if *c == PGO_COUNT_UNKNOWN {
+            *c = PGO_COUNT_MAX;
+        }
+    }
+    f.pgo_entry_count = Some(entry_count);
+    f.pgo_block_counts = block_counts;
+    stats.matched += 1;
+    if entry_count > 0 {
+        stats.hot += 1;
+    } else {
+        stats.cold += 1;
+    }
+}
+
 /// Matches `profile` against every defined function in `module`, reconstructing
 /// and storing `pgo_entry_count` and `pgo_block_counts` on each matched `Function`.
 pub fn apply_profile(module: &mut Module, profile: &PgoProfile) -> PgoApplyStats {
-    let mut stats = PgoApplyStats::default();
-    for (i, body) in module.bodies.iter_mut().enumerate() {
-        let Some(f) = body.as_mut() else { continue };
-        stats.total += 1;
-        f.pgo_entry_count = None;
-        f.pgo_block_counts.clear();
-        if f.layout.is_empty() {
-            stats.missing += 1;
-            continue;
-        }
-        let name = &module.decls.funcs[i].name;
-        let hash = cfg_hash(f);
-        let Some(entry) = profile.get(name, hash) else {
-            if profile.has_name(name) {
-                stats.mismatched += 1;
-            } else {
-                stats.missing += 1;
-            }
-            continue;
-        };
-        let mst = CfgMst::build(f);
-        if entry.num_counters != mst.num_counters || entry.counters.len() != mst.num_counters as usize {
-            stats.mismatched += 1;
-            continue;
-        }
-        let (entry_count, mut block_counts, _) = mst.reconstruct_counts(f.blocks.len(), &entry.counters);
-        for c in &mut block_counts {
-            if *c == PGO_COUNT_UNKNOWN {
-                *c = PGO_COUNT_MAX;
-            }
-        }
-        f.pgo_entry_count = Some(entry_count);
-        f.pgo_block_counts = block_counts;
-        stats.matched += 1;
-        if entry_count > 0 {
-            stats.hot += 1;
-        } else {
-            stats.cold += 1;
-        }
+    let decls = &module.decls;
+    let mut work: Vec<(&mut Function, &str)> = module
+        .bodies
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, body)| body.as_mut().map(|f| (f, decls.funcs[i].name.as_str())))
+        .collect();
+    if work.is_empty() {
+        return PgoApplyStats::default();
     }
-    stats
+    let threads = forge_ir::threads::limit().min(work.len() / 16 + 1);
+    if threads <= 1 {
+        let mut stats = PgoApplyStats::default();
+        for (f, name) in work {
+            apply_profile_one(f, name, profile, &mut stats);
+        }
+        return stats;
+    }
+    // Largest first for load balance across worker threads; each function is
+    // updated independently and per-thread stats are summed afterwards.
+    work.sort_by_key(|(f, _)| Reverse(f.insts.len()));
+    let queue = Mutex::new(work.into_iter());
+    let total_stats = Mutex::new(PgoApplyStats::default());
+    forge_ir::threads::run(threads, || {
+        let mut local_stats = PgoApplyStats::default();
+        let mut batch: SmallVec<[(&mut Function, &str); 16]> = SmallVec::new();
+        loop {
+            batch.clear();
+            {
+                let mut q = queue.lock().unwrap();
+                if let Some(first) = q.next() {
+                    let is_large = first.0.insts.len() >= 256;
+                    batch.push(first);
+                    if !is_large {
+                        for _ in 1..16 {
+                            match q.next() {
+                                Some(item) => batch.push(item),
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            for (f, name) in batch.drain(..) {
+                apply_profile_one(f, name, profile, &mut local_stats);
+            }
+        }
+        let mut s = total_stats.lock().unwrap();
+        s.total += local_stats.total;
+        s.matched += local_stats.matched;
+        s.mismatched += local_stats.mismatched;
+        s.missing += local_stats.missing;
+        s.hot += local_stats.hot;
+        s.cold += local_stats.cold;
+    });
+    total_stats.into_inner().unwrap()
 }
 
 // ------------------------------------------------------------------ C³/HFSort Function Layout

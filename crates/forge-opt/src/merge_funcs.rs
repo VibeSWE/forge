@@ -1318,66 +1318,45 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         return;
     }
     let decls = &m.decls;
-    let build = |&(id, f, decl, allow_loop_indirect): &(FuncId, &Function, &FuncDecl, bool)| {
+    let multi = bucket_candidates(&candidates, |&(_, f, decl, allow_loop_indirect), scratch| {
         let mode = if allow_loop_indirect { BlankCalls::All } else { BlankCalls::OutsideLoops };
-        (id, Skeleton::build(f, decl, decls, mode, false))
-    };
-    let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
-    let skels: Vec<(FuncId, Skeleton)> = if threads > 1 {
-        let slots: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
-        let next = AtomicUsize::new(0);
-        forge_ir::threads::run(threads, || {
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(candidate) = candidates.get(index) else { break };
-                slots[index].get_or_init(|| build(candidate));
-            }
-        });
-        slots.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
-    } else {
-        candidates.iter().map(build).collect()
-    };
-    let mut buckets = Vec::<Vec<usize>>::new();
-    let mut keys = FxHashMap::<u64, usize>::default();
-    for (si, (_, sk)) in skels.iter().enumerate() {
-        if sk.calls.is_empty() {
-            continue;
-        }
-        let h = sk.hash;
-        let k = *keys.entry(h).or_insert_with(|| {
-            buckets.push(Vec::new());
-            buckets.len() - 1
-        });
-        buckets[k].push(si);
+        Skeleton::fingerprint(f, decl, decls, mode, false, SkelRequire::Calls, scratch)
+    });
+    if multi.is_empty() {
+        return;
     }
+    let build = |&(id, f, _, allow_loop_indirect): &(FuncId, &Function, &FuncDecl, bool), scratch: &mut SkelScratch| {
+        let mode = if allow_loop_indirect { BlankCalls::All } else { BlankCalls::OutsideLoops };
+        (id, Skeleton::build(f, decls, mode, false, scratch))
+    };
     const MAX_SHARED_CALLEES: usize = 2;
-    type SharedPlan = (Vec<usize>, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>);
-    let match_bucket = |bucket: &[usize], m: &Module| -> Vec<SharedPlan> {
-        let mut out = Vec::new();
-        let mut done = vec![false; bucket.len()];
+    type SharedPlan = (Vec<(FuncId, Skeleton)>, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>);
+    let match_bucket = |bucket: &[usize], m: &Module, scratch: &mut SkelScratch| -> Vec<SharedPlan> {
+        let skels: Vec<(FuncId, Skeleton)> = bucket.iter().map(|&ci| build(&candidates[ci], scratch)).collect();
+        let mut raw = Vec::new();
+        let mut done = vec![false; skels.len()];
         const MAX_MISSES: usize = 128;
-        for (k, &rep_si) in bucket.iter().enumerate() {
+        for (k, (rep, rep_sk)) in skels.iter().enumerate() {
             if done[k] {
                 continue;
             }
-            let (rep, ref rep_sk) = skels[rep_si];
+            let rep = *rep;
             let f = m.body(rep).unwrap();
             let r = m.decls.func(rep);
             let size = f.num_live_insts() as isize;
             let ncalls = rep_sk.calls.len();
             let nconsts = rep_sk.consts.len();
-            let mut group_si = vec![rep_si];
+            let mut group_si = vec![k];
             type ParamCandidate = (isize, usize, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>);
             let mut call_varies = vec![false; ncalls];
             let mut const_varies = vec![false; nconsts];
             let mut best: ParamCandidate = (0, 0, Vec::new(), Vec::new());
             let mut misses = 0usize;
-            for j in k + 1..bucket.len() {
+            for j in k + 1..skels.len() {
                 if done[j] {
                     continue;
                 }
-                let cand_si = bucket[j];
-                let (cid, ref cand_sk) = skels[cand_si];
+                let (cid, cand_sk) = (skels[j].0, &skels[j].1);
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
                 if (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.align)
                     || d.target_features != r.target_features
@@ -1464,7 +1443,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                         const_varies[ci] = true;
                     }
                 }
-                group_si.push(cand_si);
+                group_si.push(j);
                 let thunk_cost = (2 * call_slots.len() + const_slots.len() + 2) as isize;
                 let saved = (group_si.len() as isize - 1) * size - group_si.len() as isize * thunk_cost - 2;
                 if saved > best.0 {
@@ -1477,13 +1456,21 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             }
             group_si.truncate(len);
             for &si in &group_si[1..] {
-                done[bucket.iter().position(|&x| x == si).unwrap()] = true;
+                done[si] = true;
             }
-            out.push((group_si, call_slots, const_slots));
+            raw.push((group_si, call_slots, const_slots));
         }
-        out
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let mut slots: Vec<(FuncId, Option<Skeleton>)> = skels.into_iter().map(|(id, sk)| (id, Some(sk))).collect();
+        raw.into_iter()
+            .map(|(group_si, call_slots, const_slots)| {
+                let members = group_si.into_iter().map(|si| (slots[si].0, slots[si].1.take().unwrap())).collect();
+                (members, call_slots, const_slots)
+            })
+            .collect()
     };
-    let multi: Vec<_> = buckets.iter().filter(|b| b.len() > 1).collect();
     let b_threads = forge_ir::threads::limit().min(multi.len()).max(1);
     let plans: Vec<SharedPlan> = if b_threads > 1 {
         let mut order: Vec<usize> = (0..multi.len()).collect();
@@ -1492,20 +1479,22 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         let next = AtomicUsize::new(0);
         let module: &Module = m;
         let order_ref = &order;
+        let multi_ref = &multi;
         forge_ir::threads::run(b_threads, || {
+            let mut scratch = SkelScratch::default();
             loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&index) = order_ref.get(k) else { break };
-                slots[index].get_or_init(|| match_bucket(multi[index], module));
+                slots[index].get_or_init(|| match_bucket(&multi_ref[index], module, &mut scratch));
             }
         });
         slots.into_iter().flat_map(|slot| slot.into_inner().unwrap()).collect()
     } else {
-        multi.into_iter().flat_map(|bucket| match_bucket(bucket, m)).collect()
+        let mut scratch = SkelScratch::default();
+        multi.iter().flat_map(|bucket| match_bucket(bucket, m, &mut scratch)).collect()
     };
-    for (group_si, call_slots, const_slots) in plans {
-        let rep = skels[group_si[0]].0;
-        let rep_sk = &skels[group_si[0]].1;
+    for (members, call_slots, const_slots) in plans {
+        let (rep, rep_sk) = (members[0].0, &members[0].1);
         let mut body = m.body(rep).unwrap().clone();
         body.ro_args.clear();
         body.noalias_args.clear();
@@ -1564,7 +1553,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         let helper_name = body.name.clone();
         let helper = m.declare_func(&helper_name, body.sig.clone(), Linkage::Local);
         let r = m.decls.func(rep).clone();
-        let all_cold = group_si.iter().all(|&si| m.decls.func(skels[si].0).cold);
+        let all_cold = members.iter().all(|(id, _)| m.decls.func(*id).cold);
         let hd = &mut m.decls.funcs[helper.index()];
         hd.cold = all_cold;
         hd.nounwind = r.nounwind;
@@ -1580,8 +1569,8 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         let fp16 = (body.aarch64_fp16, body.stack_protector);
         let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
         m.define_func(helper, body);
-        for &si in &group_si {
-            let (id, ref sk) = skels[si];
+        for (id, sk) in &members {
+            let id = *id;
             let d = m.decls.func(id);
             let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
             (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
@@ -1825,37 +1814,53 @@ enum SkelArg {
 
 type SwitchSkel = ((u32, u32), Vec<(u64, u32, u32)>);
 
-struct Skeleton {
-    hash: u64,
-    block_shapes: Vec<(SmallVec<[Type; 4]>, u32)>,
-    ops: Vec<(InstData, SmallVec<[Type; 2]>, u32)>,
-    args: Vec<SkelArg>,
-    /// Extra structural data for `CallIndirect` sigs, blanked `Call` sigs, and `Switch` tables.
-    sigs: Vec<Signature>,
-    call_meta: Vec<(Signature, bool, bool)>,
-    switches: Vec<SwitchSkel>,
-    /// Original instruction for each skeleton op.
-    insts: Vec<Inst>,
-    /// Per `SkelArg::Const` in order: `(skel_op_idx, arg_idx_within_op, data, ty)`.
-    consts: Vec<(u32, u32, InstData, Type)>,
-    /// Per blanked `Call` in order: `(skel_op_idx, callee)`.
-    calls: Vec<(u32, FuncId)>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkelRequire {
+    Calls,
+    Consts,
 }
 
-impl Skeleton {
-    fn build(f: &Function, decl: &FuncDecl, decls: &ModuleDecls, blank_mode: BlankCalls, keep_loop_consts: bool) -> Self {
-        let nb = f.blocks.len();
-        let mut block_idx = vec![u32::MAX; nb];
-        for (idx, &b) in f.layout.iter().enumerate() {
-            block_idx[b.index()] = idx as u32;
-        }
+#[derive(Default)]
+struct SkelScratch {
+    block_idx: Vec<u32>,
+    val_id: Vec<u32>,
+}
+
+fn fill_block_idx(f: &Function, block_idx: &mut Vec<u32>) {
+    block_idx.clear();
+    block_idx.resize(f.blocks.len(), u32::MAX);
+    for (idx, &b) in f.layout.iter().enumerate() {
+        block_idx[b.index()] = idx as u32;
+    }
+}
+
+fn should_blank_call(f: &Function, decls: &ModuleDecls, blank_mode: BlankCalls, i: Inst, in_loop: bool) -> bool {
+    match *f.inst(i) {
+        InstData::Call { callee, .. } => match blank_mode {
+            BlankCalls::None => false,
+            BlankCalls::All => bindable_callee(decls, callee),
+            BlankCalls::OutsideLoops => !in_loop && bindable_callee(decls, callee),
+        },
+        _ => false,
+    }
+}
+
+struct SkelPrep {
+    fixed: BitSet,
+    loop_blks: Option<BitSet>,
+}
+
+impl SkelPrep {
+    fn new(f: &Function, decls: &ModuleDecls, blank_mode: BlankCalls, keep_loop_consts: bool) -> (Self, bool) {
         // Lowering uses a literal length to expand small memory operations inline,
         // and x86-64 inline `asm!` `sym` operands require literal `symbol_addr`s.
         // (No candidate holds the marker of a guaranteed WebAssembly tail call,
         // which names its callee by one too: [`MustTail`].)
         let mut fixed = BitSet::new(f.insts.len());
         let check_loop_calls = matches!(blank_mode, BlankCalls::OutsideLoops);
+        let want_bindable = !matches!(blank_mode, BlankCalls::None);
         let mut has_warm_bindable_call = false;
+        let mut has_bindable_call = false;
         for (b, i) in f.layout_insts() {
             match *f.inst(i) {
                 InstData::MemOp { args: [_, _, len], .. } => {
@@ -1874,12 +1879,15 @@ impl Skeleton {
                                 fixed.insert(def.index());
                             }
                         }
-                    } else if check_loop_calls
-                        && !has_warm_bindable_call
-                        && !f.blocks[b.index()].cold
+                    } else if want_bindable
+                        && (!has_bindable_call
+                            || (check_loop_calls && !has_warm_bindable_call && !f.blocks[b.index()].cold))
                         && bindable_callee(decls, callee)
                     {
-                        has_warm_bindable_call = true;
+                        has_bindable_call = true;
+                        if check_loop_calls && !f.blocks[b.index()].cold {
+                            has_warm_bindable_call = true;
+                        }
                     }
                 }
                 _ => {}
@@ -1928,17 +1936,209 @@ impl Skeleton {
                 }
             }
         }
-        let is_const_inst = |i: Inst| !fixed.contains(i.index()) && variant_slot(*f.inst(i));
-        let mut val_id = vec![u32::MAX; f.values.len()];
+        (Self { fixed, loop_blks }, has_bindable_call)
+    }
+
+    fn is_const_inst(&self, f: &Function, i: Inst) -> bool {
+        !self.fixed.contains(i.index()) && variant_slot(*f.inst(i))
+    }
+}
+
+/// Stream-hash every candidate without materializing `Skeleton`s, group
+/// candidate indices by `u64` fingerprint in deterministic insertion order,
+/// and discard singleton buckets.
+fn bucket_candidates<C: Sync>(
+    candidates: &[C],
+    hash_one: impl Fn(&C, &mut SkelScratch) -> Option<u64> + Sync,
+) -> Vec<SmallVec<[usize; 2]>> {
+    let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
+    let hashes: Vec<Option<u64>> = if threads > 1 {
+        let slots: Vec<OnceLock<Option<u64>>> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            let mut scratch = SkelScratch::default();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(candidate) = candidates.get(index) else { break };
+                let _ = slots[index].set(hash_one(candidate, &mut scratch));
+            }
+        });
+        slots.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
+    } else {
+        let mut scratch = SkelScratch::default();
+        candidates.iter().map(|c| hash_one(c, &mut scratch)).collect()
+    };
+    let mut buckets = Vec::<SmallVec<[usize; 2]>>::new();
+    let mut keys = FxHashMap::<u64, usize>::default();
+    for (ci, hash) in hashes.into_iter().enumerate() {
+        let Some(h) = hash else { continue };
+        let k = *keys.entry(h).or_insert_with(|| {
+            buckets.push(SmallVec::new());
+            buckets.len() - 1
+        });
+        buckets[k].push(ci);
+    }
+    buckets.retain(|b| b.len() > 1);
+    buckets
+}
+
+struct Skeleton {
+    block_shapes: Vec<(SmallVec<[Type; 4]>, u32)>,
+    ops: Vec<(InstData, SmallVec<[Type; 2]>, u32)>,
+    args: Vec<SkelArg>,
+    /// Extra structural data for `CallIndirect` sigs, blanked `Call` sigs, and `Switch` tables.
+    sigs: Vec<Signature>,
+    call_meta: Vec<(Signature, bool, bool)>,
+    switches: Vec<SwitchSkel>,
+    /// Original instruction for each skeleton op.
+    insts: Vec<Inst>,
+    /// Per `SkelArg::Const` in order: `(skel_op_idx, arg_idx_within_op, data, ty)`.
+    consts: Vec<(u32, u32, InstData, Type)>,
+    /// Per blanked `Call` in order: `(skel_op_idx, callee)`.
+    calls: Vec<(u32, FuncId)>,
+}
+
+impl Skeleton {
+    /// Stream the structural hash of `f` without materializing `Skeleton`
+    /// `Vec`s or cloning `Signature`s. Returns `None` when `require` is not
+    /// satisfied (`calls` or `consts` would be empty).
+    ///
+    /// Every hashed item is a pure function of the decl attributes checked
+    /// alongside `same_structure` and the fields compared by `same_structure`,
+    /// so two functions with equal decl attributes and `same_structure == true`
+    /// always produce the exact same `u64`.
+    fn fingerprint(
+        f: &Function,
+        decl: &FuncDecl,
+        decls: &ModuleDecls,
+        blank_mode: BlankCalls,
+        keep_loop_consts: bool,
+        require: SkelRequire,
+        scratch: &mut SkelScratch,
+    ) -> Option<u64> {
+        let (prep, has_bindable_call) = SkelPrep::new(f, decls, blank_mode, keep_loop_consts);
+        if require == SkelRequire::Calls && !has_bindable_call {
+            return None;
+        }
+        fill_block_idx(f, &mut scratch.block_idx);
+        scratch.val_id.clear();
+        scratch.val_id.resize(f.values.len(), u32::MAX);
+        let block_idx: &[u32] = &scratch.block_idx;
+        let val_id = &mut scratch.val_id;
+
+        let mut h = FxHasher::default();
+        f.sig.hash(&mut h);
+        f.aarch64_fp16.hash(&mut h);
+        f.stack_protector.hash(&mut h);
+        (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
+        decl.target_features.hash(&mut h);
+        f.slots.hash(&mut h);
+
+        let mut next_id = 0u32;
+        f.layout.len().hash(&mut h);
+        for &b in &f.layout {
+            let params = f.block_params(b);
+            params.len().hash(&mut h);
+            for &p in params {
+                val_id[p.index()] = next_id;
+                next_id += 1;
+                f.value_type(p).hash(&mut h);
+            }
+            let mut count = 0u32;
+            for &i in f.block_insts(b) {
+                if prep.is_const_inst(f, i) {
+                    continue;
+                }
+                count += 1;
+                for r in f.inst_results(i) {
+                    val_id[r.index()] = next_id;
+                    next_id += 1;
+                }
+            }
+            count.hash(&mut h);
+        }
+
+        let val_id: &[u32] = val_id;
+        let mut has_calls = false;
+        let mut has_consts = false;
+        for &b in &f.layout {
+            let in_loop = prep.loop_blks.as_ref().is_some_and(|l| l.contains(b.index()));
+            for &i in f.block_insts(b) {
+                if prep.is_const_inst(f, i) {
+                    continue;
+                }
+                let blank_call = should_blank_call(f, decls, blank_mode, i, in_loop);
+                skel_op(f, i, block_idx, blank_call).hash(&mut h);
+                let mut n_res = 0u32;
+                for v in f.inst_results(i) {
+                    f.value_type(v).hash(&mut h);
+                    n_res += 1;
+                }
+                n_res.hash(&mut h);
+                match *f.inst(i) {
+                    InstData::Call { callee, .. } if blank_call => {
+                        has_calls = true;
+                        let cd = decls.func(callee);
+                        (&cd.sig, cd.nounwind, cd.noreturn).hash(&mut h);
+                    }
+                    InstData::CallIndirect { sig, .. } => {
+                        f.sigs[sig.index()].hash(&mut h);
+                    }
+                    InstData::Switch { table, .. } => {
+                        let sw = &f.switches[table.index()];
+                        (block_idx[sw.default.block.index()], sw.default.args.len).hash(&mut h);
+                        sw.cases.len().hash(&mut h);
+                        for &(lbl, bc) in &sw.cases {
+                            (lbl, block_idx[bc.block.index()], bc.args.len).hash(&mut h);
+                        }
+                    }
+                    _ => {}
+                }
+                let mut n_args = 0u32;
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if let ValueDef::Result(def, 0) = f.value_def(v)
+                        && prep.is_const_inst(f, def)
+                    {
+                        has_consts = true;
+                        SkelArg::Const(f.value_type(v)).hash(&mut h);
+                    } else {
+                        SkelArg::Val(val_id[v.index()]).hash(&mut h);
+                    }
+                    n_args += 1;
+                });
+                n_args.hash(&mut h);
+            }
+        }
+        let keep = match require {
+            SkelRequire::Calls => has_calls,
+            SkelRequire::Consts => has_consts,
+        };
+        keep.then_some(h.finish())
+    }
+
+    fn build(
+        f: &Function,
+        decls: &ModuleDecls,
+        blank_mode: BlankCalls,
+        keep_loop_consts: bool,
+        scratch: &mut SkelScratch,
+    ) -> Self {
+        let (prep, _) = SkelPrep::new(f, decls, blank_mode, keep_loop_consts);
+        fill_block_idx(f, &mut scratch.block_idx);
+        scratch.val_id.clear();
+        scratch.val_id.resize(f.values.len(), u32::MAX);
+        let block_idx: &[u32] = &scratch.block_idx;
+        let val_id = &mut scratch.val_id;
         let mut next_id = 0u32;
         let mut block_shapes = Vec::with_capacity(f.layout.len());
         let mut insts = Vec::with_capacity(f.insts.len());
         let mut inst_in_loop = Vec::new();
-        if loop_blks.is_some() {
+        if prep.loop_blks.is_some() {
             inst_in_loop.reserve(f.insts.len());
         }
         for &b in &f.layout {
-            let in_loop = loop_blks.as_ref().is_some_and(|l| l.contains(b.index()));
+            let in_loop = prep.loop_blks.as_ref().is_some_and(|l| l.contains(b.index()));
             let p_tys: SmallVec<[Type; 4]> = f.block_params(b).iter().map(|&p| {
                 val_id[p.index()] = next_id;
                 next_id += 1;
@@ -1946,11 +2146,11 @@ impl Skeleton {
             }).collect();
             let mut count = 0u32;
             for &i in f.block_insts(b) {
-                if is_const_inst(i) {
+                if prep.is_const_inst(f, i) {
                     continue;
                 }
                 insts.push(i);
-                if loop_blks.is_some() {
+                if prep.loop_blks.is_some() {
                     inst_in_loop.push(in_loop);
                 }
                 count += 1;
@@ -1961,6 +2161,7 @@ impl Skeleton {
             }
             block_shapes.push((p_tys, count));
         }
+        let val_id: &[u32] = val_id;
         let mut ops = Vec::with_capacity(insts.len());
         let mut args = Vec::with_capacity(insts.len() * 2);
         let mut sigs = Vec::new();
@@ -1969,17 +2170,9 @@ impl Skeleton {
         let mut consts = Vec::new();
         let mut calls = Vec::new();
         for (si, &i) in insts.iter().enumerate() {
-            let blank_call = match *f.inst(i) {
-                InstData::Call { callee, .. } => match blank_mode {
-                    BlankCalls::None => false,
-                    BlankCalls::All => bindable_callee(decls, callee),
-                    BlankCalls::OutsideLoops => {
-                        !inst_in_loop.get(si).copied().unwrap_or(false) && bindable_callee(decls, callee)
-                    }
-                },
-                _ => false,
-            };
-            let op = skel_op(f, i, &block_idx, blank_call);
+            let in_loop = inst_in_loop.get(si).copied().unwrap_or(false);
+            let blank_call = should_blank_call(f, decls, blank_mode, i, in_loop);
+            let op = skel_op(f, i, block_idx, blank_call);
             let rtys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
             match *f.inst(i) {
                 InstData::Call { callee, .. } => {
@@ -2003,7 +2196,7 @@ impl Skeleton {
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
                 if let ValueDef::Result(def, 0) = f.value_def(v)
-                    && is_const_inst(def)
+                    && prep.is_const_inst(f, def)
                 {
                     let ty = f.value_type(v);
                     args.push(SkelArg::Const(ty));
@@ -2015,20 +2208,7 @@ impl Skeleton {
             });
             ops.push((op, rtys, (args.len() - start) as u32));
         }
-        let mut h = FxHasher::default();
-        f.sig.hash(&mut h);
-        f.aarch64_fp16.hash(&mut h);
-        f.stack_protector.hash(&mut h);
-        (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
-        decl.target_features.hash(&mut h);
-        f.slots.hash(&mut h);
-        block_shapes.hash(&mut h);
-        ops.hash(&mut h);
-        args.hash(&mut h);
-        sigs.hash(&mut h);
-        call_meta.hash(&mut h);
-        switches.hash(&mut h);
-        Self { hash: h.finish(), block_shapes, ops, args, sigs, call_meta, switches, insts, consts, calls }
+        Self { block_shapes, ops, args, sigs, call_meta, switches, insts, consts, calls }
     }
 
     fn same_structure(&self, other: &Self, f: &Function, g: &Function) -> bool {
@@ -2256,65 +2436,43 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
         return (false, uses);
     }
     let decls = &m.decls;
-    let build = |&(id, f, decl, keep_loop_consts): &(FuncId, &Function, &FuncDecl, bool)| {
-        (id, Skeleton::build(f, decl, decls, BlankCalls::None, keep_loop_consts))
-    };
-    let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
-    let skels: Vec<_> = if threads > 1 {
-        let slots: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
-        let next = AtomicUsize::new(0);
-        forge_ir::threads::run(threads, || {
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(candidate) = candidates.get(index) else { break };
-                slots[index].get_or_init(|| build(candidate));
-            }
-        });
-        slots.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
-    } else {
-        candidates.iter().map(build).collect()
-    };
-    let mut buckets = Vec::<Vec<usize>>::new();
-    let mut keys = FxHashMap::<u64, usize>::default();
-    for (si, (_, sk)) in skels.iter().enumerate() {
-        if sk.consts.is_empty() {
-            continue;
-        }
-        let h = sk.hash;
-        let k = *keys.entry(h).or_insert_with(|| {
-            buckets.push(Vec::new());
-            buckets.len() - 1
-        });
-        buckets[k].push(si);
+    let multi = bucket_candidates(&candidates, |&(_, f, decl, keep_loop_consts), scratch| {
+        Skeleton::fingerprint(f, decl, decls, BlankCalls::None, keep_loop_consts, SkelRequire::Consts, scratch)
+    });
+    if multi.is_empty() {
+        return (false, uses);
     }
+    let build = |&(id, f, _, keep_loop_consts): &(FuncId, &Function, &FuncDecl, bool), scratch: &mut SkelScratch| {
+        (id, Skeleton::build(f, decls, BlankCalls::None, keep_loop_consts, scratch))
+    };
     // Each planned merge: `(members, param_slots_by_const_idx)` where each
     // entry in `param_groups` is the list of const-slot indices that share one
     // extra parameter (identical constant tuple across all members of the group).
-    type ParamPlan = (Vec<usize>, Vec<SmallVec<[usize; 2]>>);
-    let match_bucket = |bucket: &[usize], m: &Module| {
-        let mut groups = Vec::<ParamPlan>::new();
-        let mut done = vec![false; bucket.len()];
+    type ParamPlan = (Vec<(FuncId, Skeleton)>, Vec<SmallVec<[usize; 2]>>);
+    let match_bucket = |bucket: &[usize], m: &Module, scratch: &mut SkelScratch| -> Vec<ParamPlan> {
+        let skels: Vec<(FuncId, Skeleton)> = bucket.iter().map(|&ci| build(&candidates[ci], scratch)).collect();
+        let mut raw = Vec::new();
+        let mut done = vec![false; skels.len()];
         const MAX_MISSES: usize = 128;
-        for (k, &rep_si) in bucket.iter().enumerate() {
+        for (k, (rep, rep_sk)) in skels.iter().enumerate() {
             if done[k] {
                 continue;
             }
-            let (rep, ref rep_sk) = skels[rep_si];
+            let rep = *rep;
             let f = m.body(rep).unwrap();
             let r = m.decls.func(rep);
             let mut size = None;
             let nconsts = rep_sk.consts.len();
-            let mut group_si = vec![rep_si];
+            let mut group_si = vec![k];
             let mut group_ids = vec![rep];
             let mut const_varies = vec![false; nconsts];
             let mut best: (isize, usize, Vec<SmallVec<[usize; 2]>>) = (0, 0, Vec::new());
             let mut misses = 0usize;
-            for j in k + 1..bucket.len() {
+            for j in k + 1..skels.len() {
                 if done[j] {
                     continue;
                 }
-                let cand_si = bucket[j];
-                let (cid, ref cand_sk) = skels[cand_si];
+                let (cid, cand_sk) = (skels[j].0, &skels[j].1);
                 let (g, d) = (m.body(cid).unwrap(), m.decls.func(cid));
                 if (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.align)
                     || d.target_features != r.target_features
@@ -2373,7 +2531,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                         const_varies[ci] = true;
                     }
                 }
-                group_si.push(cand_si);
+                group_si.push(j);
                 group_ids.push(cid);
                 let saved = uses.savings(&group_ids, *size.get_or_insert_with(|| f.num_live_insts()), param_slots.len());
                 if saved > best.0 {
@@ -2386,53 +2544,63 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
             }
             group_si.truncate(len);
             for &si in &group_si[1..] {
-                done[bucket.iter().position(|&x| x == si).unwrap()] = true;
+                done[si] = true;
             }
-            groups.push((group_si, param_slots));
+            raw.push((group_si, param_slots));
         }
-        groups
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let mut slots: Vec<(FuncId, Option<Skeleton>)> = skels.into_iter().map(|(id, sk)| (id, Some(sk))).collect();
+        raw.into_iter()
+            .map(|(group_si, param_slots)| {
+                let members = group_si.into_iter().map(|si| (slots[si].0, slots[si].1.take().unwrap())).collect();
+                (members, param_slots)
+            })
+            .collect()
     };
-    let multi: Vec<_> = buckets.iter().filter(|bucket| bucket.len() > 1).collect();
     let threads = forge_ir::threads::limit().min(multi.len()).max(1);
-    let groups: Vec<_> = if threads > 1 {
+    let groups: Vec<ParamPlan> = if threads > 1 {
         let mut order: Vec<usize> = (0..multi.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(multi[i].len()));
         let slots: Vec<_> = (0..multi.len()).map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
         let module: &Module = m;
         let order_ref = &order;
+        let multi_ref = &multi;
         forge_ir::threads::run(threads, || {
+            let mut scratch = SkelScratch::default();
             loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&index) = order_ref.get(k) else { break };
-                slots[index].get_or_init(|| match_bucket(multi[index], module));
+                slots[index].get_or_init(|| match_bucket(&multi_ref[index], module, &mut scratch));
             }
         });
         slots.into_iter().flat_map(|slot| slot.into_inner().unwrap()).collect()
     } else {
-        multi.into_iter().flat_map(|bucket| match_bucket(bucket, m)).collect()
+        let mut scratch = SkelScratch::default();
+        multi.iter().flat_map(|bucket| match_bucket(bucket, m, &mut scratch)).collect()
     };
     // A group that calls or passes the address of a claimed member waits for
     // the next round, so the planned rewrites remain independent.
     let mut claimed = BitSet::new(m.decls.funcs.len());
-    for si in groups.iter().flat_map(|(g, _)| g) {
-        claimed.insert(skels[*si].0.index());
+    for (id, _) in groups.iter().flat_map(|(g, _)| g) {
+        claimed.insert(id.index());
     }
     let mut changed = false;
     let mut call_rewrites = FxHashMap::default();
     let mut deferred_thunks = Vec::new();
-    for (group_si, param_slots) in groups {
-        let group: Vec<FuncId> = group_si.iter().map(|&si| skels[si].0).collect();
-        let conflict = group_si.iter().any(|&si| {
-            let (a, ref sk) = skels[si];
-            let f = m.body(a).unwrap();
+    for (members, param_slots) in groups {
+        let group: Vec<FuncId> = members.iter().map(|(id, _)| *id).collect();
+        let conflict = members.iter().any(|(a, sk)| {
+            let f = m.body(*a).unwrap();
             f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if claimed.contains(callee.index())))
                 || param_slots.iter().any(|slots| {
                     matches!(sk.consts[slots[0]].2, InstData::SymbolAddr { sym: Symbol::Func(t), .. } if claimed.contains(t.index()))
                 })
         });
         if !conflict {
-            prepare_parameterized(m, &group, &group_si, &skels, &param_slots, &uses.referenced, &mut call_rewrites, &mut deferred_thunks);
+            prepare_parameterized(m, &group, &members, &param_slots, &uses.referenced, &mut call_rewrites, &mut deferred_thunks);
             changed = true;
         }
     }
@@ -2490,26 +2658,21 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
 type ParamArgs = SmallVec<[(InstData, Type); MAX_EXTRA]>;
 type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector));
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_parameterized(
     m: &mut Module,
     group: &[FuncId],
-    group_si: &[usize],
-    skels: &[(FuncId, Skeleton)],
+    members: &[(FuncId, Skeleton)],
     param_slots: &[SmallVec<[usize; 2]>],
     referenced: &BitSet,
     call_rewrites: &mut FxHashMap<FuncId, (FuncId, ParamArgs)>,
     deferred_thunks: &mut Vec<DeferredThunk>,
 ) {
     let rep = group[0];
-    let rep_sk = &skels[group_si[0]].1;
+    let rep_sk = &members[0].1;
     // What each member passes, in `param_slots` order.
-    let args: Vec<SmallVec<[(InstData, Type); MAX_EXTRA]>> = group_si
+    let args: Vec<SmallVec<[(InstData, Type); MAX_EXTRA]>> = members
         .iter()
-        .map(|&si| {
-            let sk = &skels[si].1;
-            param_slots.iter().map(|slots| (sk.consts[slots[0]].2, sk.consts[slots[0]].3)).collect()
-        })
+        .map(|(_, sk)| param_slots.iter().map(|slots| (sk.consts[slots[0]].2, sk.consts[slots[0]].3)).collect())
         .collect();
     let mut body = m.body(rep).unwrap().clone();
     // Facts about one member's arguments need not hold for the others'.

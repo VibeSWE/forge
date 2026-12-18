@@ -1491,6 +1491,13 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
 /// Optimize under `policy`, using the target's register argument limits when
 /// outlining a tail call.
 pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str, policy: InlinePolicy) {
+    optimize_module_hooked_for_target_pgo(module, level, after_inline, triple, policy, false);
+}
+
+/// Like [`optimize_module_hooked_for_target`], skipping post-inline code-size
+/// and deduplication passes when `pgo_gen` is true (i.e. `instrument_module`
+/// has already run on `module` before optimization).
+pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str, policy: InlinePolicy, pgo_gen: bool) {
     module.decls.x86_64 = triple.starts_with("x86_64-");
     module.decls.aarch64 = triple.starts_with("aarch64-") || triple.starts_with("arm64-");
     module.decls.msvc_eh = triple.ends_with("-windows-msvc");
@@ -1536,16 +1543,18 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             merge_funcs::dedup_anon_data(module);
             record("dedup_anon_data", t0);
         }
-        let t0 = timing.then(Instant::now);
-        cold_outline::run(module);
-        record("cold_outline", t0);
-        if options().verify_each {
-            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
+        if !pgo_gen {
+            let t0 = timing.then(Instant::now);
+            cold_outline::run(module);
+            record("cold_outline", t0);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
+            }
         }
         // A frameless fast path is a copy of what both halves reach: not
         // under `-Copt-level=s`/`z`, and not on wasm32 (`ptr_32`), where
         // ordinary calls and bulk memory ops need no shadow-stack frame.
-        if policy.size_level() == 0 && !module.decls.ptr_32 {
+        if !pgo_gen && policy.size_level() == 0 && !module.decls.ptr_32 {
             let t0 = timing.then(Instant::now);
             let windows = triple.contains("-windows-");
             let win64 = windows && triple.starts_with("x86_64");
@@ -1560,7 +1569,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         // for the whole module (matching `effective_size_level`).
         let mut did_direct_merge = false;
         let mut pgo_did_split = false;
-        if policy.size_level() < 2 && !module.decls.ptr_32 {
+        if !pgo_gen && policy.size_level() < 2 && !module.decls.ptr_32 {
             // Fold exact duplicates (summing PGO counts) before hot/cold
             // splitting so identical monomorphizations merge into one body
             // with combined profile counts instead of splitting asymmetrically.
@@ -1582,10 +1591,12 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pgo hot/cold splitting: {e}"));
             }
         }
-        let t0 = timing.then(Instant::now);
-        merge_funcs::run_sized_inner(module, policy.size_level(), !did_direct_merge || pgo_did_split);
-        record("merge_funcs", t0);
-        if options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
+        if !pgo_gen {
+            let t0 = timing.then(Instant::now);
+            merge_funcs::run_sized_inner(module, policy.size_level(), !did_direct_merge || pgo_did_split);
+            record("merge_funcs", t0);
+        }
+        if !pgo_gen && options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
             let t0 = timing.then(Instant::now);
             prefix_lut::run(module);
             record("prefix_lut", t0);
@@ -1593,9 +1604,11 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("prefix_lut: {e}"));
             }
         }
-        let t0 = timing.then(Instant::now);
-        cold_args::run(module);
-        record("cold_args", t0);
+        if !pgo_gen {
+            let t0 = timing.then(Instant::now);
+            cold_args::run(module);
+            record("cold_args", t0);
+        }
         let t0 = timing.then(Instant::now);
         sret_promote_and_clean(module, level);
         record("sret_promote", t0);

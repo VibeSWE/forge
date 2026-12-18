@@ -796,7 +796,7 @@ struct Callees<'a> {
     caller: FuncId,
     direct: &'a [FuncId],
     info: &'a ModInfo,
-    done: &'a [OnceLock<Done>],
+    done: &'a [OnceLock<Box<Done>>],
 }
 
 impl<'a> Callees<'a> {
@@ -808,7 +808,7 @@ impl<'a> Callees<'a> {
         {
             return None;
         }
-        Some(self.done[g.index()].get().expect("callee must finish before its caller"))
+        Some(self.done[g.index()].get().map(Box::as_ref).expect("callee must finish before its caller"))
     }
 }
 
@@ -1876,8 +1876,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
-    let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
-    let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
+    let inputs: Vec<Mutex<Option<Box<Function>>>> = std::mem::take(&mut m.bodies)
+        .into_iter()
+        .map(|b| Mutex::new(b.map(Box::new)))
+        .collect();
+    let done: Vec<OnceLock<Box<Done>>> = (0..nf).map(|_| OnceLock::new()).collect();
 
     let module_level = level;
     let refine_large_inlining = module_level == OptLevel::O3;
@@ -1885,7 +1888,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let specialize_above = if info.share_callees { SHARED_THRESHOLD } else { LARGE_CALLER_SPENT };
     let specialize_above = if info.benefit { specialize_above.min(BENEFIT_COST) } else { specialize_above };
     let process = |fid: FuncId| {
-        let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
+        let mut body = *inputs[fid.index()].lock().unwrap().take().unwrap();
         let level = crate::capped(module_level, &body);
         let func_size = crate::effective_size_level(module_level, info.size, level, &body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
@@ -2074,7 +2077,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && calls_only_backend_intrinsics_or_panics(&body, decls)
             && has_simd_or_intrinsic(&body, decls);
         let deferred_wide_slots = pre_blocked || has_feature_blocked_calls;
-        let _ = done[fid.index()].set(Done {
+        let _ = done[fid.index()].set(Box::new(Done {
             body,
             cost,
             hot_cost,
@@ -2099,7 +2102,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             deferred_wide_slots,
             is_simd_leaf,
             early_clean,
-        });
+        }));
     };
 
     let threads = pipeline_threads(todo.len(), total_size);
@@ -2241,15 +2244,18 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     }
 
     if let Some(c) = early_cache { c.publish(); }
+    drop(inputs);
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
     let mut early_clean = vec![0u64; nf];
     let mut deferred_wide = BitSet::new(nf);
+    let mut out_bodies: Vec<Option<Function>> = Vec::with_capacity(nf);
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
+            let d = *d;
             if !m.decls.ptr_32 && d.cold_return {
                 m.decls.funcs[i].cold = true;
             }
-            m.bodies[i] = Some(d.body);
+            out_bodies.push(Some(d.body));
             early_clean[i] = d.early_clean;
             if d.deferred_wide_slots {
                 deferred_wide.insert(i);
@@ -2257,8 +2263,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             if !d.late.is_empty() {
                 lates.push((FuncId::new(i), d.late));
             }
+        } else {
+            out_bodies.push(None);
         }
     }
+    m.bodies = out_bodies;
     if !lates.is_empty() {
         let attrs = |fid: FuncId| (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         for &(fid, _) in &lates {
@@ -2482,6 +2491,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         });
     }
+    drop(tiny);
     if let Some(c) = cache {
         c.publish();
     }
@@ -2520,7 +2530,7 @@ const TINY_CLEANUP: &[&str] = &["cfg_simplify"];
 /// of every token type in `Lookahead1::peek`). Out of line, each one
 /// costs its call sites what its body would, plus a function, a symbol
 /// and an unwind entry.
-fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
+fn tiny_callees(m: &Module) -> Vec<Option<Box<(Function, bool)>>> {
     let nf = m.decls.funcs.len();
     // Direct call sites; `u32::MAX` for a function whose address is taken
     // (it stays, whatever happens to its calls).
@@ -2576,25 +2586,25 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
                 || (inst_count <= 2 * TINY_MAX
                     && (cost <= call + TINY_SLACK
                         || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION)));
-            fits.then(|| (b.clone(), feature_leaf))
+            fits.then(|| Box::new((b.clone(), feature_leaf)))
         })
         .collect()
 }
 
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns `(changed,
 /// inlined_simd_feature_leaf)`.
-fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<(Function, bool)>]) -> (bool, bool) {
+fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Box<(Function, bool)>>]) -> (bool, bool) {
     let skip_cold = crate::pgo::has_hot_pgo(f);
     let caller_decl = decls.func(fid);
     let has_simd_leaf = direct_callees(f).any(|g| {
         g != fid
             && tiny
                 .get(g.index())
-                .and_then(|t| t.as_ref())
+                .and_then(|t| t.as_deref())
                 .is_some_and(|(b, is_simd)| *is_simd && target_features_compatible(caller_decl, f, decls.func(g), b, decls))
     });
     let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| {
-        if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
+        if g != fid { tiny.get(g.index()).and_then(|t| t.as_deref()).map(|(b, _)| b) } else { None }
     });
     (changed, changed && has_simd_leaf)
 }

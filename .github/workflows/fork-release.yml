@@ -62,28 +62,34 @@ jobs:
           rustup toolchain install "$PRIMARY_TOOLCHAIN" --profile minimal --no-self-update --component rustc-dev,llvm-tools,rust-src
           rustup toolchain install "$EXTRA_TOOLCHAIN" --profile minimal --no-self-update --component rustc-dev,llvm-tools,rust-src
 
-      - name: Build forge and primary backend (${{ env.PRIMARY_TOOLCHAIN }})
+      # Self-hosted Stage 2 native PGO + FORGE_DYLIB_LTO=1 pipeline (matches
+      # _build-release.yml while staying on ubuntu-22.04(-arm) for glibc <= 2.35).
+      # RUSTUP_TOOLCHAIN keeps `forge setup` / `forge doctor` inside
+      # build-stage2-pgo.sh from invoking `rustup which` against the uninstalled
+      # nightly pinned in rust-toolchain.toml.
+      - name: Build Stage 2 PGO forge and primary backend (${{ env.PRIMARY_TOOLCHAIN }})
         shell: bash
         env:
+          TOOLCHAIN: ${{ env.PRIMARY_TOOLCHAIN }}
+          RUSTUP_TOOLCHAIN: ${{ env.PRIMARY_TOOLCHAIN }}
+          TARGET: ${{ matrix.target }}
+          BUILD_FORGE_BIN: "1"
           RUSTC_BOOTSTRAP: "1"
+          OUT_DIR: target-primary/release
           FORGE_BUILD_TAG: ${{ inputs.tag || github.ref_name }}
           FORGE_BUILD_CHANNEL: fork
           FORGE_BUILD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          cargo +"$PRIMARY_TOOLCHAIN" build --release --locked \
-            -p forge-tool -p rustc_codegen_forge \
-            --target-dir target-primary
+        run: scripts/release/build-stage2-pgo.sh
 
-      - name: Build extra backend (${{ env.EXTRA_TOOLCHAIN }})
+      - name: Build Stage 2 PGO extra backend (${{ env.EXTRA_TOOLCHAIN }})
         shell: bash
         env:
+          TOOLCHAIN: ${{ env.EXTRA_TOOLCHAIN }}
+          RUSTUP_TOOLCHAIN: ${{ env.EXTRA_TOOLCHAIN }}
+          TARGET: ${{ matrix.target }}
           RUSTC_BOOTSTRAP: "1"
-        run: |
-          set -euo pipefail
-          cargo +"$EXTRA_TOOLCHAIN" build --release --locked \
-            -p rustc_codegen_forge \
-            --target-dir target-extra
+          OUT_DIR: target-extra/release
+        run: scripts/release/build-stage2-pgo.sh
 
       - name: Package, strip, and verify
         shell: bash

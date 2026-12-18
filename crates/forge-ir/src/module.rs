@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
 use crate::entity::*;
@@ -1273,6 +1273,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let data = mods.iter().map(|m| m.decls.datas.iter().filter(|d| d.linkage == Linkage::Local).count()).sum();
     out.decls.funcs.reserve(functions);
     out.decls.func_names.reserve(functions);
+    out.bodies.reserve(functions);
     out.decls.datas.reserve(data);
     out.decls.data_names.reserve(data);
     for (number, m) in mods.into_iter().enumerate() {
@@ -1312,6 +1313,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         // `symbol_addr` + `call_indirect`.
         let mut mismatched_in: FxHashMap<FuncId, Signature> = FxHashMap::default();
         let mut superseded: FxHashMap<FuncId, Signature> = FxHashMap::default();
+        let mut superseded_debug: FxHashSet<FuncId> = FxHashSet::default();
         for (i, d) in funcs.into_iter().enumerate() {
             let defined = bodies[i].is_some();
             let hash = hash_name(&d.name);
@@ -1417,14 +1419,12 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             // describe the kept body, and the inliner gates on them.
                             ed.linkage = d.linkage;
                         } else {
-                            if defined
-                                && let Some(debug) = out.decls.debug.as_deref_mut()
-                            {
+                            if defined && out.decls.debug.is_some() {
                                 // The debug entry must describe the prevailing
                                 // body: this module brings one. A
                                 // declaration-only duplicate leaves the earlier
                                 // body (and its entry) in place.
-                                debug.funcs.retain(|df| df.func != e);
+                                superseded_debug.insert(e);
                             }
                             *ed = d;
                         }
@@ -1474,6 +1474,11 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 fmap_is_identity = false;
             }
             fmap.push(id);
+        }
+        if !superseded_debug.is_empty()
+            && let Some(debug) = out.decls.debug.as_deref_mut()
+        {
+            debug.funcs.retain(|df| !superseded_debug.contains(&df.func));
         }
         if let Some(p) = decls.personality {
             out.decls.personality = Some(fmap[p.index()]);

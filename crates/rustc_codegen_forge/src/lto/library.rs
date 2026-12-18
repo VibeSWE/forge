@@ -44,17 +44,31 @@ impl Record {
     }
 
     pub(crate) fn write(&self, prefix: &[u8], bytes: &[u8]) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         if prefix.len().saturating_add(bytes.len()) > MAX_RECORD - ENVELOPE {
             return;
         }
-        let mut payload = Vec::with_capacity(32 + prefix.len() + bytes.len());
-        payload.extend_from_slice(&self.input);
-        payload.extend_from_slice(prefix);
-        payload.extend_from_slice(bytes);
-        if let Some(dir) = self.path.parent()
-            && fs::create_dir_all(dir).is_ok()
-        {
-            let _ = super::store_object(&self.path, &payload);
+        let Some(dir) = self.path.parent() else { return };
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = self.path.with_extension(format!("rec.tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let Ok(mut f) = File::create_new(&tmp) else { return };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.input);
+        hasher.update(prefix);
+        hasher.update(bytes);
+        let result = (|| {
+            f.write_all(&self.input)?;
+            f.write_all(prefix)?;
+            f.write_all(bytes)?;
+            f.write_all(hasher.finalize().as_bytes())?;
+            drop(f);
+            fs::rename(&tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
         }
     }
 
@@ -110,10 +124,15 @@ impl Entry {
         let allocator = system_alloc.as_ref().map(|crate::backend::SystemAlloc { names, malloc_align }| (names, malloc_align));
         // The frame-pointer policy changes the code as the TLS models do.
         let tls = (tls.shared, tls.local_definitions, tls.model as u8, *frame_pointers as u8);
-        let pgo_key: (u8, Vec<u8>, bool) = match pgo {
-            crate::backend::PgoMode::Off => (0, Vec::new(), false),
-            crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),
-            crate::backend::PgoMode::Use(profile) => (2, profile.content_hash().to_vec(), false),
+        // Deferred lazy libs never read `opts.pgo`.
+        let pgo_key: (u8, Vec<u8>, bool) = if marker.is_some() {
+            (0, Vec::new(), false)
+        } else {
+            match pgo {
+                crate::backend::PgoMode::Off => (0, Vec::new(), false),
+                crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),
+                crate::backend::PgoMode::Use(profile) => (2, profile.content_hash().to_vec(), false),
+            }
         };
         let options = (triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc, no_unique_section_names, fold_identical, pgo_key, fast_o0, relocatable_jump_tables, unwind_info);
         let input = forge_ir::body_cache::module_digest(
@@ -149,6 +168,7 @@ impl Entry {
         let tmp = sidecar.with_extension(format!("library.tmp{}", std::process::id()));
         let mut file = File::create_new(&tmp).ok()?;
         let written = file.write_all(&ir);
+        drop(ir);
         drop(file);
         if written.and_then(|_| fs::rename(&tmp, sidecar)).is_err() {
             let _ = fs::remove_file(tmp);

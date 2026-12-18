@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::analysis::{Cfg, reverse_postorder};
 use crate::function::Function;
@@ -74,8 +75,8 @@ pub struct FuncProfile {
 /// Merged PGO profile loaded from one `.fprof` file or a directory of `.fprof` files.
 #[derive(Clone, Debug, Default)]
 pub struct PgoProfile {
-    entries: FxHashMap<(String, u64), FuncProfile>,
-    names: FxHashSet<String>,
+    entries: FxHashMap<String, SmallVec<[FuncProfile; 1]>>,
+    len: usize,
     content_hash: OnceLock<[u8; 16]>,
     files_loaded: usize,
     files_ignored: usize,
@@ -133,7 +134,15 @@ pub fn cfg_hash(f: &Function) -> u64 {
         return FNV1A_OFFSET_BASIS;
     }
     let cfg = Cfg::compute(f);
-    let rpo = reverse_postorder(f, &cfg);
+    cfg_hash_with_cfg(f, &cfg)
+}
+
+/// Like [`cfg_hash`], reusing a precomputed [`Cfg`] for `f`.
+pub fn cfg_hash_with_cfg(f: &Function, cfg: &Cfg) -> u64 {
+    if f.layout.is_empty() {
+        return FNV1A_OFFSET_BASIS;
+    }
+    let rpo = reverse_postorder(f, cfg);
     let mut rpo_idx = vec![u32::MAX; f.blocks.len()];
     for (idx, &b) in rpo.iter().enumerate() {
         rpo_idx[b.index()] = idx as u32;
@@ -203,11 +212,11 @@ impl PgoProfile {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
 
     pub fn files_loaded(&self) -> usize {
@@ -223,22 +232,20 @@ impl PgoProfile {
     }
 
     pub fn get(&self, name: &str, cfg_hash: u64) -> Option<&FuncProfile> {
-        self.entries.get(&(name.to_string(), cfg_hash))
+        self.entries.get(name)?.iter().find(|e| e.cfg_hash == cfg_hash)
     }
 
     pub fn has_name(&self, name: &str) -> bool {
-        self.names.contains(name)
+        self.entries.contains_key(name)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &FuncProfile> {
-        self.entries.values()
+        self.entries.values().flat_map(|v| v.iter())
     }
 
     fn insert_or_merge(&mut self, entry: FuncProfile) {
-        self.names.insert(entry.name.clone());
-        let key = (entry.name.clone(), entry.cfg_hash);
-        match self.entries.get_mut(&key) {
-            Some(existing) => {
+        if let Some(bucket) = self.entries.get_mut(entry.name.as_str()) {
+            if let Some(existing) = bucket.iter_mut().find(|e| e.cfg_hash == entry.cfg_hash) {
                 if existing.num_blocks == entry.num_blocks && existing.counters.len() == entry.counters.len() {
                     for (dst, src) in existing.counters.iter_mut().zip(entry.counters.iter()) {
                         *dst = dst.saturating_add(*src);
@@ -249,10 +256,16 @@ impl PgoProfile {
                         entry.name, entry.cfg_hash
                     );
                 }
+            } else {
+                bucket.push(entry);
+                self.len += 1;
             }
-            None => {
-                self.entries.insert(key, entry);
-            }
+        } else {
+            let key = entry.name.clone();
+            let mut bucket = SmallVec::new();
+            bucket.push(entry);
+            self.entries.insert(key, bucket);
+            self.len += 1;
         }
     }
 
@@ -262,8 +275,10 @@ impl PgoProfile {
     pub fn merge_from(&mut self, other: PgoProfile) {
         self.files_loaded += other.files_loaded;
         self.files_ignored += other.files_ignored;
-        for (_, entry) in other.entries {
-            self.insert_or_merge(entry);
+        for (_, bucket) in other.entries {
+            for entry in bucket {
+                self.insert_or_merge(entry);
+            }
         }
         self.content_hash = OnceLock::new();
     }
@@ -276,7 +291,7 @@ impl PgoProfile {
     }
 
     fn compute_content_hash(&self) -> [u8; 16] {
-        let mut sorted: Vec<&FuncProfile> = self.entries.values().collect();
+        let mut sorted: Vec<&FuncProfile> = self.iter().collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.cfg_hash.cmp(&b.cfg_hash)));
         let mut h1 = FNV1A_OFFSET_BASIS;
         let mut h2 = 0x8422_2325_cbf2_9ce4u64;
@@ -302,7 +317,7 @@ impl PgoProfile {
 
     /// Serializes this profile into the canonical `.fprof` binary format.
     pub fn write_bytes(&self) -> Vec<u8> {
-        let mut sorted: Vec<&FuncProfile> = self.entries.values().collect();
+        let mut sorted: Vec<&FuncProfile> = self.iter().collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.cfg_hash.cmp(&b.cfg_hash)));
         let mut records = Vec::with_capacity(sorted.len());
         let mut counters = Vec::new();

@@ -864,7 +864,12 @@ mod mem {
             if live_available < self.headroom_bytes && committed > live_available.saturating_sub(self.critical_bytes()) {
                 return Some(Refusal::Low(live_available));
             }
-            if committed > self.budget_bytes || (self.is_heavy(est_rss) && active_heavy >= self.max_concurrent_heavy(est_rss)) {
+            if committed > self.budget_bytes
+                || (self.is_heavy(est_rss) && active_heavy >= self.max_concurrent_heavy(est_rss))
+                || (active_heavy > 0
+                    && reserved_rss >= self.budget_bytes.saturating_mul(3) / 4
+                    && est_rss <= DEFAULT_ESTIMATED_RSS)
+            {
                 return Some(Refusal::Budget(self.budget_bytes));
             }
             None
@@ -1560,9 +1565,10 @@ mod mem {
     }
 
     /// Best-effort live RSS (bytes) of `root_pid` and its direct/nested
-    /// descendants (up to depth 4) so `FORGE_MAX_MEMORY` catches heavy active
-    /// `rustc` jobs even on a cold `rss-weights.tsv` where every crate starts
-    /// at `DEFAULT_ESTIMATED_RSS`. Skips the caller's own PID.
+    /// descendants (up to depth 8) so `FORGE_MAX_MEMORY` catches heavy active
+    /// `rustc` jobs (including depth-5 `ld.lld` under `flock`) even on a cold
+    /// `rss-weights.tsv` where every crate starts at `DEFAULT_ESTIMATED_RSS`.
+    /// Skips the caller's own PID.
     #[cfg(target_os = "linux")]
     fn live_process_tree_rss(root_pid: u32) -> u64 {
         if root_pid == 0 || root_pid == std::process::id() {
@@ -1572,14 +1578,14 @@ mod mem {
         let mut stack = vec![(root_pid, 0u8)];
         let mut total = 0u64;
         while let Some((pid, depth)) = stack.pop() {
-            if seen.contains(&pid) || seen.len() >= 32 {
+            if seen.contains(&pid) || seen.len() >= 64 {
                 continue;
             }
             seen.push(pid);
             if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
                 total = total.saturating_add(parse_proc_status_vmrss(&status));
             }
-            if depth >= 4 {
+            if depth >= 8 {
                 continue;
             }
             if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
@@ -1602,9 +1608,29 @@ mod mem {
         0
     }
 
+    /// Samples live RSS for each distinct running PID outside `mem.lock` so
+    /// `Look::Quick` and the locked admission check reuse one procfs walk.
+    fn sample_live_rss(table: &[ActiveEntry]) -> Vec<(u32, u64)> {
+        let mut sampled = Vec::new();
+        for e in table {
+            if !e.is_claim() && !sampled.iter().any(|&(pid, _)| pid == e.pid) {
+                sampled.push((e.pid, live_process_tree_rss(e.pid)));
+            }
+        }
+        sampled
+    }
+
     /// Why memory denies a job of `est_rss` beside the jobs of `table`, if
-    /// it does. `claim`: the job's own, if it has one.
-    fn verdict(policy: &MemoryPolicy, table: &[ActiveEntry], claim: Option<&MemoryReservation>, est_rss: u64, live_available: u64) -> Option<Refusal> {
+    /// it does. `claim`: the job's own, if it has one. `sampled_rss`:
+    /// pre-sampled `(pid, rss)` pairs collected before taking `mem.lock`.
+    fn verdict(
+        policy: &MemoryPolicy,
+        table: &[ActiveEntry],
+        claim: Option<&MemoryReservation>,
+        est_rss: u64,
+        live_available: u64,
+        sampled_rss: &[(u32, u64)],
+    ) -> Option<Refusal> {
         let own = claim.map(|c| c.token.as_str());
         let ahead = table.iter().position(|e| Some(e.token.as_str()) == own).unwrap_or(table.len());
         let first = table[..ahead].iter().find(|e| e.is_claim());
@@ -1612,7 +1638,15 @@ mod mem {
         let (mut active_jobs, mut reserved_rss, mut active_heavy) = (0, 0u64, 0);
         for e in running.chain(first) {
             active_jobs += 1;
-            let observed = if e.is_claim() { e.est_rss } else { e.est_rss.max(live_process_tree_rss(e.pid)) };
+            let observed = if e.is_claim() {
+                e.est_rss
+            } else {
+                let live = sampled_rss
+                    .iter()
+                    .find_map(|&(pid, rss)| (pid == e.pid).then_some(rss))
+                    .unwrap_or_else(|| live_process_tree_rss(e.pid));
+                e.est_rss.max(live)
+            };
             reserved_rss = reserved_rss.saturating_add(observed);
             active_heavy += usize::from(e.heavy || (!e.is_claim() && policy.is_heavy(observed)));
         }
@@ -1645,13 +1679,16 @@ mod mem {
             return Ok(ReserveOutcome::AdmitBypass);
         };
         // A line whose job was killed only denies more: the look under
-        // `mem.lock` removes it, and decides an admission.
-        if look == Look::Quick {
-            let text = fs::read_to_string(root.join("mem-state.tsv")).unwrap_or_default();
-            let table: Vec<ActiveEntry> = text.lines().filter_map(ActiveEntry::parse).collect();
-            if let Some(why) = verdict(&policy, &table, claim.as_ref(), est_rss, live_available) {
-                return Ok(ReserveOutcome::Denied(why));
-            }
+        // `mem.lock` removes it, and decides an admission. Sample live RSS
+        // before acquiring `mem.lock` to avoid double-scanning on `Look::Quick`
+        // and to keep procfs walks outside the lock.
+        let text = fs::read_to_string(root.join("mem-state.tsv")).unwrap_or_default();
+        let table: Vec<ActiveEntry> = text.lines().filter_map(ActiveEntry::parse).collect();
+        let sampled_rss = sample_live_rss(&table);
+        if look == Look::Quick
+            && let Some(why) = verdict(&policy, &table, claim.as_ref(), est_rss, live_available, &sampled_rss)
+        {
+            return Ok(ReserveOutcome::Denied(why));
         }
         let active_dir = root.join("mem-active");
         if !active_dir.is_dir() {
@@ -1663,7 +1700,7 @@ mod mem {
         let result = (|| {
             let (mut live, mut changed) = load_live_reservations(root, &active_dir, None, false);
             let heavy = policy.is_heavy(est_rss);
-            if let Some(why) = verdict(&policy, &live, claim.as_ref(), est_rss, live_available) {
+            if let Some(why) = verdict(&policy, &live, claim.as_ref(), est_rss, live_available, &sampled_rss) {
                 if look == Look::Claim && claim.is_none() {
                     *claim = register(root, &active_dir, &mut live, est_rss, heavy, true, drop_timeout).ok();
                     changed |= claim.is_some();
@@ -2624,8 +2661,15 @@ Cached:          8000000 kB
         assert!(policy.is_heavy(heavy));
         assert_eq!(policy.max_concurrent_heavy(heavy), 1);
         assert!(!policy.can_admit(1, heavy, 1, heavy, 12 << 30));
-        // A small crate still fits alongside 1 heavy crate while within budget.
+        // A small crate still fits alongside 1 heavy crate while within budget,
+        // until reserved RSS reaches 3/4 of the budget (preventing unseen
+        // cold-start crates from sneaking past a heavy active job).
         assert!(policy.can_admit(1, heavy, 1, 256 << 20, 12 << 30));
+        assert!(policy.can_admit(1, (3 << 30) - 1, 1, mem::DEFAULT_ESTIMATED_RSS, 12 << 30));
+        assert_eq!(
+            policy.refusal(1, 3 << 30, 1, mem::DEFAULT_ESTIMATED_RSS, 12 << 30),
+            Some(mem::Refusal::Budget(4 << 30)),
+        );
 
         // On a large 32 GiB budget, a 2.5 GiB crate (>= 2 GiB, < 35%) is capped at 2 concurrent.
         let large_snap = mem::MemorySnapshot { total_bytes: 64 << 30, available_bytes: 48 << 30 };
