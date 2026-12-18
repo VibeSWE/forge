@@ -434,7 +434,8 @@ fn build<'a>(
                 RelocKind::X86GotPcRel32 => x86 && x86_64_got_call(&cf.code, at),
                 _ => false,
             };
-            if !call {
+            let target_anon_const = matches!(r.target, RelocTarget::Data(t) if is_anon_const(&decls.datas[t.index()]));
+            if !call && !target_anon_const {
                 addrsig_syms.insert(symbol);
             }
             obj.add_relocation(
@@ -464,7 +465,8 @@ fn build<'a>(
             // promoted constants) keep referenced non-anonymous statics unique,
             // while leaving vtable function targets foldable (matching rustc's
             // `unnamed_addr` on Rust functions).
-            if !anon_const || matches!(r.target, IrSymbol::Data(_)) {
+            let target_anon_const = matches!(r.target, IrSymbol::Data(t) if is_anon_const(&decls.datas[t.index()]));
+            if (!anon_const || matches!(r.target, IrSymbol::Data(_))) && !target_anon_const {
                 addrsig_syms.insert(symbol);
             }
             obj.add_relocation(
