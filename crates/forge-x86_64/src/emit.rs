@@ -460,6 +460,8 @@ struct Emitter<'a> {
     /// True while emitting shrink-wrapped pre-prologue blocks: `MInst::Ret`
     /// emits a bare `ret` without restoring a frame or setting `epilogue_at`.
     in_pre_prologue: bool,
+    /// Function targets minimum code size (`-C opt-level=z`).
+    min_size: bool,
     /// Natural loop index for each emitted loop header label (`NONE` otherwise).
     loop_header_of: &'a mut [u32],
     label_falls_in: &'a mut [bool],
@@ -1092,6 +1094,7 @@ fn emit_once(
         dead_end: NONE,
         setcc_zeroed: false,
         in_pre_prologue: false,
+        min_size: lc.min_size,
         loop_header_of: &mut ec.loop_header_of,
         label_falls_in: &mut ec.label_falls_in,
         loop_of: &lc.loop_of,
@@ -4827,6 +4830,33 @@ impl Emitter<'_> {
     fn mov_rr(&mut self, sz: Sz, d: u8, s: u8) {
         enc::rr(self.code, 0, sz == Sz::Q, 0x89, s, d, 0);
     }
+    fn mov_ri_compact(&mut self, d: u8, v: u64) {
+        let sv = v as i64;
+        // Under `-Oz` (`MinSize`), `push imm8; pop r64` encodes sign-extended
+        // 8-bit immediates in 3 bytes (r0-r7) or 4 bytes (r8-r15) instead of
+        // 5-6 bytes (`mov r32, imm32`) or 7 bytes (`mov r64, imm32`) without
+        // clobbering EFLAGS (matching LLVM's `-Oz` x86-64 lowering). Restricted
+        // to non-Win64 frame-pointer bodies so async DWARF CFA stays on `rbp`.
+        // Skip loop bodies so hot loops keep single-uop `mov` instructions
+        // (cold/sunk blocks have `cur_src_block == NONE` and still fold).
+        let in_loop = self.cur_src_block != NONE
+            && self.loop_of.get(self.cur_src_block as usize).copied().unwrap_or(NONE) != NONE;
+        if self.min_size
+            && self.frame.fp
+            && !self.frame.win64
+            && !self.frame.funclet
+            && !self.in_pre_prologue
+            && !in_loop
+            && d != 4
+            && (-128..=127).contains(&sv)
+        {
+            self.b(0x6A);
+            self.b(sv as i8 as u8);
+            enc::op_plus_reg(self.code, false, 0x58, d);
+            return;
+        }
+        self.mov_ri(d, v);
+    }
     fn mov_ri(&mut self, d: u8, v: u64) {
         if v <= u32::MAX as u64 {
             enc::op_plus_reg(self.code, false, 0xB8, d);
@@ -5978,7 +6008,7 @@ impl Emitter<'_> {
                 if value == 0 && !self.gap_flags_live {
                     self.grp1_rr(6, Sz::L, hw(p), hw(p));
                 } else {
-                    self.mov_ri(hw(p), value);
+                    self.mov_ri_compact(hw(p), value);
                 }
             }
             (MInst::MovImm { sz, value, .. }, Loc::Stack(s)) => {
@@ -6573,7 +6603,7 @@ impl Emitter<'_> {
                 if value == 0 && !flags_live {
                     self.grp1_rr(6, Sz::L, h(rd), h(rd));
                 } else {
-                    self.mov_ri(h(rd), value);
+                    self.mov_ri_compact(h(rd), value);
                 }
             }
             MInst::Alu { op, sz, flags, rd, rn, rm } => {
@@ -8594,6 +8624,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         dead_end: NONE,
         setcc_zeroed: false,
         in_pre_prologue: false,
+        min_size: false,
         loop_header_of: &mut [],
         label_falls_in: &mut [],
         loop_of: &[],

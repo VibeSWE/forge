@@ -203,6 +203,8 @@ pub struct LowerCtx {
     pub(crate) pgo_entry_count: Option<u64>,
     /// Optimize code size (`-C opt-level=s` / `z`).
     pub(crate) opt_size: bool,
+    /// Aggressive code-size optimization (`-C opt-level=z`).
+    pub(crate) min_size: bool,
     /// Skip optional function and loop fetch padding: size-optimized, or a
     /// cold function whose cold text is link-isolated from hot text.
     pub(crate) skip_fetch_padding: bool,
@@ -813,6 +815,7 @@ impl<'a> Lower<'a> {
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
         c.opt_size = f.opt_size != forge_ir::OptSize::None;
+        c.min_size = f.opt_size == forge_ir::OptSize::MinSize;
         c.skip_fetch_padding = c.opt_size || c.cold_padding.unwrap_or(false);
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
