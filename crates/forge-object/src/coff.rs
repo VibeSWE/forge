@@ -289,7 +289,7 @@ fn build<'a>(
             flags: SymbolFlags::None,
         });
         syms.funcs[id.index()] = Some(sym);
-        let align = cf.align.max(4) as u64;
+        let align = cf.align.max(if amd64 { 1 } else { 4 }) as u64;
         if amd64 {
             crate::pad_x86_text(&mut obj, sec, align);
         }

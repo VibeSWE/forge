@@ -380,14 +380,15 @@ fn build<'a>(
 
     // Code. Build the `__text` (and optional `__text_cold`) buffers once with
     // exact pre-sized capacities instead of growing `object`'s internal buffers.
+    let min_align = if x86 { 1 } else { 4 };
     let mut text_cap = 0usize;
-    let mut text_align = 4u64;
+    let mut text_align = min_align as u64;
     let mut cold_cap = 0usize;
-    let mut cold_align = 4u64;
+    let mut cold_align = min_align as u64;
     let mut has_cold = false;
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] == k as u32 {
-            let align = cf.align.max(4) as usize;
+            let align = cf.align.max(min_align as u32) as usize;
             let (cap, max_align) = if cf.cold {
                 has_cold = true;
                 (&mut cold_cap, &mut cold_align)
@@ -428,7 +429,7 @@ fn build<'a>(
             (text, &mut text_data)
         };
         let pad_byte = if x86 { 0xCC } else { 0 };
-        let align = cf.align.max(4) as usize;
+        let align = cf.align.max(min_align as u32) as usize;
         let rem = buf.len() % align;
         if rem != 0 {
             buf.resize(buf.len() + (align - rem), pad_byte);
