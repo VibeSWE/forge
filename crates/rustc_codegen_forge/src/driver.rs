@@ -1695,6 +1695,7 @@ fn cgu_body_cache_key_distinguishes_every_option() {
             pgo: Default::default(),
             fast_o0: false,
             relocatable_jump_tables: false,
+            unwind_info: true,
         };
         opts.tls.model = TlsModel::GeneralDynamic;
         let mut fm = ForgeModule::new(crate::backend::ir::Module::new(), opts);
