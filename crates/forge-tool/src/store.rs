@@ -3025,6 +3025,11 @@ pub struct StoreConfig {
     /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
     /// `projects`, `max_size`, `incr_max_size`) remains active even if `[store.s3]` is invalid.
     pub s3_error: Option<String>,
+    /// `[build] linker`: optional default linker mode (`auto`, `wild`, `mold`, `lld`, `system`).
+    pub build_linker: Option<String>,
+    /// Parse error from `[build]`, kept isolated so `[store]` remains active
+    /// even if `[build]` is invalid.
+    pub build_error: Option<String>,
 }
 
 /// Where the effective `incr_max_size` budget came from.
@@ -3132,6 +3137,28 @@ impl StoreConfig {
     pub fn parse(text: &str) -> Result<StoreConfig, String> {
         let doc = toml_edit::Document::parse(text).map_err(|e| format!("invalid TOML: {e}"))?;
         let mut cfg = StoreConfig::default();
+        if let Some(build_item) = doc.get("build") {
+            match build_item.as_table_like() {
+                Some(build_table) => {
+                    if let Some(linker_item) = build_table.get("linker") {
+                        match linker_item.as_str() {
+                            Some(linker) => {
+                                let trimmed = linker.trim();
+                                if !trimmed.is_empty() {
+                                    cfg.build_linker = Some(trimmed.to_string());
+                                }
+                            }
+                            None => {
+                                cfg.build_error = Some("`build.linker` must be a string".to_string());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    cfg.build_error = Some("`[build]` must be a table".to_string());
+                }
+            }
+        }
         let Some(store_item) = doc.get("store") else {
             return Ok(cfg);
         };
@@ -3231,6 +3258,13 @@ impl StoreConfig {
         }
         if let Some(s3) = &self.s3 {
             s3.write_toml(&mut out, escape_toml_basic_string);
+        }
+        if let Some(linker) = &self.build_linker {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("[build]\n");
+            let _ = writeln!(out, "linker = {}", escape_toml_basic_string(linker));
         }
         out
     }
@@ -3395,6 +3429,40 @@ pub fn load_trusted_s3_config(home: &Path) -> Result<Option<crate::s3::S3StoreCo
         }
         None => Err("`[store.s3]` must be a table".to_string()),
     }
+}
+
+/// Loads only `[build] linker` from `$FORGE_HOME/config.toml` when the file is
+/// trusted and explicitly defines `[build] linker`.
+///
+/// Returns `Ok(None)` when `home` is relative, `config.toml` is missing or
+/// untrusted, the file fails top-level TOML parsing, or `[build] linker` is
+/// absent (even if unrelated `[store]` keys are invalid). Returns `Err` only
+/// when `[build]` or `build.linker` is present with an invalid type.
+pub fn load_trusted_build_linker(home: &Path) -> Result<Option<String>, String> {
+    if !home.is_absolute() {
+        return Ok(None);
+    }
+    let path = config_path(home);
+    let Ok(Some(text)) = read_trusted_config(&path) else {
+        return Ok(None);
+    };
+    let Ok(doc) = toml_edit::Document::parse(&text) else {
+        return Ok(None);
+    };
+    let Some(build_item) = doc.get("build") else {
+        return Ok(None);
+    };
+    let Some(build_table) = build_item.as_table_like() else {
+        return Err("`[build]` must be a table".to_string());
+    };
+    let Some(linker_item) = build_table.get("linker") else {
+        return Ok(None);
+    };
+    let Some(linker) = linker_item.as_str() else {
+        return Err("`build.linker` must be a string".to_string());
+    };
+    let trimmed = linker.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
 /// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
@@ -14041,5 +14109,34 @@ mod tests {
         assert_eq!(FileIdentity::dir_from_path(&dir.join("missing")), DirIdentity::NotFound);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_linker_config_parses_round_trips_and_isolates_errors() {
+        let cfg = StoreConfig::parse("[build]\nlinker = \"auto\"\n").unwrap();
+        assert_eq!(cfg.build_linker.as_deref(), Some("auto"));
+        assert_eq!(cfg.build_error, None);
+        assert_eq!(cfg.path, None);
+        assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg);
+
+        let combined = StoreConfig::parse("[store]\nmax_size = \"4G\"\n\n[build]\nlinker = \"wild\"\n").unwrap();
+        assert_eq!(combined.max_size, Some(4_000_000_000));
+        assert_eq!(combined.build_linker.as_deref(), Some("wild"));
+        assert_eq!(StoreConfig::parse(&combined.to_toml()).unwrap(), combined);
+
+        let bad_type = StoreConfig::parse("[store]\npath = \"/ok\"\n[build]\nlinker = 123\n").unwrap();
+        assert_eq!(bad_type.path.as_deref(), Some("/ok"));
+        assert_eq!(bad_type.build_linker, None);
+        assert!(bad_type.build_error.is_some());
+
+        let bad_table = StoreConfig::parse("build = \"nope\"\n[store]\npath = \"/ok\"\n").unwrap();
+        assert_eq!(bad_table.path.as_deref(), Some("/ok"));
+        assert!(bad_table.build_error.is_some());
+
+        let home = test_dir("build-linker-config");
+        save_store_config(&home, &combined).unwrap();
+        assert_eq!(load_trusted_build_linker(&home).unwrap().as_deref(), Some("wild"));
+        assert_eq!(load_trusted_build_linker(Path::new(".relative")).unwrap(), None);
+        let _ = fs::remove_dir_all(&home);
     }
 }

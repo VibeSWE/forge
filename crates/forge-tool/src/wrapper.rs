@@ -336,6 +336,8 @@ pub struct Ctx {
     /// Opt-out of rustup's bundled `rust-lld` default on native Linux GNU
     /// hosts (`FORGE_NO_LLD=1`).
     pub no_lld: NoLld,
+    /// Active linker override forwarded from the front-end (`__FORGE_LINKER`).
+    pub linker: ForgeLinker,
     /// `--no-llvm-fallback`: Forge compiles every unit it would (target code,
     /// and proc-macros / host libraries when `host_macros` is active), even
     /// one an earlier build gave to LLVM, and a unit it fails on fails the
@@ -357,6 +359,132 @@ pub enum NoLld {
     /// Skip Forge's injection and also pass `-Clinker-features=-lld` on
     /// `x86_64-unknown-linux-gnu` (Rust 1.90+, where `rustc` defaults to `lld`).
     DisableRustc,
+}
+
+/// User-requested linker mode from `FORGE_LINKER` or `[build] linker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkerPreference {
+    Auto,
+    Wild,
+    Mold,
+    Lld,
+    System,
+}
+
+impl LinkerPreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "wild" => Some(Self::Wild),
+            "mold" => Some(Self::Mold),
+            "lld" => Some(Self::Lld),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wild => "wild",
+            Self::Mold => "mold",
+            Self::Lld => "lld",
+            Self::System => "system",
+        }
+    }
+}
+
+/// External Linux GNU linker resolved by the front-end into a shim directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalLinkerKind {
+    Wild,
+    Mold,
+}
+
+impl ExternalLinkerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wild => "wild",
+            Self::Mold => "mold",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wild" => Some(Self::Wild),
+            "mold" => Some(Self::Mold),
+            _ => None,
+        }
+    }
+}
+
+/// Active linker override passed from the front-end to the wrapper via `__FORGE_LINKER`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ForgeLinker {
+    /// Host default (Linux GNU: bundled `rust-lld`; Windows MSVC: `link.exe`; macOS: `ld-prime`).
+    #[default]
+    Default,
+    /// Opt-in bundled `rust-lld` (`lld-link` on Windows MSVC; bundled `gcc-ld/ld.lld` on Linux GNU).
+    Lld,
+    /// Disable Forge's linker injection (same as `FORGE_NO_LLD=1`).
+    System { disable_rustc_lld: bool },
+    /// External Linux GNU linker (`wild` or `mold`) resolved into a shim directory containing `ld`.
+    External {
+        kind: ExternalLinkerKind,
+        shim_dir: PathBuf,
+        version: String,
+        disable_rustc_lld: bool,
+    },
+}
+
+const DISABLE_RUSTC_LLD_FLAG: &str = "disable-rustc-lld";
+
+impl ForgeLinker {
+    pub fn encode_env(&self) -> Option<String> {
+        match self {
+            Self::Default => None,
+            Self::Lld => Some("lld".to_string()),
+            Self::System { disable_rustc_lld: false } => Some("system".to_string()),
+            Self::System { disable_rustc_lld: true } => Some(format!("system\t{DISABLE_RUSTC_LLD_FLAG}")),
+            Self::External { kind, shim_dir, version, disable_rustc_lld } => {
+                let dir = shim_dir.to_str()?;
+                if *disable_rustc_lld {
+                    Some(format!("{}\t{dir}\t{version}\t{DISABLE_RUSTC_LLD_FLAG}", kind.as_str()))
+                } else {
+                    Some(format!("{}\t{dir}\t{version}", kind.as_str()))
+                }
+            }
+        }
+    }
+
+    pub fn parse_env(raw: &str) -> Option<Self> {
+        let mut parts = raw.split('\t');
+        let head = parts.next()?;
+        match head {
+            "lld" => (parts.next().is_none()).then_some(Self::Lld),
+            "system" => match parts.next() {
+                None => Some(Self::System { disable_rustc_lld: false }),
+                Some(DISABLE_RUSTC_LLD_FLAG) if parts.next().is_none() => Some(Self::System { disable_rustc_lld: true }),
+                _ => None,
+            },
+            kind_str => {
+                let kind = ExternalLinkerKind::parse(kind_str)?;
+                let shim_dir = parts.next().filter(|s| !s.is_empty())?;
+                let version = parts.next().filter(|s| !s.is_empty())?;
+                let disable_rustc_lld = match parts.next() {
+                    None => false,
+                    Some(DISABLE_RUSTC_LLD_FLAG) if parts.next().is_none() => true,
+                    _ => return None,
+                };
+                Some(Self::External {
+                    kind,
+                    shim_dir: PathBuf::from(shim_dir),
+                    version: version.to_owned(),
+                    disable_rustc_lld,
+                })
+            }
+        }
+    }
 }
 
 /// Whether the caller explicitly disabled unstable `-Z` flags via
@@ -469,6 +597,14 @@ impl Ctx {
                 Some(_) => NoLld::SkipForge,
                 None if std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0") => NoLld::SkipForge,
                 None => NoLld::Off,
+            },
+            linker: match var("__FORGE_LINKER").as_deref().and_then(ForgeLinker::parse_env) {
+                Some(linker) => linker,
+                None => match var("FORGE_LINKER").as_deref().and_then(LinkerPreference::parse) {
+                    Some(LinkerPreference::Lld) => ForgeLinker::Lld,
+                    Some(LinkerPreference::System) => ForgeLinker::System { disable_rustc_lld: false },
+                    _ => ForgeLinker::Default,
+                },
             },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
         })
@@ -1955,7 +2091,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// The rest only configure `forge` subcommands (watch, docker, self-update,
 /// deps, audit, install) and never reach a compilation.
 const FRONT_END_ONLY_ENV: &[&str] = &[
-    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
@@ -1973,7 +2109,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV,
@@ -5293,13 +5429,160 @@ fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) 
     rustc.and_then(|r| Path::new(r).parent().and_then(Path::parent))
 }
 
-/// On native Linux GNU hosts (`target == host`, `*-unknown-linux-gnu`),
-/// default to rustup's bundled `gcc-ld/ld.lld` instead of single-threaded
-/// GNU `ld.bfd`, unless opted out (`FORGE_NO_LLD=1`) or an explicit linker was
-/// configured. When `FORGE_NO_LLD=1` is set on `x86_64-unknown-linux-gnu` with
-/// Rust 1.90+, also pass `-Clinker-features=-lld` so `rustc`'s own default is
-/// disabled too. Returns a store-key tag whenever flags were injected.
-fn default_linux_gnu_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>, extra: &mut Vec<String>) -> Option<&'static str> {
+/// Bundled `gcc-ld/ld.lld` path inside a toolchain sysroot for a Linux GNU target.
+pub(crate) fn bundled_linux_lld_path(sysroot: &Path, target: &str) -> Option<PathBuf> {
+    let ld_lld = sysroot.join("lib").join("rustlib").join(target).join("bin").join("gcc-ld").join("ld.lld");
+    ld_lld.is_file().then_some(ld_lld)
+}
+
+/// Bundled `rust-lld` path inside a toolchain sysroot for a Windows MSVC target.
+pub(crate) fn bundled_windows_rust_lld_path(sysroot: &Path, target: &str) -> Option<PathBuf> {
+    let bin = sysroot.join("lib").join("rustlib").join(target).join("bin");
+    for name in ["rust-lld.exe", "rust-lld"] {
+        let candidate = bin.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Spec for retrying a link unit with a fallback linker when an injected
+/// primary linker (`wild`/`mold` on Linux GNU, or `lld-link` on Windows MSVC)
+/// fails at link time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkerFallbackSpec {
+    /// Human-readable primary linker name (`"wild"`, `"mold"`, or `"lld-link"`).
+    primary_name: &'static str,
+    /// Human-readable fallback linker name (`"rust-lld"`, `"system linker"`, or `"link.exe"`).
+    fallback_name: &'static str,
+    /// Flags injected for the primary linker (replaced on retry).
+    primary_flags: Vec<String>,
+    /// Flags injected for the fallback linker (bundled `rust-lld` on Linux GNU, empty on Windows MSVC).
+    fallback_flags: Vec<String>,
+    /// Store-key tag for the primary linker.
+    primary_tag: String,
+    /// Store-key tag for the fallback linker, if any.
+    fallback_tag: Option<&'static str>,
+}
+
+/// Concrete fallback plan with its negative cache marker path attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkerFallback {
+    spec: LinkerFallbackSpec,
+    marker_path: PathBuf,
+}
+
+impl LinkerFallbackSpec {
+    fn with_marker(self, marker_path: PathBuf) -> LinkerFallback {
+        LinkerFallback { spec: self, marker_path }
+    }
+}
+
+/// Result of host linker selection for a single rustc invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkerSelection {
+    flags: Vec<String>,
+    tag: String,
+    fallback: Option<LinkerFallbackSpec>,
+}
+
+const LINKER_FALLBACK_PREFIX: &str = "linker-fallback-";
+const LINKER_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+const MAX_LINKER_FALLBACK_ENTRIES: usize = 256;
+
+fn linker_fallback_marker_path(cache_dir: &Path, k1: &str, ctx: &Ctx, inv: &Invocation, primary_tag: &str) -> PathBuf {
+    let prefix = if !k1.is_empty() {
+        k1[..k1.len().min(24)].to_string()
+    } else {
+        let mut h = Hasher::derive_key("forge linker fallback unit v1");
+        h.field(&ctx.rustc_id);
+        h.field(&ctx.host);
+        h.field(inv.effective_target());
+        h.field(inv.crate_name);
+        for ty in &inv.crate_types {
+            h.field(ty);
+        }
+        h.field(primary_tag);
+        h.hex()[..24].to_string()
+    };
+    cache_dir.join(format!("{LINKER_FALLBACK_PREFIX}{prefix}"))
+}
+
+fn has_fresh_linker_fallback_marker(path: &Path) -> bool {
+    let Ok(md) = fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    if let Ok(mtime) = md.modified()
+        && let Ok(age) = SystemTime::now().duration_since(mtime)
+        && age > LINKER_FALLBACK_TTL
+    {
+        let _ = fs::remove_file(path);
+        return false;
+    }
+    true
+}
+
+fn write_linker_fallback_marker(path: &Path, note: &str) {
+    let Some(dir) = path.parent() else { return };
+    if store::create_private_dir_all(dir).is_err() {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else { return };
+    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
+    if fs::write(&tmp, note.as_bytes()).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        prune_linker_fallback_cache(dir);
+    }
+}
+
+fn prune_linker_fallback_cache(cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else { return };
+    let now = SystemTime::now();
+    let mut kept: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        if !name.starts_with(LINKER_FALLBACK_PREFIX) || name.contains(".tmp-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = entry.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+        if now.duration_since(mtime).is_ok_and(|age| age > LINKER_FALLBACK_TTL) {
+            let _ = fs::remove_file(&path);
+        } else {
+            kept.push((path, mtime));
+        }
+    }
+    if kept.len() > MAX_LINKER_FALLBACK_ENTRIES {
+        kept.sort_by_key(|(_, mtime)| *mtime);
+        let drop_count = kept.len() - MAX_LINKER_FALLBACK_ENTRIES;
+        for (path, _) in kept.into_iter().take(drop_count) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn bundled_linux_gnu_lld_flags(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>, target: &str) -> Option<Vec<String>> {
+    let sysroot = rustc_sysroot(ctx, inv, rustc)?;
+    let ld_lld = bundled_linux_lld_path(sysroot, target)?;
+    let gcc_ld_dir = ld_lld.parent()?;
+    let dir = gcc_ld_dir.to_str()?;
+    Some(vec![format!("-Clink-arg=-B{dir}"), "-Clink-arg=-fuse-ld=lld".to_string()])
+}
+
+/// Select the linker flags, store-key tag, and optional fallback plan on
+/// native Linux GNU hosts (`target == host`, `*-unknown-linux-gnu`).
+fn select_linux_gnu_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>) -> Option<LinkerSelection> {
     if !inv.is_link() {
         return None;
     }
@@ -5310,26 +5593,124 @@ fn default_linux_gnu_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>, ex
     if has_explicit_linux_gnu_linker(&inv.hashed) {
         return None;
     }
+    match &ctx.linker {
+        ForgeLinker::External { kind, shim_dir, version, disable_rustc_lld } => {
+            if shim_dir.join("ld").exists()
+                && let Some(dir) = shim_dir.to_str()
+            {
+                let mut flags = Vec::with_capacity(2);
+                if *disable_rustc_lld
+                    && target == "x86_64-unknown-linux-gnu"
+                    && !has_explicit_linker_features(&inv.hashed)
+                {
+                    flags.push("-Clinker-features=-lld".to_string());
+                }
+                flags.push(format!("-Clink-arg=-B{dir}"));
+                let tag = format!("forge:linux-linker={}:{version}", kind.as_str());
+                let (fallback_name, fallback_flags, fallback_tag) = match bundled_linux_gnu_lld_flags(ctx, inv, rustc, target) {
+                    Some(lld_flags) => ("rust-lld", lld_flags, Some("forge:linux-rust-lld")),
+                    None => ("system linker", Vec::new(), None),
+                };
+                let fallback = Some(LinkerFallbackSpec {
+                    primary_name: kind.as_str(),
+                    fallback_name,
+                    primary_flags: flags.clone(),
+                    fallback_flags,
+                    primary_tag: tag.clone(),
+                    fallback_tag,
+                });
+                return Some(LinkerSelection { flags, tag, fallback });
+            }
+            // Shim disappeared on disk: degrade cleanly to bundled `rust-lld`.
+        }
+        ForgeLinker::System { disable_rustc_lld } => {
+            if *disable_rustc_lld
+                && target == "x86_64-unknown-linux-gnu"
+                && !has_explicit_linker_features(&inv.hashed)
+            {
+                return Some(LinkerSelection {
+                    flags: vec!["-Clinker-features=-lld".to_string()],
+                    tag: "forge:linux-no-lld".to_string(),
+                    fallback: None,
+                });
+            }
+            return None;
+        }
+        ForgeLinker::Default | ForgeLinker::Lld => {}
+    }
     match ctx.no_lld {
         NoLld::SkipForge => return None,
         NoLld::DisableRustc => {
             if target == "x86_64-unknown-linux-gnu" && !has_explicit_linker_features(&inv.hashed) {
-                extra.push("-Clinker-features=-lld".to_string());
-                return Some("forge:linux-no-lld");
+                return Some(LinkerSelection {
+                    flags: vec!["-Clinker-features=-lld".to_string()],
+                    tag: "forge:linux-no-lld".to_string(),
+                    fallback: None,
+                });
             }
             return None;
         }
         NoLld::Off => {}
     }
-    let sysroot = rustc_sysroot(ctx, inv, rustc)?;
-    let gcc_ld_dir = sysroot.join("lib").join("rustlib").join(target).join("bin").join("gcc-ld");
-    if !gcc_ld_dir.join("ld.lld").is_file() {
+    let flags = bundled_linux_gnu_lld_flags(ctx, inv, rustc, target)?;
+    Some(LinkerSelection {
+        flags,
+        tag: "forge:linux-rust-lld".to_string(),
+        fallback: None,
+    })
+}
+
+/// On native Linux GNU hosts (`target == host`, `*-unknown-linux-gnu`),
+/// configure the active Forge linker (`wild`, `mold`, bundled `rust-lld`, or
+/// `system` / `FORGE_NO_LLD=1`) unless an explicit user linker was configured.
+/// Returns a store-key tag whenever flags were injected.
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_linux_gnu_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>, extra: &mut Vec<String>) -> Option<String> {
+    let sel = select_linux_gnu_linker(ctx, inv, rustc)?;
+    extra.extend(sel.flags);
+    Some(sel.tag)
+}
+
+/// On native Windows MSVC hosts (`target == host`, `*-pc-windows-msvc`),
+/// inject bundled `rust-lld` (`lld-link` flavor) when explicitly opted in via
+/// `FORGE_LINKER=lld`, preserving `/DEBUG:NONE` and `/Brepro` for host tools
+/// and providing an automatic fallback to `link.exe` on link failure.
+fn select_windows_msvc_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>) -> Option<LinkerSelection> {
+    if ctx.linker != ForgeLinker::Lld || !inv.is_link() {
         return None;
     }
-    let dir = gcc_ld_dir.to_str()?;
-    extra.push(format!("-Clink-arg=-B{dir}"));
-    extra.push("-Clink-arg=-fuse-ld=lld".to_string());
-    Some("forge:linux-rust-lld")
+    let target = inv.target.unwrap_or(ctx.host.as_str());
+    if target != ctx.host || !target.ends_with("-pc-windows-msvc") {
+        return None;
+    }
+    if has_explicit_linker(inv.hashed.iter().copied()) {
+        return None;
+    }
+    let sysroot = rustc_sysroot(ctx, inv, rustc)?;
+    bundled_windows_rust_lld_path(sysroot, target)?;
+    let flags = vec!["-Clinker=rust-lld".to_string()];
+    let tag = "forge:windows-lld-link".to_string();
+    let fallback = Some(LinkerFallbackSpec {
+        primary_name: "lld-link",
+        fallback_name: "link.exe",
+        primary_flags: flags.clone(),
+        fallback_flags: Vec::new(),
+        primary_tag: tag.clone(),
+        fallback_tag: None,
+    });
+    Some(LinkerSelection { flags, tag, fallback })
+}
+
+#[cfg(test)]
+fn default_windows_msvc_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>, extra: &mut Vec<String>) -> Option<&'static str> {
+    let sel = select_windows_msvc_linker(ctx, inv, rustc)?;
+    extra.extend(sel.flags);
+    Some("forge:windows-lld-link")
+}
+
+/// Select host linker flags (native Linux GNU or opt-in Windows MSVC `lld`).
+fn select_host_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>) -> Option<LinkerSelection> {
+    select_linux_gnu_linker(ctx, inv, rustc).or_else(|| select_windows_msvc_linker(ctx, inv, rustc))
 }
 
 /// Rustdoc compiles doctests itself and Cargo forwards its resolved linker and
@@ -6720,6 +7101,138 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
     Retry::Compiled
 }
 
+/// Does `stderr` contain a rustc linker failure diagnostic (human-readable or JSON)?
+fn is_linker_failure(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines().any(|line| {
+        (line.contains("linking with `") && line.contains("` failed"))
+            || (line.contains("linker `") && line.contains("` not found"))
+    })
+}
+
+/// Replace the contiguous slice `from` inside `extra` with `to`.
+fn replace_linker_flags(extra: &[String], from: &[String], to: &[String]) -> Option<Vec<String>> {
+    if from.is_empty() || from.len() > extra.len() {
+        return None;
+    }
+    let pos = extra.windows(from.len()).position(|w| w == from)?;
+    let mut out = Vec::with_capacity(extra.len() - from.len() + to.len());
+    out.extend_from_slice(&extra[..pos]);
+    out.extend_from_slice(to);
+    out.extend_from_slice(&extra[pos + from.len()..]);
+    Some(out)
+}
+
+fn linker_fallback_note(spec: &LinkerFallbackSpec) -> String {
+    if spec.primary_name == "lld-link" {
+        format!("forge: lld-link failed, retried with {}", spec.fallback_name)
+    } else {
+        format!("forge: {} link failed, retried with {}", spec.primary_name, spec.fallback_name)
+    }
+}
+
+/// If a fresh negative fallback marker exists for this unit, switch `extra`
+/// (and optional `hashed_extra`) directly to the fallback linker and return
+/// `None` (no retry needed). Otherwise return `Some(LinkerFallback)` so a
+/// link failure triggers one automatic retry.
+fn apply_linker_fallback_if_cached(
+    spec: LinkerFallbackSpec,
+    marker_path: PathBuf,
+    extra: &mut Vec<String>,
+    hashed_extra: Option<&mut Vec<String>>,
+) -> Option<LinkerFallback> {
+    if has_fresh_linker_fallback_marker(&marker_path) {
+        if let Some(updated) = replace_linker_flags(extra, &spec.primary_flags, &spec.fallback_flags) {
+            *extra = updated;
+        }
+        if let Some(hashed) = hashed_extra
+            && let Some(pos) = hashed.iter().rposition(|t| t == &spec.primary_tag)
+        {
+            match spec.fallback_tag {
+                Some(tag) => hashed[pos] = tag.to_string(),
+                None => {
+                    hashed.remove(pos);
+                }
+            }
+        }
+        None
+    } else {
+        Some(spec.with_marker(marker_path))
+    }
+}
+
+/// An injected linker (`wild`/`mold` on Linux GNU, or `lld-link` on Windows
+/// MSVC) failed at link time. Retry the link unit ONCE with the fallback
+/// linker (`rust-lld` or `link.exe`), reusing the held-stderr deduplication
+/// and metadata-hiding plumbing of [`retry_with_llvm`].
+///
+/// On success, records a negative cache marker so subsequent builds skip the
+/// failing primary linker directly, and prints one concise stderr note.
+fn retry_with_linker_fallback(
+    ctx: &Ctx,
+    inv: &Invocation,
+    rerun: &Rerun<'_>,
+    fb: &LinkerFallback,
+    first: &[u8],
+    held: &Held,
+) -> Retry {
+    let Some(mut extra) = replace_linker_flags(rerun.extra, &fb.spec.primary_flags, &fb.spec.fallback_flags) else {
+        return Retry::NotRun;
+    };
+    let told: Vec<&[u8]> = held.told(first).collect();
+    let announced = told
+        .iter()
+        .rev()
+        .find(|line| announces_metadata(line))
+        .and_then(|line| std::str::from_utf8(line).ok().and_then(reported_artifact));
+    let own = match &announced {
+        Some(metadata) => {
+            let Ok(dir) = crate::private_tmp::PrivateDir::new("linker-retry") else { return Retry::NotRun };
+            let path = dir.path().join(metadata.file_name().unwrap_or(OsStr::new("lib.rmeta")));
+            let mut emit = format!("--emit=metadata={}", path.display());
+            if inv.emit.contains(&"dep-info") {
+                emit.push_str(&format!(",dep-info={}", dir.path().join(format!("{}.d", inv.output_stem())).display()));
+            }
+            if dir.path().to_str().is_none_or(|d| d.contains(',')) {
+                return Retry::NotRun;
+            }
+            extra.push(emit);
+            Some(dir)
+        }
+        None => None,
+    };
+    let mut forward = Forward { hidden: own.as_ref().map(crate::private_tmp::PrivateDir::path), ..Forward::default() };
+    for line in told {
+        *forward.seen.entry(line).or_default() += 1;
+    }
+    remove_partial_outputs(inv);
+    let run = run_rustc(
+        rerun.compiler,
+        rerun.args,
+        &extra,
+        rerun.sdkroot,
+        rerun.bootstrap,
+        rerun.paths,
+        rerun.job.clone(),
+        rerun.rel_out_dir,
+        &mut forward,
+        |_| {},
+        |_| {},
+    );
+    drop(own);
+    match run {
+        Ok((Exit { code: Some(0), .. }, ..)) => {
+            let note = linker_fallback_note(&fb.spec);
+            write_linker_fallback_marker(&fb.marker_path, &format!("{note}\n"));
+            eprintln!("{note}");
+            session_log(ctx, "linker-fallback", inv, 0, 0, &note);
+            Retry::Compiled
+        }
+        Ok(_) => Retry::Failed,
+        Err(_) => Retry::NotRun,
+    }
+}
+
 /// Removes what a failed attempt on a unit may have left in its output
 /// directory: the Forge IR the backend writes next to a library, and
 /// rustc's temporary objects (`<stem>.<codegen unit>.rcgu.o`).
@@ -7551,7 +8064,7 @@ impl Unit<'_> {
         why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
     ) -> i32 {
-        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes).0.code
+        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes, None).0.code
     }
 
     /// Runs rustc, stores outputs when shareable, and reports exit status,
@@ -7564,6 +8077,7 @@ impl Unit<'_> {
         extra: &[String],
         mut why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
+        linker_fallback: Option<&LinkerFallback>,
     ) -> (UnitResult, store::InflightOutcome) {
         set_last_output_hash_count(0);
         let initial_backend = if self.uses_forge { UnitBackend::Forge } else { UnitBackend::Llvm };
@@ -7725,7 +8239,7 @@ impl Unit<'_> {
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
-        let mut forward = Forward { hold_failure: self.inline_retry, ..Forward::default() };
+        let mut forward = Forward { hold_failure: self.inline_retry || linker_fallback.is_some(), ..Forward::default() };
         let mut run = run_rustc(
             compiler,
             args,
@@ -7776,8 +8290,11 @@ impl Unit<'_> {
             }
         };
         // The backend failed on the unit, and LLVM compiled it: nothing of
-        // it is stored (see `retry_with_llvm`).
+        // it is stored (see `retry_with_llvm`). Likewise when a fallible
+        // primary linker failed and the fallback linker succeeded (see
+        // `retry_with_linker_fallback`).
         let mut retried = false;
+        let mut linker_retried = false;
         if exit.code != Some(0) {
             let rerun = Rerun {
                 compiler,
@@ -7789,11 +8306,32 @@ impl Unit<'_> {
                 job: Some(self.inv.job_profile()),
                 rel_out_dir: self.incr.rel_out_dir,
             };
-            let retry = self.inline_retry.then_some(&rerun);
-            if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
-                return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
+            let mut linker_handled = false;
+            if let Some(fb) = linker_fallback
+                && is_linker_failure(&stderr_all)
+                && backend_failure_reason(exit.code, &stderr_all).is_none()
+                && !host_may_be_to_blame(self.ctx, self.inv, exit, &stderr_all, started)
+            {
+                let all_told = Held { from: stderr_all.len(), passed: Vec::new() };
+                let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                match retry_with_linker_fallback(self.ctx, self.inv, &rerun, fb, &stderr_all, held_back) {
+                    Retry::Compiled => {
+                        linker_retried = true;
+                        linker_handled = true;
+                    }
+                    Retry::Failed => {
+                        return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
+                    }
+                    Retry::NotRun => {}
+                }
             }
-            retried = true;
+            if !linker_handled {
+                let retry = self.inline_retry.then_some(&rerun);
+                if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
+                    return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
+                }
+                retried = true;
+            }
         } else {
             release_held(&stderr_all, forward.held.as_ref());
         }
@@ -7822,6 +8360,9 @@ impl Unit<'_> {
         if retried {
             session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
             return (UnitResult { code: 0, backend: UnitBackend::Llvm }, store::InflightOutcome::Unshareable);
+        }
+        if linker_retried {
+            return (UnitResult { code: 0, backend: initial_backend }, store::InflightOutcome::Unshareable);
         }
         if why_not.is_none()
             && let Some(snap) = &side_effect_snapshot
@@ -9615,10 +10156,13 @@ fn run_unit(
     if let Some(flag) = forge_config_lint_flag(ctx, inv, uses_forge, clippy, |k| std::env::var(k).ok()) {
         extra.push(flag);
     }
-    if let Some(tag) = default_linux_gnu_linker(ctx, inv, compiler.last().map(String::as_str), &mut extra) {
-        // Key the linker choice so `FORGE_NO_LLD=1` and default `rust-lld`
-        // link units never collide in the store.
-        hashed_extra.push(tag.to_string());
+    let mut linker_fallback_spec: Option<LinkerFallbackSpec> = None;
+    if let Some(sel) = select_host_linker(ctx, inv, compiler.last().map(String::as_str)) {
+        // Key the linker choice so `wild`, `mold`, `rust-lld`, `system`, and
+        // Windows `lld-link` link units never collide in the store.
+        extra.extend(sel.flags);
+        hashed_extra.push(sel.tag);
+        linker_fallback_spec = sel.fallback;
     }
     // Apple's linker embeds the path of every input object in the final binary
     // as an N_OSO stab (the Mach-O debug map `lldb` and `dsymutil` read).
@@ -9689,15 +10233,20 @@ fn run_unit(
     let sdkroot = link_step(ctx, inv, expanded, &mut extra);
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
+    let cache_dir = store::forge_home().join("cache");
     if ctx.no_store {
         unlink_readonly_or_shared_outputs(inv.out_dir, &inv.output_stem());
+        let linker_fallback = linker_fallback_spec.and_then(|spec| {
+            let marker_path = linker_fallback_marker_path(&cache_dir, "", ctx, inv, &spec.primary_tag);
+            apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
+        });
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros {
+        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() {
             return UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend };
         }
         let started = SystemTime::now();
-        let mut forward = Forward { hold_failure: inline_retry, ..Forward::default() };
+        let mut forward = Forward { hold_failure: inline_retry || linker_fallback.is_some(), ..Forward::default() };
         let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
@@ -9715,6 +10264,19 @@ fn run_unit(
             }
             Ok((exit, stderr, _)) => {
                 let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
+                if let Some(fb) = &linker_fallback
+                    && is_linker_failure(&stderr)
+                    && backend_failure_reason(exit.code, &stderr).is_none()
+                    && !host_may_be_to_blame(ctx, inv, exit, &stderr, started)
+                {
+                    let all_told = Held { from: stderr.len(), passed: Vec::new() };
+                    let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                    match retry_with_linker_fallback(ctx, inv, &rerun, fb, &stderr, held_back) {
+                        Retry::Compiled => return UnitResult { code: 0, backend: initial_backend },
+                        Retry::Failed => return UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend },
+                        Retry::NotRun => {}
+                    }
+                }
                 let retry = inline_retry.then_some(&rerun);
                 if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) {
                     UnitResult { code: 0, backend: UnitBackend::Llvm }
@@ -9747,7 +10309,7 @@ fn run_unit(
     }
     let skip_store_work = (why_not.is_some() && !inv.can_be_extern()) || warm_incr_fast;
     let mut resolved = None;
-    let (k1, complete, build_script) = if skip_store_work {
+    let (mut k1, mut complete, mut build_script) = if skip_store_work {
         (String::new(), false, None)
     } else {
         if clippy {
@@ -9768,6 +10330,17 @@ fn run_unit(
         }
         (k1, complete, build_script)
     };
+    let linker_fallback = linker_fallback_spec.and_then(|spec| {
+        let marker_path = linker_fallback_marker_path(&cache_dir, &k1, ctx, inv, &spec.primary_tag);
+        let kept = apply_linker_fallback_if_cached(spec, marker_path, &mut extra, Some(&mut hashed_extra));
+        if kept.is_none() && !skip_store_work {
+            let (new_k1, new_complete, _, new_bs) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+            k1 = new_k1;
+            complete = new_complete;
+            build_script = new_bs;
+        }
+        kept
+    });
     let extern_hashes = take_extern_hash_count();
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
@@ -9866,7 +10439,7 @@ fn run_unit(
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
-                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes);
+                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref());
                         guard.finish(outcome);
                         if res.code == 0 {
                             log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
@@ -9928,7 +10501,7 @@ fn run_unit(
             return UnitResult { code: 0, backend: initial_backend };
         }
     }
-    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0;
+    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref()).0;
     if res.code == 0 {
         log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
     }
@@ -10321,6 +10894,7 @@ mod tests {
                     allow_unstable_remap: false,
                     sysroot: None,
                     no_lld: NoLld::Off,
+                    linker: ForgeLinker::Default,
                     no_llvm_fallback: false,
                     explain: false,
                 },
@@ -16961,7 +17535,7 @@ mod tests {
             // and stays untouched on aarch64 (where the flag is unstable).
             let disable_rustc = Ctx { no_lld: NoLld::DisableRustc, ..base_ctx.clone() };
             let want_disable = if host == "x86_64-unknown-linux-gnu" {
-                (Some("forge:linux-no-lld"), vec!["-Clinker-features=-lld".to_string()])
+                (Some("forge:linux-no-lld".to_string()), vec!["-Clinker-features=-lld".to_string()])
             } else {
                 (None, Vec::new())
             };
@@ -16970,7 +17544,7 @@ mod tests {
             fs::create_dir_all(&gcc_ld).unwrap();
             fs::write(&ld_lld, b"fake ld.lld").unwrap();
             let want_b = format!("-Clink-arg=-B{}", gcc_ld.display());
-            let want = (Some("forge:linux-rust-lld"), vec![want_b.clone(), "-Clink-arg=-fuse-ld=lld".to_string()]);
+            let want = (Some("forge:linux-rust-lld".to_string()), vec![want_b.clone(), "-Clink-arg=-fuse-ld=lld".to_string()]);
 
             // Native link units (implicit host and explicit `--target <host>`) get bundled rust-lld
             // with rust-lld's default parallelism (no unconditional `--threads` cap).
@@ -17103,6 +17677,403 @@ mod tests {
         assert_ne!(key_for(&x86_lld, &bin), key_for(&x86_disable_rustc, &bin));
         assert_ne!(key_for(&x86_no_sysroot, &bin), key_for(&x86_no_sysroot_disable, &bin));
         assert_eq!(key_for(&x86_lld, &lib), key_for(&x86_disable_rustc, &lib));
+    }
+
+    #[test]
+    fn forge_linker_env_roundtrip_and_validation() {
+        let cases = [
+            ForgeLinker::Lld,
+            ForgeLinker::System { disable_rustc_lld: false },
+            ForgeLinker::System { disable_rustc_lld: true },
+            ForgeLinker::External {
+                kind: ExternalLinkerKind::Wild,
+                shim_dir: PathBuf::from("/tmp/forge/linkers/wild-abc"),
+                version: "Wild version 0.4.0".into(),
+                disable_rustc_lld: false,
+            },
+            ForgeLinker::External {
+                kind: ExternalLinkerKind::Mold,
+                shim_dir: PathBuf::from("/tmp/forge/linkers/mold-def"),
+                version: "mold 2.34.1".into(),
+                disable_rustc_lld: true,
+            },
+        ];
+        assert_eq!(ForgeLinker::Default.encode_env(), None);
+        for case in cases {
+            let encoded = case.encode_env().unwrap();
+            assert_eq!(ForgeLinker::parse_env(&encoded), Some(case), "{encoded}");
+        }
+        for bad in ["", "gold", "lld\textra", "wild\t/only-dir", "wild\t\tver", "wild\t/dir\tver\tunknown"] {
+            assert_eq!(ForgeLinker::parse_env(bad), None, "{bad}");
+        }
+        assert!(!tracks_env("FORGE_LINKER"));
+    }
+
+    #[test]
+    fn linux_gnu_external_linker_wild_and_mold_flags_and_keys() {
+        let f = Fixture::new("linux-gnu-external-linker");
+        let sysroot = f.dir.join("sysroot");
+        let shim = f.dir.join("linkers/wild-0123456789abcdef");
+        fs::create_dir_all(&shim).unwrap();
+        fs::write(shim.join("ld"), b"fake wild").unwrap();
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+
+        for host in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let gcc_ld = sysroot.join("lib").join("rustlib").join(host).join("bin").join("gcc-ld");
+            fs::create_dir_all(&gcc_ld).unwrap();
+            fs::write(gcc_ld.join("ld.lld"), b"fake ld.lld").unwrap();
+
+            let wild_ctx = Ctx {
+                host: host.into(),
+                sysroot: Some(sysroot.clone()),
+                linker: ForgeLinker::External {
+                    kind: ExternalLinkerKind::Wild,
+                    shim_dir: shim.clone(),
+                    version: "Wild version 0.4.0".into(),
+                    disable_rustc_lld: host == "x86_64-unknown-linux-gnu",
+                },
+                ..f.ctx.clone()
+            };
+            let inv_bin = parse_invocation(&bin).unwrap();
+            let sel = select_linux_gnu_linker(&wild_ctx, &inv_bin, None).unwrap();
+            assert_eq!(sel.tag, "forge:linux-linker=wild:Wild version 0.4.0");
+            if host == "x86_64-unknown-linux-gnu" {
+                assert_eq!(sel.flags, vec!["-Clinker-features=-lld".to_string(), format!("-Clink-arg=-B{}", shim.display())]);
+            } else {
+                assert_eq!(sel.flags, vec![format!("-Clink-arg=-B{}", shim.display())]);
+            }
+            let fb = sel.fallback.as_ref().expect("external linker must have fallback");
+            assert_eq!(fb.primary_name, "wild");
+            assert_eq!(fb.fallback_name, "rust-lld");
+            assert_eq!(fb.fallback_tag, Some("forge:linux-rust-lld"));
+            assert_eq!(fb.fallback_flags, vec![format!("-Clink-arg=-B{}", gcc_ld.display()), "-Clink-arg=-fuse-ld=lld".to_string()]);
+
+            // Non-link rlib stays untouched (store key shared across linkers).
+            let inv_lib = parse_invocation(&lib).unwrap();
+            assert_eq!(select_linux_gnu_linker(&wild_ctx, &inv_lib, None), None);
+
+            // Explicit user linker opt-out still respected.
+            let explicit_cmd = format!("{bin} -Clinker=clang");
+            let inv_explicit = parse_invocation(&explicit_cmd).unwrap();
+            assert_eq!(select_linux_gnu_linker(&wild_ctx, &inv_explicit, None), None);
+            let fuse_cmd = format!("{bin} -Clink-arg=-fuse-ld=bfd");
+            let inv_fuse = parse_invocation(&fuse_cmd).unwrap();
+            assert_eq!(select_linux_gnu_linker(&wild_ctx, &inv_fuse, None), None);
+
+            // Store key differentiates `wild` vs `mold` vs `lld` on bins, NOT on rlibs.
+            let mold_ctx = Ctx {
+                linker: ForgeLinker::External {
+                    kind: ExternalLinkerKind::Mold,
+                    shim_dir: shim.clone(),
+                    version: "mold 2.34.1".into(),
+                    disable_rustc_lld: false,
+                },
+                ..wild_ctx.clone()
+            };
+            let lld_ctx = Ctx { linker: ForgeLinker::Default, ..wild_ctx.clone() };
+            let key_for = |ctx: &Ctx, inv: &Invocation| {
+                let mut hashed = Vec::new();
+                if let Some(sel) = select_host_linker(ctx, inv, None) {
+                    hashed.push(sel.tag);
+                }
+                level1_key(ctx, inv, "/p", &f.paths, &f.env, &hashed, true).0
+            };
+            assert_ne!(key_for(&wild_ctx, &inv_bin), key_for(&mold_ctx, &inv_bin));
+            assert_ne!(key_for(&wild_ctx, &inv_bin), key_for(&lld_ctx, &inv_bin));
+            assert_eq!(key_for(&wild_ctx, &inv_lib), key_for(&lld_ctx, &inv_lib));
+        }
+
+        // Missing `ld` inside shim degrades cleanly to bundled `rust-lld`.
+        fs::remove_file(shim.join("ld")).unwrap();
+        let degraded_ctx = Ctx {
+            host: "x86_64-unknown-linux-gnu".into(),
+            sysroot: Some(sysroot.clone()),
+            linker: ForgeLinker::External {
+                kind: ExternalLinkerKind::Wild,
+                shim_dir: shim.clone(),
+                version: "Wild version 0.4.0".into(),
+                disable_rustc_lld: true,
+            },
+            ..f.ctx.clone()
+        };
+        let inv_bin = parse_invocation(&bin).unwrap();
+        let sel = select_linux_gnu_linker(&degraded_ctx, &inv_bin, None).unwrap();
+        assert_eq!(sel.tag, "forge:linux-rust-lld");
+        assert!(sel.fallback.is_none());
+    }
+
+    #[test]
+    fn windows_msvc_opt_in_lld_flags_and_keys() {
+        let f = Fixture::new("windows-msvc-lld");
+        let sysroot = f.dir.join("sysroot");
+        let host = WINDOWS_MSVC;
+        let bin_dir = sysroot.join("lib").join("rustlib").join(host).join("bin");
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let proc_macro = lib.replace("--crate-type lib", "--crate-type proc-macro");
+
+        let default_ctx = Ctx { host: host.into(), sysroot: Some(sysroot.clone()), linker: ForgeLinker::Default, ..f.ctx.clone() };
+        let lld_ctx = Ctx { linker: ForgeLinker::Lld, ..default_ctx.clone() };
+        let sys_ctx = Ctx { linker: ForgeLinker::System { disable_rustc_lld: false }, ..default_ctx.clone() };
+
+        let inv_bin = parse_invocation(&bin).unwrap();
+        let inv_lib = parse_invocation(&lib).unwrap();
+        let inv_pm = parse_invocation(&proc_macro).unwrap();
+
+        // Without `rust-lld` in sysroot -> untouched.
+        let mut extra = Vec::new();
+        assert_eq!(default_windows_msvc_linker(&lld_ctx, &inv_bin, None, &mut extra), None);
+        assert!(extra.is_empty());
+
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("rust-lld.exe"), b"fake rust-lld").unwrap();
+
+        // Default and `system` stay on `link.exe` (untouched).
+        assert_eq!(default_windows_msvc_linker(&default_ctx, &inv_bin, None, &mut extra), None);
+        assert_eq!(default_windows_msvc_linker(&sys_ctx, &inv_bin, None, &mut extra), None);
+        assert!(extra.is_empty());
+
+        // Opt-in `FORGE_LINKER=lld` injects `-Clinker=rust-lld`, tags `forge:windows-lld-link`,
+        // and sets up fallback to `link.exe`.
+        let sel = select_windows_msvc_linker(&lld_ctx, &inv_bin, None).unwrap();
+        assert_eq!(sel.flags, vec!["-Clinker=rust-lld".to_string()]);
+        assert_eq!(sel.tag, "forge:windows-lld-link");
+        let fb = sel.fallback.as_ref().expect("windows lld must have fallback");
+        assert_eq!(fb.primary_name, "lld-link");
+        assert_eq!(fb.fallback_name, "link.exe");
+        assert!(fb.fallback_flags.is_empty());
+        assert_eq!(fb.fallback_tag, None);
+
+        // Proc-macros also get `-Clinker=rust-lld`; rlibs and explicit linkers stay untouched.
+        assert_eq!(default_windows_msvc_linker(&lld_ctx, &inv_pm, None, &mut extra), Some("forge:windows-lld-link"));
+        assert_eq!(extra, vec!["-Clinker=rust-lld".to_string()]);
+        extra.clear();
+        assert_eq!(default_windows_msvc_linker(&lld_ctx, &inv_lib, None, &mut extra), None);
+        for explicit in ["-Clinker=link.exe", "-Clinker-flavor=msvc", "-Clinker-features=-lld"] {
+            let exp_cmd = format!("{bin} {explicit}");
+            let inv_exp = parse_invocation(&exp_cmd).unwrap();
+            assert_eq!(default_windows_msvc_linker(&lld_ctx, &inv_exp, None, &mut extra), None, "{explicit}");
+        }
+        assert!(extra.is_empty());
+
+        // Store key differentiates Windows `lld` vs `link.exe` on link units, not rlibs.
+        let key_for = |ctx: &Ctx, inv: &Invocation| {
+            let mut hashed = Vec::new();
+            if let Some(sel) = select_host_linker(ctx, inv, None) {
+                hashed.push(sel.tag);
+            }
+            level1_key(ctx, inv, "/p", &f.paths, &f.env, &hashed, true).0
+        };
+        assert_ne!(key_for(&lld_ctx, &inv_bin), key_for(&default_ctx, &inv_bin));
+        assert_eq!(key_for(&lld_ctx, &inv_lib), key_for(&default_ctx, &inv_lib));
+    }
+
+    #[test]
+    fn linker_fallback_cache_ttl_and_bounded_pruning() {
+        let dir = store::test_dir("linker-fallback-cache");
+        let marker = dir.join(format!("{LINKER_FALLBACK_PREFIX}0123456789abcdef01234567"));
+        assert!(!has_fresh_linker_fallback_marker(&marker));
+        write_linker_fallback_marker(&marker, "forge: wild link failed, retried with rust-lld\n");
+        assert!(has_fresh_linker_fallback_marker(&marker));
+
+        // Expired marker is ignored and deleted.
+        let expired = dir.join(format!("{LINKER_FALLBACK_PREFIX}fedcba9876543210fedcba98"));
+        fs::write(&expired, b"old\n").unwrap();
+        let old_time = SystemTime::now() - LINKER_FALLBACK_TTL - std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(&expired).unwrap().set_modified(old_time).unwrap();
+        assert!(!has_fresh_linker_fallback_marker(&expired));
+        assert!(!expired.exists());
+
+        // Bounded pruning caps entries at MAX_LINKER_FALLBACK_ENTRIES and ignores unrelated files.
+        let unrelated = dir.join("probe-keepme");
+        fs::write(&unrelated, b"keep").unwrap();
+        for i in 0..(MAX_LINKER_FALLBACK_ENTRIES + 10) {
+            let p = dir.join(format!("{LINKER_FALLBACK_PREFIX}{i:024x}"));
+            fs::write(&p, b"x").unwrap();
+        }
+        prune_linker_fallback_cache(&dir);
+        let remaining = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(LINKER_FALLBACK_PREFIX)))
+            .count();
+        assert_eq!(remaining, MAX_LINKER_FALLBACK_ENTRIES);
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linker_fallback_retry_handles_wild_and_windows_lld_failures_and_caches_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new("linker-fallback-retry");
+        let cache_dir = f.dir.join("cache");
+        let log_file = f.dir.join("invocations.log");
+        let script_path = f.dir.join("fake-rustc.sh");
+
+        // Mock rustc: logs its arguments, fails with a link error when given
+        // `-Clink-arg=-B/shim-wild` or `-Clinker=rust-lld`, and succeeds otherwise.
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{}\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"-Clink-arg=-B/shim-wild\" ]; then\n\
+                 echo 'error: linking with `cc` failed: exit status: 1' >&2\n\
+                 exit 1\n\
+               fi\n\
+               if [ \"$a\" = \"-Clinker=rust-lld\" ]; then\n\
+                 echo 'error: linking with `rust-lld` failed: exit code: 1' >&2\n\
+                 exit 1\n\
+               fi\n\
+               if [ \"$a\" = \"--fail-compile\" ]; then\n\
+                 echo 'error[E0308]: mismatched types' >&2\n\
+                 exit 1\n\
+               fi\n\
+               if [ \"$a\" = \"--fail-always-link\" ]; then\n\
+                 echo 'error: linking with `cc` failed: exit status: 1' >&2\n\
+                 exit 1\n\
+               fi\n\
+             done\n\
+             exit 0\n",
+            log_file.display()
+        );
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmdline = f.cmdline().replace("--crate-type lib", "--crate-type bin");
+        let inv = parse_invocation(&cmdline).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let compiler = vec![script_path.to_string_lossy().into_owned()];
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            inline_retry: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            complete: true,
+            build_script: None,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan::default(),
+            key_parts: None,
+        };
+
+        // 1. Linux GNU `wild` fails at link time -> retries once with `rust-lld` -> succeeds & writes marker.
+        let wild_marker = linker_fallback_marker_path(&cache_dir, &unit.k1, &f.ctx, &inv, "forge:linux-linker=wild:0.4");
+        let wild_fb = LinkerFallback {
+            spec: LinkerFallbackSpec {
+                primary_name: "wild",
+                fallback_name: "rust-lld",
+                primary_flags: vec!["-Clinker-features=-lld".into(), "-Clink-arg=-B/shim-wild".into()],
+                fallback_flags: vec!["-Clink-arg=-B/sysroot/gcc-ld".into(), "-Clink-arg=-fuse-ld=lld".into()],
+                primary_tag: "forge:linux-linker=wild:0.4".into(),
+                fallback_tag: Some("forge:linux-rust-lld"),
+            },
+            marker_path: wild_marker.clone(),
+        };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &[],
+            &wild_fb.spec.primary_flags,
+            Some("test"),
+            &HashMap::new(),
+            Some(&wild_fb),
+        );
+        assert_eq!(res.code, 0);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert!(has_fresh_linker_fallback_marker(&wild_marker));
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("-Clink-arg=-B/shim-wild"));
+        assert!(lines[1].contains("-Clink-arg=-fuse-ld=lld") && !lines[1].contains("-B/shim-wild"));
+
+        // 1b. Next build sees the cached negative marker -> swaps straight to `rust-lld` without wasting a failing attempt!
+        let _ = fs::remove_file(&log_file);
+        let mut next_extra = wild_fb.spec.primary_flags.clone();
+        let mut next_hashed = vec![wild_fb.spec.primary_tag.clone()];
+        let next_fb = apply_linker_fallback_if_cached(
+            wild_fb.spec.clone(),
+            wild_marker.clone(),
+            &mut next_extra,
+            Some(&mut next_hashed),
+        );
+        assert!(next_fb.is_none());
+        assert_eq!(next_extra, wild_fb.spec.fallback_flags);
+        assert_eq!(next_hashed, vec!["forge:linux-rust-lld".to_string()]);
+        let (res, _) = unit.compile_with_outcome(&compiler, &[], &next_extra, Some("test"), &HashMap::new(), next_fb.as_ref());
+        assert_eq!(res.code, 0);
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("-Clink-arg=-fuse-ld=lld"));
+
+        // 2. Windows MSVC `lld-link` fails -> retries once with `link.exe` (empty flags) -> succeeds & writes marker.
+        let _ = fs::remove_file(&log_file);
+        let win_marker = linker_fallback_marker_path(&cache_dir, "abcdef0123456789abcdef0123456789", &f.ctx, &inv, "forge:windows-lld-link");
+        let win_fb = LinkerFallback {
+            spec: LinkerFallbackSpec {
+                primary_name: "lld-link",
+                fallback_name: "link.exe",
+                primary_flags: vec!["-Clinker=rust-lld".into()],
+                fallback_flags: Vec::new(),
+                primary_tag: "forge:windows-lld-link".into(),
+                fallback_tag: None,
+            },
+            marker_path: win_marker.clone(),
+        };
+        let (res, _) = unit.compile_with_outcome(
+            &compiler,
+            &[],
+            &win_fb.spec.primary_flags,
+            Some("test"),
+            &HashMap::new(),
+            Some(&win_fb),
+        );
+        assert_eq!(res.code, 0);
+        assert!(has_fresh_linker_fallback_marker(&win_marker));
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("-Clinker=rust-lld"));
+        assert!(!lines[1].contains("-Clinker=rust-lld"));
+
+        // 3. Non-linker compile error -> no retry, no marker.
+        let _ = fs::remove_file(&log_file);
+        let compile_err_marker = cache_dir.join(format!("{LINKER_FALLBACK_PREFIX}compileerr00000000000000"));
+        let compile_fb = LinkerFallback { marker_path: compile_err_marker.clone(), ..wild_fb.clone() };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-compile".into()],
+            &compile_fb.spec.primary_flags,
+            Some("test"),
+            &HashMap::new(),
+            Some(&compile_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!compile_err_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+
+        // 4. Persistent link failure (fallback also fails) -> retries once, fails, writes NO marker.
+        let _ = fs::remove_file(&log_file);
+        let persist_marker = cache_dir.join(format!("{LINKER_FALLBACK_PREFIX}persist00000000000000000"));
+        let persist_fb = LinkerFallback { marker_path: persist_marker.clone(), ..wild_fb };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-always-link".into()],
+            &persist_fb.spec.primary_flags,
+            Some("test"),
+            &HashMap::new(),
+            Some(&persist_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!persist_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
     }
 
     #[test]

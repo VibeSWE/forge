@@ -4879,6 +4879,384 @@ fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option
     }
 }
 
+/// Where the active linker setting came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkerSource {
+    EnvForgeLinker,
+    EnvForgeNoLld,
+    Config,
+    Default,
+}
+
+impl LinkerSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::EnvForgeLinker => "FORGE_LINKER",
+            Self::EnvForgeNoLld => "FORGE_NO_LLD=1",
+            Self::Config => "[build] linker in config.toml",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Resolved linker configuration for one build (and for `forge doctor`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedLinker {
+    /// Value for `__FORGE_LINKER` forwarded to the wrapper, if non-default.
+    pub env_linker: Option<String>,
+    /// Value for `__FORGE_NO_LLD` forwarded to the wrapper on Linux GNU `system`.
+    pub env_no_lld: Option<&'static str>,
+    /// One-time actionable warning (missing explicit external linker, unsupported host, or invalid value).
+    pub warning: Option<String>,
+    /// Short active linker kind for display (`wild`, `mold`, `lld`, `system`, `link.exe`, `ld-prime`).
+    pub active_kind: &'static str,
+    /// Sanitized version string for external linkers (`wild` / `mold`), if probed.
+    pub version: Option<String>,
+    /// Resolved executable path (external linker binary or bundled `rust-lld`), if known.
+    pub path: Option<PathBuf>,
+    /// Where the active preference came from.
+    pub source: LinkerSource,
+}
+
+/// Resolve the user's linker preference with precedence:
+/// `FORGE_LINKER` env > `FORGE_NO_LLD=1` env (`system`) > `[build] linker` in `$FORGE_HOME/config.toml` > host default.
+fn resolve_linker_setting(
+    env_linker: Option<&str>,
+    env_no_lld: bool,
+    config_linker: Result<Option<String>, String>,
+) -> (Option<crate::wrapper::LinkerPreference>, Option<String>, LinkerSource) {
+    use crate::wrapper::LinkerPreference;
+    if let Some(raw) = env_linker.map(str::trim).filter(|s| !s.is_empty()) {
+        return match LinkerPreference::parse(raw) {
+            Some(pref) => (Some(pref), None, LinkerSource::EnvForgeLinker),
+            None => (
+                None,
+                Some(format!(
+                    "unknown FORGE_LINKER value `{raw}` (expected auto, wild, mold, lld, or system); using default linker"
+                )),
+                LinkerSource::Default,
+            ),
+        };
+    }
+    if env_no_lld {
+        return (Some(LinkerPreference::System), None, LinkerSource::EnvForgeNoLld);
+    }
+    match config_linker {
+        Ok(Some(raw)) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            match LinkerPreference::parse(trimmed) {
+                Some(pref) => (Some(pref), None, LinkerSource::Config),
+                None => (
+                    None,
+                    Some(format!(
+                        "unknown [build] linker value `{trimmed}` in config.toml (expected auto, wild, mold, lld, or system); using default linker"
+                    )),
+                    LinkerSource::Default,
+                ),
+            }
+        }
+        Ok(_) => (None, None, LinkerSource::Default),
+        Err(why) => (
+            None,
+            Some(format!("ignoring invalid [build] in config.toml ({why}); using default linker")),
+            LinkerSource::Default,
+        ),
+    }
+}
+
+/// Find the first executable file named `name` on `path_env`, returning its
+/// canonical path when available.
+fn find_executable_on_path(path_env: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    let path_env = path_env?;
+    let file_name = if cfg!(windows) && !name.ends_with(std::env::consts::EXE_SUFFIX) {
+        format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    } else {
+        name.to_string()
+    };
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(&file_name);
+        let Ok(md) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !md.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+    }
+    None
+}
+
+/// Sanitize `<linker> --version` output to a single clean, bounded line safe
+/// for tab-separated environment transport and cache keys.
+fn sanitize_linker_version(raw: &str) -> Option<String> {
+    const MAX_LEN: usize = 128;
+    let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut out = String::with_capacity(first_line.len().min(MAX_LEN));
+    let mut prev_space = false;
+    for ch in first_line.chars() {
+        if out.chars().count() >= MAX_LEN {
+            break;
+        }
+        if ch.is_control() || ch == '\t' || ch == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn probe_external_linker_version(bin: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null());
+    let out = crate::child::output(&mut cmd).map_err(|e| format!("failed to run `{}`: {e}", bin.display()))?;
+    if !out.status.success() {
+        return Err(format!("`{} --version` exited with {}", bin.display(), out.status));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    sanitize_linker_version(&stdout)
+        .or_else(|| sanitize_linker_version(&stderr))
+        .ok_or_else(|| format!("`{} --version` produced empty version output", bin.display()))
+}
+
+#[cfg(unix)]
+static SHIM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Create or verify `$FORGE_HOME/linkers/<kind>-<hash>/ld -> <canonical_bin>`
+/// using an atomic temp symlink + rename so concurrent builds never race.
+fn ensure_linker_shim(
+    forge_home: &Path,
+    kind: crate::wrapper::ExternalLinkerKind,
+    canonical_bin: &Path,
+    version: &str,
+) -> Result<PathBuf, String> {
+    let mut h = Hasher::derive_key("forge linker shim v1");
+    h.field(kind.as_str());
+    h.field(canonical_bin.to_string_lossy().as_ref());
+    h.field(version);
+    let shim_dir = forge_home.join("linkers").join(format!("{}-{}", kind.as_str(), &h.hex()[..24]));
+    let dir_str = shim_dir
+        .to_str()
+        .ok_or_else(|| format!("linker shim directory {} is not valid UTF-8", shim_dir.display()))?;
+    if dir_str.contains(['\t', '\n', '\r', '\0']) {
+        return Err(format!("linker shim directory {} contains control characters", shim_dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        let ld_path = shim_dir.join("ld");
+        if fs::read_link(&ld_path).is_ok_and(|target| target == canonical_bin) {
+            return Ok(shim_dir);
+        }
+        store::create_private_dir_all(&shim_dir)
+            .map_err(|e| format!("cannot create {}: {e}", shim_dir.display()))?;
+        let seq = SHIM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = shim_dir.join(format!(".ld.tmp-{}-{seq}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(canonical_bin, &tmp)
+            .map_err(|e| format!("cannot symlink {} -> {}: {e}", tmp.display(), canonical_bin.display()))?;
+        if let Err(e) = fs::rename(&tmp, &ld_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot install {}: {e}", ld_path.display()));
+        }
+        Ok(shim_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (canonical_bin, version, shim_dir);
+        Err("external Linux linker shims are only supported on Unix".to_string())
+    }
+}
+
+fn try_resolve_external_linux_linker(
+    kind: crate::wrapper::ExternalLinkerKind,
+    forge_home: &Path,
+    path_env: Option<&OsStr>,
+    disable_rustc_lld: bool,
+    create_shim: bool,
+) -> Result<(PathBuf, String, Option<String>), String> {
+    let bin = find_executable_on_path(path_env, kind.as_str())
+        .ok_or_else(|| format!("`{}` was not found on PATH", kind.as_str()))?;
+    let version = probe_external_linker_version(&bin)?;
+    let env_val = if create_shim {
+        let shim_dir = ensure_linker_shim(forge_home, kind, &bin, &version)?;
+        crate::wrapper::ForgeLinker::External { kind, shim_dir, version: version.clone(), disable_rustc_lld }.encode_env()
+    } else {
+        None
+    };
+    Ok((bin, version, env_val))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_build_linker_with(
+    host: &str,
+    rustc_version: &str,
+    sysroot: Option<&Path>,
+    forge_home: &Path,
+    path_env: Option<&OsStr>,
+    env_linker: Option<&str>,
+    env_no_lld: bool,
+    config_linker: Result<Option<String>, String>,
+    create_shim: bool,
+) -> ResolvedLinker {
+    use crate::wrapper::{ExternalLinkerKind, ForgeLinker, LinkerPreference};
+    let (pref, mut warning, source) = resolve_linker_setting(env_linker, env_no_lld, config_linker);
+
+    if host.ends_with("-unknown-linux-gnu") {
+        let disable_rustc_lld = host == "x86_64-unknown-linux-gnu" && rustc_version_at_least(rustc_version, 1, 90);
+        let bundled_lld = sysroot.and_then(|s| crate::wrapper::bundled_linux_lld_path(s, host));
+        let default_lld = |warning: Option<String>, source: LinkerSource| ResolvedLinker {
+            env_linker: None,
+            env_no_lld: None,
+            warning,
+            active_kind: "lld",
+            version: None,
+            path: bundled_lld.clone(),
+            source,
+        };
+        return match pref.unwrap_or(LinkerPreference::Lld) {
+            LinkerPreference::Lld => default_lld(warning, source),
+            LinkerPreference::System => ResolvedLinker {
+                env_linker: None,
+                env_no_lld: linux_gnu_no_lld_env(host, rustc_version, true),
+                warning,
+                active_kind: "system",
+                version: None,
+                path: None,
+                source,
+            },
+            LinkerPreference::Auto => {
+                for kind in [ExternalLinkerKind::Wild, ExternalLinkerKind::Mold] {
+                    if let Ok((bin, version, env_linker)) =
+                        try_resolve_external_linux_linker(kind, forge_home, path_env, disable_rustc_lld, create_shim)
+                    {
+                        return ResolvedLinker {
+                            env_linker,
+                            env_no_lld: None,
+                            warning,
+                            active_kind: kind.as_str(),
+                            version: Some(version),
+                            path: Some(bin),
+                            source,
+                        };
+                    }
+                }
+                default_lld(warning, source)
+            }
+            LinkerPreference::Wild | LinkerPreference::Mold => {
+                let kind = if pref == Some(LinkerPreference::Wild) {
+                    ExternalLinkerKind::Wild
+                } else {
+                    ExternalLinkerKind::Mold
+                };
+                match try_resolve_external_linux_linker(kind, forge_home, path_env, disable_rustc_lld, create_shim) {
+                    Ok((bin, version, env_linker)) => ResolvedLinker {
+                        env_linker,
+                        env_no_lld: None,
+                        warning,
+                        active_kind: kind.as_str(),
+                        version: Some(version),
+                        path: Some(bin),
+                        source,
+                    },
+                    Err(reason) => {
+                        let name = kind.as_str();
+                        warning = Some(format!(
+                            "FORGE_LINKER={name} requested, but {reason} (install {name} or use FORGE_LINKER=auto|lld); falling back to rust-lld"
+                        ));
+                        default_lld(warning, source)
+                    }
+                }
+            }
+        };
+    }
+
+    if host.ends_with("-pc-windows-msvc") {
+        let bundled_lld = sysroot.and_then(|s| crate::wrapper::bundled_windows_rust_lld_path(s, host));
+        return match pref {
+            Some(LinkerPreference::Lld) => ResolvedLinker {
+                env_linker: ForgeLinker::Lld.encode_env(),
+                env_no_lld: None,
+                warning,
+                active_kind: "lld",
+                version: None,
+                path: bundled_lld,
+                source,
+            },
+            Some(kind @ (LinkerPreference::Wild | LinkerPreference::Mold)) => ResolvedLinker {
+                env_linker: None,
+                env_no_lld: None,
+                warning: Some(format!(
+                    "FORGE_LINKER={} is only supported on Linux GNU hosts; using default link.exe",
+                    kind.as_str()
+                )),
+                active_kind: "link.exe",
+                version: None,
+                path: None,
+                source,
+            },
+            None | Some(LinkerPreference::Auto | LinkerPreference::System) => ResolvedLinker {
+                env_linker: None,
+                env_no_lld: None,
+                warning,
+                active_kind: "link.exe",
+                version: None,
+                path: None,
+                source,
+            },
+        };
+    }
+
+    let active_kind = if host.ends_with("-apple-darwin") { "ld-prime" } else { "system" };
+    if let Some(kind @ (LinkerPreference::Wild | LinkerPreference::Mold)) = pref {
+        warning = Some(format!(
+            "FORGE_LINKER={} is only supported on Linux GNU hosts; using default {active_kind}",
+            kind.as_str()
+        ));
+    }
+    ResolvedLinker {
+        env_linker: None,
+        env_no_lld: None,
+        warning,
+        active_kind,
+        version: None,
+        path: None,
+        source,
+    }
+}
+
+/// Non-mutating active linker description for `forge doctor`.
+pub(crate) fn describe_active_linker(host: &str, rustc_version: &str, sysroot: Option<&Path>) -> ResolvedLinker {
+    let forge_home = store::forge_home();
+    let env_linker = std::env::var("FORGE_LINKER").ok();
+    let env_no_lld = std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0");
+    let config_linker = store::load_trusted_build_linker(&forge_home);
+    let path_env = std::env::var_os("PATH");
+    resolve_build_linker_with(
+        host,
+        rustc_version,
+        sysroot,
+        &forge_home,
+        path_env.as_deref(),
+        env_linker.as_deref(),
+        env_no_lld,
+        config_linker,
+        false,
+    )
+}
+
 /// Settings added by the wrapper are invisible to Cargo's command-line
 /// fingerprint. The wrapper records a digest of them as an environment
 /// dependency in every successful compilation's dep-info, including store
@@ -4918,13 +5296,13 @@ fn compilation_config<'a>(
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_NO_LLVM_FALLBACK"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_NO_LLVM_FALLBACK"],
             true,
         ),
         ConfigScope::Host => (
             "forge store v2 cargo host config",
             &["__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER"],
             false,
         ),
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
@@ -7433,10 +7811,34 @@ fn run_cargo_traced(
     } else {
         cmd.env_remove("__FORGE_SYSROOT");
     }
+    let env_linker = std::env::var("FORGE_LINKER").ok();
     let no_lld = std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0");
-    cmd.env_remove("FORGE_NO_LLD").env_remove("__FORGE_NO_LLD");
-    if let Some(mode) = linux_gnu_no_lld_env(tc.host(), &tc.version, no_lld) {
+    cmd.env_remove("FORGE_NO_LLD")
+        .env_remove("__FORGE_NO_LLD")
+        .env_remove("FORGE_LINKER")
+        .env_remove("__FORGE_LINKER");
+    let forge_home = store::forge_home();
+    let config_linker = store::load_trusted_build_linker(&forge_home);
+    let path_env = std::env::var_os("PATH");
+    let resolved_linker = resolve_build_linker_with(
+        tc.host(),
+        &tc.version,
+        (!tc.sysroot().as_os_str().is_empty()).then(|| tc.sysroot()),
+        &forge_home,
+        path_env.as_deref(),
+        env_linker.as_deref(),
+        no_lld,
+        config_linker,
+        true,
+    );
+    if let Some(warn) = resolved_linker.warning {
+        emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
+    }
+    if let Some(mode) = resolved_linker.env_no_lld {
         cmd.env("__FORGE_NO_LLD", mode);
+    }
+    if let Some(val) = resolved_linker.env_linker {
+        cmd.env("__FORGE_LINKER", val);
     }
     cmd.env_remove("__FORGE_CROSS");
     // Proc-macros and host libraries through Forge too (see `wrapper.rs`,
@@ -8365,12 +8767,19 @@ fn store_config_usage(to_stderr: bool) {
     }
 }
 
-/// Refuses to rewrite `config.toml` while `[store.s3]` has a parse error so
-/// `config set`/`unset` never silently drops the user's `[store.s3]` section.
+/// Refuses to rewrite `config.toml` while `[store.s3]` or `[build]` has a
+/// parse error so `config set`/`unset` never silently drops those sections.
 fn check_s3_preservable(cfg: &store::StoreConfig, cfg_file: &Path) -> Result<(), ()> {
     if let Some(why) = &cfg.s3_error {
         eprintln!(
             "forge: cannot update {}: invalid [store.s3] ({why}); fix or remove [store.s3] first",
+            cfg_file.display()
+        );
+        return Err(());
+    }
+    if let Some(why) = &cfg.build_error {
+        eprintln!(
+            "forge: cannot update {}: invalid [build] ({why}); fix or remove [build] first",
             cfg_file.display()
         );
         return Err(());
@@ -10648,6 +11057,251 @@ mod tests {
         for version in [v1_90, v1_90_beta, v1_100, v2_0] {
             assert_eq!(linux_gnu_no_lld_env("x86_64-unknown-linux-gnu", version, true), Some("disable-rustc"), "{version}");
         }
+    }
+
+    #[test]
+    fn forge_linker_parsing_precedence_and_compilation_config_tracking() {
+        use crate::wrapper::LinkerPreference;
+
+        assert_eq!(LinkerPreference::parse("auto"), Some(LinkerPreference::Auto));
+        assert_eq!(LinkerPreference::parse("WILD"), Some(LinkerPreference::Wild));
+        assert_eq!(LinkerPreference::parse(" Mold "), Some(LinkerPreference::Mold));
+        assert_eq!(LinkerPreference::parse("lld"), Some(LinkerPreference::Lld));
+        assert_eq!(LinkerPreference::parse("SYSTEM"), Some(LinkerPreference::System));
+        assert_eq!(LinkerPreference::parse("gold"), None);
+
+        // Precedence: FORGE_LINKER > FORGE_NO_LLD=1 > [build] linker > default.
+        let (pref, warn, src) = resolve_linker_setting(Some("wild"), true, Ok(Some("mold".into())));
+        assert_eq!((pref, warn, src), (Some(LinkerPreference::Wild), None, LinkerSource::EnvForgeLinker));
+
+        let (pref, warn, src) = resolve_linker_setting(None, true, Ok(Some("auto".into())));
+        assert_eq!((pref, warn, src), (Some(LinkerPreference::System), None, LinkerSource::EnvForgeNoLld));
+
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(Some("mold".into())));
+        assert_eq!((pref, warn, src), (Some(LinkerPreference::Mold), None, LinkerSource::Config));
+
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(Some("wild".into())));
+        assert_eq!(pref, None);
+        assert_eq!(src, LinkerSource::Default);
+        assert!(warn.as_deref().is_some_and(|w| w.contains("bogus") && w.contains("auto, wild, mold, lld, or system")));
+
+        // `compilation_config` tracks `__FORGE_LINKER` on Target and Host scopes, ignores it on Check,
+        // and ignores raw `FORGE_LINKER` (which is resolved by the front-end into `__FORGE_LINKER`).
+        for scope in [ConfigScope::Target, ConfigScope::Host] {
+            let base = compilation_config(scope, std::iter::empty(), std::iter::empty());
+            let with_raw = compilation_config(scope, [(OsString::from("FORGE_LINKER"), OsString::from("wild"))].into_iter(), std::iter::empty());
+            assert_eq!(base, with_raw, "{scope:?} ignores raw FORGE_LINKER");
+            let with_wild = compilation_config(scope, [(OsString::from("__FORGE_LINKER"), OsString::from("wild\t/shim\tWild 0.4"))].into_iter(), std::iter::empty());
+            let with_mold = compilation_config(scope, [(OsString::from("__FORGE_LINKER"), OsString::from("mold\t/shim\tmold 2.34"))].into_iter(), std::iter::empty());
+            let with_lld = compilation_config(scope, [(OsString::from("__FORGE_LINKER"), OsString::from("lld"))].into_iter(), std::iter::empty());
+            assert_ne!(base, with_wild, "{scope:?}");
+            assert_ne!(with_wild, with_mold, "{scope:?}");
+            assert_ne!(base, with_lld, "{scope:?}");
+        }
+        let check_base = compilation_config(ConfigScope::Check, std::iter::empty(), std::iter::empty());
+        let check_linker = compilation_config(ConfigScope::Check, [(OsString::from("__FORGE_LINKER"), OsString::from("wild\t/shim\tWild 0.4"))].into_iter(), std::iter::empty());
+        assert_eq!(check_base, check_linker);
+    }
+
+    #[test]
+    fn sanitize_linker_version_keeps_single_bounded_line() {
+        assert_eq!(sanitize_linker_version("\n  Wild\tversion   0.4.0\r\nextra line\n"), Some("Wild version 0.4.0".into()));
+        assert_eq!(sanitize_linker_version("   \n\t  "), None);
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_linker_version(&long).unwrap().len(), 128);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_build_linker_creates_atomic_shims_and_handles_hosts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = store::test_dir("front-linker-shim");
+        let home = dir.join("forge-home");
+        let bin_dir = dir.join("bin");
+        let empty_bin = dir.join("empty-bin");
+        let sysroot = dir.join("sysroot");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&empty_bin).unwrap();
+
+        let make_script = |name: &str, out: &str| {
+            let p = bin_dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::canonicalize(&p).unwrap()
+        };
+        let mold_bin = make_script("mold", "mold 2.34.1 (compatible with GNU ld)");
+        let v1_90 = "rustc 1.90.0\nrelease: 1.90.0\n";
+        let v1_89 = "rustc 1.89.0\nrelease: 1.89.0\n";
+
+        // `auto` with only `mold` on PATH picks `mold` and sets `disable-rustc-lld` on x86_64 >= 1.90.
+        let r = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("auto"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r.active_kind, "mold");
+        assert_eq!(r.warning, None);
+        assert_eq!(r.version.as_deref(), Some("mold 2.34.1 (compatible with GNU ld)"));
+        assert_eq!(r.path.as_deref(), Some(mold_bin.as_path()));
+        let parsed = crate::wrapper::ForgeLinker::parse_env(r.env_linker.as_deref().unwrap()).unwrap();
+        match parsed {
+            crate::wrapper::ForgeLinker::External { kind, shim_dir, version, disable_rustc_lld } => {
+                assert_eq!(kind, crate::wrapper::ExternalLinkerKind::Mold);
+                assert_eq!(version, "mold 2.34.1 (compatible with GNU ld)");
+                assert!(disable_rustc_lld);
+                assert_eq!(fs::read_link(shim_dir.join("ld")).unwrap(), mold_bin);
+                // Re-running with an existing stale symlink replaces it atomically.
+                let _ = fs::remove_file(shim_dir.join("ld"));
+                std::os::unix::fs::symlink("/nonexistent/old-ld", shim_dir.join("ld")).unwrap();
+                let updated = ensure_linker_shim(&home, kind, &mold_bin, &version).unwrap();
+                assert_eq!(updated, shim_dir);
+                assert_eq!(fs::read_link(shim_dir.join("ld")).unwrap(), mold_bin);
+            }
+            other => panic!("expected External mold, got {other:?}"),
+        }
+
+        // Adding `wild` to PATH makes `auto` prefer `wild` over `mold`; rustc < 1.90 omits disable-rustc-lld.
+        let wild_bin = make_script("wild", "Wild version 0.4.0");
+        let r_wild = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_89,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("auto"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_wild.active_kind, "wild");
+        assert_eq!(r_wild.path.as_deref(), Some(wild_bin.as_path()));
+        let parsed = crate::wrapper::ForgeLinker::parse_env(r_wild.env_linker.as_deref().unwrap()).unwrap();
+        assert!(matches!(
+            parsed,
+            crate::wrapper::ForgeLinker::External {
+                kind: crate::wrapper::ExternalLinkerKind::Wild,
+                disable_rustc_lld: false,
+                ..
+            }
+        ));
+
+        // `auto` with neither `wild` nor `mold` falls back silently to bundled `rust-lld`.
+        let r_auto_fallback = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(empty_bin.as_os_str()),
+            Some("auto"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_auto_fallback.active_kind, "lld");
+        assert_eq!(r_auto_fallback.env_linker, None);
+        assert_eq!(r_auto_fallback.warning, None);
+
+        // Explicit `wild` missing prints an actionable warning and falls back to `rust-lld`.
+        let r_missing = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(empty_bin.as_os_str()),
+            Some("wild"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_missing.active_kind, "lld");
+        assert_eq!(r_missing.env_linker, None);
+        assert!(r_missing.warning.as_deref().is_some_and(|w| w.contains("FORGE_LINKER=wild") && w.contains("falling back to rust-lld")));
+
+        // `system` sets `__FORGE_NO_LLD` identically to `FORGE_NO_LLD=1`.
+        let r_sys = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("system"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_sys.active_kind, "system");
+        assert_eq!(r_sys.env_no_lld, Some("disable-rustc"));
+        assert_eq!(r_sys.env_linker, None);
+
+        // Windows MSVC: default and `auto` stay on `link.exe`; explicit `lld` emits `__FORGE_LINKER=lld`.
+        let r_win_auto = resolve_build_linker_with(
+            "x86_64-pc-windows-msvc",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("auto"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_win_auto.active_kind, "link.exe");
+        assert_eq!(r_win_auto.env_linker, None);
+        assert_eq!(r_win_auto.warning, None);
+
+        let r_win_lld = resolve_build_linker_with(
+            "x86_64-pc-windows-msvc",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("lld"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_win_lld.active_kind, "lld");
+        assert_eq!(r_win_lld.env_linker.as_deref(), Some("lld"));
+        assert_eq!(r_win_lld.warning, None);
+
+        // macOS: default/auto/lld stay silent on `ld-prime`; explicit `wild` warns.
+        let r_mac_auto = resolve_build_linker_with(
+            "aarch64-apple-darwin",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("auto"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_mac_auto.active_kind, "ld-prime");
+        assert_eq!(r_mac_auto.env_linker, None);
+        assert_eq!(r_mac_auto.warning, None);
+
+        let r_mac_wild = resolve_build_linker_with(
+            "aarch64-apple-darwin",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            Some("wild"),
+            false,
+            Ok(None),
+            true,
+        );
+        assert_eq!(r_mac_wild.active_kind, "ld-prime");
+        assert!(r_mac_wild.warning.as_deref().is_some_and(|w| w.contains("only supported on Linux GNU")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// What the plugin appends to `FORGE_TIME`'s file reaches stderr a

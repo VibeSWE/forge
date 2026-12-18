@@ -421,6 +421,7 @@ fn host(host: &str, plugin: &str, rosetta: bool) -> Check {
 
 /// Linux hosts: rustc links with the system's C compiler driver (`cc`),
 /// which a slim container image may not have.
+#[cfg(test)]
 fn linux_linker(host: &str, cc: Option<&Path>) -> Option<Check> {
     const WHAT: &str = "linker";
     wrapper::is_linux_gnu_host(host).then(|| match cc {
@@ -428,6 +429,60 @@ fn linux_linker(host: &str, cc: Option<&Path>) -> Option<Check> {
         None => Check::new(Level::Fail, WHAT, "no `cc` on PATH: rustc cannot link executables, build scripts or proc-macros")
             .fix("install a C toolchain (Debian/Ubuntu: apt install gcc libc6-dev; Fedora: dnf install gcc)"),
     })
+}
+
+/// Active linker configuration (kind, version, path, and source) on supported hosts.
+fn active_linker(host: &str, cc: Option<&Path>, resolved: &front::ResolvedLinker) -> Option<Check> {
+    const WHAT: &str = "linker";
+    let source_suffix = match resolved.source {
+        front::LinkerSource::Default => String::new(),
+        other => format!(" ({})", other.label()),
+    };
+    if wrapper::is_linux_gnu_host(host) {
+        let Some(cc) = cc else {
+            return Some(
+                Check::new(Level::Fail, WHAT, "no `cc` on PATH: rustc cannot link executables, build scripts or proc-macros")
+                    .fix("install a C toolchain (Debian/Ubuntu: apt install gcc libc6-dev; Fedora: dnf install gcc)"),
+            );
+        };
+        let mut desc = resolved.active_kind.to_string();
+        if let Some(ver) = &resolved.version {
+            desc.push_str(&format!(" ({ver})"));
+        }
+        if let Some(path) = &resolved.path {
+            desc.push_str(&format!(" at {}", path.display()));
+        }
+        desc.push_str(&format!(" via {}{source_suffix}", cc.display()));
+        return Some(match &resolved.warning {
+            Some(warn) => Check::new(Level::Warn, WHAT, desc).fix(warn.clone()),
+            None => Check::new(Level::Pass, WHAT, desc),
+        });
+    }
+    if host.ends_with("-pc-windows-msvc") {
+        if resolved.active_kind == "lld" {
+            return Some(match &resolved.path {
+                Some(path) => Check::new(Level::Pass, WHAT, format!("lld at {}{source_suffix}", path.display())),
+                None => Check::new(
+                    Level::Warn,
+                    WHAT,
+                    format!("lld requested{source_suffix}, but bundled rust-lld was not found in sysroot; using link.exe"),
+                ),
+            });
+        }
+        let desc = format!("{}{source_suffix}", resolved.active_kind);
+        return Some(match &resolved.warning {
+            Some(warn) => Check::new(Level::Warn, WHAT, desc).fix(warn.clone()),
+            None => Check::new(Level::Pass, WHAT, desc),
+        });
+    }
+    if host.ends_with("-apple-darwin") {
+        let desc = format!("{}{source_suffix}", resolved.active_kind);
+        return Some(match &resolved.warning {
+            Some(warn) => Check::new(Level::Warn, WHAT, desc).fix(warn.clone()),
+            None => Check::new(Level::Pass, WHAT, desc),
+        });
+    }
+    None
 }
 
 /// Windows x64 hosts: the backend is opt-in there.
@@ -528,7 +583,12 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
-    checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
+    let (rustc_ver, sysroot) = match &tc {
+        Ok(tc) => (tc.version.as_str(), (!tc.sysroot().as_os_str().is_empty()).then(|| tc.sysroot())),
+        Err(_) => ("", None),
+    };
+    let resolved_linker = front::describe_active_linker(HOST_TARGET, rustc_ver, sysroot);
+    checks.extend(active_linker(HOST_TARGET, on_path("cc").as_deref(), &resolved_linker));
     if let Ok(tc) = &tc {
         checks.extend(wasip2(tc.name().as_deref(), &wasm_stds(tc.sysroot()), on_path("wasmtime").as_deref()));
     }
@@ -795,5 +855,77 @@ mod tests {
         assert!(missing_text.contains("is not a file or backend directory"), "{missing_text}");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn active_linker_reports_kind_version_path_and_warnings() {
+        let wild = front::ResolvedLinker {
+            env_linker: Some("wild\t/shim\tWild version 0.4.0".into()),
+            env_no_lld: None,
+            warning: None,
+            active_kind: "wild",
+            version: Some("Wild version 0.4.0".into()),
+            path: Some(PathBuf::from("/usr/local/bin/wild")),
+            source: front::LinkerSource::EnvForgeLinker,
+        };
+        let check = active_linker("x86_64-unknown-linux-gnu", Some(Path::new("/usr/bin/cc")), &wild).unwrap();
+        assert_eq!(check.level, Level::Pass);
+        let text = check.to_string();
+        assert!(
+            text.contains("wild")
+                && text.contains("Wild version 0.4.0")
+                && text.contains("/usr/local/bin/wild")
+                && text.contains("/usr/bin/cc")
+                && text.contains("FORGE_LINKER"),
+            "{text}"
+        );
+
+        // Missing `cc` on Linux GNU still fails.
+        let no_cc = active_linker("x86_64-unknown-linux-gnu", None, &wild).unwrap();
+        assert_eq!(no_cc.level, Level::Fail);
+
+        // Missing explicit linker warning surfaces as Warn with fix line.
+        let warn_lld = front::ResolvedLinker {
+            env_linker: None,
+            env_no_lld: None,
+            warning: Some("FORGE_LINKER=wild requested, but `wild` was not found on PATH".into()),
+            active_kind: "lld",
+            version: None,
+            path: Some(PathBuf::from("/sysroot/gcc-ld/ld.lld")),
+            source: front::LinkerSource::EnvForgeLinker,
+        };
+        let warn_check = active_linker("x86_64-unknown-linux-gnu", Some(Path::new("/usr/bin/cc")), &warn_lld).unwrap();
+        assert_eq!(warn_check.level, Level::Warn);
+        assert!(warn_check.to_string().contains("not found on PATH"), "{warn_check}");
+
+        // Windows MSVC opt-in `lld` vs default `link.exe`.
+        let win_lld = front::ResolvedLinker {
+            env_linker: Some("lld".into()),
+            env_no_lld: None,
+            warning: None,
+            active_kind: "lld",
+            version: None,
+            path: Some(PathBuf::from("C:/rustup/bin/rust-lld.exe")),
+            source: front::LinkerSource::EnvForgeLinker,
+        };
+        let win_check = active_linker("x86_64-pc-windows-msvc", None, &win_lld).unwrap();
+        assert_eq!(win_check.level, Level::Pass);
+        assert!(win_check.to_string().contains("lld at C:/rustup/bin/rust-lld.exe"), "{win_check}");
+
+        let win_missing = front::ResolvedLinker { path: None, ..win_lld };
+        assert_eq!(active_linker("x86_64-pc-windows-msvc", None, &win_missing).unwrap().level, Level::Warn);
+
+        let mac_default = front::ResolvedLinker {
+            env_linker: None,
+            env_no_lld: None,
+            warning: None,
+            active_kind: "ld-prime",
+            version: None,
+            path: None,
+            source: front::LinkerSource::Default,
+        };
+        let mac_check = active_linker("aarch64-apple-darwin", None, &mac_default).unwrap();
+        assert_eq!(mac_check.level, Level::Pass);
+        assert!(mac_check.to_string().contains("ld-prime"), "{mac_check}");
     }
 }
