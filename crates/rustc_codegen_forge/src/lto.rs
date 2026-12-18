@@ -1471,7 +1471,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.relocatable_jump_tables as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.relocatable_jump_tables as u8, base.unwind_info as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.

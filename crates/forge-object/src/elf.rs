@@ -83,8 +83,15 @@ pub(crate) fn write(
     }
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
-    let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
+    // Fold identical functions regardless of hot/cold placement, keeping the
+    // emitted representative hot whenever any member of its equivalence class
+    // is hot (so cold copies share the already-hot body instead of duplicating
+    // machine code and `.eh_frame` FDEs).
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[]);
+    let mut rep_cold: Vec<bool> = funcs.iter().map(|(_, cf)| cf.cold).collect();
+    for (k, (_, cf)) in funcs.iter().enumerate() {
+        rep_cold[fcanon[k] as usize] &= cf.cold;
+    }
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // The suffix of a per-symbol section name (`.text.<name>`); empty names
     // the section after its kind alone (`.text`).
@@ -160,7 +167,7 @@ pub(crate) fn write(
         }
         let align = cf.align.max(4) as u64;
         let (sec, off) = if split {
-            let sec = if cf.cold {
+            let sec = if rep_cold[k] {
                 let mut name = b".text.unlikely.".to_vec();
                 name.extend_from_slice(&unique(crate::parse_symbol_name(&d.name).0.as_bytes()));
                 let sec = obj.add_section(Vec::new(), name, SectionKind::Text);
@@ -177,7 +184,7 @@ pub(crate) fn write(
             // One `.text` (`.text.unlikely.` for cold code), as LLVM lays out
             // a module without function sections: functions follow each
             // other, each aligned, and symbols point into the section.
-            let sec = if cf.cold {
+            let sec = if rep_cold[k] {
                 *cold_text.get_or_insert_with(|| {
                     let sec = obj.add_section(Vec::new(), b".text.unlikely.".to_vec(), SectionKind::Text);
                     obj.section_mut(sec).flags = object::SectionFlags::Elf {
@@ -2802,11 +2809,11 @@ block0:
         let cold2 = m.declare_func("cold_fn_2", Default::default(), Linkage::Export);
         let cold_weak = m.declare_func("cold_weak", Default::default(), Linkage::Weak);
         let hot_cf = CompiledFunction {
-            code: code(&[0x9400_0000, 0xD65F_03C0]),
-            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
+            code: code(&[0xD503_201F, 0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 4, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
             align: 4,
             unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-            num_insts: 2,
+            num_insts: 3,
             ..Default::default()
         };
         let cold1_cf = CompiledFunction {
@@ -2995,5 +3002,26 @@ block0:
         assert_eq!(&cold_text[0..2], &[0x90, 0xC3]);
         assert!(cold_text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text.unlikely., got {:02x?}", &cold_text[2..16]);
         assert_eq!(cold_text[16], 0xC3);
+    }
+
+    #[test]
+    fn cold_function_folds_into_identical_hot_function() {
+        let mut m = forge_ir::Module::new();
+        let cold = m.declare_func("cold_dup", Default::default(), Linkage::Export);
+        let hot = m.declare_func("hot_dup", Default::default(), Linkage::Export);
+        let body = vec![0x90, 0xC3];
+        let funcs = vec![
+            (cold, CompiledFunction { code: body.clone(), align: 16, cold: true, ..Default::default() }),
+            (hot, CompiledFunction { code: body, align: 16, cold: false, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let opts = ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() };
+        let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        // Cold representative is promoted to hot `.text.*` because its folded peer is hot,
+        // and only one `.text.*` section (and no `.text.unlikely.*`) is emitted.
+        assert!(!obj.sections().any(|s| s.name().is_ok_and(|n| n.starts_with(".text.unlikely"))));
+        let text_secs: Vec<_> = obj.sections().filter(|s| s.name().is_ok_and(|n| n.starts_with(".text."))).collect();
+        assert_eq!(text_secs.len(), 1);
     }
 }

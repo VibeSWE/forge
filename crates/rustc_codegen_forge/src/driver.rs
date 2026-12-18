@@ -374,6 +374,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         relocatable_jump_tables: tcx.sess.opts.cg.link_args.iter().any(|arg| {
             arg.strip_prefix("-Wl,").unwrap_or(arg).split(',').any(|s| matches!(s, "--emit-relocs" | "-q"))
         }),
+        unwind_info: tcx.sess.must_emit_unwind_tables(),
     }
 }
 
@@ -721,7 +722,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(&[o.relocatable_jump_tables as u8]);
+    k.field(&[o.relocatable_jump_tables as u8, o.unwind_info as u8]);
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical, o.fast_o0)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {

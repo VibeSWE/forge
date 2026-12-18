@@ -68,6 +68,7 @@ mod stub {
         pub pgo: PgoMode,
         pub fast_o0: bool,
         pub relocatable_jump_tables: bool,
+        pub unwind_info: bool,
     }
 
     #[derive(Copy, Clone, Debug, Default)]
