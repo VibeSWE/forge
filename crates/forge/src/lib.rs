@@ -81,6 +81,10 @@ pub struct CompileOptions {
     pub fast_o0: bool,
     /// Emit x86-64 ELF jump tables in read-only data with PC32 relocations.
     pub relocatable_jump_tables: bool,
+    /// Emit unwind tables (`.eh_frame` / compact unwind / `.pdata`).
+    /// Follows `rustc`'s `must_emit_unwind_tables()` so `-Cforce-unwind-tables=no`
+    /// under `panic = "abort"` omits `.eh_frame`.
+    pub unwind_info: bool,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -118,6 +122,7 @@ impl Default for CompileOptions {
             pgo: PgoMode::Off,
             fast_o0: false,
             relocatable_jump_tables: false,
+            unwind_info: true,
         }
     }
 }
@@ -398,7 +403,7 @@ pub fn compile_module_hooked(
     let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref(), fast, opts.relocatable_jump_tables)?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
-        unwind_info: true,
+        unwind_info: opts.unwind_info,
         fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,

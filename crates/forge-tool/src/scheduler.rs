@@ -1541,6 +1541,61 @@ mod mem {
         try_reserve_as(root, source, est_rss, &mut None, Look::Full, acquire_timeout, drop_timeout)
     }
 
+    /// Reads `VmRSS` (bytes) from a single Linux `/proc/<pid>/status` file.
+    #[cfg(target_os = "linux")]
+    pub(super) fn parse_proc_status_vmrss(text: &str) -> u64 {
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("VmRSS:") else { continue };
+            if let Some(kib) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                return kib.saturating_mul(1024);
+            }
+        }
+        0
+    }
+
+    /// Best-effort live RSS (bytes) of `root_pid` and its direct/nested
+    /// descendants (up to depth 4) so `FORGE_MAX_MEMORY` catches heavy active
+    /// `rustc` jobs even on a cold `rss-weights.tsv` where every crate starts
+    /// at `DEFAULT_ESTIMATED_RSS`. Skips the caller's own PID.
+    #[cfg(target_os = "linux")]
+    fn live_process_tree_rss(root_pid: u32) -> u64 {
+        if root_pid == 0 || root_pid == std::process::id() {
+            return 0;
+        }
+        let mut seen = Vec::with_capacity(8);
+        let mut stack = vec![(root_pid, 0u8)];
+        let mut total = 0u64;
+        while let Some((pid, depth)) = stack.pop() {
+            if seen.contains(&pid) || seen.len() >= 32 {
+                continue;
+            }
+            seen.push(pid);
+            if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+                total = total.saturating_add(parse_proc_status_vmrss(&status));
+            }
+            if depth >= 4 {
+                continue;
+            }
+            if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+                for task in tasks.flatten() {
+                    if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                        for tok in children.split_whitespace() {
+                            if let Ok(child) = tok.parse::<u32>() && !seen.contains(&child) {
+                                stack.push((child, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn live_process_tree_rss(_root_pid: u32) -> u64 {
+        0
+    }
+
     /// Why memory denies a job of `est_rss` beside the jobs of `table`, if
     /// it does. `claim`: the job's own, if it has one.
     fn verdict(policy: &MemoryPolicy, table: &[ActiveEntry], claim: Option<&MemoryReservation>, est_rss: u64, live_available: u64) -> Option<Refusal> {
@@ -1551,8 +1606,9 @@ mod mem {
         let (mut active_jobs, mut reserved_rss, mut active_heavy) = (0, 0u64, 0);
         for e in running.chain(first) {
             active_jobs += 1;
-            reserved_rss = reserved_rss.saturating_add(e.est_rss);
-            active_heavy += usize::from(e.heavy);
+            let observed = if e.is_claim() { e.est_rss } else { e.est_rss.max(live_process_tree_rss(e.pid)) };
+            reserved_rss = reserved_rss.saturating_add(observed);
+            active_heavy += usize::from(e.heavy || (!e.is_claim() && policy.is_heavy(observed)));
         }
         policy.refusal(active_jobs, reserved_rss, active_heavy, est_rss, live_available)
     }

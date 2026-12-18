@@ -180,7 +180,10 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
     f.sig.hash(&mut h);
     f.aarch64_fp16.hash(&mut h);
     f.stack_protector.hash(&mut h);
-    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align).hash(&mut h);
+    (decl.nounwind, decl.noreturn, decl.drop_glue, decl.align).hash(&mut h);
+    if pre_late {
+        decl.cold.hash(&mut h);
+    }
         decl.target_features.hash(&mut h);
     if pre_late {
         f.opt_cap.hash(&mut h);
@@ -414,7 +417,8 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
             // call sites of a `never` function to an `always` one (inlined
             // by the late/tiny pass that runs after this merge), or lose an
             // `always` one to a `never` representative.
-            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline) == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
+            (decl.nounwind, decl.noreturn, decl.drop_glue, decl.align, decl.inline) == (d.nounwind, d.noreturn, d.drop_glue, d.align, d.inline)
+                && (!pre_late || decl.cold == d.cold)
                 && decl.target_features == d.target_features
                 && same_tables(f, g)
                 && (!pre_late || same_pre_late_facts(f, g))
@@ -512,9 +516,30 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
     let mut thunks: Vec<(FuncId, FuncId)> = Vec::new();
     let musttail = MustTail::new(&m.decls);
     for grp in multi {
-        // Prefer an address-taken member as representative so non-address-taken
-        // duplicates can be deleted outright without adding a thunk.
-        let rep = grp.iter().copied().find(|id| address_taken.contains(id.index())).unwrap_or(grp[0]);
+        // Prefer an address-taken member (and a hot one over cold) as
+        // representative so non-address-taken duplicates can be deleted
+        // outright without adding a thunk and cold duplicates share the hot body.
+        let rep = grp
+            .iter()
+            .copied()
+            .find(|id| address_taken.contains(id.index()) && !m.decls.func(*id).cold)
+            .or_else(|| grp.iter().copied().find(|id| address_taken.contains(id.index())))
+            .or_else(|| grp.iter().copied().find(|id| !m.decls.func(*id).cold))
+            .unwrap_or(grp[0]);
+        let all_cold = grp.iter().all(|id| m.decls.func(*id).cold);
+        m.decls.funcs[rep.index()].cold = all_cold;
+        let mut combined_pgo = m.body(rep).and_then(|f| f.pgo_entry_count);
+        for &dup in &grp {
+            if dup == rep {
+                continue;
+            }
+            if let Some(c) = m.body(dup).and_then(|f| f.pgo_entry_count) {
+                combined_pgo = Some(combined_pgo.unwrap_or(0).saturating_add(c));
+            }
+        }
+        if let (Some(total), Some(rf)) = (combined_pgo, m.bodies[rep.index()].as_mut()) {
+            rf.pgo_entry_count = Some(total);
+        }
         for &dup in &grp {
             if dup == rep {
                 continue;
