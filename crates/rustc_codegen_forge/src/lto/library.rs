@@ -93,7 +93,7 @@ impl Entry {
         assembly_symbols: &[String],
     ) -> Option<Self> {
         let crate::backend::CompileOptions {
-            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, frame_pointers, static_reloc, no_unique_section_names, fold_identical, pgo, fast_o0, relocatable_jump_tables,
+            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, frame_pointers, static_reloc, no_unique_section_names, fold_identical, pgo, fast_o0, relocatable_jump_tables, unwind_info,
         } = opts;
         if *verify || !cfg!(feature = "backend") {
             return None;
@@ -115,7 +115,7 @@ impl Entry {
             crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),
             crate::backend::PgoMode::Use(profile) => (2, profile.content_hash().to_vec(), false),
         };
-        let options = (triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc, no_unique_section_names, fold_identical, pgo_key, fast_o0, relocatable_jump_tables);
+        let options = (triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc, no_unique_section_names, fold_identical, pgo_key, fast_o0, relocatable_jump_tables, unwind_info);
         let input = forge_ir::body_cache::module_digest(
             module,
             ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
