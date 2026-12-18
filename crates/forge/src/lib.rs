@@ -344,6 +344,21 @@ fn compile_module_inner<T>(
             }
         }
     }
+    // Propagate the module's size policy into individual bodies before
+    // optimization so per-function passes that inspect `Function::opt_size`
+    // (e.g. `cfg_simplify`, `instcombine`, `muldiv`, `sink`, `pgo`) observe
+    // crate-wide `-Os`/`-Oz`, while preserving stricter per-crate settings
+    // imported by LTO.
+    let size = match opts.inline_policy {
+        InlinePolicy::Size => ir::OptSize::Size,
+        InlinePolicy::MinSize => ir::OptSize::MinSize,
+        _ => ir::OptSize::None,
+    };
+    if size != ir::OptSize::None {
+        for f in module.bodies.iter_mut().flatten() {
+            f.opt_size = f.opt_size.max(size);
+        }
+    }
     let started = phase_start();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
     add_phase_time(&OPT_NANOS, started);

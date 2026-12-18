@@ -176,7 +176,7 @@ fn build<'a>(
             func_off.push(func_off[rep]);
             continue;
         }
-        let align = cf.align.max(4) as u64;
+        let align = cf.align.max(if x86 { 1 } else { 4 }) as u64;
         let (sec, off) = if split {
             let sec = if rep_cold[k] {
                 let mut name = b".text.unlikely.".to_vec();
