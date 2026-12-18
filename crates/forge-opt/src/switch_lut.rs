@@ -10,7 +10,7 @@
 //! replaces indirect branches with O(1) loads or `select`s.
 
 use forge_ir::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::util::{make1, make_const, remove_unreachable_blocks};
@@ -24,6 +24,10 @@ const MIN_INT_CASES: usize = 4;
 const MIN_SYM_CASES: usize = 6;
 /// Maximum output columns per switch (covers scalars and `(ptr, len)` slices).
 const MAX_COLS: usize = 2;
+/// Maximum alignment accepted for pooled read-only data entries.
+const MAX_POOL_ALIGN: u32 = 64;
+/// Maximum total size of a single pooled read-only byte blob.
+const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ConstVal {
@@ -299,6 +303,264 @@ enum ColPlan {
     IntTable { res_ty: Type, store_ty: Type, signed: bool },
     /// 64-bit read-only pointer table (`SymbolAddr`).
     SymTable,
+    /// Relocation-free `u16`/`u32` offset table indexing into a single
+    /// deduplicated read-only byte pool (`SymbolAddr(pool) + uext(offset)`).
+    PoolTable { offset_ty: Type },
+}
+
+#[derive(Clone, Copy)]
+enum ColData {
+    None,
+    Table(DataId),
+    Pool { offset_table: DataId, pool: DataId },
+}
+
+struct PoolLayout {
+    offset_ty: Type,
+    pool_align: u32,
+    pool_bytes: Vec<u8>,
+    entry_offsets: Vec<u32>,
+    pooled_ids: Vec<DataId>,
+}
+
+/// True for local anonymous read-only byte constants (`__forge_alloc.*`) with
+/// no relocations, custom section, or linker retention flags. Matches Forge's
+/// `unnamed_addr` invariant used by `merge_identical_consts`, `dedup_anon_data`,
+/// and object folding: their addresses have no guaranteed identity.
+fn is_poolable_anon_data(d: &DataDecl) -> bool {
+    d.linkage == Linkage::Local
+        && d.kind == DataKind::ReadOnly
+        && !d.used
+        && !d.compiler_used
+        && d.section.is_none()
+        && d.relocs.is_empty()
+        && !d.bytes.is_empty()
+        && d.name.starts_with("__forge_alloc.")
+}
+
+fn inst_data_ref(d: &InstData) -> Option<DataId> {
+    match *d {
+        InstData::SymbolAddr { sym: Symbol::Data(id), .. } | InstData::TlsAddr { data: id } => Some(id),
+        _ => None,
+    }
+}
+
+/// Module-wide `DataId` reference counts and alias set, used to bound `.rodata`
+/// duplication when pooling read-only constants and to prune newly dead ones.
+struct DataRefInfo {
+    ref_counts: Vec<u32>,
+    aliased: BitSet,
+    pooled_candidates: Vec<DataId>,
+}
+
+impl DataRefInfo {
+    fn build(m: &Module) -> Self {
+        let nd = m.decls.datas.len();
+        let mut ref_counts = vec![0u32; nd];
+        let mut aliased = BitSet::new(nd);
+        for a in &m.decls.data_aliases {
+            if a.target.index() < nd {
+                aliased.insert(a.target.index());
+            }
+        }
+        for d in &m.decls.datas {
+            for r in &d.relocs {
+                if let Symbol::Data(id) = r.target
+                    && id.index() < nd
+                {
+                    ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
+                }
+            }
+        }
+        for f in m.bodies.iter().flatten() {
+            for &blk in &f.layout {
+                for &inst in f.block_insts(blk) {
+                    if let Some(id) = inst_data_ref(f.inst(inst))
+                        && id.index() < nd
+                    {
+                        ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
+                    }
+                }
+            }
+        }
+        Self { ref_counts, aliased, pooled_candidates: Vec::new() }
+    }
+
+    fn ref_count(&self, id: DataId) -> u32 {
+        self.ref_counts.get(id.index()).copied().unwrap_or(0)
+    }
+
+    fn is_aliased(&self, id: DataId) -> bool {
+        self.aliased.contains(id.index())
+    }
+
+    fn ensure_len(&mut self, nd: usize) {
+        if self.ref_counts.len() < nd {
+            self.ref_counts.resize(nd, 0);
+        }
+    }
+
+    fn inc(&mut self, id: DataId) {
+        self.ensure_len(id.index() + 1);
+        self.ref_counts[id.index()] = self.ref_counts[id.index()].saturating_add(1);
+    }
+
+    fn dec_by(&mut self, id: DataId, n: u32) {
+        if let Some(c) = self.ref_counts.get_mut(id.index())
+            && *c != u32::MAX
+        {
+            *c = c.saturating_sub(n);
+        }
+    }
+}
+
+/// Try to replace a `SymTable` column with a relocation-free `u16`/`u32`
+/// offset table into one deduplicated read-only byte pool.
+///
+/// Returns `None` (falling back to `SymTable`) whenever any entry is null,
+/// out-of-bounds, non-anonymous, writable, reloc-bearing, aliased, over-aligned,
+/// exceeds `MAX_POOL_BYTES`/`u32::MAX`, or would grow `.rodata` more than the
+/// PIE `.data.rel.ro` + `.rela.dyn` savings.
+fn plan_pool_layout(
+    col_vals: &[ConstVal],
+    decls: &ModuleDecls,
+    data_refs: &DataRefInfo,
+    dead_data_refs: &FxHashMap<DataId, u32>,
+    kept_ids: &FxHashSet<DataId>,
+) -> Option<PoolLayout> {
+    let mut unique_ids: Vec<DataId> = Vec::new();
+    let mut seen_ids: FxHashMap<DataId, usize> = FxHashMap::default();
+    let mut entries: Vec<(DataId, usize)> = Vec::with_capacity(col_vals.len());
+
+    for &v in col_vals {
+        let ConstVal::Sym(Symbol::Data(did), addend) = v else {
+            return None;
+        };
+        if addend < 0 {
+            return None;
+        }
+        let addend_u = addend as usize;
+        let d = decls.datas.get(did.index())?;
+        if !is_poolable_anon_data(d) || data_refs.is_aliased(did) {
+            return None;
+        }
+        let align = d.align.max(1);
+        if !align.is_power_of_two() || align > MAX_POOL_ALIGN || addend_u > d.bytes.len() {
+            return None;
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = seen_ids.entry(did) {
+            e.insert(unique_ids.len());
+            unique_ids.push(did);
+        }
+        entries.push((did, addend_u));
+    }
+
+    // Deduplicate identical byte blobs (taking the max required alignment) and
+    // measure how many `.rodata` bytes become dead once this switch is lowered.
+    let mut reclaimed_bytes: usize = 0;
+    let mut slice_map: FxHashMap<&[u8], (usize, u32)> = FxHashMap::default();
+    let mut unique_slices: Vec<(&[u8], u32)> = Vec::new();
+    let mut id_to_slice: Vec<usize> = Vec::with_capacity(unique_ids.len());
+
+    for &did in &unique_ids {
+        let d = &decls.datas[did.index()];
+        let total_refs = data_refs.ref_count(did);
+        let dead_refs = dead_data_refs.get(&did).copied().unwrap_or(0);
+        if !kept_ids.contains(&did) && total_refs <= dead_refs {
+            reclaimed_bytes = reclaimed_bytes.saturating_add(d.bytes.len());
+        }
+        let align = d.align.max(1);
+        let sidx = match slice_map.entry(d.bytes.as_slice()) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (idx, cur_align) = e.get_mut();
+                if align > *cur_align {
+                    *cur_align = align;
+                    unique_slices[*idx].1 = align;
+                }
+                *idx
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let idx = unique_slices.len();
+                e.insert((idx, align));
+                unique_slices.push((d.bytes.as_slice(), align));
+                idx
+            }
+        };
+        id_to_slice.push(sidx);
+    }
+
+    // Place higher-alignment entries first to minimize padding, and sort each
+    // alignment group in descending lexicographic order so prefix slices reuse
+    // the start of a longer slice in O(n log n) with deterministic layout.
+    let mut order: Vec<usize> = (0..unique_slices.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (ba, aa) = unique_slices[a];
+        let (bb, ab) = unique_slices[b];
+        ab.cmp(&aa).then_with(|| bb.cmp(ba))
+    });
+
+    let pool_align = unique_slices.iter().map(|s| s.1).max().unwrap_or(1);
+    let mut pool_bytes: Vec<u8> = Vec::new();
+    let mut slice_offsets = vec![0usize; unique_slices.len()];
+    let mut prev_placed: Option<(&[u8], usize)> = None;
+
+    for sidx in order {
+        let (bytes, align) = unique_slices[sidx];
+        let align_u = align as usize;
+        if let Some((prev_b, prev_off)) = prev_placed
+            && prev_off.is_multiple_of(align_u)
+            && prev_b.starts_with(bytes)
+        {
+            slice_offsets[sidx] = prev_off;
+            continue;
+        }
+        let rem = pool_bytes.len() % align_u;
+        if rem != 0 {
+            pool_bytes.resize(pool_bytes.len() + (align_u - rem), 0);
+        }
+        let off = pool_bytes.len();
+        if off.saturating_add(bytes.len()) > MAX_POOL_BYTES {
+            return None;
+        }
+        pool_bytes.extend_from_slice(bytes);
+        slice_offsets[sidx] = off;
+        prev_placed = Some((bytes, off));
+    }
+
+    let mut entry_offsets = Vec::with_capacity(entries.len());
+    let mut max_offset: usize = 0;
+    for &(did, addend_u) in &entries {
+        let sidx = id_to_slice[seen_ids[&did]];
+        let off = slice_offsets[sidx].checked_add(addend_u)?;
+        max_offset = max_offset.max(off);
+        entry_offsets.push(u32::try_from(off).ok()?);
+    }
+
+    let offset_ty = if max_offset <= u16::MAX as usize {
+        Type::I16
+    } else if max_offset <= u32::MAX as usize {
+        Type::I32
+    } else {
+        return None;
+    };
+
+    let offset_stride = offset_ty.bytes() as usize;
+    let extra_rodata = pool_bytes.len().saturating_sub(reclaimed_bytes);
+    // In PIE binaries, each 8-byte SymTable entry costs 8 bytes in
+    // `.data.rel.ro` plus 24 bytes in `.rela.dyn` (32 bytes per entry).
+    // Reject pooling if duplicating shared data would exceed those savings.
+    let pie_savings = (32 - offset_stride) * col_vals.len();
+    if extra_rodata > pie_savings {
+        return None;
+    }
+
+    Some(PoolLayout {
+        offset_ty,
+        pool_align,
+        pool_bytes,
+        entry_offsets,
+        pooled_ids: unique_ids,
+    })
 }
 
 fn plan_column(vals: &[ConstVal], ptr_ty: Type, cases_len: usize) -> Option<ColPlan> {
@@ -411,9 +673,15 @@ pub(crate) fn define_lut_data(decls: &mut ModuleDecls, align: u32, bytes: Vec<u8
     id
 }
 
-fn build_lut_data(decls: &mut ModuleDecls, plan: ColPlan, col_vals: &[ConstVal]) -> Option<DataId> {
+fn build_lut_data(
+    decls: &mut ModuleDecls,
+    plan: ColPlan,
+    col_vals: &[ConstVal],
+    pool_layout: Option<PoolLayout>,
+    data_refs: Option<&mut DataRefInfo>,
+) -> ColData {
     match plan {
-        ColPlan::Const(_) | ColPlan::Linear { .. } => None,
+        ColPlan::Const(_) | ColPlan::Linear { .. } => ColData::None,
         ColPlan::IntTable { store_ty, .. } => {
             let stride = store_ty.bytes() as usize;
             let mut bytes = Vec::with_capacity(col_vals.len() * stride);
@@ -427,7 +695,11 @@ fn build_lut_data(decls: &mut ModuleDecls, plan: ColPlan, col_vals: &[ConstVal])
                     _ => unreachable!(),
                 }
             }
-            Some(define_lut_data(decls, stride as u32, bytes, Vec::new()))
+            let id = define_lut_data(decls, stride as u32, bytes, Vec::new());
+            if let Some(dr) = data_refs {
+                dr.ensure_len(decls.datas.len());
+            }
+            ColData::Table(id)
         }
         ColPlan::SymTable => {
             let bytes = vec![0u8; col_vals.len() * 8];
@@ -447,11 +719,42 @@ fn build_lut_data(decls: &mut ModuleDecls, plan: ColPlan, col_vals: &[ConstVal])
                     _ => unreachable!(),
                 }
             }
-            Some(define_lut_data(decls, 8, bytes, relocs))
+            if let Some(dr) = data_refs {
+                for r in &relocs {
+                    if let Symbol::Data(did) = r.target {
+                        dr.inc(did);
+                    }
+                }
+                let id = define_lut_data(decls, 8, bytes, relocs);
+                dr.ensure_len(decls.datas.len());
+                ColData::Table(id)
+            } else {
+                ColData::Table(define_lut_data(decls, 8, bytes, relocs))
+            }
+        }
+        ColPlan::PoolTable { offset_ty } => {
+            let layout = pool_layout.expect("PoolTable plan requires PoolLayout");
+            let stride = offset_ty.bytes() as usize;
+            let mut off_bytes = Vec::with_capacity(layout.entry_offsets.len() * stride);
+            for off in layout.entry_offsets {
+                match offset_ty {
+                    Type::I16 => off_bytes.extend_from_slice(&(off as u16).to_le_bytes()),
+                    Type::I32 => off_bytes.extend_from_slice(&off.to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            let offset_table = define_lut_data(decls, stride as u32, off_bytes, Vec::new());
+            let pool = define_lut_data(decls, layout.pool_align, layout.pool_bytes, Vec::new());
+            if let Some(dr) = data_refs {
+                dr.ensure_len(decls.datas.len());
+                dr.pooled_candidates.extend(layout.pooled_ids);
+            }
+            ColData::Pool { offset_table, pool }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_lower_switch_like(
     f: &mut Function,
     b: Block,
@@ -460,6 +763,7 @@ fn try_lower_switch_like(
     default: BlockCall,
     intermediates: &[Block],
     decls: &mut ModuleDecls,
+    mut data_refs: Option<&mut DataRefInfo>,
 ) -> bool {
     let ty = f.value_type(arg);
     if !ty.is_int() || ty.bits() > 64 || cases.len() < MIN_INT_CASES {
@@ -664,10 +968,83 @@ fn try_lower_switch_like(
         }
     }
 
+    // Count data references inside blocks that will become unreachable so we
+    // can both check whether pooled objects are reclaimed and keep `data_refs`
+    // exact after rewriting.
+    let mut dead_data_refs: FxHashMap<DataId, u32> = FxHashMap::default();
+    if data_refs.is_some() {
+        for &blk in &f.layout {
+            if surviving.contains(blk.index()) {
+                continue;
+            }
+            for &inst in f.block_insts(blk) {
+                if let Some(did) = inst_data_ref(f.inst(inst)) {
+                    *dead_data_refs.entry(did).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // Try upgrading eligible `SymTable` columns to relocation-free `PoolTable`s.
+    let mut pool_layouts: SmallVec<[Option<PoolLayout>; MAX_COLS]> =
+        (0..arity).map(|_| None).collect();
+    if let Some(dr) = data_refs.as_deref()
+        && plans.iter().any(|p| matches!(p, ColPlan::SymTable))
+    {
+        let mut kept_ids: FxHashSet<DataId> = FxHashSet::default();
+        for p in &plans {
+            if let ColPlan::Const(ConstVal::Sym(Symbol::Data(did), _)) = *p {
+                kept_ids.insert(did);
+            }
+        }
+        let mut reclaimed_ids = kept_ids.clone();
+        let mut any_fallback = false;
+        for c in 0..arity {
+            if matches!(plans[c], ColPlan::SymTable) {
+                if let Some(layout) = plan_pool_layout(&cols[c], decls, dr, &dead_data_refs, &reclaimed_ids) {
+                    reclaimed_ids.extend(layout.pooled_ids.iter().copied());
+                    plans[c] = ColPlan::PoolTable { offset_ty: layout.offset_ty };
+                    pool_layouts[c] = Some(layout);
+                } else {
+                    any_fallback = true;
+                    for &v in &cols[c] {
+                        if let ConstVal::Sym(Symbol::Data(did), _) = v {
+                            kept_ids.insert(did);
+                            reclaimed_ids.insert(did);
+                        }
+                    }
+                }
+            }
+        }
+        // If one `SymTable` column fell back and another column pooled a shared
+        // `DataId`, re-verify the pooled column with the updated `kept_ids`.
+        if any_fallback {
+            let mut recheck_reclaimed = kept_ids.clone();
+            for c in 0..arity {
+                if let Some(ref layout) = pool_layouts[c] {
+                    if layout.pooled_ids.iter().any(|id| kept_ids.contains(id)) {
+                        if let Some(new_layout) =
+                            plan_pool_layout(&cols[c], decls, dr, &dead_data_refs, &recheck_reclaimed)
+                        {
+                            recheck_reclaimed.extend(new_layout.pooled_ids.iter().copied());
+                            plans[c] = ColPlan::PoolTable { offset_ty: new_layout.offset_ty };
+                            pool_layouts[c] = Some(new_layout);
+                        } else {
+                            plans[c] = ColPlan::SymTable;
+                            pool_layouts[c] = None;
+                        }
+                    } else {
+                        recheck_reclaimed.extend(layout.pooled_ids.iter().copied());
+                    }
+                }
+            }
+        }
+    }
+
     // Emit any needed ReadOnly lookup tables into `decls`.
-    let mut tables: SmallVec<[Option<DataId>; MAX_COLS]> = SmallVec::new();
+    let mut tables: SmallVec<[ColData; MAX_COLS]> = SmallVec::new();
     for c in 0..arity {
-        tables.push(build_lut_data(decls, plans[c], &cols[c]));
+        tables.push(build_lut_data(decls, plans[c], &cols[c], pool_layouts[c].take(), data_refs.as_deref_mut()));
     }
 
     let emit_col_load = |f: &mut Function,
@@ -675,7 +1052,7 @@ fn try_lower_switch_like(
                          idx_val: Value,
                          idx_ptr: &mut Option<Value>,
                          plan: ColPlan,
-                         table: Option<DataId>|
+                         col_data: ColData|
      -> Value {
         match plan {
             ColPlan::Const(cv) => emit_const(f, seq, cv, ptr_ty),
@@ -722,8 +1099,9 @@ fn try_lower_switch_like(
                 }
             }
             ColPlan::IntTable { res_ty, store_ty, signed } => {
+                let ColData::Table(table) = col_data else { unreachable!() };
                 let ip = *idx_ptr.get_or_insert_with(|| widen_to_ptr(f, seq, idx_val, ty, ptr_ty));
-                let addr = emit_table_addr(f, seq, table.unwrap(), ip, store_ty.bytes(), ptr_ty);
+                let addr = emit_table_addr(f, seq, table, ip, store_ty.bytes(), ptr_ty);
                 let flags = MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::READONLY.0);
                 let (li, lv) = make1(f, InstData::Load { ty: store_ty, addr, offset: 0, flags }, store_ty);
                 seq.push(li);
@@ -737,12 +1115,28 @@ fn try_lower_switch_like(
                 }
             }
             ColPlan::SymTable => {
+                let ColData::Table(table) = col_data else { unreachable!() };
                 let ip = *idx_ptr.get_or_insert_with(|| widen_to_ptr(f, seq, idx_val, ty, ptr_ty));
-                let addr = emit_table_addr(f, seq, table.unwrap(), ip, 8, ptr_ty);
+                let addr = emit_table_addr(f, seq, table, ip, 8, ptr_ty);
                 let flags = MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::READONLY.0);
                 let (li, lv) = make1(f, InstData::Load { ty: ptr_ty, addr, offset: 0, flags }, ptr_ty);
                 seq.push(li);
                 lv
+            }
+            ColPlan::PoolTable { offset_ty } => {
+                let ColData::Pool { offset_table, pool } = col_data else { unreachable!() };
+                let ip = *idx_ptr.get_or_insert_with(|| widen_to_ptr(f, seq, idx_val, ty, ptr_ty));
+                let addr = emit_table_addr(f, seq, offset_table, ip, offset_ty.bytes(), ptr_ty);
+                let flags = MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::READONLY.0);
+                let (li, off_raw) = make1(f, InstData::Load { ty: offset_ty, addr, offset: 0, flags }, offset_ty);
+                seq.push(li);
+                let (wi, off_ptr) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: ptr_ty, arg: off_raw }, ptr_ty);
+                seq.push(wi);
+                let (pi, pool_base) = make1(f, InstData::SymbolAddr { sym: Symbol::Data(pool), offset: 0 }, ptr_ty);
+                seq.push(pi);
+                let (ai, res) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [pool_base, off_ptr] }, ptr_ty);
+                seq.push(ai);
+                res
             }
         }
     };
@@ -794,6 +1188,16 @@ fn try_lower_switch_like(
             }
         }
         finish_dest(f, &mut head_seq, &results);
+        if let Some(dr) = data_refs {
+            for (did, count) in dead_data_refs {
+                dr.dec_by(did, count);
+            }
+            for &inst in &head_seq {
+                if let Some(did) = inst_data_ref(f.inst(inst)) {
+                    dr.inc(did);
+                }
+            }
+        }
         for &inst in &head_seq {
             f.copy_loc(old_term, inst);
         }
@@ -815,11 +1219,6 @@ fn try_lower_switch_like(
             &[],
         );
         head_seq.push(br);
-        for &inst in &head_seq {
-            f.copy_loc(old_term, inst);
-        }
-        let pos = f.block_insts(b).len() - 1;
-        f.blocks[b.index()].insts.splice(pos..pos + 1, head_seq);
 
         let mut lut_seq: Vec<Inst> = Vec::new();
         let mut idx_ptr = None;
@@ -828,6 +1227,21 @@ fn try_lower_switch_like(
             results.push(emit_col_load(f, &mut lut_seq, idx_val, &mut idx_ptr, plans[c], tables[c]));
         }
         finish_dest(f, &mut lut_seq, &results);
+        if let Some(dr) = data_refs {
+            for (did, count) in dead_data_refs {
+                dr.dec_by(did, count);
+            }
+            for &inst in head_seq.iter().chain(&lut_seq) {
+                if let Some(did) = inst_data_ref(f.inst(inst)) {
+                    dr.inc(did);
+                }
+            }
+        }
+        for &inst in &head_seq {
+            f.copy_loc(old_term, inst);
+        }
+        let pos = f.block_insts(b).len() - 1;
+        f.blocks[b.index()].insts.splice(pos..pos + 1, head_seq);
         for inst in lut_seq {
             f.copy_loc(old_term, inst);
             f.append_inst(lut_blk, inst);
@@ -879,7 +1293,7 @@ fn layout_set(f: &Function) -> BitSet {
     set
 }
 
-fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
+fn run_on_func(f: &mut Function, decls: &mut ModuleDecls, mut data_refs: Option<&mut DataRefInfo>) -> bool {
     if f.layout.len() < 4 {
         return false;
     }
@@ -916,7 +1330,16 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
             InstData::Switch { arg, table } => {
                 let sw = f.switches[table.index()].clone();
                 if sw.cases.len() >= MIN_INT_CASES
-                    && try_lower_switch_like(f, b, f.resolve(arg), sw.cases, sw.default, &[], decls)
+                    && try_lower_switch_like(
+                        f,
+                        b,
+                        f.resolve(arg),
+                        sw.cases,
+                        sw.default,
+                        &[],
+                        decls,
+                        data_refs.as_deref_mut(),
+                    )
                 {
                     remove_unreachable_blocks(f);
                     in_layout = layout_set(f);
@@ -935,7 +1358,16 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
                     counts
                 });
                 if let Some((arg, cases, default, intermediates)) = match_brif_chain(f, b, p)
-                    && try_lower_switch_like(f, b, arg, cases, default, &intermediates, decls)
+                    && try_lower_switch_like(
+                        f,
+                        b,
+                        arg,
+                        cases,
+                        default,
+                        &intermediates,
+                        decls,
+                        data_refs.as_deref_mut(),
+                    )
                 {
                     remove_unreachable_blocks(f);
                     in_layout = layout_set(f);
@@ -950,6 +1382,10 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
         remove_unreachable_blocks(f);
     }
     changed
+}
+
+fn func_has_data_sym(f: &Function) -> bool {
+    f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
 }
 
 /// Cheap read-only check for whether `f` contains any switch or brif equality
@@ -1029,12 +1465,37 @@ pub fn run(m: &mut Module) -> bool {
         }
         out
     };
+    let need_data_refs = !m.decls.ptr_32
+        && !candidates.is_empty()
+        && m.decls.datas.iter().any(is_poolable_anon_data)
+        && candidates.iter().any(|&idx| m.bodies[idx].as_ref().is_some_and(func_has_data_sym));
+    let mut data_refs = need_data_refs.then(|| DataRefInfo::build(m));
     let mut any = false;
     for idx in candidates {
         if let Some(mut f) = m.bodies[idx].take() {
-            let changed = run_on_func(&mut f, &mut m.decls);
+            let changed = run_on_func(&mut f, &mut m.decls, data_refs.as_mut());
             m.bodies[idx] = Some(f);
             any |= changed;
+        }
+    }
+    if let Some(dr) = data_refs
+        && !dr.pooled_candidates.is_empty()
+    {
+        let nd = m.decls.datas.len();
+        let mut dead = BitSet::new(nd);
+        let mut any_dead = false;
+        for &did in &dr.pooled_candidates {
+            if did.index() < nd
+                && dr.ref_count(did) == 0
+                && !dr.is_aliased(did)
+                && !m.decls.datas[did.index()].is_root()
+                && dead.insert(did.index())
+            {
+                any_dead = true;
+            }
+        }
+        if any_dead {
+            forge_ir::remove_datas(m, &dead);
         }
     }
     any
@@ -1528,5 +1989,387 @@ block6(res: i32):
         assert!(run(&mut m));
         forge_ir::verify::verify_module(&m).unwrap();
         println!("===BEGIN===\n{m}\n===END===");
+    }
+
+    #[test]
+    fn pools_anon_str_pair_switch_to_u16_offset_table_and_pool() {
+        // 8 arms returning anonymous `&'static str` slices including exact
+        // duplicates ("http"), prefix overlap ("http" / "https" / "http2"),
+        // and a non-zero addend into a larger anonymous literal.
+        let src = r#"
+data @__forge_alloc.0 local rodata align 1 = "http"
+data @__forge_alloc.1 local rodata align 1 = "https"
+data @__forge_alloc.2 local rodata align 1 = "http2"
+data @__forge_alloc.3 local rodata align 1 = "http"
+data @__forge_alloc.4 local rodata align 1 = "grpc"
+data @__forge_alloc.5 local rodata align 1 = "prefix_tail"
+data @__forge_alloc.6 local rodata align 1 = "ws"
+data @__forge_alloc.7 local rodata align 1 = "wss"
+data @__forge_alloc.8 local rodata align 1 = "unknown"
+func @proto_name(i32) -> i64, i64 export {
+block0(x: i32):
+  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8]
+block1:
+  p0 = symbol_addr @__forge_alloc.0
+  l0 = iconst.i64 4
+  return p0, l0
+block2:
+  p1 = symbol_addr @__forge_alloc.1
+  l1 = iconst.i64 5
+  return p1, l1
+block3:
+  p2 = symbol_addr @__forge_alloc.2
+  l2 = iconst.i64 5
+  return p2, l2
+block4:
+  p3 = symbol_addr @__forge_alloc.3
+  l3 = iconst.i64 4
+  return p3, l3
+block5:
+  p4 = symbol_addr @__forge_alloc.4
+  l4 = iconst.i64 4
+  return p4, l4
+block6:
+  p5 = symbol_addr @__forge_alloc.5+7
+  l5 = iconst.i64 4
+  return p5, l5
+block7:
+  p6 = symbol_addr @__forge_alloc.6
+  l6 = iconst.i64 2
+  return p6, l6
+block8:
+  p7 = symbol_addr @__forge_alloc.7
+  l7 = iconst.i64 3
+  return p7, l7
+block_def:
+  pd = symbol_addr @__forge_alloc.8
+  ld = iconst.i64 7
+  return pd, ld
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+
+        // Zero relocations in the entire module, all data stays ReadOnly.
+        assert!(opt.decls.datas.iter().all(|d| d.relocs.is_empty()), "expected zero relocs:\n{opt}");
+        assert!(opt.decls.datas.iter().all(|d| d.kind == DataKind::ReadOnly));
+
+        // Single-use pooled originals (__forge_alloc.0..=7) should be reclaimed;
+        // only __forge_alloc.8 (default arm) plus offset table, pool, and u8 len table stay.
+        assert!(opt.decls.data_by_name("__forge_alloc.8").is_some());
+        for i in 0..8 {
+            assert!(opt.decls.data_by_name(&format!("__forge_alloc.{i}")).is_none(), "expected __forge_alloc.{i} to be pruned");
+        }
+        let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
+        assert_eq!(lut_datas.len(), 3, "expected u16 offset table + pool + u8 len table:\n{opt}");
+        // Offset table: 8 entries * 2 bytes (u16), align 2, 0 relocs.
+        assert_eq!(lut_datas[0].bytes.len(), 16);
+        assert_eq!(lut_datas[0].align, 2);
+        assert!(lut_datas[0].relocs.is_empty());
+        // Pool: "https"(5) + "http2"(5) + "grpc"(4) + "prefix_tail"(11) + "wss"(3) = 28 bytes
+        // ("http" reuses prefix of "http2"/"https", duplicate "http" deduplicated, "ws" reuses prefix of "wss").
+        assert_eq!(lut_datas[1].bytes.len(), 28);
+        assert_eq!(lut_datas[1].align, 1);
+        assert!(lut_datas[1].relocs.is_empty());
+        // Length table: 8 u8 entries.
+        assert_eq!(lut_datas[2].bytes, vec![4, 5, 5, 4, 4, 4, 2, 3]);
+
+        // Verify runtime byte contents via IR interpreter for all cases and out-of-range inputs.
+        let mut orig_interp = Interpreter::new(&orig);
+        let mut opt_interp = Interpreter::new(&opt);
+        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 99] {
+            let r0 = orig_interp.call("proto_name", &[Val::i32(x)]).unwrap();
+            let r1 = opt_interp.call("proto_name", &[Val::i32(x)]).unwrap();
+            let (p0, l0) = (r0[0].as_u64(), r0[1].as_u64());
+            let (p1, l1) = (r1[0].as_u64(), r1[1].as_u64());
+            assert_eq!(l0, l1, "len mismatch for x={x}");
+            let b0 = orig_interp.mem.slice(p0, l0).unwrap().to_vec();
+            let b1 = opt_interp.mem.slice(p1, l1).unwrap().to_vec();
+            assert_eq!(b0, b1, "bytes mismatch for x={x}");
+            if x == 5 {
+                // Verify bytes before the +7 addend are also intact ("prefix_").
+                let pre0 = orig_interp.mem.slice(p0 - 7, 11).unwrap().to_vec();
+                let pre1 = opt_interp.mem.slice(p1 - 7, 11).unwrap().to_vec();
+                assert_eq!(pre0, b"prefix_tail");
+                assert_eq!(pre1, b"prefix_tail");
+            }
+        }
+
+        // Also ensure the full O2 pipeline verifies cleanly on the pooled IR.
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, crate::OptLevel::O2);
+        forge_ir::verify::verify_module(&full).unwrap();
+        assert!(full.decls.datas.iter().all(|d| d.relocs.is_empty()));
+    }
+
+    #[test]
+    fn pools_large_single_use_anon_data_to_u32_offset_table() {
+        // 6 single-use 16 KiB anonymous blobs (96 KiB total > u16::MAX) must
+        // use a zero-reloc u32 offset table and prune the original blobs.
+        let mut src = String::new();
+        for k in 0..6 {
+            src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"x\"\n");
+        }
+        src += "func @get_buf(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 {
+            src += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
+        }
+        src += "block_def:\n  trap 1\n}\n";
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        for k in 0u8..6 {
+            let mut bytes = vec![0x10 + k; 16384];
+            bytes[0] = k;
+            bytes[16383] = 0xa0 + k;
+            m.decls.datas[k as usize].bytes = bytes;
+        }
+        m.decls.unreachable_traps = true;
+        forge_ir::verify::verify_module(&m).unwrap();
+
+        let orig = m.clone();
+        assert!(run(&mut m));
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(m.decls.datas.iter().all(|d| d.relocs.is_empty()));
+        // Only the u32 offset table (24 bytes, align 4) and the 96 KiB pool should remain.
+        assert_eq!(m.decls.datas.len(), 2);
+        assert_eq!(m.decls.datas[0].bytes.len(), 24);
+        assert_eq!(m.decls.datas[0].align, 4);
+        assert_eq!(m.decls.datas[1].bytes.len(), 6 * 16384);
+
+        let mut orig_interp = Interpreter::new(&orig);
+        let mut opt_interp = Interpreter::new(&m);
+        for k in 0..6i32 {
+            let p0 = orig_interp.call("get_buf", &[Val::i32(k)]).unwrap()[0].as_u64();
+            let p1 = opt_interp.call("get_buf", &[Val::i32(k)]).unwrap()[0].as_u64();
+            assert_eq!(
+                orig_interp.mem.slice(p0, 16384).unwrap(),
+                opt_interp.mem.slice(p1, 16384).unwrap(),
+                "k={k}"
+            );
+        }
+    }
+
+    #[test]
+    fn pools_aligned_anon_data_preserving_alignment() {
+        let src = r#"
+data @__forge_alloc.0 local rodata align 1 = "a"
+data @__forge_alloc.1 local rodata align 4 = "bbbb"
+data @__forge_alloc.2 local rodata align 8 = "cccccccc"
+data @__forge_alloc.3 local rodata align 16 = "dddddddddddddddd"
+data @__forge_alloc.4 local rodata align 4 = "eeee"
+data @__forge_alloc.5 local rodata align 1 = "fff"
+func @aligned_pick(i32) -> i64 export {
+block0(x: i32):
+  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
+block1:
+  p0 = symbol_addr @__forge_alloc.0
+  return p0
+block2:
+  p1 = symbol_addr @__forge_alloc.1
+  return p1
+block3:
+  p2 = symbol_addr @__forge_alloc.2
+  return p2
+block4:
+  p3 = symbol_addr @__forge_alloc.3
+  return p3
+block5:
+  p4 = symbol_addr @__forge_alloc.4
+  return p4
+block6:
+  p5 = symbol_addr @__forge_alloc.5
+  return p5
+block_def:
+  trap 1
+}
+"#;
+        let mut orig = forge_ir::parse::parse_module(src).unwrap();
+        orig.decls.unreachable_traps = true;
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        assert!(opt.decls.datas.iter().all(|d| d.relocs.is_empty()));
+        assert_eq!(opt.decls.datas.len(), 2);
+        assert_eq!(opt.decls.datas[1].align, 16);
+
+        let expected: &[(&[u8], u64)] = &[
+            (b"a", 1),
+            (b"bbbb", 4),
+            (b"cccccccc", 8),
+            (b"dddddddddddddddd", 16),
+            (b"eeee", 4),
+            (b"fff", 1),
+        ];
+        let mut opt_interp = Interpreter::new(&opt);
+        for (k, &(bytes, align)) in expected.iter().enumerate() {
+            let ptr = opt_interp.call("aligned_pick", &[Val::i32(k as i32)]).unwrap()[0].as_u64();
+            assert_eq!(ptr % align, 0, "misaligned ptr {ptr:#x} for align {align} at k={k}");
+            assert_eq!(opt_interp.mem.slice(ptr, bytes.len() as u64).unwrap(), bytes, "k={k}");
+        }
+    }
+
+    #[test]
+    fn falls_back_to_symtable_for_non_poolable_targets() {
+        // 1. Exported data (observable address identity).
+        let mut exported_src = String::new();
+        for k in 0..6 {
+            let linkage = if k == 2 { "export" } else { "local" };
+            exported_src += &format!("data @__forge_alloc.{k} {linkage} rodata align 1 = \"exp_{k}\"\n");
+        }
+        // 2. Mutable writable data.
+        let mut writable_src = String::new();
+        for k in 0..6 {
+            let kind = if k == 3 { "data" } else { "rodata" };
+            writable_src += &format!("data @__forge_alloc.{k} local {kind} align 1 = \"mut_{k}\"\n");
+        }
+        // 3. Reloc-bearing read-only data.
+        let mut reloc_src = String::from("data @target local rodata align 1 = \"tgt\"\n");
+        for k in 0..6 {
+            if k == 4 {
+                reloc_src += "data @__forge_alloc.4 local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @target\n";
+            } else {
+                reloc_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"rel_{k}\"\n");
+            }
+        }
+        // 4. Null-mixed anonymous switch (case 3 is null).
+        let mut null_src = String::new();
+        for k in [0, 1, 2, 4, 5, 6] {
+            null_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"nul_{k}\"\n");
+        }
+
+        let make_switch = |prefix: &str| {
+            let mut s = prefix.to_string();
+            s += "func @pick(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+            for k in 0..6 {
+                s += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
+            }
+            s += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
+            s
+        };
+
+        for (label, src) in [
+            ("exported", make_switch(&exported_src)),
+            ("writable", make_switch(&writable_src)),
+            ("reloc_bearing", make_switch(&reloc_src)),
+        ] {
+            let orig = forge_ir::parse::parse_module(&src).unwrap();
+            let mut opt = orig.clone();
+            assert!(run(&mut opt), "{label}: expected SymTable lowering");
+            forge_ir::verify::verify_module(&opt).unwrap();
+            let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
+            assert_eq!(lut_datas.len(), 1, "{label}: expected single SymTable fallback");
+            assert_eq!(lut_datas[0].bytes.len(), 48, "{label}: expected 8-byte pointer entries");
+            assert_eq!(lut_datas[0].relocs.len(), 6, "{label}: expected 6 relocs");
+            let mut orig_interp = Interpreter::new(&orig);
+            let mut opt_interp = Interpreter::new(&opt);
+            for x in [-1i32, 0, 1, 2, 3, 4, 5, 6] {
+                assert_eq!(
+                    orig_interp.call("pick", &[Val::i32(x)]).unwrap(),
+                    opt_interp.call("pick", &[Val::i32(x)]).unwrap(),
+                    "{label}: x={x}"
+                );
+            }
+        }
+
+        // Check null-mixed anonymous switch falls back cleanly without pointing into a pool.
+        let mut null_full = null_src;
+        null_full += "func @pick_null(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 4: block4, 5: block5, 6: block6]\n";
+        for (i, k) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() {
+            null_full += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", i + 1);
+        }
+        null_full += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
+        let orig = forge_ir::parse::parse_module(&null_full).unwrap();
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
+        assert_eq!(lut_datas.len(), 1);
+        assert_eq!(lut_datas[0].bytes.len(), 56);
+        assert_eq!(lut_datas[0].relocs.len(), 6);
+        let mut orig_interp = Interpreter::new(&orig);
+        let mut opt_interp = Interpreter::new(&opt);
+        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7] {
+            assert_eq!(
+                orig_interp.call("pick_null", &[Val::i32(x)]).unwrap(),
+                opt_interp.call("pick_null", &[Val::i32(x)]).unwrap(),
+                "null_mixed: x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplication_cap_prevents_rodata_bloat_for_shared_large_arrays() {
+        // 6 shared 256-byte anonymous arrays (1536 bytes total) also referenced
+        // by `@keep_ref`: duplicating 1536 bytes would exceed PIE savings (180
+        // bytes for 6 arms), so `switch_lut` must fall back to `SymTable`.
+        let mut big_src = String::new();
+        for k in 0..6 {
+            let payload: String = std::iter::repeat_n((b'a' + k as u8) as char, 256).collect();
+            big_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"{payload}\"\n");
+        }
+        big_src += "func @keep_ref(i32) -> i64 export {\nblock0(i: i32):\n  p0 = symbol_addr @__forge_alloc.0\n  p1 = symbol_addr @__forge_alloc.1\n  p2 = symbol_addr @__forge_alloc.2\n  p3 = symbol_addr @__forge_alloc.3\n  p4 = symbol_addr @__forge_alloc.4\n  p5 = symbol_addr @__forge_alloc.5\n  s0 = iadd p0, p1\n  s1 = iadd s0, p2\n  s2 = iadd s1, p3\n  s3 = iadd s2, p4\n  s4 = iadd s3, p5\n  return s4\n}\n";
+        big_src += "func @pick_big(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 {
+            big_src += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
+        }
+        big_src += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
+
+        let orig_big = forge_ir::parse::parse_module(&big_src).unwrap();
+        let mut opt_big = orig_big.clone();
+        assert!(run(&mut opt_big));
+        forge_ir::verify::verify_module(&opt_big).unwrap();
+        let lut_datas: Vec<_> = opt_big.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
+        assert_eq!(lut_datas.len(), 1, "large shared blobs should fall back to SymTable:\n{opt_big}");
+        assert_eq!(lut_datas[0].bytes.len(), 48);
+        assert_eq!(lut_datas[0].relocs.len(), 6);
+        let mut orig_interp = Interpreter::new(&orig_big);
+        let mut opt_interp = Interpreter::new(&opt_big);
+        for x in 0..6i32 {
+            assert_eq!(
+                orig_interp.call("pick_big", &[Val::i32(x)]).unwrap(),
+                opt_interp.call("pick_big", &[Val::i32(x)]).unwrap(),
+                "x={x}"
+            );
+        }
+
+        // Contrast: 6 small shared strings (6 bytes each = 36 bytes <= 180 PIE
+        // savings) still pool into a zero-reloc u16 table, while keeping the
+        // original 6 objects alive for `@keep_small`.
+        let mut small_src = String::new();
+        for k in 0..6 {
+            small_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"str_{k}!\"\n");
+        }
+        small_src += "func @keep_small() -> i64 export {\nblock0:\n  p0 = symbol_addr @__forge_alloc.0\n  p1 = symbol_addr @__forge_alloc.1\n  p2 = symbol_addr @__forge_alloc.2\n  p3 = symbol_addr @__forge_alloc.3\n  p4 = symbol_addr @__forge_alloc.4\n  p5 = symbol_addr @__forge_alloc.5\n  s0 = iadd p0, p1\n  s1 = iadd s0, p2\n  s2 = iadd s1, p3\n  s3 = iadd s2, p4\n  s4 = iadd s3, p5\n  return s4\n}\n";
+        small_src += "func @pick_small(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 {
+            small_src += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
+        }
+        small_src += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
+
+        let orig_small = forge_ir::parse::parse_module(&small_src).unwrap();
+        let mut opt_small = orig_small.clone();
+        assert!(run(&mut opt_small));
+        forge_ir::verify::verify_module(&opt_small).unwrap();
+        assert!(opt_small.decls.datas.iter().all(|d| d.relocs.is_empty()));
+        // All 6 originals stay alive because `@keep_small` references them.
+        for k in 0..6 {
+            assert!(opt_small.decls.data_by_name(&format!("__forge_alloc.{k}")).is_some());
+        }
+        let lut_small: Vec<_> = opt_small.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
+        assert_eq!(lut_small.len(), 2);
+        assert_eq!(lut_small[0].bytes.len(), 12);
+        assert_eq!(lut_small[1].bytes.len(), 36);
+        let mut orig_interp = Interpreter::new(&orig_small);
+        let mut opt_interp = Interpreter::new(&opt_small);
+        for x in 0..6i32 {
+            let p0 = orig_interp.call("pick_small", &[Val::i32(x)]).unwrap()[0].as_u64();
+            let p1 = opt_interp.call("pick_small", &[Val::i32(x)]).unwrap()[0].as_u64();
+            assert_eq!(
+                orig_interp.mem.slice(p0, 6).unwrap(),
+                opt_interp.mem.slice(p1, 6).unwrap(),
+                "small x={x}"
+            );
+        }
     }
 }
