@@ -28,7 +28,7 @@ on:
         default: false
         type: boolean
   push:
-    tags: ["v*"]
+    tags: ["v*", "!*-rk*"]
 
 permissions:
   contents: read

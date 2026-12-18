@@ -1,0 +1,198 @@
+# Build and publish unsigned, SHA-256-verified RustKube fork archives for all
+# three supported hosts on GitHub Actions. Linux archives are compiled on
+# ubuntu-22.04(-arm) so bin/forge and the backend plugin stay at glibc <= 2.35
+# (matching RustKube's release.yml and portability.yml floor).
+name: Fork release
+
+on:
+  push:
+    tags: ["v*-rk*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach archives to (e.g. v0.2.3-rk1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  PRIMARY_TOOLCHAIN: "1.100.1"
+  EXTRA_TOOLCHAIN: "1.99.1"
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: so
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: so
+          - os: macos-15
+            target: aarch64-apple-darwin
+            ext: dylib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchains (${{ env.PRIMARY_TOOLCHAIN }}, ${{ env.EXTRA_TOOLCHAIN }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$PRIMARY_TOOLCHAIN" --profile minimal --no-self-update --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install "$EXTRA_TOOLCHAIN" --profile minimal --no-self-update --component rustc-dev,llvm-tools,rust-src
+
+      - name: Build forge and primary backend (${{ env.PRIMARY_TOOLCHAIN }})
+        shell: bash
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          FORGE_BUILD_TAG: ${{ inputs.tag || github.ref_name }}
+          FORGE_BUILD_CHANNEL: fork
+          FORGE_BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo +"$PRIMARY_TOOLCHAIN" build --release --locked \
+            -p forge-tool -p rustc_codegen_forge \
+            --target-dir target-primary
+
+      - name: Build extra backend (${{ env.EXTRA_TOOLCHAIN }})
+        shell: bash
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          set -euo pipefail
+          cargo +"$EXTRA_TOOLCHAIN" build --release --locked \
+            -p rustc_codegen_forge \
+            --target-dir target-extra
+
+      - name: Package, strip, and verify
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          plugin="librustc_codegen_forge.$EXT"
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage" dist
+          mkdir -p "$stage/bin" "$stage/backend/$EXTRA_TOOLCHAIN" dist
+
+          cp target-primary/release/forge "$stage/bin/forge"
+          cp "target-primary/release/$plugin" "$stage/backend/$plugin"
+          cp "target-extra/release/$plugin" "$stage/backend/$EXTRA_TOOLCHAIN/$plugin"
+          cp LICENSE-APACHE LICENSE-MIT "$stage/"
+
+          if [[ "$TARGET" == *-linux-* ]]; then
+            strip --strip-debug "$stage/bin/forge" "$stage/backend/$plugin" "$stage/backend/$EXTRA_TOOLCHAIN/$plugin"
+            for f in "$stage/bin/forge" "$stage/backend/$plugin" "$stage/backend/$EXTRA_TOOLCHAIN/$plugin"; do
+              refs=$(objdump -p "$f" | grep -oE 'GLIBC_(ABI_[A-Z_]+|[0-9]+(\.[0-9]+)+)' | sort -uV || true)
+              max=$(echo "$refs" | grep -E '^GLIBC_[0-9]' | sed 's/^GLIBC_//' | sort -V | tail -1 || true)
+              echo "$(basename "$f"): max GLIBC_${max:-none}"
+              if echo "$refs" | grep -q '^GLIBC_ABI_'; then
+                echo "::error::$f requires $(echo "$refs" | grep '^GLIBC_ABI_' | tr '\n' ' ')"
+                exit 1
+              fi
+              if [[ -n "$max" && "$(printf '%s\n2.35\n' "$max" | sort -V | tail -1)" != "2.35" ]]; then
+                echo "::error::$f requires GLIBC_$max > 2.35"
+                exit 1
+              fi
+            done
+          else
+            strip -x "$stage/bin/forge" "$stage/backend/$plugin" "$stage/backend/$EXTRA_TOOLCHAIN/$plugin"
+          fi
+
+          cat > "$stage/manifest.json" <<JSON
+          {
+            "version": "$TAG",
+            "channel": "fork",
+            "git_sha": "$SHA",
+            "target": "$TARGET",
+            "toolchains": ["$PRIMARY_TOOLCHAIN", "$EXTRA_TOOLCHAIN"]
+          }
+          JSON
+
+          # Smoke-test the staged binary.
+          "$stage/bin/forge" --forge-version
+
+          archive="forge-${TAG}-${TARGET}.tar.gz"
+          tar -C "$stage" -czf "dist/$archive" \
+            bin/forge "backend/$plugin" "backend/$EXTRA_TOOLCHAIN/$plugin" \
+            manifest.json LICENSE-APACHE LICENSE-MIT
+          (cd dist && if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi > "$archive.sha256")
+          ls -lh dist/
+          cat "dist/$archive.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-fork-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish pre-release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: forge-fork-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload assets to GitHub pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber forge-*.tar.gz SHA256SUMS
+          else
+            gh release create "$TAG" \
+              --target "$SHA" \
+              --prerelease \
+              --title "$TAG (RustKube release size & RAM optimizations)" \
+              --notes-file - \
+              forge-*.tar.gz SHA256SUMS <<'EOF'
+          Fork of `0xtlt/forge` `v0.2.3` (`1a743bd2`) built on `ubuntu-22.04` / `ubuntu-22.04-arm` (glibc <= 2.35) and `macos-15` with Rust `1.100.1` and `1.99.1` backends.
+
+          ### Changes vs upstream `v0.2.3`
+          1. **Live `VmRSS` scheduling** (`crates/forge-tool/src/scheduler.rs`): reads Linux `/proc/<pid>/status` `VmRSS` across each active job's descendant tree (depth <= 4) so `FORGE_MAX_MEMORY` detects heavy concurrent `rustc` jobs on a cold `rss-weights.tsv`.
+          2. **Honor `-Cforce-unwind-tables=no`** (`crates/forge/src/lib.rs`, `crates/rustc_codegen_forge/src/{backend,driver,lto,lto/library}.rs`): exposes `CompileOptions::unwind_info` wired to `tcx.sess.must_emit_unwind_tables()` and folds it into LTO/library cache keys.
+          3. **Cold-to-hot ICF & IR merge** (`crates/forge-object/src/elf.rs`, `crates/forge-opt/src/merge_funcs.rs`): folds identical cold and hot functions together after pre-late passes, promoting the representative to hot `.text.*` whenever any peer is hot and summing `pgo_entry_count`.
+
+          Verify downloads against `SHA256SUMS` (pinned in RustKube's `scripts/install-forge.sh`).
+          EOF
+          fi
