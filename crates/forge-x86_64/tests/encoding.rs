@@ -1478,6 +1478,10 @@ fn cases() -> Vec<Case> {
     t.c(MInst::CallIndMem { mem: AMode::Base { base: rbx, disp: 0x18 }, info: 0 }, "call qword ptr [rbx + 24]");
     t.c(MInst::CallIndMem { mem: AMode::Base { base: r13, disp: 0 }, info: 0 }, "call qword ptr [r13]");
     t.c(MInst::CallIndMem { mem: AMode::Index { base: r12, index: r13, shift: 3, disp: 0x20 }, info: 0 }, "call qword ptr [r12 + r13*8 + 32]");
+    t.c(MInst::CmpMemRev { sz: Sz::B, mem: AMode::Base { base: rdi, disp: 4 }, rm: rax }, "cmp byte ptr [rdi + 4], al");
+    t.c(MInst::CmpMemRev { sz: Sz::W, mem: AMode::Base { base: rsi, disp: 0 }, rm: rcx }, "cmp word ptr [rsi], cx");
+    t.c(MInst::CmpMemRev { sz: Sz::L, mem: AMode::Base { base: rbx, disp: 0x10 }, rm: r10 }, "cmp dword ptr [rbx + 16], r10d");
+    t.c(MInst::CmpMemRev { sz: Sz::Q, mem: AMode::Base { base: r13, disp: -8 }, rm: r9 }, "cmp qword ptr [r13 - 8], r9");
     t.c(MInst::Trap { code: 0, after_noreturn: false }, "ud2");
     t.c(MInst::Trap { code: 7, after_noreturn: false }, "ud2");
 

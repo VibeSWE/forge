@@ -239,6 +239,8 @@ pub struct LowerCtx {
     pub outgoing_size: u32,
     pub outgoing_align: u32,
     pub has_calls: bool,
+    /// True if any IR load or store in this function is `MemFlags::VOLATILE`.
+    pub has_volatile: bool,
     pub has_stack_addr: bool,
     /// System V variadic definition that reads its arguments: the scratch
     /// slot holding the register save area and the initial `va_list`.
@@ -843,6 +845,7 @@ impl<'a> Lower<'a> {
         c.outgoing_size = 0;
         c.outgoing_align = 16;
         c.has_calls = false;
+        c.has_volatile = false;
         c.asm_stack = false;
         c.has_v256_call_ret = false;
         c.has_v512_call_ret = false;

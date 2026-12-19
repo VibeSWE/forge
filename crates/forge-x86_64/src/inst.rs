@@ -737,6 +737,8 @@ pub enum MInst {
     CmpMemImm { sz: Sz, mem: AMode, imm: i32 },
     /// cmp rn, [mem]
     CmpMem { sz: Sz, rn: Reg, mem: AMode },
+    /// Reverse memory compare (`cmp [mem], rm` = `0x39 /r`, computes `[mem] - rm`).
+    CmpMemRev { sz: Sz, mem: AMode, rm: Reg },
     Test { sz: Sz, rn: Reg, rm: Reg },
     /// test [mem], rn
     TestMem { sz: Sz, rn: Reg, mem: AMode },
@@ -1241,7 +1243,7 @@ impl MInst {
                 v(rs, Use);
                 amode(mem, &mut v);
             }
-            MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
+            MInst::CmpMem { rn, mem, .. } | MInst::CmpMemRev { mem, rm: rn, .. } | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
             }

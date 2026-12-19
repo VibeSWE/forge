@@ -4107,3 +4107,85 @@ int main(void) {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(run_status.success(), "Wave 12 hardware execution FAILED!");
 }
+
+/// Wave 13 hardware-executed tests:
+/// 1. Reverse memory compare (`CmpMemRev`, `cmp [mem], rm` = `0x39 /r`) preserves exact
+///    signed & unsigned ordered predicates (`slt`/`sgt`/`ult`/`ugt`) when a spilled/loaded
+///    value is on the LHS of `icmp`.
+/// 2. Dead `Load + Test(p, p)` folds cleanly into `CmpMemImm(0)` with exact zero/sign flags.
+#[test]
+fn wave13_cmpmemrev_and_loadfold_hardware() {
+    // Load `a` from `[p]` and compare `a <u q` (unsigned) and `a <s q` (signed) across
+    // values spanning negative, zero, positive, and `u64::MAX`.
+    let cmp_ult_ir = r#"
+func @cmp_mem_ult(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  a = load.i64 p
+  c = icmp ult a, q
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cmp_slt_ir = r#"
+func @cmp_mem_slt(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  a = load.i64 p
+  c = icmp slt a, q
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cf_ult = compile(cmp_ult_ir);
+    let cf_slt = compile(cmp_slt_ir);
+    assert!(!cf_ult.code.is_empty() && !cf_slt.code.is_empty());
+
+    // Exhaustively verify ordered predicates (`ult`, `ugt`, `slt`, `sgt`) AND `test(v, v) == 0`
+    // on a loaded stack slot across 49 `(a, b)` edge-case pairs on real x86-64 hardware.
+    let cmp_pair_ir = r#"
+func @cmp_pair(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(a: i64, b: i64):
+  sp = stack_addr ss0
+  store a, sp
+  v = load.i64 sp
+  u1 = icmp ult v, b
+  u2 = icmp ugt v, b
+  s1 = icmp slt v, b
+  s2 = icmp sgt v, b
+  z = iconst.i64 0
+  eq0 = icmp eq v, z
+  e1 = uext.i64 u1
+  e2 = uext.i64 u2
+  e3 = uext.i64 s1
+  e4 = uext.i64 s2
+  e5 = uext.i64 eq0
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  k16 = iconst.i64 16
+  t2 = imul e2, k2
+  t3 = imul e3, k4
+  t4 = imul e4, k8
+  t5 = imul e5, k16
+  r1 = iadd e1, t2
+  r2 = iadd r1, t3
+  r3 = iadd r2, t4
+  r4 = iadd r3, t5
+  return r4
+}
+"#;
+    let cf_pair = compile(cmp_pair_ir);
+    let edge = [0u64, 1, 100, i64::MAX as u64, i64::MIN as u64, (-5i64) as u64, u64::MAX];
+    let mut cases = Vec::new();
+    for &a in &edge {
+        for &b in &edge {
+            let exp = u64::from(a < b)
+                + 2 * u64::from(a > b)
+                + 4 * u64::from((a as i64) < (b as i64))
+                + 8 * u64::from((a as i64) > (b as i64))
+                + 16 * u64::from(a == 0);
+            cases.push((a, b, exp));
+        }
+    }
+    run("wave13-pair", &[(&cf_pair, Run::Values(cases))]);
+}

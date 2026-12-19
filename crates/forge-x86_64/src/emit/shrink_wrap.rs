@@ -147,7 +147,7 @@ fn rewrite_pre_inst(
         | MInst::AluMemReg { mem, .. }
         | MInst::ImulMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
-        | MInst::CmpMem { mem, .. }
+        | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
         | MInst::FCmpMem { mem, .. }
         | MInst::TestMem { mem, .. }
         | MInst::TestMemImm { mem, .. }
@@ -590,7 +590,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::AluMemReg { mem, .. }
             | MInst::ImulMemImm { mem, .. }
             | MInst::CmpMemImm { mem, .. }
-            | MInst::CmpMem { mem, .. }
+            | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
             | MInst::FCmpMem { mem, .. }
             | MInst::TestMem { mem, .. }
             | MInst::TestMemImm { mem, .. }
@@ -706,7 +706,7 @@ pub(super) fn plan(
                 | MInst::AluMemReg { mem, .. }
                 | MInst::ImulMemImm { mem, .. }
                 | MInst::CmpMemImm { mem, .. }
-                | MInst::CmpMem { mem, .. }
+                | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
                 | MInst::FCmpMem { mem, .. }
                 | MInst::TestMem { mem, .. }
                 | MInst::TestMemImm { mem, .. }

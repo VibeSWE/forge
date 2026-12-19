@@ -60,7 +60,10 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Setcc { cc: c, rd });
             }
             InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1])?,
-            InstData::Load { ty, addr, offset, .. } => {
+            InstData::Load { ty, flags, addr, offset } => {
+                if flags.contains(MemFlags::VOLATILE) {
+                    self.c.has_volatile = true;
+                }
                 let rd = self.vreg(f.first_result(inst));
                 self.lower_load(rd, ty, addr, offset, inst)?;
             }
@@ -68,6 +71,9 @@ impl<'a> Lower<'a> {
             InstData::Store { flags, value, addr, offset }
                 if !flags.contains(MemFlags::VOLATILE) && self.store_update(inst, value, addr, offset) => {}
             InstData::Store { flags, value, addr, offset } => {
+                if flags.contains(MemFlags::VOLATILE) {
+                    self.c.has_volatile = true;
+                }
                 let ty = self.ty(value);
                 // Keep volatile constants on the register-store path.
                 // Like atomic stores they then stop zero-store merging
