@@ -4869,6 +4869,7 @@ impl<'a> Lower<'a> {
                     }
                     AMode::OutArg { off } => AMode::OutArg { off: off.checked_add(delta)? },
                     AMode::InArg { off } => AMode::InArg { off: off.checked_add(delta)? },
+                    AMode::Spill(_) => return None,
                 })
             };
             let max_off = chunks.iter().map(|&(o, _)| o).max().unwrap_or(0);

@@ -113,7 +113,7 @@ fn rewrite_amode(mem: &mut AMode, callee_saved: PRegSet, alias: &AliasMap, defer
             }
             true
         }
-        AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => false,
+        AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_) => false,
     }
 }
 
@@ -616,7 +616,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Xchg { mem, .. }
             | MInst::AtomicRmwLoop { mem, .. }
             | MInst::Prefetch { mem, .. }
-                if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. }) =>
+                if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)) =>
             {
                 return false;
             }
@@ -732,7 +732,7 @@ pub(super) fn plan(
                 | MInst::Xchg { mem, .. }
                 | MInst::AtomicRmwLoop { mem, .. }
                 | MInst::Prefetch { mem, .. }
-                    if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. }) =>
+                    if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::Spill(_)) =>
                 {
                     return None;
                 }

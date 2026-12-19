@@ -306,6 +306,8 @@ pub enum AMode {
     OutArg { off: i32 },
     /// Incoming stack argument: offset from the caller's rsp at the call.
     InArg { off: i32 },
+    /// Post-RA register-allocator spill slot folded directly into a memory operand.
+    Spill(u32),
 }
 
 /// An SSE opcode: mandatory prefix (0, 0x66, 0xF2, 0xF3) in the top byte,
@@ -896,6 +898,10 @@ pub enum MInst {
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// Unsigned byte horizontal sum against a shared zero vector:
+    /// `rd = (v)psadbw(rn, 0)` (reusing any known-zero XMM or `xscratch`,
+    /// avoiding repeated per-use `vxorps` rematerializations; Wave 7).
+    VPsadbwZero { wide256: bool, rd: Reg, rn: Reg },
     /// SSE op with unaligned memory operand: rd = op([mem]).
     VUnMem { op: SseOp, rd: Reg, mem: AMode },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
@@ -1059,7 +1065,7 @@ impl MInst {
                     v(index, Use)
                 }
                 AMode::SlotIndex { index, .. } => v(index, Use),
-                AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
+                AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_) => {}
             }
         }
         match self {
@@ -1161,6 +1167,7 @@ impl MInst {
             | MInst::VAluPool { rd, rn, .. }
             | MInst::VAluPoolV { rd, rn, .. }
             | MInst::VexAluPool256 { rd, rn, .. }
+            | MInst::VPsadbwZero { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
@@ -1514,6 +1521,7 @@ impl MInst {
                 | MInst::VHalfHi { .. }
                 | MInst::VHalfHiStore { .. }
                 | MInst::VexAlu256 { .. }
+                | MInst::VPsadbwZero { .. }
                 | MInst::VexAluMem256 { .. }
                 | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }

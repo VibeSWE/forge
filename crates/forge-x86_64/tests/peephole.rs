@@ -31,8 +31,9 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
-/// Scalar 64-bit constant stores: `mov qword ptr [..], imm32` (`48 c7`) or
-/// cached-zero `mov qword ptr [..], r11` (`4c 89` with ModRM reg=3, mod!=3).
+/// Scalar 64-bit constant/zero-reg stores: `mov qword ptr [..], imm32` (`48 c7`),
+/// cached-zero `mov qword ptr [..], r11` (`4c 89` reg=3), or known-zero GPR
+/// `mov qword ptr [..], r0..r7` (`48 89` mod!=3).
 fn imm_q_stores(f: &CompiledFunction) -> usize {
     let imm = count(&f.code, &[0x48, 0xc7]);
     let r11 = f
@@ -40,7 +41,12 @@ fn imm_q_stores(f: &CompiledFunction) -> usize {
         .windows(3)
         .filter(|w| w[0] == 0x4c && w[1] == 0x89 && (w[2] & 0xc0) != 0xc0 && ((w[2] >> 3) & 7) == 3)
         .count();
-    imm + r11
+    let zreg = f
+        .code
+        .windows(3)
+        .filter(|w| w[0] == 0x48 && w[1] == 0x89 && (w[2] & 0xc0) != 0xc0)
+        .count();
+    imm + r11 + zreg
 }
 /// `movups [..], xmm` (also the tail of `movss` / `movsd` stores).
 fn sse_stores(f: &CompiledFunction) -> usize {
@@ -342,7 +348,7 @@ fn volatile_and_atomic_zero_stores_keep_their_width() {
     let volatile = on_buffer(" store volatile z, p+8\n store volatile z, p+16\n store z, p+32\n store z, p+40\n return z\n");
     assert_eq!((sse_stores(&volatile), xorps(&volatile)), (1, 1), "{:02x?}", volatile.code);
     let barrier = on_buffer(" store z, p+8\n store volatile z, p+32\n store z, p+16\n return z\n");
-    assert_eq!((imm_q_stores(&barrier), sse_stores(&barrier)), (2, 0), "{:02x?}", barrier.code);
+    assert_eq!((imm_q_stores(&barrier), sse_stores(&barrier)), (3, 0), "{:02x?}", barrier.code);
     let atomic = on_buffer(" k = iconst.i64 8\n a = iadd p, k\n b = iadd a, k\n atomic_store relaxed z, a\n atomic_store relaxed z, b\n return z\n");
     assert_eq!((sse_stores(&atomic), xorps(&atomic)), (0, 0), "{:02x?}", atomic.code);
     run(
@@ -3259,4 +3265,122 @@ block0(c: i64, x: f64, y: f64):
     // `x` is already in `xmm0` (`rm`); `rd` reuses `xmm0`, so only ONE `movaps` (`0f 28`) is emitted!
     let movaps_count = cf.code.windows(2).filter(|w| *w == [0x0f, 0x28]).count();
     assert_eq!(movaps_count, 1, "expected 1 movaps when FCmov reuses rm (xmm0): {:02x?}", cf.code);
+}
+
+#[test]
+fn wave7_spill_zero_psadbw_and_bitwidth_opts() {
+    // 1. Wave 7.5: `test $-8, x; je/jne` rewrites to 4-byte `cmp $7, x; jbe/ja` (48 83 f? 07).
+    let neg_mask_ir = r#"
+func @test_neg8(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 -8
+  z = iconst.i64 0
+  a = band x, m
+  c = icmp eq a, z
+  r = select c, y, x
+  return r
+}
+"#;
+    let cf_mask = compile(neg_mask_ir);
+    assert!(
+        cf_mask.code.windows(4).any(|w| w[0] == 0x48 && w[1] == 0x83 && (w[2] & 0xf8) == 0xf8 && w[3] == 7),
+        "expected 4-byte `cmp r64, 7` from `test r64, -8`: {:02x?}",
+        cf_mask.code
+    );
+    assert!(
+        !cf_mask.code.windows(3).any(|w| w == [0x48, 0xf7, 0xc7]),
+        "7-byte `test rdi, -8` should be folded away: {:02x?}",
+        cf_mask.code
+    );
+
+    // 2. Wave 7.4: block-param bit-width fixed-point eliminates redundant `uext` (`mov r32, r32`).
+    let phi_u32_ir = r#"
+func @phi_u32(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  m = iconst.i64 255
+  z = iconst.i64 0
+  c = icmp ne a, z
+  brif c, block1, block2
+block1:
+  x1 = band a, m
+  jump block3(x1)
+block2:
+  x2 = band b, m
+  jump block3(x2)
+block3(p: i64):
+  t = trunc.i32 p
+  r = uext.i64 t
+  return r
+}
+"#;
+    let cf_phi = compile(phi_u32_ir);
+    // Neither `mov eax, eax` (`8b c0` / `89 c0`) nor `movzx` (`0f b6`) needed on return.
+    assert!(
+        !cf_phi.code.windows(2).any(|w| w == [0x8b, 0xc0] || w == [0x89, 0xc0]),
+        "redundant 32-bit self-zext after u8 block-param join should be elided: {:02x?}",
+        cf_phi.code
+    );
+
+    // 3. Wave 7.4 soundness: loop-carried `p = p + 1` MUST widen to 64 and NOT drop `uext`!
+    let loop_u32_ir = r#"
+func @loop_widen(i64, i64) -> i64 export {
+block0(n: i64, _y: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(p: i64):
+  c = icmp ult p, n
+  brif c, block2, block3
+block2:
+  one = iconst.i64 1
+  p2 = iadd p, one
+  jump block1(p2)
+block3:
+  t = trunc.i8 p
+  r = uext.i64 t
+  return r
+}
+"#;
+    let cf_loop = compile(loop_u32_ir);
+
+    // 4. Wave 7.2: zero_regs reuse for live-flag zero materialization & stores.
+    let zreg_ir = r#"
+func @zreg_store(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  z = iconst.i64 0
+  store z, p+0
+  store z, p+16
+  k = iconst.i64 42
+  c = icmp eq x, k
+  r = select c, z, x
+  return r
+}
+"#;
+    let cf_zreg = compile(zreg_ir);
+
+    // Execute compiled code against boundary inputs (including loop > 256 for widening soundness!).
+    let mask_cases: Vec<(u64, u64, u64)> = [0u64, 1, 7, 8, 9, 15, 16, u64::MAX, 1u64 << 63]
+        .into_iter()
+        .map(|x| (x, 999, if (x & !7u64) == 0 { 999 } else { x }))
+        .collect();
+    let phi_cases = vec![
+        (0u64, 0x1234_5678_9abc_def0, 0xf0),
+        (1, 0, 1),
+        (0x1ff, 0x2aa, 0xff),
+    ];
+    let loop_cases = vec![
+        (0u64, 0, 0),
+        (7, 0, 7),
+        (255, 0, 255),
+        (256, 0, 0),
+        (300, 0, 44),
+    ];
+    run(
+        "wave7",
+        &[
+            (&cf_mask, Run::Values(mask_cases)),
+            (&cf_phi, Run::Values(phi_cases)),
+            (&cf_loop, Run::Values(loop_cases)),
+            (&cf_zreg, Run::Buffer(buffer(&[(0, 0), (2, 0)]), None)),
+        ],
+    );
 }

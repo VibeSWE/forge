@@ -269,13 +269,7 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(src) = self.widen_u8_sum_psadbw(inst, op, shape, args) {
                     let rn = self.reg(src);
-                    if shape == VecShape::I64x4 {
-                        let zero = self.vconst256([0; 4]);
-                        self.emit(MInst::VexAlu256 { op: sse::PSADBW, rd, rn, rm: zero });
-                    } else {
-                        let zero = self.vconst([0, 0]);
-                        self.emit(MInst::VAlu { op: sse::PSADBW, comm: true, rd, rn, rm: zero });
-                    }
+                    self.emit(MInst::VPsadbwZero { wide256: shape == VecShape::I64x4, rd, rn });
                     return Ok(());
                 }
                 // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)` with AVX512VL: `vpternlogq`.
@@ -692,8 +686,8 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VUnImm { op: sse::PSHUFD, rd: hi, rn: acc, imm: 0xEE });
         acc = fold(self, acc, hi)?;
         if op == BinaryOp::Iadd && lane_bits == 8 {
-            let (zero, sum) = (self.vconst([0, 0]), self.new_vec());
-            self.emit(MInst::VAlu { op: sse::PSADBW, comm: false, rd: sum, rn: acc, rm: zero });
+            let sum = self.new_vec();
+            self.emit(MInst::VPsadbwZero { wide256: false, rd: sum, rn: acc });
             acc = sum;
         } else {
             if lane_bits <= 32 {
@@ -3036,7 +3030,7 @@ block2:
         // The two halves added, then the eight low bytes summed at once.
         for shape in ["i8x16", "i8x32"] {
             let insts = reduce("iadd", shape);
-            assert_eq!(count(&insts, sse::PSADBW), 1, "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VPsadbwZero { wide256: false, .. })), 1, "{insts:#?}");
             assert_eq!(count(&insts, sse::PADDB), if shape == "i8x32" { 2 } else { 1 }, "{insts:#?}");
             assert_eq!(n(&insts, |i| matches!(i, MInst::VShiftImm { .. })), 0, "{insts:#?}");
             assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { lane: 0, size: 0, .. })), 1, "{insts:#?}");
@@ -3106,7 +3100,7 @@ block0(v: v128):
 }
 "#;
         let insts = lower(src);
-        assert_eq!(count(&insts, sse::PSADBW), 1, "{insts:#?}");
+        assert_eq!(n(&insts, |i| matches!(i, MInst::VPsadbwZero { wide256: false, .. })), 1, "{insts:#?}");
         assert_eq!(count(&insts, sse::PAND), 0, "{insts:#?}");
         assert_eq!(n(&insts, |i| matches!(i, MInst::VShiftImm { .. })), 0, "{insts:#?}");
 
@@ -3138,7 +3132,7 @@ block0(v: v256):
 }
 "#;
         let insts = lower(src256);
-        assert_eq!(n(&insts, |i| matches!(i, MInst::VexAlu256 { op: sse::PSADBW, .. })), 1, "{insts:#?}");
+        assert_eq!(n(&insts, |i| matches!(i, MInst::VPsadbwZero { wide256: true, .. })), 1, "{insts:#?}");
         assert_eq!(count(&insts, sse::PAND), 0, "{insts:#?}");
         assert!(!scalarized(&insts), "{insts:#?}");
     }

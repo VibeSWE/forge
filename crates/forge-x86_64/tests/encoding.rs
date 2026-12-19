@@ -550,6 +550,10 @@ fn cases() -> Vec<Case> {
     t.c(testmi(B, mb(r13, 0), 0x80), "test byte ptr [r13], 0x80");
     t.c(testmi(W, mx(rax, r9, 2, 16), 0x100), "test word ptr [rax + r9*4 + 16], 0x100");
     t.c(testmi(L, mb(rsp, 8), 0x10000), "test dword ptr [rsp + 8], 0x10000");
+    // Wave 7.1: `TestMemImm` width narrowing (0..=0x7F -> byte, >=0 Q -> dword, 0x80 keeps dword).
+    t.c(testmi(Q, mb(rbp, -8), 0x7f), "test byte ptr [rbp - 8], 0x7f");
+    t.c(testmi(L, mb(rsi, 4), 0x1), "test byte ptr [rsi + 4], 1");
+    t.c(testmi(Q, mb(rdi, 16), 0x80), "test dword ptr [rdi + 16], 0x80");
     t.c(testmi(Q, mb(r12, -8), -2), "test qword ptr [r12 - 8], -2");
 
     let testi = |sz, rn, imm| MInst::TestImm { sz, rn, imm };
@@ -3412,6 +3416,11 @@ fn bmi_movbe_and_vex2_encodings_match_clang() {
     push(&mut cases, MInst::RepStosb, "rep stosb");
     push_avx(&mut cases, MInst::MemInline { kind: MemKind::SetZero, dst: rdi, src: rdi, len: 32 }, true, true, "vxorps xmm15, xmm15, xmm15; vmovups ymmword ptr [rdi], ymm15");
     push(&mut cases, MInst::MovImm { sz: Sz::Q, rd: rax, value: u64::MAX }, "xor eax, eax; dec rax");
+
+    // 9. Wave 7: `VPsadbwZero` (SSE2, AVX.128, AVX2.256 with low-reg `0xC5` VEX swap).
+    push(&mut cases, MInst::VPsadbwZero { wide256: false, rd: x(0), rn: x(0) }, "xorps xmm15, xmm15; psadbw xmm0, xmm15");
+    push_avx(&mut cases, MInst::VPsadbwZero { wide256: false, rd: x(2), rn: x(1) }, false, false, "vxorps xmm15, xmm15, xmm15; vpsadbw xmm2, xmm15, xmm1");
+    push_avx(&mut cases, MInst::VPsadbwZero { wide256: true, rd: x(3), rn: x(4) }, true, true, "vxorps xmm15, xmm15, xmm15; vpsadbw ymm3, ymm15, ymm4");
 
     check_bytes("bmi-movbe-vex2", &cases);
 }

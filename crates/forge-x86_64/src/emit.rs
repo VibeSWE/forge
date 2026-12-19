@@ -441,6 +441,12 @@ struct Emitter<'a> {
     /// block when `!asm_regs.contains(R11)` and cleared by any non-whitelisted
     /// instruction or RA edit).
     r11_const: Option<u64>,
+    /// Intra-block bitmask of hardware GPRs (`0..15`, never bit 4 `RSP`)
+    /// currently known to hold `0u64` (`wave7_spill_zero_and_bits.lean` §2).
+    zero_regs: u16,
+    /// Intra-block bitmask of hardware XMM/YMM registers (`0..15`) currently
+    /// known to hold all-zeros (`wave7_spill_zero_and_bits.lean` §3).
+    zero_xmms: u16,
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
@@ -1104,6 +1110,8 @@ fn emit_once(
         xscratch_busy: false,
         xscratch_mask: None,
         r11_const: None,
+        zero_regs: 0,
+        zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
         darwin,
@@ -2004,6 +2012,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VexMovmsk256 { .. }
         | MInst::Fma { .. }
         | MInst::VAlu { .. }
+        | MInst::VPsadbwZero { .. }
         | MInst::VAluImm { .. }
         | MInst::VAluPool { .. }
         | MInst::VAluPoolV { .. }
@@ -2041,11 +2050,24 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
             LoadOp::U32 | LoadOp::S8L | LoadOp::S16L | LoadOp::Be32 => 32,
             _ => return None,
         }),
-        MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
+        MInst::AluImm { op: AluOp::And, sz: sz @ (Sz::L | Sz::Q), rd, rn, imm, .. } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let bits = if imm >= 0 {
+                rn_bits.min(32 - imm.leading_zeros()).min(sz.bits())
+            } else {
+                rn_bits.min(sz.bits())
+            };
+            (rd, bits)
+        }
         MInst::AluImm { op: AluOp::Or | AluOp::Xor, sz: sz @ (Sz::L | Sz::Q), rd, rn, imm, .. } if imm >= 0 => {
             let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
             let imm_bits = 32 - imm.leading_zeros();
             (rd, rn_bits.max(imm_bits).min(sz.bits()))
+        }
+        MInst::AluImm { op: AluOp::Add, sz: sz @ (Sz::L | Sz::Q), rd, rn, imm, .. } if imm >= 0 => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let imm_bits = 32 - imm.leading_zeros();
+            (rd, rn_bits.max(imm_bits).saturating_add(1).min(sz.bits()))
         }
         MInst::Alu { op: AluOp::And, sz: sz @ (Sz::L | Sz::Q), rd, rn, rm, .. } => {
             let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
@@ -2057,10 +2079,47 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
             let rm_bits = rm.as_vreg().map_or(64, |v| widths[v.index()]);
             (rd, rn_bits.max(rm_bits).min(sz.bits()))
         }
+        MInst::Alu { op: AluOp::Add, sz: sz @ (Sz::L | Sz::Q), rd, rn, rm, .. } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let rm_bits = rm.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.max(rm_bits).saturating_add(1).min(sz.bits()))
+        }
+        MInst::AluMem { op: AluOp::And, sz: sz @ (Sz::L | Sz::Q), rd, rn, .. } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.min(sz.bits()))
+        }
+        MInst::Bmi { op: BmiOp::Andn, sz: sz @ (Sz::L | Sz::Q), rd, rm, .. } => {
+            let rm_bits = rm.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rm_bits.min(sz.bits()))
+        }
+        MInst::BmiUn { op: BmiUnOp::Blsr | BmiUnOp::Blsi, sz: sz @ (Sz::L | Sz::Q), rd, rn } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.min(sz.bits()))
+        }
+        MInst::Cmov { rd, rn, rm, .. } => {
+            // Sound even if RA assigns `rd == rn == rm` (`wave7_spill_zero_and_bits.lean` §4.1).
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let rm_bits = rm.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.max(rm_bits))
+        }
         MInst::ShiftImm { op: ShOp::Shr, sz: sz @ (Sz::L | Sz::Q), rd, rn, amt } if u32::from(amt) % sz.bits() != 0 => {
             let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
             let k = u32::from(amt) % sz.bits();
             (rd, rn_bits.min(sz.bits()).saturating_sub(k))
+        }
+        MInst::ShiftImm { op: ShOp::Shl, sz: sz @ (Sz::L | Sz::Q), rd, rn, amt } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let k = u32::from(amt) % sz.bits();
+            let bits = if k == 0 {
+                rn_bits
+            } else {
+                rn_bits.saturating_add(k).min(sz.bits())
+            };
+            (rd, bits)
+        }
+        MInst::Shift { op: ShOp::Shr, sz: sz @ (Sz::L | Sz::Q), rd, rn } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.min(sz.bits()))
         }
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
@@ -2071,6 +2130,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::LeaIndex { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } | MInst::VexMovmsk256 { rd, .. } => (rd, 32),
+        MInst::DoubleShift { sz: Sz::L, amt: Some(a), rd, .. } if a & 31 != 0 => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
         _ => return None,
     };
@@ -2377,7 +2437,7 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                                 AMode::Index { base, index, .. } => {
                                     (base.as_vreg().is_some() && index.as_vreg().is_some(), Some(base), Some(index))
                                 }
-                                AMode::Slot { .. } | AMode::InArg { .. } | AMode::OutArg { .. } => (true, None, None),
+                                AMode::Slot { .. } | AMode::InArg { .. } | AMode::OutArg { .. } | AMode::Spill(_) => (true, None, None),
                                 AMode::SlotIndex { index, .. } => (index.as_vreg().is_some(), Some(index), None),
                             };
                             let mut clobbered = false;
@@ -2617,6 +2677,134 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     widths.clear();
     widths.resize(nv, 64);
     let infos = std::mem::take(&mut lc.call_infos);
+
+    // Sound Knaster-Tarski post-fixpoint bit-width propagation across non-entry
+    // block parameters (`wave7_spill_zero_and_bits.lean` §4.5-4.6).
+    let mut param_edges: Vec<(u32, u32)> = Vec::new();
+    let mut tracked_params: Vec<u32> = Vec::new();
+    if !lc.params_pool.is_empty() && lc.mblocks.len() > 1 {
+        let mut id_to_idx = vec![NONE; lc.num_mblock_ids as usize];
+        for (idx, mb) in lc.mblocks.iter().enumerate() {
+            if (mb.id as usize) < id_to_idx.len() {
+                id_to_idx[mb.id as usize] = idx as u32;
+            }
+        }
+        let mut pred_counts = vec![0u32; lc.mblocks.len()];
+        let mut bad_block = vec![false; lc.mblocks.len()];
+        let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
+        for mb in &lc.mblocks {
+            if mb.start == mb.end {
+                continue;
+            }
+            let term = lc.insts[mb.end as usize - 1];
+            term_succs(&term, &lc.jt_targets, &mut succs);
+            if let MInst::Invoke { pad, .. } = term
+                && let Some(&pi) = id_to_idx.get(pad as usize)
+                && pi != NONE
+            {
+                bad_block[pi as usize] = true;
+            }
+            let args = &lc.args_pool[mb.args.0 as usize..mb.args.1 as usize];
+            let mut off = 0usize;
+            for &s in &succs {
+                let Some(&ti) = id_to_idx.get(s as usize) else { continue };
+                if ti == NONE {
+                    continue;
+                }
+                let tmb = &lc.mblocks[ti as usize];
+                let np = (tmb.params.1 - tmb.params.0) as usize;
+                pred_counts[ti as usize] += 1;
+                if off + np <= args.len() {
+                    let params = &lc.params_pool[tmb.params.0 as usize..tmb.params.1 as usize];
+                    for k in 0..np {
+                        param_edges.push((args[off + k].index() as u32, params[k].index() as u32));
+                    }
+                    off += np;
+                } else {
+                    bad_block[ti as usize] = true;
+                }
+            }
+            if off != args.len() {
+                for &s in &succs {
+                    if let Some(&ti) = id_to_idx.get(s as usize) && ti != NONE {
+                        bad_block[ti as usize] = true;
+                    }
+                }
+            }
+        }
+        for (bi, mb) in lc.mblocks.iter().enumerate().skip(1) {
+            if pred_counts[bi] == 0 || bad_block[bi] {
+                continue;
+            }
+            for &p in &lc.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
+                let pi = p.index();
+                if pi < nv && lc.vreg_class[pi] == RegClass::Int {
+                    widths[pi] = 0;
+                    tracked_params.push(pi as u32);
+                }
+            }
+        }
+    }
+    if !tracked_params.is_empty() {
+        let mut is_tracked = vec![false; nv];
+        for &p in &tracked_params {
+            is_tracked[p as usize] = true;
+        }
+        let mut prev_param_w = vec![0u32; nv];
+        let mut converged = false;
+        for round in 0..8 {
+            let mut changed = false;
+            for mi in lc.insts.iter() {
+                if let Some((rd, bits)) = unsigned_result(*mi, widths) && let Some(v) = rd.as_vreg() {
+                    let vi = v.index();
+                    if widths[vi] != bits {
+                        widths[vi] = bits;
+                        changed = true;
+                    }
+                } else if let MInst::Mulx { sz: Sz::L, hi, lo: Some(lo), .. } = *mi {
+                    if let Some(v) = hi.as_vreg() && widths[v.index()] != 32 {
+                        widths[v.index()] = 32;
+                        changed = true;
+                    }
+                    if let Some(v) = lo.as_vreg() && widths[v.index()] != 32 {
+                        widths[v.index()] = 32;
+                        changed = true;
+                    }
+                }
+            }
+            for &p in &tracked_params {
+                prev_param_w[p as usize] = widths[p as usize];
+            }
+            for &(a, p) in &param_edges {
+                let pi = p as usize;
+                if is_tracked[pi] {
+                    let aw = widths[a as usize];
+                    if aw > widths[pi] {
+                        widths[pi] = aw;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+            // Widen any still-growing loop param to 64 after round 4 so the lattice
+            // always reaches an exact sound post-fixpoint (`wave7_spill_zero_and_bits.lean` §4.6).
+            if round == 4 {
+                for &p in &tracked_params {
+                    let pi = p as usize;
+                    if widths[pi] > prev_param_w[pi] {
+                        widths[pi] = 64;
+                    }
+                }
+            }
+        }
+        if !converged {
+            widths.fill(64);
+        }
+    }
+
     for mi in lc.insts.iter_mut() {
         if let MInst::Ext { signed, from, rd, rn, .. } = *mi
             && let Some(v) = rn.as_vreg()
@@ -2930,6 +3118,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
         }
     }
     if peepholes() {
+        any |= fold_test_neg_pow2(lc, dead);
         any |= three_way_sbb(lc, &infos, uses, dead);
         any |= narrow_ext_tests(lc, &infos, uses, dead);
         any |= merge_const_stores(lc, &infos, dead);
@@ -2953,6 +3142,79 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     }
     lc.insts.truncate(w);
     forge_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w);
+}
+
+/// Rewrites `test $-2^k, r` (`k in 1..=7`) followed solely by `E`/`Ne` flag
+/// consumers into 3-4 byte macro-fusing `cmp $(2^k - 1), r` (`Be`/`A`)
+/// (`wave7_spill_zero_and_bits.lean` §5.1-5.2).
+fn fold_test_neg_pow2(lc: &mut LowerCtx, dead: &[bool]) -> bool {
+    let mut any = false;
+    for mb in &lc.mblocks {
+        let (start, end) = (mb.start as usize, mb.end as usize);
+        for i in start..end {
+            if dead[i] {
+                continue;
+            }
+            let MInst::TestImm { sz: sz @ (Sz::L | Sz::Q), rn, imm } = lc.insts[i] else { continue };
+            if !(-128..0).contains(&imm) {
+                continue;
+            }
+            let pow2 = (-imm) as u32;
+            if pow2 < 2 || !pow2.is_power_of_two() {
+                continue;
+            }
+            let mut readers = 0usize;
+            let mut ok = true;
+            let mut stop = end;
+            for k in (i + 1)..end {
+                if dead[k] {
+                    continue;
+                }
+                let mi = lc.insts[k];
+                if mi.reads_flags() {
+                    match mi {
+                        MInst::CondBr { cc: Cc::E | Cc::Ne, .. }
+                        | MInst::Setcc { cc: Cc::E | Cc::Ne, .. }
+                        | MInst::Cmov { cc: Cc::E | Cc::Ne, .. }
+                        | MInst::FCmov { cc: Cc::E | Cc::Ne, .. } => {
+                            readers += 1;
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !mi.keeps_flags() {
+                    stop = k;
+                    break;
+                }
+            }
+            if !ok || readers == 0 {
+                continue;
+            }
+            lc.insts[i] = MInst::CmpImm { sz, rn, imm: (pow2 - 1) as i32 };
+            for k in (i + 1)..stop {
+                if dead[k] {
+                    continue;
+                }
+                let remap = |cc: &mut Cc| match *cc {
+                    Cc::E => *cc = Cc::Be,
+                    Cc::Ne => *cc = Cc::A,
+                    _ => {}
+                };
+                match &mut lc.insts[k] {
+                    MInst::CondBr { cc, .. }
+                    | MInst::Setcc { cc, .. }
+                    | MInst::Cmov { cc, .. }
+                    | MInst::FCmov { cc, .. } => remap(cc),
+                    _ => {}
+                }
+            }
+            any = true;
+        }
+    }
+    any
 }
 
 /// `movzx r32, x8; test r32, r32` (or `cmp r32, imm` with an unsigned
@@ -3106,7 +3368,7 @@ fn split_amode(m: AMode) -> Option<(AMode, i64)> {
             (base.is_virtual() && index.is_virtual()).then_some((AMode::Index { base, index, shift, disp: 0 }, disp.into()))
         }
         AMode::Slot { slot, off } => Some((AMode::Slot { slot, off: 0 }, off.into())),
-        AMode::SlotIndex { .. } => None,
+        AMode::SlotIndex { .. } | AMode::Spill(_) => None,
         AMode::OutArg { off } => Some((AMode::OutArg { off: 0 }, off.into())),
         AMode::InArg { off } => Some((AMode::InArg { off: 0 }, off.into())),
     }
@@ -4408,6 +4670,7 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VConcat { rd, .. }
         | MInst::VHalfHi { rd, .. }
         | MInst::VexAlu256 { rd, .. }
+        | MInst::VPsadbwZero { rd, .. }
         | MInst::VexAluImm256 { rd, .. }
         | MInst::VexUn256 { rd, .. }
         | MInst::VexUnImm256 { rd, .. }
@@ -4444,11 +4707,96 @@ fn is_terminator_inst(mi: MInst) -> bool {
     )
 }
 
+/// Folds a dead integer spill-reload `Edit { from: Loc::Stack(s), to: Loc::Reg(p) }`
+/// directly into `mi` (`wave7_spill_zero_and_bits.lean` §1.1-1.3).
+fn fold_dead_spill_reload(
+    mi: MInst,
+    p: PReg,
+    slot: u32,
+    flags_live_after: bool,
+    block_tail: &[MInst],
+    dead_tail: &[bool],
+) -> Option<MInst> {
+    let pr = Reg::preg(p);
+    let mem = AMode::Spill(slot);
+    match mi {
+        MInst::Cmp { sz, rn, rm } if rm == pr && rn != pr => {
+            Some(MInst::CmpMem { sz, rn, mem })
+        }
+        MInst::Cmp { sz, rn, rm } if rn == pr && rm != pr => {
+            // `a == b` / `a != b` is symmetric: allow `cmp rm, [spill]` when all
+            // flag consumers in this block only read `E`/`Ne`.
+            let mut ok = true;
+            let mut has_reader = false;
+            for (idx, &kmi) in block_tail.iter().enumerate() {
+                if dead_tail.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                if kmi.reads_flags() {
+                    if matches!(
+                        kmi,
+                        MInst::CondBr { cc: Cc::E | Cc::Ne, .. }
+                            | MInst::Setcc { cc: Cc::E | Cc::Ne, .. }
+                            | MInst::Cmov { cc: Cc::E | Cc::Ne, .. }
+                            | MInst::FCmov { cc: Cc::E | Cc::Ne, .. }
+                    ) {
+                        has_reader = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !kmi.keeps_flags() {
+                    break;
+                }
+            }
+            (ok && has_reader).then_some(MInst::CmpMem { sz, rn: rm, mem })
+        }
+        MInst::Test { sz, rn, rm } if rn == pr && rm == pr => {
+            // `cmp $0, [spill]` matches `test r, r` on all 5 arithmetic flags
+            // (`wave7_spill_zero_and_bits.lean` §1.1-1.2).
+            Some(MInst::CmpMemImm { sz, mem, imm: 0 })
+        }
+        MInst::Test { sz, rn, rm } if rm == pr && rn != pr => {
+            Some(MInst::TestMem { sz, rn, mem })
+        }
+        MInst::Test { sz, rn, rm } if rn == pr && rm != pr => {
+            Some(MInst::TestMem { sz, rn: rm, mem })
+        }
+        MInst::CmpImm { sz, rn, imm } if rn == pr => {
+            Some(MInst::CmpMemImm { sz, mem, imm })
+        }
+        MInst::TestImm { sz, rn, imm } if rn == pr => {
+            Some(MInst::TestMemImm { sz, mem, imm })
+        }
+        MInst::Alu {
+            op: op @ (AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul),
+            sz,
+            flags,
+            rd,
+            rn,
+            rm,
+        } if (op != AluOp::Imul || matches!(sz, Sz::L | Sz::Q))
+            && rd != pr
+            && (flags || !flags_live_after) =>
+        {
+            if rm == pr && rn != pr {
+                Some(MInst::AluMem { op, sz, rd, rn, mem })
+            } else if op.commutes() && rn == pr && rm != pr {
+                Some(MInst::AluMem { op, sz, rd, rn: rm, mem })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Post-regalloc backward physical-register liveness over the emitted CFG to
 /// identify dead pure definitions (notably evicted rematerializable constants
-/// whose uses all became `Loc::Remat`). `lc.insts` is left untouched so
-/// `ec.remat_def` lookups stay valid; `emit_body` simply skips `dead_inst[i]`.
-fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
+/// whose uses all became `Loc::Remat`) and fold dead integer spill reloads
+/// into memory-operand instructions (`wave7_spill_zero_and_bits.lean` §1).
+fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
     ec.dead_inst.clear();
     ec.dead_inst.resize(lc.insts.len(), false);
     if !lc.asm.is_empty() || lc.insts.is_empty() {
@@ -4470,6 +4818,8 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
     }
     let mut live_in = vec![0u32; lc.mblocks.len()];
     let edits = &ec.ra_out.edits;
+    let mut dead_edit = vec![false; edits.len()];
+    let mut any_edit_folded = false;
     let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
     // Whether every branch goes to a block later in `live_blocks`, each
     // block listed once. The backward walk then reads the final live-in of
@@ -4551,6 +4901,9 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
                     }
                     while ek > 0 && edits[ek - 1].gap == i {
                         ek -= 1;
+                        if dead_edit[ek] {
+                            continue;
+                        }
                         let e = edits[ek];
                         if let Loc::Reg(p) = e.to
                             && is_ra_preg(p)
@@ -4573,8 +4926,9 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
                 break;
             }
         }
-        // Mark dead pure definitions using the converged liveness.
+        // Mark dead pure definitions and fold dead spill reloads using converged liveness.
         let mut newly_dead = false;
+        let fold_reloads = peepholes();
         for (pos, &li) in live_blocks.iter().enumerate().rev() {
             let mb = &lc.mblocks[li];
             if mb.start == mb.end {
@@ -4595,14 +4949,67 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
             }
             let mut ek = edits.partition_point(|e| e.gap < mb.end);
             for i in (mb.start..mb.end).rev() {
+                let gap_end = ek;
+                let mut gap_start = gap_end;
+                while gap_start > 0 && edits[gap_start - 1].gap == i {
+                    gap_start -= 1;
+                }
                 if !ec.dead_inst[i as usize] {
+                    let live_after = live;
                     let mut mi = lc.insts[i as usize];
                     if let Some(p) = dead_def_reg(mi)
-                        && (live & (1u32 << p.0)) == 0
+                        && (live_after & (1u32 << p.0)) == 0
                     {
                         ec.dead_inst[i as usize] = true;
                         newly_dead = true;
                     } else {
+                        if fold_reloads && gap_start < gap_end {
+                            let mut touched_regs = 0u32;
+                            let mut written_slots = smallvec::SmallVec::<[u32; 4]>::new();
+                            let tail_start = (i + 1) as usize;
+                            let tail_end = mb.end as usize;
+                            let flags_live_after = ec.scratch_bool.get(i as usize).copied().unwrap_or(true);
+                            for k in (gap_start..gap_end).rev() {
+                                if dead_edit[k] {
+                                    continue;
+                                }
+                                let e = edits[k];
+                                if e.class == RegClass::Int
+                                    && let (Loc::Stack(s), Loc::Reg(p)) = (e.from, e.to)
+                                    && is_ra_preg(p)
+                                    && (live_after & (1u32 << p.0)) == 0
+                                    && (touched_regs & (1u32 << p.0)) == 0
+                                    && !written_slots.contains(&s)
+                                    && let Some(folded) = fold_dead_spill_reload(
+                                        mi,
+                                        p,
+                                        s,
+                                        flags_live_after,
+                                        &lc.insts[tail_start..tail_end],
+                                        &ec.dead_inst[tail_start..tail_end],
+                                    )
+                                {
+                                    lc.insts[i as usize] = folded;
+                                    mi = folded;
+                                    dead_edit[k] = true;
+                                    any_edit_folded = true;
+                                    newly_dead = true;
+                                    break;
+                                }
+                                if let Loc::Reg(q) = e.to
+                                    && is_ra_preg(q)
+                                {
+                                    touched_regs |= 1u32 << q.0;
+                                } else if let Loc::Stack(ds) = e.to {
+                                    written_slots.push(ds);
+                                }
+                                if let Loc::Reg(q) | Loc::RematBase(_, Some(q)) = e.from
+                                    && is_ra_preg(q)
+                                {
+                                    touched_regs |= 1u32 << q.0;
+                                }
+                            }
+                        }
                         if let Some(clob) = mi.clobbers(&lc.call_infos) {
                             for p in clob.iter() {
                                 if is_ra_preg(p) {
@@ -4625,8 +5032,11 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
                         live = (live & !defs_mask) | uses_mask;
                     }
                 }
-                while ek > 0 && edits[ek - 1].gap == i {
+                while ek > gap_start {
                     ek -= 1;
+                    if dead_edit[ek] {
+                        continue;
+                    }
                     let e = edits[ek];
                     if let Loc::Reg(p) = e.to
                         && is_ra_preg(p)
@@ -4644,6 +5054,14 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
         if !newly_dead {
             break;
         }
+    }
+    if any_edit_folded {
+        let mut idx = 0usize;
+        ec.ra_out.edits.retain(|_| {
+            let keep = !dead_edit[idx];
+            idx += 1;
+            keep
+        });
     }
 }
 
@@ -4690,6 +5108,8 @@ fn emit_body(
             let mut pek = 0usize;
             em.xscratch_mask = None;
             em.r11_const = None;
+            em.zero_regs = 0;
+            em.zero_xmms = 0;
             for &(orig_i, mi) in &pb.insts {
                 em.scratch_busy = false;
                 em.xscratch_busy = false;
@@ -4708,6 +5128,7 @@ fn emit_body(
                 }
                 em.gap_flags_live = true;
                 em.emit_inst(&mi, next, &plan.pre_forward, &lc.jt_targets, flags_live)?;
+                em.update_zero_after_inst(&mi);
                 if track_dirty {
                     em.dirty_upper = step_dirty_upper(em.dirty_upper, &mi, em.infos, wide, em.frame.win64);
                 }
@@ -4729,6 +5150,8 @@ fn emit_body(
         em.prologue();
         em.xscratch_mask = None;
         em.r11_const = None;
+        em.zero_regs = 0;
+        em.zero_xmms = 0;
         for op in &plan.deferred {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -4736,6 +5159,7 @@ fn emit_body(
             match *op {
                 shrink_wrap::DeferredOp::Inst(mi) => {
                     em.emit_inst(&mi, NONE, forward, &lc.jt_targets, false)?;
+                    em.update_zero_after_inst(&mi);
                 }
                 shrink_wrap::DeferredOp::Edit(e) => {
                     em.emit_edit(e.from, e.to, e.class)?;
@@ -4820,6 +5244,8 @@ fn emit_body(
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.xscratch_mask = None;
         em.r11_const = None;
+        em.zero_regs = 0;
+        em.zero_xmms = 0;
         let r11_free = !lc.asm_regs.contains(R11);
         for i in mb.start..mb.end {
             em.scratch_busy = false;
@@ -4870,9 +5296,15 @@ fn emit_body(
                 em.grp1_rr(6, Sz::L, d, d);
                 em.setcc_zeroed = true;
                 em.r11_const = None;
+                em.zero_regs &= !(1u16 << d) & !(1u16 << R11H);
             }
             if r11_free && let MInst::StoreImm { sz, imm, mem } = mi {
                 em.emit_store_imm_cached(sz, imm, mem, flags_live, &lc.insts, dead_inst, edits, ek, i, mb.end);
+                if em.r11_const == Some(0) {
+                    em.zero_regs |= 1u16 << R11H;
+                } else if em.r11_const.is_some() {
+                    em.zero_regs &= !(1u16 << R11H);
+                }
             } else {
                 em.carry_live = if flags_live
                     && peepholes()
@@ -4887,6 +5319,7 @@ fn emit_body(
                 if !r11_preserving(&mi) {
                     em.r11_const = None;
                 }
+                em.update_zero_after_inst(&mi);
             }
             if track_dirty {
                 em.dirty_upper = step_dirty_upper(em.dirty_upper, &mi, em.infos, wide, em.frame.win64);
@@ -5059,6 +5492,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VHalfHi { .. }
         | MInst::VHalfHiStore { .. }
         | MInst::VexAlu256 { .. }
+        | MInst::VPsadbwZero { wide256: true, .. }
         | MInst::VexAluMem256 { .. }
         | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
@@ -5384,6 +5818,7 @@ fn r11_preserving(mi: &MInst) -> bool {
         | MInst::VConst { .. }
         | MInst::VConst256 { .. }
         | MInst::VAlu { .. }
+        | MInst::VPsadbwZero { .. }
         | MInst::VexAlu256 { .. } => true,
         MInst::Un { op: UnOp::Not | UnOp::Neg | UnOp::NegFlags | UnOp::Bswap, rd, rn, .. } => {
             rd == rn && rd.as_preg() != Some(R11)
@@ -5579,6 +6014,12 @@ impl Emitter<'_> {
             }
             self.grp1_rr(6, Sz::L, d, d);
             enc::rr(self.code, 0, true, 0xFF, 1, d, 0);
+            return;
+        }
+        // Under `-Oz` outside hot loops, `or $-1, r32` (3-4B) produces exact
+        // `0x0000_0000_FFFF_FFFF` via 32-bit zero-extension (`wave7_spill_zero_and_bits.lean` §5.3).
+        if self.min_size && !in_loop && !flags_live && v == u32::MAX as u64 {
+            self.grp1_ri(1, Sz::L, d, -1);
             return;
         }
         // Under `-Oz` outside hot loops, shrink 10-byte `movabs` into 7-9 bytes
@@ -6138,9 +6579,333 @@ impl Emitter<'_> {
             }
         }
     }
-    /// Emits `MInst::StoreImm`, reusing non-allocatable scratch `r11` across
-    /// repeated same-constant stores within a basic block (and `-Oz` singleton
-    /// zero `Q64` stores) per `wave3_abi_and_opts.lean` §1.
+    /// Picks an intra-block known-zero hardware GPR (`0..15`, never RSP),
+    /// preferring `r0..r3` for 8-bit stores (no REX) and `r0..r7` otherwise.
+    fn pick_zero_reg(&self, sz: Sz) -> Option<u8> {
+        let mut m = self.zero_regs & !(1u16 << 4);
+        if self.scratch_busy {
+            m &= !(1u16 << R11H);
+        }
+        if m == 0 {
+            return None;
+        }
+        if sz == Sz::B && (m & 0x000F) != 0 {
+            return Some((m & 0x000F).trailing_zeros() as u8);
+        }
+        if (m & 0x00FF) != 0 {
+            return Some((m & 0x00FF).trailing_zeros() as u8);
+        }
+        Some(m.trailing_zeros() as u8)
+    }
+
+    /// Picks an intra-block known-zero hardware XMM/YMM register (`0..15`),
+    /// preferring `xmm0..xmm7` for 2-byte `0xC5` VEX encoding.
+    fn pick_zero_xmm(&self) -> Option<u8> {
+        let mut m = self.zero_xmms;
+        if self.xscratch_busy {
+            m &= !(1u16 << self.frame.xscratch);
+        }
+        if m == 0 {
+            None
+        } else {
+            Some(m.trailing_zeros() as u8)
+        }
+    }
+
+    /// Updates `zero_regs` and `zero_xmms` after emitting `mi`, using a strict
+    /// positive whitelist (`wave7_spill_zero_and_bits.lean` §2.3 & §3.3).
+    fn update_zero_after_inst(&mut self, mi: &MInst) {
+        match *mi {
+            MInst::Call { .. } | MInst::CallInd { .. } => {
+                if let Some(clob) = mi.clobbers(self.infos) {
+                    for p in clob.iter() {
+                        if !is_xmm(p) {
+                            self.zero_regs &= !(1u16 << hw(p));
+                        } else if !is_upper(p) {
+                            self.zero_xmms &= !(1u16 << hw(p));
+                        }
+                    }
+                    self.zero_regs &= !(1u16 << R11H);
+                    self.zero_xmms &= !(1u16 << self.frame.xscratch);
+                } else {
+                    self.zero_regs = 0;
+                    self.zero_xmms = 0;
+                }
+            }
+            MInst::Mov { rd, rm } => {
+                let (d, s) = (hw(rd.to_preg()), hw(rm.to_preg()));
+                if (self.zero_regs & (1u16 << s)) != 0 {
+                    self.zero_regs |= 1u16 << d;
+                } else {
+                    self.zero_regs &= !(1u16 << d);
+                }
+            }
+            MInst::MovImm { sz, rd, value } => {
+                let d = hw(rd.to_preg());
+                let v = if sz == Sz::L { value & 0xffff_ffff } else { value };
+                if v == 0 {
+                    self.zero_regs |= 1u16 << d;
+                } else {
+                    self.zero_regs &= !(1u16 << d);
+                }
+            }
+            MInst::VMov { rd, rn } => {
+                let (dp, np) = (rd.to_preg(), rn.to_preg());
+                if !is_upper(dp) {
+                    let d = hw(dp);
+                    if !is_upper(np) && (self.zero_xmms & (1u16 << hw(np))) != 0 {
+                        self.zero_xmms |= 1u16 << d;
+                    } else {
+                        self.zero_xmms &= !(1u16 << d);
+                    }
+                }
+            }
+            MInst::FMov { rd, .. } => {
+                let dp = rd.to_preg();
+                if !is_upper(dp) {
+                    self.zero_xmms &= !(1u16 << hw(dp));
+                }
+            }
+            MInst::VConst { rd, bits } => {
+                let dp = rd.to_preg();
+                if !is_upper(dp) {
+                    let d = hw(dp);
+                    if bits == [0, 0] {
+                        self.zero_xmms |= 1u16 << d;
+                    } else {
+                        self.zero_xmms &= !(1u16 << d);
+                    }
+                }
+            }
+            MInst::VConst256 { rd, bits } => {
+                let dp = rd.to_preg();
+                if !is_upper(dp) {
+                    let d = hw(dp);
+                    if bits == [0, 0, 0, 0] {
+                        self.zero_xmms |= 1u16 << d;
+                    } else {
+                        self.zero_xmms &= !(1u16 << d);
+                    }
+                }
+            }
+            MInst::FConst { sz, rd, bits } => {
+                let dp = rd.to_preg();
+                if !is_upper(dp) {
+                    let d = hw(dp);
+                    let b = match sz {
+                        FSz::H => bits & 0xffff,
+                        FSz::S => bits & 0xffff_ffff,
+                        FSz::D => bits,
+                    };
+                    if b == 0 {
+                        self.zero_xmms |= 1u16 << d;
+                    } else {
+                        self.zero_xmms &= !(1u16 << d);
+                    }
+                }
+            }
+            MInst::StoreImm { .. }
+            | MInst::Store { .. }
+            | MInst::Load { .. }
+            | MInst::LoadSymbol { .. }
+            | MInst::LoadTable { .. }
+            | MInst::LoadFs { .. }
+            | MInst::TlsLoad { .. }
+            | MInst::TlsStore { .. }
+            | MInst::Lea { .. }
+            | MInst::LeaIndex { .. }
+            | MInst::StackAddr { .. }
+            | MInst::SymbolAddr { .. }
+            | MInst::Ext { .. }
+            | MInst::Cmp { .. }
+            | MInst::CmpImm { .. }
+            | MInst::CmpMem { .. }
+            | MInst::CmpMemImm { .. }
+            | MInst::Test { .. }
+            | MInst::TestImm { .. }
+            | MInst::TestMem { .. }
+            | MInst::TestMemImm { .. }
+            | MInst::Bt { .. }
+            | MInst::BtImm { .. }
+            | MInst::FCmp { .. }
+            | MInst::FCmpMem { .. }
+            | MInst::VTest { .. }
+            | MInst::Alu { .. }
+            | MInst::AluImm { .. }
+            | MInst::AluMem { .. }
+            | MInst::AluMemImm { .. }
+            | MInst::AluMemReg { .. }
+            | MInst::Un { .. }
+            | MInst::Shift { .. }
+            | MInst::ShiftImm { .. }
+            | MInst::DoubleShift { .. }
+            | MInst::ImulMemImm { .. }
+            | MInst::Bmi { .. }
+            | MInst::BmiUn { .. }
+            | MInst::Rorx { .. }
+            | MInst::Crc32 { .. }
+            | MInst::Bit { .. }
+            | MInst::Setcc { .. }
+            | MInst::SbbMask { .. }
+            | MInst::Cmov { .. }
+            | MInst::FCmov { .. }
+            | MInst::VAlu { .. }
+            | MInst::VPsadbwZero { .. }
+            | MInst::VAluImm { .. }
+            | MInst::VAluMem { .. }
+            | MInst::VAluPool { .. }
+            | MInst::VAluPoolV { .. }
+            | MInst::VUn { .. }
+            | MInst::VUnImm { .. }
+            | MInst::VUnMem { .. }
+            | MInst::VShiftImm { .. }
+            | MInst::VInsr { .. }
+            | MInst::VExtr { .. }
+            | MInst::VExtrHiF64 { .. }
+            | MInst::VMovmsk { .. }
+            | MInst::VConcat { .. }
+            | MInst::VConcatMem { .. }
+            | MInst::VHalfHi { .. }
+            | MInst::VHalfHiStore { .. }
+            | MInst::VexAlu256 { .. }
+            | MInst::VexAluImm256 { .. }
+            | MInst::VexAluMem256 { .. }
+            | MInst::VexAluPool256 { .. }
+            | MInst::VexUn256 { .. }
+            | MInst::VexUnImm256 { .. }
+            | MInst::VexUnMem256 { .. }
+            | MInst::VexShiftImm256 { .. }
+            | MInst::VexBlendv { .. }
+            | MInst::VexBlendv256 { .. }
+            | MInst::VexMovmsk256 { .. }
+            | MInst::VexPtest256 { .. }
+            | MInst::VexBroadcastMem { .. }
+            | MInst::VexBroadcastSym { .. }
+            | MInst::Fma { .. }
+            | MInst::FNegAbs { .. }
+            | MInst::FCopysign { .. }
+            | MInst::FMinMax { .. }
+            | MInst::IntToF { .. }
+            | MInst::CvtFToSi { .. }
+            | MInst::GprToXmm { .. }
+            | MInst::XmmToGpr { .. }
+            | MInst::F16Cvt { .. }
+            | MInst::Prefetch { .. } => {
+                let mut tmp = *mi;
+                let infos = self.infos;
+                let mut clr_g = 0u16;
+                let mut clr_x = 0u16;
+                tmp.visit_operands(infos, &mut |r, k| {
+                    if k != OperandKind::Use {
+                        let p = r.to_preg();
+                        if !is_xmm(p) {
+                            clr_g |= 1u16 << hw(p);
+                        } else if !is_upper(p) {
+                            clr_x |= 1u16 << hw(p);
+                        }
+                    }
+                });
+                self.zero_regs &= !clr_g;
+                self.zero_xmms &= !clr_x;
+                if !r11_preserving(mi) {
+                    self.zero_regs &= !(1u16 << R11H);
+                }
+                let preserves_xscratch = matches!(
+                    mi,
+                    MInst::StoreImm { .. }
+                        | MInst::Store { .. }
+                        | MInst::Load { .. }
+                        | MInst::LoadSymbol { .. }
+                        | MInst::LoadTable { .. }
+                        | MInst::LoadFs { .. }
+                        | MInst::TlsLoad { .. }
+                        | MInst::TlsStore { .. }
+                        | MInst::Lea { .. }
+                        | MInst::LeaIndex { .. }
+                        | MInst::StackAddr { .. }
+                        | MInst::SymbolAddr { .. }
+                        | MInst::Ext { .. }
+                        | MInst::Cmp { .. }
+                        | MInst::CmpImm { .. }
+                        | MInst::CmpMem { .. }
+                        | MInst::CmpMemImm { .. }
+                        | MInst::Test { .. }
+                        | MInst::TestImm { .. }
+                        | MInst::TestMem { .. }
+                        | MInst::TestMemImm { .. }
+                        | MInst::Bt { .. }
+                        | MInst::BtImm { .. }
+                        | MInst::FCmp { .. }
+                        | MInst::FCmpMem { .. }
+                        | MInst::VTest { .. }
+                        | MInst::Alu { .. }
+                        | MInst::AluImm { .. }
+                        | MInst::AluMem { .. }
+                        | MInst::AluMemImm { .. }
+                        | MInst::AluMemReg { .. }
+                        | MInst::Un { .. }
+                        | MInst::Shift { .. }
+                        | MInst::ShiftImm { .. }
+                        | MInst::DoubleShift { .. }
+                        | MInst::ImulMemImm { .. }
+                        | MInst::Bmi { .. }
+                        | MInst::BmiUn { .. }
+                        | MInst::Rorx { .. }
+                        | MInst::Crc32 { .. }
+                        | MInst::Bit { .. }
+                        | MInst::Setcc { .. }
+                        | MInst::SbbMask { .. }
+                        | MInst::Cmov { .. }
+                        | MInst::VPsadbwZero { .. }
+                        | MInst::VUnImm { .. }
+                        | MInst::VUnMem { .. }
+                        | MInst::VExtr { .. }
+                        | MInst::VExtrHiF64 { .. }
+                        | MInst::VMovmsk { .. }
+                        | MInst::VHalfHi { .. }
+                        | MInst::VHalfHiStore { .. }
+                        | MInst::VexAlu256 { .. }
+                        | MInst::VexAluImm256 { .. }
+                        | MInst::VexAluMem256 { .. }
+                        | MInst::VexAluPool256 { .. }
+                        | MInst::VexUn256 { .. }
+                        | MInst::VexUnImm256 { .. }
+                        | MInst::VexUnMem256 { .. }
+                        | MInst::VexShiftImm256 { .. }
+                        | MInst::VexMovmsk256 { .. }
+                        | MInst::VexPtest256 { .. }
+                        | MInst::VexBroadcastMem { .. }
+                        | MInst::VexBroadcastSym { .. }
+                        | MInst::GprToXmm { .. }
+                        | MInst::XmmToGpr { .. }
+                        | MInst::IntToF { .. }
+                        | MInst::CvtFToSi { .. }
+                        | MInst::Prefetch { .. }
+                ) || (self.frame.avx
+                    && matches!(
+                        mi,
+                        MInst::VAlu { .. } | MInst::VAluImm { .. } | MInst::VAluMem { .. } | MInst::VShiftImm { .. }
+                    ));
+                if !preserves_xscratch {
+                    self.zero_xmms &= !(1u16 << self.frame.xscratch);
+                }
+            }
+            _ => {
+                self.zero_regs = 0;
+                self.zero_xmms = 0;
+            }
+        }
+        self.zero_regs &= !(1u16 << 4);
+        if self.r11_const == Some(0) && !self.scratch_busy {
+            self.zero_regs |= 1u16 << R11H;
+        } else if self.r11_const.is_some() {
+            self.zero_regs &= !(1u16 << R11H);
+        }
+    }
+
+    /// Emits `MInst::StoreImm`, reusing any intra-block known-zero GPR (`zero_regs`)
+    /// or non-allocatable scratch `r11` across repeated same-constant stores within
+    /// a basic block (`wave3_abi_and_opts.lean` §1, `wave7_spill_zero_and_bits.lean` §2).
     #[allow(clippy::too_many_arguments)]
     fn emit_store_imm_cached(
         &mut self,
@@ -6156,12 +6921,19 @@ impl Emitter<'_> {
         block_end: u32,
     ) {
         let m = self.amode(mem);
-        if !peepholes() || m.base == R11H || m.index == R11H {
+        if !peepholes() {
+            self.store_imm(sz, m, imm);
+            return;
+        }
+        if imm == 0 && let Some(z) = self.pick_zero_reg(sz) {
+            self.store(sz, z, m);
+            return;
+        }
+        if m.base == R11H || m.index == R11H {
             self.store_imm(sz, m, imm);
             return;
         }
         let val = imm as i64 as u64;
-        // Fast hit: `r11` already holds `val` (or `0` at any narrower width).
         if (matches!(sz, Sz::Q | Sz::L) && self.r11_const == Some(val))
             || (imm == 0 && self.r11_const == Some(0))
         {
@@ -6172,8 +6944,6 @@ impl Emitter<'_> {
             self.store_imm(sz, m, imm);
             return;
         }
-        // Look ahead up to 16 instructions in this block (stopping at any RA edit
-        // or non-whitelisted instruction) to see if caching `val` in `r11` pays off.
         const WINDOW: u32 = 16;
         let limit = block_end.min(cur_i + 1 + WINDOW);
         let mut scan_ek = ek;
@@ -6183,7 +6953,30 @@ impl Emitter<'_> {
             while scan_ek < edits.len() && edits[scan_ek].gap < j {
                 scan_ek += 1;
             }
-            if scan_ek < edits.len() && edits[scan_ek].gap == j {
+            let mut clobbered = false;
+            while scan_ek < edits.len() && edits[scan_ek].gap == j {
+                let e = edits[scan_ek];
+                let fscratch = e.class != RegClass::Int;
+                let may_clobber_r11 = (!fscratch && (e.to == Loc::Scratch || e.from == Loc::Scratch))
+                    || e.to == Loc::Reg(R11)
+                    || matches!(e.from, Loc::RematBase(..))
+                    || (matches!(e.from, Loc::Stack(_)) && matches!(e.to, Loc::Stack(_)));
+                if may_clobber_r11 {
+                    clobbered = true;
+                    break;
+                }
+                if let (Loc::Remat(v), Loc::Stack(_)) = (e.from, e.to) {
+                    let di = self.remat_def[v as usize];
+                    if let Some(MInst::MovImm { sz: msz, value, .. }) = insts.get(di as usize) {
+                        let ev = if *msz == Sz::L { value & 0xffff_ffff } else { *value };
+                        if ev == val {
+                            extra_q += 1;
+                        }
+                    }
+                }
+                scan_ek += 1;
+            }
+            if clobbered {
                 break;
             }
             if dead_inst.get(j as usize).copied().unwrap_or(false) {
@@ -6411,6 +7204,7 @@ impl Emitter<'_> {
                     Mem::base(RSPH, below + 8 + off + self.rsp_bias)
                 }
             }
+            AMode::Spill(s) => self.spill(s),
         }
     }
 
@@ -6957,23 +7751,68 @@ impl Emitter<'_> {
                 self.scratch_busy = true;
             }
         }
+        match (reg_of(from), reg_of(to)) {
+            (Some(a), Some(b)) => match (is_xmm(a), is_xmm(b)) {
+                (false, false) => {
+                    let (ah, bh) = (hw(a), hw(b));
+                    if (self.zero_regs & (1u16 << ah)) != 0 {
+                        self.zero_regs |= (1u16 << bh) & !(1u16 << 4);
+                    } else {
+                        self.zero_regs &= !(1u16 << bh);
+                    }
+                }
+                (true, true) => {
+                    if !is_upper(b) {
+                        let bh = hw(b);
+                        if !is_upper(a) && (self.zero_xmms & (1u16 << hw(a))) != 0 {
+                            self.zero_xmms |= 1u16 << bh;
+                        } else {
+                            self.zero_xmms &= !(1u16 << bh);
+                        }
+                    }
+                }
+                (true, false) => self.zero_regs &= !(1u16 << hw(b)),
+                (false, true) => {
+                    if !is_upper(b) {
+                        self.zero_xmms &= !(1u16 << hw(b));
+                    }
+                }
+            },
+            (None, Some(b)) => {
+                if !is_xmm(b) {
+                    self.zero_regs &= !(1u16 << hw(b));
+                } else if !is_upper(b) {
+                    self.zero_xmms &= !(1u16 << hw(b));
+                }
+            }
+            (None, None) => {
+                if self.xscratch_busy {
+                    self.zero_regs &= !(1u16 << R11H);
+                } else {
+                    self.zero_xmms &= !(1u16 << self.frame.xscratch);
+                }
+            }
+            (Some(_), None) => {}
+        }
         Ok(())
     }
 
     /// Stores a 64-bit immediate without flag changes.
     ///
-    /// When `v` does not fit in a sign-extended 32-bit immediate and the
-    /// integer scratch register (`r11`) is free, materializes `v` into `r11`
-    /// and emits one 64-bit store instead of two 32-bit stores, avoiding a
-    /// store-forwarding stall on a subsequent 64-bit reload.
+    /// When `v` is `0` and any GPR is already known zero, stores that register
+    /// directly (4 bytes vs 7-8 bytes); when `v` does not fit in a sign-extended
+    /// 32-bit immediate and `r11` is free, materializes `v` into `r11`.
     fn store_imm64(&mut self, m: Mem, v: u64) {
-        if !self.scratch_busy && self.r11_const == Some(v) && m.base != R11H && m.index != R11H {
+        if v == 0 && peepholes() && let Some(z) = self.pick_zero_reg(Sz::Q) {
+            self.store64(z, m);
+        } else if !self.scratch_busy && self.r11_const == Some(v) && m.base != R11H && m.index != R11H {
             self.store64(R11H, m);
         } else if v as i64 == (v as i64 as i32) as i64 {
             self.store_imm(Sz::Q, m, v as i64 as i32);
         } else if !self.scratch_busy {
             self.mov_ri(R11H, v);
             self.r11_const = Some(v);
+            self.zero_regs &= !(1u16 << R11H);
             self.store64(R11H, m);
         } else {
             self.store_imm(Sz::L, m, v as u32 as i32);
@@ -7003,10 +7842,22 @@ impl Emitter<'_> {
         match (self.insts[di as usize], to) {
             (MInst::MovImm { sz, value, .. }, Loc::Reg(p)) => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
-                if value == 0 && !self.gap_flags_live {
-                    self.grp1_rr(6, Sz::L, hw(p), hw(p));
+                let d = hw(p);
+                if value == 0 {
+                    if peepholes() && (self.zero_regs & (1u16 << d)) != 0 {
+                        return Ok(());
+                    }
+                    if !self.gap_flags_live {
+                        self.grp1_rr(6, Sz::L, d, d);
+                    } else if peepholes() && let Some(z) = self.pick_zero_reg(Sz::L) {
+                        self.mov_rr(Sz::L, d, z);
+                    } else {
+                        self.mov_ri_compact(d, 0, self.gap_flags_live);
+                    }
+                    self.zero_regs |= (1u16 << d) & !(1u16 << 4);
                 } else {
-                    self.mov_ri_compact(hw(p), value, self.gap_flags_live);
+                    self.mov_ri_compact(d, value, self.gap_flags_live);
+                    self.zero_regs &= !(1u16 << d);
                 }
             }
             (MInst::MovImm { sz, value, .. }, Loc::Stack(s)) => {
@@ -7018,7 +7869,24 @@ impl Emitter<'_> {
                 if is_xmm(p) {
                     self.fconst(sz, hw(p), bits);
                 } else {
-                    self.mov_ri_compact(hw(p), if sz == FSz::H { bits & 0xffff } else { bits }, self.gap_flags_live);
+                    let val = if sz == FSz::H { bits & 0xffff } else { bits };
+                    let d = hw(p);
+                    if val == 0 {
+                        if peepholes() && (self.zero_regs & (1u16 << d)) != 0 {
+                            return Ok(());
+                        }
+                        if !self.gap_flags_live {
+                            self.grp1_rr(6, Sz::L, d, d);
+                        } else if peepholes() && let Some(z) = self.pick_zero_reg(Sz::L) {
+                            self.mov_rr(Sz::L, d, z);
+                        } else {
+                            self.mov_ri_compact(d, 0, self.gap_flags_live);
+                        }
+                        self.zero_regs |= (1u16 << d) & !(1u16 << 4);
+                    } else {
+                        self.mov_ri_compact(d, val, self.gap_flags_live);
+                        self.zero_regs &= !(1u16 << d);
+                    }
                 }
             }
             (MInst::FConst { sz, bits, .. }, Loc::Stack(s)) => {
@@ -7065,12 +7933,14 @@ impl Emitter<'_> {
             }
             (MInst::VConst512 { idx, .. }, Loc::Stack(s)) => {
                 self.vconst512(self.frame.xscratch, self.consts512[idx as usize]);
+                self.zero_xmms &= !(1u16 << self.frame.xscratch);
                 let m = self.spill(s);
                 self.vmovups512_st(self.frame.xscratch, m);
             }
             (MInst::StackAddr { slot, off, .. }, Loc::Reg(p)) => {
                 let m = self.amode(AMode::Slot { slot, off });
                 self.lea(Sz::Q, hw(p), m);
+                self.zero_regs &= !(1u16 << hw(p));
             }
             (MInst::StackAddr { slot, off, .. }, Loc::Stack(s)) => {
                 if self.scratch_busy {
@@ -7084,11 +7954,14 @@ impl Emitter<'_> {
                 if self.scratch_busy {
                     self.rsp_bias -= 8;
                     self.pop(R11H);
+                } else {
+                    self.zero_regs &= !(1u16 << R11H);
                 }
             }
             (MInst::SymbolAddr { target, offset, got: false, .. }, Loc::Reg(p)) => {
                 let at = enc::rm(self.code, 0, true, 0x8D, hw(p), Mem::rip(), false);
                 self.reloc(at, RelocKind::X86PcRel32, target, offset as i64);
+                self.zero_regs &= !(1u16 << hw(p));
             }
             (MInst::SymbolAddr { target, offset, got: false, .. }, Loc::Stack(s)) => {
                 if self.scratch_busy {
@@ -7102,6 +7975,8 @@ impl Emitter<'_> {
                 if self.scratch_busy {
                     self.rsp_bias -= 8;
                     self.pop(R11H);
+                } else {
+                    self.zero_regs &= !(1u16 << R11H);
                 }
             }
             _ => return err("bad rematerialization"),
@@ -7138,6 +8013,7 @@ impl Emitter<'_> {
         match to {
             Loc::Reg(p) if !is_xmm(p) => {
                 self.lea(sz, hw(p), Mem::base(src_hw, disp));
+                self.zero_regs &= !(1u16 << hw(p));
             }
             Loc::Stack(s) => {
                 let save = self.scratch_busy || base.is_none();
@@ -7151,6 +8027,8 @@ impl Emitter<'_> {
                 if save {
                     self.rsp_bias -= 8;
                     self.pop(R11H);
+                } else {
+                    self.zero_regs &= !(1u16 << R11H);
                 }
             }
             _ => return err("bad remat_base destination"),
@@ -7165,19 +8043,29 @@ impl Emitter<'_> {
             FSz::D => bits,
         };
         if bits == 0 {
+            if peepholes() && (self.zero_xmms & (1u16 << rd)) != 0 {
+                return;
+            }
             self.sse(sse::XORPS, rd, rd);
+            self.zero_xmms |= 1u16 << rd;
         } else {
             let (op, size) = match sz {
                 FSz::H | FSz::S => (sse::MOVSS, 4),
                 FSz::D => (sse::MOVSD, 8),
             };
             self.sse_pool(op, rd, bits as u128, size);
+            self.zero_xmms &= !(1u16 << rd);
         }
     }
     fn vconst(&mut self, rd: u8, bits: [u64; 2]) {
         if bits == [0, 0] {
+            if peepholes() && (self.zero_xmms & (1u16 << rd)) != 0 {
+                return;
+            }
             // One byte shorter than `pxor`, and a zeroing idiom like it.
             self.sse(sse::XORPS, rd, rd);
+            self.zero_xmms |= 1u16 << rd;
+            return;
         } else if bits == [u64::MAX, u64::MAX] {
             self.sse(sse::PCMPEQD, rd, rd);
         } else if let Some(q) = uniform_u64(&bits) && let Some(mask) = classify_uniform_synth(q) {
@@ -7201,11 +8089,17 @@ impl Emitter<'_> {
         } else {
             self.sse_pool(sse::MOVUPS, rd, bits[0] as u128 | (bits[1] as u128) << 64, 16);
         }
+        self.zero_xmms &= !(1u16 << rd);
     }
     fn vconst256(&mut self, rd: u8, bits: [u64; 4]) {
         if bits == [0, 0, 0, 0] {
+            if peepholes() && (self.zero_xmms & (1u16 << rd)) != 0 {
+                return;
+            }
             // VEX.128 vxorps zeroes the full 256-bit YMM register.
             enc::vex_rr(self.code, VexMap::Of, VexPp::None, false, false, 0x57, rd, rd, rd);
+            self.zero_xmms |= 1u16 << rd;
+            return;
         } else if bits == [u64::MAX; 4] && self.frame.avx2 {
             enc::vex_rr(self.code, VexMap::Of, VexPp::P66, false, true, 0x76, rd, rd, rd);
         } else if self.frame.avx2 && let Some(q) = uniform_u64(&bits) && let Some(mask) = classify_uniform_synth(q) {
@@ -7263,6 +8157,7 @@ impl Emitter<'_> {
             let at = self.vmovups256_ld(rd, Mem::rip());
             self.push_pool_fix(at, idx, false);
         }
+        self.zero_xmms &= !(1u16 << rd);
     }
 
     // ----------------------------------------------------- instructions
@@ -7664,10 +8559,15 @@ impl Emitter<'_> {
             }
             MInst::MovImm { sz, rd, value } => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
-                if value == 0 && !flags_live {
-                    self.grp1_rr(6, Sz::L, h(rd), h(rd));
+                let d = h(rd);
+                if value == 0 && peepholes() && (self.zero_regs & (1u16 << d)) != 0 {
+                    self.num_insts -= 1;
+                } else if value == 0 && !flags_live {
+                    self.grp1_rr(6, Sz::L, d, d);
+                } else if value == 0 && peepholes() && let Some(z) = self.pick_zero_reg(Sz::L) {
+                    self.mov_rr(Sz::L, d, z);
                 } else {
-                    self.mov_ri_compact(h(rd), value, flags_live);
+                    self.mov_ri_compact(d, value, flags_live);
                 }
             }
             MInst::Alu { op, sz, flags, rd, rn, rm } => {
@@ -7807,6 +8707,15 @@ impl Emitter<'_> {
             }
             MInst::TestMemImm { sz, mem, imm } => {
                 let m = self.amode(mem);
+                // Narrow little-endian `test mem, imm` on `0..=0x7F` (L/Q -> B, -4B)
+                // and `0..=0x7FFF_FFFF` (Q -> L, -1B) (`wave7_spill_zero_and_bits.lean` §1.4-1.5).
+                let sz = if peepholes() && matches!(sz, Sz::L | Sz::Q) && (0..=0x7F).contains(&imm) {
+                    Sz::B
+                } else if peepholes() && sz == Sz::Q && imm >= 0 {
+                    Sz::L
+                } else {
+                    sz
+                };
                 let opcode = if sz == Sz::B { 0xf6 } else { 0xf7 };
                 enc::rm(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opcode, 0, m, false);
                 match sz {
@@ -8495,6 +9404,39 @@ impl Emitter<'_> {
                     self.sse(op, d, n);
                 } else {
                     self.two_addr_x(d, n, d == m, |me, d| me.sse(op, d, m));
+                }
+            }
+            MInst::VPsadbwZero { wide256, rd, rn } => {
+                let (d, n) = (h(rd), h(rn));
+                if self.frame.avx {
+                    let z = if let Some(z) = self.pick_zero_xmm() {
+                        z
+                    } else {
+                        let x = self.frame.xscratch;
+                        self.xscratch_mask = None;
+                        enc::vex_rr(self.code, VexMap::Of, VexPp::None, false, false, 0x57, x, x, x);
+                        self.zero_xmms |= 1u16 << x;
+                        x
+                    };
+                    // `vpsadbw(rn, 0) == vpsadbw(0, rn)` (`wave7_spill_zero_and_bits.lean` §3.1):
+                    // put the low register (`< 8`) in `rm` for 2-byte `0xC5` VEX encoding.
+                    let (mut a, mut b) = (n, z);
+                    if a < 8 && b >= 8 {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    enc::vex_rr(self.code, VexMap::Of, VexPp::P66, false, wide256, 0xF6, d, a, b);
+                } else {
+                    debug_assert!(!wide256, "256-bit VPsadbwZero requires AVX");
+                    let z = if let Some(z) = self.pick_zero_xmm() {
+                        z
+                    } else {
+                        let x = self.frame.xscratch;
+                        self.xscratch_mask = None;
+                        enc::rr(self.code, 0, false, 0x0F57, x, x, 0);
+                        self.zero_xmms |= 1u16 << x;
+                        x
+                    };
+                    self.two_addr_x(d, n, d == z, |me, dst| me.sse(sse::PSADBW, dst, z));
                 }
             }
             MInst::VAluImm { op, rd, rn, rm, imm } => {
@@ -9929,6 +10871,8 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         xscratch_busy: false,
         xscratch_mask: None,
         r11_const: None,
+        zero_regs: 0,
+        zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
         darwin: true,
