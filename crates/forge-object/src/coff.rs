@@ -36,7 +36,7 @@ use object::pe;
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, StreamingBuffer, Symbol, SymbolId, SymbolSection, WritableBuffer};
 use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
-use crate::fold::{ANON_DATA_PREFIX, fold_identical_tagged};
+use crate::fold::{ANON_DATA_PREFIX, data_rep_align, fold_identical_tagged, func_rep_props};
 use crate::symbols::Symbols;
 use crate::{ObjectError, ObjectOptions};
 
@@ -169,8 +169,20 @@ fn build<'a>(
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
-    let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, amd64 && opts.fold_identical, &fold_tags);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[], &[]);
+    let (rep_func_align, rep_cold) = func_rep_props(funcs, &fcanon);
+    let rep_data_align = data_rep_align(decls, &dcanon);
+    let mut rep_ir_cold: Vec<bool> = funcs
+        .iter()
+        .map(|(id, cf)| {
+            let d = decls.func(*id);
+            cf.cold || (decls.whole_program && (d.cold || d.noreturn))
+        })
+        .collect();
+    for (k, (id, cf)) in funcs.iter().enumerate() {
+        let d = decls.func(*id);
+        rep_ir_cold[fcanon[k] as usize] &= cf.cold || (decls.whole_program && (d.cold || d.noreturn));
+    }
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // Count canonical definitions. A frameless leaf has no unwind sections, and a
     // folded alias adds a symbol to its representative's existing section.
@@ -239,7 +251,7 @@ fn build<'a>(
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
         }
-        let cold = cf.cold || (decls.whole_program && (d.cold || d.noreturn));
+        let cold = rep_ir_cold[k];
         let pack = amd64 && fine && opts.function_sections && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
         let key = pack.then(|| (groups[k], cold));
         let leader = key.map_or(k, |key| *text_by_group.entry(key).or_insert(k));
@@ -247,7 +259,7 @@ fn build<'a>(
         let sec = if leader != k {
             placements[leader].0
         } else if own_section(d.linkage) {
-            let sec = if (cf.cold || (amd64 && cold)) && d.linkage != Linkage::Weak {
+            let sec = if (rep_cold[k] || (amd64 && cold)) && d.linkage != Linkage::Weak {
                 // COFF linkers merge dollar-suffixed sections into `.text` in
                 // lexicographical order. `.text$z` sorts after both `.text` and
                 // MSVC's `.text$mn`, keeping cold and abort code off hot pages.
@@ -259,7 +271,7 @@ fn build<'a>(
             };
             obj.section_symbol(sec);
             sec
-        } else if cf.cold {
+        } else if rep_cold[k] {
             *shared_cold_text.get_or_insert_with(|| {
                 let s = obj.add_section(Vec::new(), b".text$z".to_vec(), SectionKind::Text);
                 obj.section_symbol(s);
@@ -289,7 +301,7 @@ fn build<'a>(
             flags: SymbolFlags::None,
         });
         syms.funcs[id.index()] = Some(sym);
-        let align = cf.align.max(if amd64 { 1 } else { 4 }) as u64;
+        let align = rep_func_align[k].max(if amd64 { 1 } else { 4 }) as u64;
         if amd64 {
             crate::pad_x86_text(&mut obj, sec, align);
         }
@@ -322,7 +334,7 @@ fn build<'a>(
             continue;
         }
         let tls = d.kind == DataKind::ThreadLocal;
-        let align = d.align.max(1) as u64;
+        let align = rep_data_align[i].max(1) as u64;
         let raw_name = crate::parse_symbol_name(&d.name).0.as_bytes();
         let weak_comdat = msvc && d.linkage == Linkage::Weak;
         if weak_comdat {
@@ -3472,5 +3484,52 @@ block0(v0: i64):
         assert_eq!(&text[0..2], &[0x90, 0xC3]);
         assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text, got {:02x?}", &text[2..16]);
         assert_eq!(text[16], 0xC3);
+    }
+
+    #[test]
+    fn arm64_and_amd64_icf_unifies_hot_cold_and_alignment() {
+        for (triple_str, body) in [
+            ("aarch64-pc-windows-msvc", 0xD65F_03C0u32.to_le_bytes().to_vec()),
+            ("x86_64-pc-windows-msvc", vec![0x90, 0xC3]),
+        ] {
+            let ir = r#"
+data @__forge_alloc.0 local rodata align 1 = "\01\02\03\04\05\06\07\08"
+data @__forge_alloc.1 local rodata align 16 = "\01\02\03\04\05\06\07\08"
+func @cold_fn() export {
+block0:
+  return
+}
+func @hot_fn() export {
+block0:
+  return
+}
+"#;
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            let funcs = [
+                (m.decls.func_by_name("cold_fn").unwrap(), CompiledFunction { code: body.clone(), align: 4, cold: true, ..Default::default() }),
+                (m.decls.func_by_name("hot_fn").unwrap(), CompiledFunction { code: body, align: 16, cold: false, ..Default::default() }),
+            ];
+            let triple = Triple::parse(triple_str).unwrap();
+            let bytes = write(
+                &triple,
+                &m.decls,
+                &funcs,
+                &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() },
+            )
+            .unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            // Cold function folded with identical hot function -> placed in hot `.text` (no `.text$z`), aligned to 16.
+            assert!(obj.section_by_name(".text$z").is_none(), "{triple_str}: expected hot absorption");
+            let cold_sym = obj.symbol_by_name("cold_fn").unwrap();
+            let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
+            assert_eq!(cold_sym.section_index(), hot_sym.section_index(), "{triple_str}: expected ICF to fold cold and hot");
+            assert_eq!(cold_sym.address(), hot_sym.address(), "{triple_str}");
+            let text_sec = obj.section_by_index(cold_sym.section_index().unwrap()).unwrap();
+            assert_eq!(text_sec.align(), 16, "{triple_str}: expected max(4, 16) = 16 alignment");
+            // Anonymous constants fold into one `.rdata` section with max(1, 16) = 16 alignment.
+            let rdatas: Vec<_> = obj.sections().filter(|s| s.name().is_ok_and(|n| n.starts_with(".rdata"))).collect();
+            assert_eq!(rdatas.len(), 1, "{triple_str}: expected folded anonymous constant");
+            assert_eq!(rdatas[0].align(), 16, "{triple_str}: expected max(1, 16) = 16 data alignment");
+        }
     }
 }

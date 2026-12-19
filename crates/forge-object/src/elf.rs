@@ -28,7 +28,7 @@ use object::{
 };
 
 use crate::symbols::Symbols;
-use crate::fold::{ANON_DATA_PREFIX, fold_identical_tagged, is_anon_const};
+use crate::fold::{ANON_DATA_PREFIX, data_rep_align, fold_identical_tagged, func_rep_props, is_anon_const};
 use crate::{ObjectError, ObjectOptions};
 
 /// ELF section type for the address-significance table read by `lld --icf=safe`.
@@ -92,15 +92,13 @@ fn build<'a>(
     let mut all_syms: rustc_hash::FxHashSet<SymbolId> =
         rustc_hash::FxHashSet::with_capacity_and_hasher(funcs.len() + decls.datas.len(), Default::default());
 
-    // Fold identical functions regardless of hot/cold placement, keeping the
-    // emitted representative hot whenever any member of its equivalence class
-    // is hot (so cold copies share the already-hot body instead of duplicating
-    // machine code and `.eh_frame` FDEs).
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[]);
-    let mut rep_cold: Vec<bool> = funcs.iter().map(|(_, cf)| cf.cold).collect();
-    for (k, (_, cf)) in funcs.iter().enumerate() {
-        rep_cold[fcanon[k] as usize] &= cf.cold;
-    }
+    // Fold identical functions regardless of alignment or hot/cold placement,
+    // keeping each representative at the max alignment of its class and hot
+    // whenever any member is hot (so cold copies share the already-hot body
+    // instead of duplicating machine code and `.eh_frame` FDEs).
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[], &[]);
+    let (rep_func_align, rep_cold) = func_rep_props(funcs, &fcanon);
+    let rep_data_align = data_rep_align(decls, &dcanon);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // The suffix of a per-symbol section name (`.text.<name>`); empty names
     // the section after its kind alone (`.text`).
@@ -176,7 +174,7 @@ fn build<'a>(
             func_off.push(func_off[rep]);
             continue;
         }
-        let align = cf.align.max(if x86 { 1 } else { 4 }) as u64;
+        let align = rep_func_align[k].max(if x86 { 1 } else { 4 }) as u64;
         let (sec, off) = if split {
             let sec = if rep_cold[k] {
                 let mut name = b".text.unlikely.".to_vec();
@@ -261,20 +259,103 @@ fn build<'a>(
             *section_used.entry(name).or_insert(false) |= d.used;
         }
     }
+    let mut alias_targets: rustc_hash::FxHashSet<usize> = Default::default();
+    for alias in &decls.data_aliases {
+        alias_targets.insert(dcanon[alias.target.index()] as usize);
+    }
+    let mut order: Vec<usize> = (0..decls.datas.len()).collect();
+    if !split {
+        // Without `-Zfunction-sections`, pack `.rodata` constants in descending
+        // alignment order to eliminate inter-constant alignment padding.
+        order.sort_by_key(|&i| {
+            let d = &decls.datas[i];
+            let is_rodata = d.section.is_none()
+                && d.kind == DataKind::ReadOnly
+                && (d.relocs.is_empty() || opts.static_reloc);
+            std::cmp::Reverse(if is_rodata { rep_data_align[i].max(1) } else { u32::MAX })
+        });
+    }
+    let mut rodata_str1_1: Option<SectionId> = None;
+    let mut rodata_cst: [Option<SectionId>; 4] = [None; 4]; // 4, 8, 16, 32
+    let mut lc_counter = 0usize;
     let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
-    for (i, d) in decls.datas.iter().enumerate() {
-        if !d.linkage.is_definition() {
-            continue;
-        }
-        if dcanon[i] != i as u32 {
-            // Folded: references go to the representative.
-            syms.datas[i] = syms.datas[dcanon[i] as usize];
-            data_base[i] = data_base[dcanon[i] as usize];
-            section_symbol_data[i] = section_symbol_data[dcanon[i] as usize];
+    for i in order {
+        let d = &decls.datas[i];
+        if !d.linkage.is_definition() || dcanon[i] != i as u32 {
             continue;
         }
         let tls = d.kind == DataKind::ThreadLocal;
-        let align = d.align.max(1) as u64;
+        let align = rep_data_align[i].max(1) as u64;
+        // Route relocation-free, non-`#[used]` anonymous constants into
+        // `SHF_MERGE` sections (`.rodata.str1.1` / `.rodata.cst{4,8,16,32}`)
+        // referenced via stripped local `.LC<idx>` symbols (never `STT_SECTION`,
+        // so `R_X86_64_PC32` `-4` and one-past-end addends stay sound).
+        if is_anon_const(d) && d.relocs.is_empty() && !d.used && !alias_targets.contains(&i) {
+            let bytes = d.bytes.as_slice();
+            let str_eligible = align == 1
+                && !bytes.is_empty()
+                && bytes.last() == Some(&0)
+                && !bytes[..bytes.len() - 1].contains(&0);
+            if str_eligible {
+                let sec = *rodata_str1_1.get_or_insert_with(|| {
+                    obj.add_section(Vec::new(), b".rodata.str1.1".to_vec(), SectionKind::ReadOnlyString)
+                });
+                let entry_off = obj.append_section_data(sec, bytes, 1);
+                let entry_size = bytes.len() as u64;
+                let sym = obj.add_symbol(Symbol {
+                    name: format!(".LC{lc_counter}").into_bytes(),
+                    value: entry_off,
+                    size: entry_size,
+                    kind: SymbolKind::Data,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Section(sec),
+                    flags: SymbolFlags::None,
+                });
+                lc_counter += 1;
+                all_syms.insert(sym);
+                syms.datas[i] = Some(sym);
+                data_base[i] = entry_off;
+                section_symbol_data[i] = false;
+                data_sec[i] = Some(sec);
+                continue;
+            }
+            let cst_slot = match bytes.len() {
+                4 => Some((0usize, 4u64, &b".rodata.cst4"[..])),
+                8 => Some((1, 8, &b".rodata.cst8"[..])),
+                16 => Some((2, 16, &b".rodata.cst16"[..])),
+                32 => Some((3, 32, &b".rodata.cst32"[..])),
+                _ => None,
+            }
+            .filter(|&(_, e, _)| align == e);
+            if let Some((slot, e, name)) = cst_slot {
+                let sec = *rodata_cst[slot].get_or_insert_with(|| {
+                    let sec = obj.add_section(Vec::new(), name.to_vec(), SectionKind::ReadOnlyData);
+                    obj.section_mut(sec).flags = object::SectionFlags::Elf {
+                        sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_MERGE),
+                    };
+                    sec
+                });
+                let entry_off = obj.append_section_data(sec, bytes, e);
+                let sym = obj.add_symbol(Symbol {
+                    name: format!(".LC{lc_counter}").into_bytes(),
+                    value: entry_off,
+                    size: e,
+                    kind: SymbolKind::Data,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Section(sec),
+                    flags: SymbolFlags::None,
+                });
+                lc_counter += 1;
+                all_syms.insert(sym);
+                syms.datas[i] = Some(sym);
+                data_base[i] = entry_off;
+                section_symbol_data[i] = false;
+                data_sec[i] = Some(sec);
+                continue;
+            }
+        }
         // An anonymous allocation has no symbol of its own (it would end up
         // in the linked symbol table): it is the start of its section.
         if d.linkage == Linkage::Local
@@ -372,6 +453,16 @@ fn build<'a>(
             *sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
         }
         data_sec[i] = Some(sec);
+    }
+    for (i, d) in decls.datas.iter().enumerate() {
+        if !d.linkage.is_definition() || dcanon[i] == i as u32 {
+            continue;
+        }
+        // Folded: references go to the representative.
+        let rep = dcanon[i] as usize;
+        syms.datas[i] = syms.datas[rep];
+        data_base[i] = data_base[rep];
+        section_symbol_data[i] = section_symbol_data[rep];
     }
 
     // Data symbol aliases (e.g. externally implementable statics).
@@ -502,24 +593,81 @@ fn build<'a>(
                 at.insert(*id, k);
             }
         }
-        let ranges: Vec<_> = dbg
-            .funcs
-            .iter()
-            .filter_map(|f| {
-                let k = *at.get(&f.func)?;
-                let sym = syms.funcs[f.func.index()]?;
-                Some(crate::dwarf::DebugRange {
-                    sym,
-                    addend: 0,
-                    size: funcs[k].1.code.len() as u64,
-                    func: f,
-                    rows: &funcs[k].1.lines,
-                    frame_base: funcs[k].1.debug_frame_base,
-                    slots: &funcs[k].1.debug_slots,
+        let mut cu_ranges: Vec<(SymbolId, i64, u64)> = Vec::new();
+        let ranges: Vec<_> = if !split {
+            let mut dbg_text: Option<SymbolId> = None;
+            let mut dbg_cold: Option<SymbolId> = None;
+            let mut hot_bounds: Option<(i64, i64)> = None;
+            let mut cold_bounds: Option<(i64, i64)> = None;
+            let ranges = dbg
+                .funcs
+                .iter()
+                .filter_map(|f| {
+                    let k = *at.get(&f.func)?;
+                    let sec = func_sec[k];
+                    let off = func_off[k] as i64;
+                    let size = funcs[k].1.code.len() as u64;
+                    let hi = off + size as i64;
+                    let sym = if Some(sec) == cold_text {
+                        cold_bounds = Some(match cold_bounds {
+                            Some((cur_lo, cur_hi)) => (cur_lo.min(off), cur_hi.max(hi)),
+                            None => (off, hi),
+                        });
+                        *dbg_cold.get_or_insert_with(|| {
+                            let s = obj.section_symbol(sec);
+                            all_syms.insert(s);
+                            s
+                        })
+                    } else if Some(sec) == text {
+                        hot_bounds = Some(match hot_bounds {
+                            Some((cur_lo, cur_hi)) => (cur_lo.min(off), cur_hi.max(hi)),
+                            None => (off, hi),
+                        });
+                        *dbg_text.get_or_insert_with(|| {
+                            let s = obj.section_symbol(sec);
+                            all_syms.insert(s);
+                            s
+                        })
+                    } else {
+                        syms.funcs[f.func.index()]?
+                    };
+                    Some(crate::dwarf::DebugRange {
+                        sym,
+                        addend: off,
+                        size,
+                        func: f,
+                        rows: &funcs[k].1.lines,
+                        frame_base: funcs[k].1.debug_frame_base,
+                        slots: &funcs[k].1.debug_slots,
+                    })
                 })
-            })
-            .collect();
-        dwarf_local_syms = crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
+                .collect();
+            if let (Some(sym), Some((lo, hi))) = (dbg_text, hot_bounds) {
+                cu_ranges.push((sym, lo, (hi - lo) as u64));
+            }
+            if let (Some(sym), Some((lo, hi))) = (dbg_cold, cold_bounds) {
+                cu_ranges.push((sym, lo, (hi - lo) as u64));
+            }
+            ranges
+        } else {
+            dbg.funcs
+                .iter()
+                .filter_map(|f| {
+                    let k = *at.get(&f.func)?;
+                    let sym = syms.funcs[f.func.index()]?;
+                    Some(crate::dwarf::DebugRange {
+                        sym,
+                        addend: 0,
+                        size: funcs[k].1.code.len() as u64,
+                        func: f,
+                        rows: &funcs[k].1.lines,
+                        frame_base: funcs[k].1.debug_frame_base,
+                        slots: &funcs[k].1.debug_slots,
+                    })
+                })
+                .collect()
+        };
+        dwarf_local_syms = crate::dwarf::emit(&mut obj, dbg, &ranges, &cu_ranges)?;
     }
 
     // Non-executable stack.
@@ -762,6 +910,7 @@ impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
         }
         let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
         let mut shdrs = self.shdrs;
+        patch_merge_cst_entsize(&mut shdrs, shnum);
         let hdr = addrsig_idx * SHDR_SIZE;
         if self.payload.is_empty() {
             shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
@@ -865,6 +1014,27 @@ impl<W: std::io::Write> WritableBuffer for ElfAddrsigStream<'_, W> {
     }
 }
 
+/// Patches `sh_entsize = sh_addralign` on `.rodata.cst{4,8,16,32}`
+/// (`SHT_PROGBITS`, `SHF_ALLOC | SHF_MERGE`, `sh_entsize == 0`) because
+/// `object::write` 0.37 writes `sh_entsize = 0` for `SectionKind::ReadOnlyData`.
+fn patch_merge_cst_entsize(shdrs: &mut [u8], shnum: usize) {
+    const SHDR_SIZE: usize = 64;
+    for idx in 0..shnum {
+        let hdr = idx * SHDR_SIZE;
+        let sh_type = u32::from_le_bytes(shdrs[hdr + 4..hdr + 8].try_into().unwrap());
+        let sh_flags = u64::from_le_bytes(shdrs[hdr + 8..hdr + 16].try_into().unwrap());
+        let sh_addralign = u64::from_le_bytes(shdrs[hdr + 48..hdr + 56].try_into().unwrap());
+        let sh_entsize = u64::from_le_bytes(shdrs[hdr + 56..hdr + 64].try_into().unwrap());
+        if sh_type == elf::SHT_PROGBITS
+            && sh_flags == u64::from(elf::SHF_ALLOC | elf::SHF_MERGE)
+            && sh_entsize == 0
+            && matches!(sh_addralign, 4 | 8 | 16 | 32)
+        {
+            shdrs[hdr + 56..hdr + 64].copy_from_slice(&sh_addralign.to_le_bytes());
+        }
+    }
+}
+
 /// Populates `.llvm_addrsig` with ULEB128-encoded 1-based `.symtab` indices
 /// for every symbol in `wanted` and sets its `sh_link` to the `.symtab`
 /// section index. Preserves all ELF64 invariants including `SHN_XINDEX`
@@ -923,6 +1093,7 @@ fn populate_addrsig(
     let symtab_idx = symtab_idx.ok_or_else(|| ObjectError("missing ELF64 .symtab section".into()))?;
     let addrsig_idx = addrsig_idx.ok_or_else(|| ObjectError("missing ELF64 .llvm_addrsig section".into()))?;
     let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
+    patch_merge_cst_entsize(&mut bytes[e_shoff..shdrs_end], shnum);
 
     let mut payload = Vec::new();
     if !wanted.is_empty() {
@@ -1249,11 +1420,17 @@ fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
         out.push(DW_CFA_ADVANCE_LOC | 1);
         save_fp_lr(&mut out);
     }
-    // After `add x29, sp, #cs`.
+    // After `add x29, sp, #cs` (or `mov x29, sp` when `n == 0`).
     out.push(DW_CFA_ADVANCE_LOC | 1);
-    out.push(DW_CFA_DEF_CFA);
-    uleb(&mut out, DW_FP as u64);
-    uleb(&mut out, 16);
+    if n == 0 {
+        // `DW_CFA_def_cfa_offset 16` above already set the CFA offset to 16.
+        out.push(DW_CFA_DEF_CFA_REGISTER);
+        uleb(&mut out, DW_FP as u64);
+    } else {
+        out.push(DW_CFA_DEF_CFA);
+        uleb(&mut out, DW_FP as u64);
+        uleb(&mut out, 16);
+    }
     Some(out)
 }
 
@@ -1390,12 +1567,19 @@ fn eh_frame<'a>(
     unique_names: bool,
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
-    let mut last_record = data.len();
-    cie(&mut data, false, x86);
     let has_unwind = |cf: &CompiledFunction| cf.unwind.compact_unwind().is_some() || matches!(cf.unwind, UnwindInfo::DwarfCfi(_));
     let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && has_unwind(cf);
+    let any_lsda = funcs.iter().enumerate().any(|(k, (_, cf))| fcanon[k] == k as u32 && has_lsda(cf));
+    let any_plain = funcs.iter().enumerate().any(|(k, (_, cf))| fcanon[k] == k as u32 && has_unwind(cf) && !has_lsda(cf));
+    let mut last_record = 0;
+    let plain_cie = (any_plain || !any_lsda).then(|| {
+        let at = data.len();
+        last_record = at;
+        cie(&mut data, false, x86);
+        at
+    });
     let lsda_cie = data.len();
-    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) {
+    let personality_at = if any_lsda {
         last_record = lsda_cie;
         cie(&mut data, true, x86)
     } else {
@@ -1423,7 +1607,7 @@ fn eh_frame<'a>(
         };
         let lsda = has_lsda(cf);
         let start = data.len();
-        let cie_at = if lsda { lsda_cie } else { 0 };
+        let cie_at = if lsda { lsda_cie } else { plain_cie.unwrap() };
         data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
         data.extend_from_slice(&((start + 4 - cie_at) as u32).to_le_bytes()); // distance back to the CIE
         relocs.push((data.len() as u64, func_sec[k], func_off[k] as i64));
@@ -1506,7 +1690,7 @@ fn eh_frame<'a>(
             flags: SymbolFlags::None,
         });
         all_syms.insert(slot);
-        let slot_sec = obj.add_subsection(StandardSection::Data, &name);
+        let slot_sec = obj.add_subsection(StandardSection::ReadOnlyDataWithRel, &name);
         obj.add_symbol_data(slot, slot_sec, &[0; 8], 8);
         obj.add_relocation(
             slot_sec,
@@ -1681,7 +1865,8 @@ block0(v0: i64):
             (".text.b", false),
             (".text.c", true),
             (".text.d", false),
-            (".rodata.__forge_alloc.0", true),
+            (".rodata.str1.1", true),
+            (".rodata.__forge_alloc.0", false),
             (".rodata.__forge_alloc.1", false),
             (".rodata.named", true),
         ] {
@@ -1689,18 +1874,19 @@ block0(v0: i64):
         }
         let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n));
         // A folded local function and the anonymous constants have no
-        // symbol; a folded exported function is an alias.
+        // IR-named symbol; a folded exported function is an alias.
         assert!(sym("a").is_some() && sym("b").is_none() && sym("named").is_some());
         assert!(sym("__forge_alloc.0").is_none() && sym("__forge_alloc.1").is_none());
         let (c, dd) = (sym("c").unwrap(), sym("d").unwrap());
         assert_eq!((c.section_index(), c.address(), c.size()), (dd.section_index(), dd.address(), dd.size()));
-        // `a` addresses the constant through its section symbol.
+        // `a` addresses the merged string constant through a stripped local `.LC*` symbol.
         let text_a = obj.section_by_name(".text.a").unwrap();
         let (_, r) = text_a.relocations().next().unwrap();
         let object::RelocationTarget::Symbol(target) = r.target() else { panic!("{r:?}") };
         let target = obj.symbol_by_index(target).unwrap();
-        assert_eq!(target.kind(), object::SymbolKind::Section);
-        assert_eq!(target.section_index(), Some(obj.section_by_name(".rodata.__forge_alloc.0").unwrap().index()));
+        assert!(target.name().unwrap().starts_with(".LC"), "expected .LC* symbol, got {:?}", target.name());
+        assert!(target.is_local());
+        assert_eq!(target.section_index(), Some(obj.section_by_name(".rodata.str1.1").unwrap().index()));
         // One FDE per emitted function: a CIE, then two FDEs.
         let eh = obj.section_by_name(".eh_frame").unwrap();
         assert_eq!(eh.relocations().count(), 2);
@@ -1911,7 +2097,8 @@ block0(v0: i64):
             r#"
 data @named local rodata align 8 = "12345678"
 data @__forge_alloc.0 local rodata align 4 = "abcd"
-data @ptr local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0
+data @__forge_alloc.1 local rodata align 4 = "12345"
+data @ptr local rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0 reloc 8 @__forge_alloc.1
 data @z0 local bss align 4 zero 4
 data @z1 local bss align 8 zero 8
 func @a(i64) -> i64 export {
@@ -1947,16 +2134,18 @@ block0(v0: i64):
             ..Default::default()
         };
         let anon = RelocTarget::Data(d.data_by_name("__forge_alloc.0").unwrap());
+        let anon_ro = RelocTarget::Data(d.data_by_name("__forge_alloc.1").unwrap());
         let funcs = vec![
             (func("a"), cf(&[0xD65F_03C0, 0xD503_201F], vec![], false)),
             (func("b"), cf(&[0xD65F_03C0], vec![], false)),
             (
                 func("c"),
                 cf(
-                    &[0x9000_0000, 0xF940_0000],
+                    &[0x9000_0000, 0xF940_0000, 0x9000_0000],
                     vec![
                         Reloc { offset: 0, kind: K::Arm64Page21, target: anon, addend: 0 },
                         Reloc { offset: 4, kind: K::Arm64PageOff12, target: anon, addend: 0 },
+                        Reloc { offset: 8, kind: K::Arm64Page21, target: anon_ro, addend: 0 },
                     ],
                     false,
                 ),
@@ -1967,34 +2156,37 @@ block0(v0: i64):
         let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() }).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         let names: Vec<_> = obj.sections().map(|s| s.name().unwrap().to_string()).collect();
-        for absent in [".text.a", ".text.b", ".text.c", ".text.unlikely.l", ".rodata.named", ".rodata.__forge_alloc.0", ".bss.z0"] {
+        for absent in [".text.a", ".text.b", ".text.c", ".text.unlikely.l", ".rodata.named", ".rodata.__forge_alloc.0", ".rodata.__forge_alloc.1", ".bss.z0"] {
             assert!(!names.iter().any(|n| n == absent), "{absent} in {names:?}");
         }
-        for shared in [".text", ".text.unlikely.", ".rodata", ".data.rel.ro", ".bss"] {
+        for shared in [".text", ".text.unlikely.", ".rodata", ".rodata.cst4", ".data.rel.ro", ".bss"] {
             assert_eq!(names.iter().filter(|n| *n == shared).count(), 1, "{shared} in {names:?}");
         }
         let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n)).unwrap();
-        // Functions follow each other, each aligned: a (8), b (4), c (8).
+        // Functions follow each other, each aligned: a (8), b (4), c (12).
         assert_eq!((sym("a").address(), sym("a").size()), (0, 8));
         assert_eq!((sym("b").address(), sym("b").size()), (8, 4));
-        assert_eq!((sym("c").address(), sym("c").size()), (12, 8));
+        assert_eq!((sym("c").address(), sym("c").size()), (12, 12));
         assert_eq!(sym("l").address(), 0);
         let text = obj.section_by_name(".text").unwrap();
-        assert_eq!(text.data().unwrap().len(), 20);
-        // Data: `named` at 0, then the anonymous constant, then `ptr`.
+        assert_eq!(text.data().unwrap().len(), 24);
+        // Data: `named` at 0, then non-mergeable `__forge_alloc.1` in `.rodata`;
+        // mergeable 4-byte `__forge_alloc.0` goes to `.rodata.cst4`.
         let rodata = obj.section_by_name(".rodata").unwrap();
         assert_eq!((sym("named").address(), sym("named").size()), (0, 8));
-        assert_eq!(rodata.data().unwrap(), b"12345678abcd");
-        // `ptr` holds a relocation, so it is relocated read-only data.
+        assert_eq!(rodata.data().unwrap(), b"1234567812345");
+        let cst4 = obj.section_by_name(".rodata.cst4").unwrap();
+        assert_eq!(cst4.data().unwrap(), b"abcd");
+        // `ptr` holds relocations, so it is relocated read-only data.
         let relro = obj.section_by_name(".data.rel.ro").unwrap();
-        assert_eq!((sym("ptr").address(), sym("ptr").size()), (0, 8));
+        assert_eq!((sym("ptr").address(), sym("ptr").size()), (0, 16));
         assert_eq!((sym("z0").address(), sym("z1").address()), (0, 8));
-        // c's code relocations: the shared `.text` offset, and the anonymous
-        // constant's offset on top of the `.rodata` section symbol.
+        // c's code relocations: mergeable `__forge_alloc.0` via `.LC0` (addend 0),
+        // non-mergeable `__forge_alloc.1` via `.rodata` section symbol (addend 8).
         let text_relocs: Vec<_> = text.relocations().map(|(off, r)| (off, r.addend())).collect();
-        assert_eq!(text_relocs, vec![(12, 8), (16, 8)]);
+        assert_eq!(text_relocs, vec![(12, 0), (16, 0), (20, 8)]);
         let data_relocs: Vec<_> = relro.relocations().map(|(off, r)| (off, r.addend())).collect();
-        assert_eq!(data_relocs, vec![(0, 8)]);
+        assert_eq!(data_relocs, vec![(0, 0), (8, 8)]);
         // Each FDE starts at its function's offset in its section.
         let eh: Vec<_> = obj.section_by_name(".eh_frame").unwrap().relocations().map(|(_, r)| r.addend()).collect();
         assert_eq!(eh, vec![0, 8, 12, 0]);
@@ -2398,8 +2590,8 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         );
         // g: frameless leaf.
         assert!(strip(&fdes[1].2).is_empty());
-        // w: stp x29, x30, [sp, #-16]! / mov x29, sp
-        assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0c, 29, 16]);
+        // w: stp x29, x30, [sp, #-16]! / mov x29, sp (n == 0 uses 2-byte DW_CFA_def_cfa_register)
+        assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0d, 29]);
     }
 
     /// The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (LLVM does
@@ -2454,7 +2646,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         let slot = obj.symbols().find(|s| s.name() == Ok("DW.ref.rust_eh_personality")).unwrap();
         let object::SymbolFlags::Elf { st_info, st_other } = slot.flags() else { panic!() };
         assert_eq!((st_info >> 4, st_info & 15, st_other, slot.size()), (elf::STB_WEAK, elf::STT_OBJECT, elf::STV_HIDDEN, 8));
-        let slot_sec = obj.section_by_name(".data.DW.ref.rust_eh_personality").unwrap();
+        let slot_sec = obj.section_by_name(".data.rel.ro.DW.ref.rust_eh_personality").unwrap();
         let target = |r: &object::Relocation| {
             let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
             let s = obj.symbol_by_index(i).unwrap();
@@ -2537,7 +2729,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                 _ => s.name().unwrap().to_string(),
             }
         };
-        let slot_sec = obj.section_by_name(".data.DW.ref.rust_eh_personality").unwrap();
+        let slot_sec = obj.section_by_name(".data.rel.ro.DW.ref.rust_eh_personality").unwrap();
         let rs: Vec<_> = slot_sec.relocations().map(|(o, r)| (o, r.flags(), r.addend(), target(&r))).collect();
         assert_eq!(rs, vec![(0, RF::Elf { r_type: elf::R_X86_64_64 }, 0, "rust_eh_personality".to_string())]);
 
@@ -3889,6 +4081,512 @@ block0:
                     assert!(stdout.contains(" CIE") && stdout.contains(" FDE "), "{triple_str} linked:\n{stdout}");
                 }
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icf_unifies_alignment_for_funcs_and_data() {
+        let ir = r#"
+data @__forge_alloc.0 local rodata align 1 = "\01\00\02\03\04"
+data @__forge_alloc.1 local rodata align 16 = "\01\00\02\03\04"
+func @cold_lo() export {
+block0:
+  return
+}
+func @hot_hi() export {
+block0:
+  return
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        let body = vec![0x90, 0xC3];
+        let funcs = vec![
+            (d.func_by_name("cold_lo").unwrap(), CompiledFunction { code: body.clone(), align: 4, cold: true, ..Default::default() }),
+            (d.func_by_name("hot_hi").unwrap(), CompiledFunction { code: body, align: 16, cold: false, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let opts = ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() };
+        let bytes = write(&triple, d, &funcs, &opts).unwrap();
+        let mut streamed = Vec::new();
+        write_to(&triple, d, &funcs, &opts, &mut streamed).unwrap();
+        assert_eq!(streamed, bytes);
+
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        assert!(!obj.sections().any(|s| s.name().is_ok_and(|n| n.starts_with(".text.unlikely"))));
+        let text_secs: Vec<_> = obj.sections().filter(|s| s.name().is_ok_and(|n| n.starts_with(".text."))).collect();
+        assert_eq!(text_secs.len(), 1);
+        assert_eq!(text_secs[0].align(), 16, "folded hot/cold function must keep max(4, 16) alignment");
+        let ro = obj.section_by_name(".rodata.__forge_alloc.0").unwrap();
+        assert!(obj.section_by_name(".rodata.__forge_alloc.1").is_none());
+        assert_eq!(ro.align(), 16, "folded anonymous constant must keep max(1, 16) alignment");
+    }
+
+    #[test]
+    fn shf_merge_strings_and_constants_buffered_and_streaming() {
+        let ir = r#"
+data @__forge_alloc.str_nul local rodata align 1 = "hello\00"
+data @__forge_alloc.str_nul2 local rodata align 1 = "rust\00"
+data @__forge_alloc.str_rust local rodata align 1 = "rust"
+data @__forge_alloc.str_mid_nul5 local rodata align 1 = "a\00b\00c"
+data @__forge_alloc.cst4_bin local rodata align 1 = "\01\00\02\00"
+data @__forge_alloc.cst4 local rodata align 4 = "\01\02\03\04"
+data @__forge_alloc.cst8 local rodata align 8 = "\01\02\03\04\05\06\07\08"
+data @__forge_alloc.cst16 local rodata align 16 = "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f"
+data @__forge_alloc.cst32 local rodata align 32 = "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10\11\12\13\14\15\16\17\18\19\1a\1b\1c\1d\1e\1f"
+data @__forge_alloc.overalign8 local rodata align 16 = "\11\22\33\44\55\66\77\88"
+data @__forge_alloc.used_cst local rodata align 4 = "\aa\bb\cc\dd" used
+data @__forge_alloc.reloc_cst local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.cst8
+data @user_tab export rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.cst8 + 8 reloc 8 @__forge_alloc.str_nul2
+func @use_all() export {
+block0:
+  return
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
+        let e = object::Endianness::Little;
+
+        for (triple_str, x86) in [("x86_64-unknown-linux-gnu", true), ("aarch64-unknown-linux-gnu", false)] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let cf = if x86 {
+                CompiledFunction {
+                    // 4x `lea rax, [rip + disp32]` (7 bytes each) + `ret`
+                    code: vec![
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                        0xC3,
+                    ],
+                    relocs: vec![
+                        Reloc { offset: 3, kind: K::X86PcRel32, target: data("__forge_alloc.str_nul"), addend: 0 },
+                        Reloc { offset: 10, kind: K::X86PcRel32, target: data("__forge_alloc.str_nul2"), addend: 0 },
+                        Reloc { offset: 17, kind: K::X86PcRel32, target: data("__forge_alloc.cst16"), addend: 16 }, // one-past-end
+                        Reloc { offset: 24, kind: K::X86PcRel32, target: data("__forge_alloc.cst32"), addend: 0 },
+                    ],
+                    align: 16,
+                    ..Default::default()
+                }
+            } else {
+                CompiledFunction {
+                    code: code(&[0x9000_0000, 0x9000_0000, 0x9000_0000, 0x9000_0000, 0xD65F_03C0]),
+                    relocs: vec![
+                        Reloc { offset: 0, kind: K::Arm64Page21, target: data("__forge_alloc.str_nul"), addend: 0 },
+                        Reloc { offset: 4, kind: K::Arm64Page21, target: data("__forge_alloc.str_nul2"), addend: 0 },
+                        Reloc { offset: 8, kind: K::Arm64Page21, target: data("__forge_alloc.cst16"), addend: 16 },
+                        Reloc { offset: 12, kind: K::Arm64Page21, target: data("__forge_alloc.cst32"), addend: 0 },
+                    ],
+                    align: 4,
+                    ..Default::default()
+                }
+            };
+            let funcs = vec![(d.func_by_name("use_all").unwrap(), cf)];
+
+            for split in [true, false] {
+                let opts = ObjectOptions {
+                    unwind_info: false,
+                    fold_identical: true,
+                    function_sections: split,
+                    ..Default::default()
+                };
+                let bytes = write(&triple, d, &funcs, &opts).unwrap();
+                let mut streamed = Vec::new();
+                write_to(&triple, d, &funcs, &opts, &mut streamed).unwrap();
+                assert_eq!(streamed, bytes, "{triple_str} split={split}: buffered vs streaming mismatch");
+
+                let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+
+                // `.rodata.str1.1`: SHF_ALLOC | SHF_MERGE | SHF_STRINGS, sh_entsize == 1.
+                let str_sec = obj.section_by_name(".rodata.str1.1").unwrap();
+                let str_hdr = str_sec.elf_section_header();
+                assert_eq!(
+                    str_hdr.sh_flags(e),
+                    u64::from(elf::SHF_ALLOC | elf::SHF_MERGE | elf::SHF_STRINGS),
+                    "{triple_str} split={split}"
+                );
+                assert_eq!(str_hdr.sh_entsize(e), 1, "{triple_str} split={split}");
+                assert_eq!(str_hdr.sh_addralign(e), 1, "{triple_str} split={split}");
+                assert_eq!(str_sec.data().unwrap(), b"hello\0rust\0", "{triple_str} split={split}");
+
+                // `.rodata.cst{4,8,16,32}`: SHF_ALLOC | SHF_MERGE, sh_addralign == E, sh_entsize == E.
+                for (name, ent, expected_len) in [
+                    (".rodata.cst4", 4u64, 4usize),
+                    (".rodata.cst8", 8, 8),
+                    (".rodata.cst16", 16, 16),
+                    (".rodata.cst32", 32, 32),
+                ] {
+                    let sec = obj.section_by_name(name).unwrap_or_else(|| panic!("missing {name}"));
+                    let hdr = sec.elf_section_header();
+                    assert_eq!(hdr.sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_MERGE), "{name}");
+                    assert_eq!(hdr.sh_addralign(e), ent, "{name}");
+                    assert_eq!(hdr.sh_entsize(e), ent, "{name}");
+                    assert_eq!(sec.data().unwrap().len(), expected_len, "{name}");
+                }
+
+                // Non-mergeable items must stay outside SHF_MERGE:
+                // - non-NUL Rust `&str`, align-1 4-byte binary blob, interior-NUL 5-byte blob,
+                //   over-aligned 8-byte (align 16), #[used] constant, relocated constant.
+                if split {
+                    assert!(obj.section_by_name(".rodata.__forge_alloc.str_rust").is_some());
+                    assert!(obj.section_by_name(".rodata.__forge_alloc.cst4_bin").is_some());
+                    assert!(obj.section_by_name(".rodata.__forge_alloc.str_mid_nul5").is_some());
+                    assert_eq!(obj.section_by_name(".rodata.__forge_alloc.overalign8").unwrap().align(), 16);
+                    assert!(obj.section_by_name(".rodata.__forge_alloc.used_cst").is_some());
+                    assert!(obj.section_by_name(".data.rel.ro.__forge_alloc.reloc_cst").is_some());
+                }
+
+                // Code relocations into SHF_MERGE use STB_LOCAL `.LC*` symbols, NOT STT_SECTION.
+                let text = if split {
+                    obj.section_by_name(".text.use_all").unwrap()
+                } else {
+                    obj.section_by_name(".text").unwrap()
+                };
+                let rels: Vec<_> = text.relocations().collect();
+                assert_eq!(rels.len(), 4);
+                for (idx, (_, r)) in rels.iter().enumerate() {
+                    let object::RelocationTarget::Symbol(si) = r.target() else { panic!("{r:?}") };
+                    let sym = obj.symbol_by_index(si).unwrap();
+                    assert_eq!(sym.kind(), SymbolKind::Data, "reloc {idx} must use .LC* data symbol, not section symbol");
+                    assert!(sym.is_local(), "reloc {idx} must be STB_LOCAL");
+                    assert!(sym.name().unwrap().starts_with(".LC"), "reloc {idx}: {:?}", sym.name());
+                }
+                if x86 {
+                    // PC32 addends: 0 - 4 = -4; 0 - 4 = -4; one-past-end 16 - 4 = 12; 0 - 4 = -4.
+                    let addends: Vec<i64> = rels.iter().map(|(_, r)| r.addend()).collect();
+                    assert_eq!(addends, vec![-4, -4, 12, -4]);
+                } else {
+                    let addends: Vec<i64> = rels.iter().map(|(_, r)| r.addend()).collect();
+                    assert_eq!(addends, vec![0, 0, 16, 0]);
+                }
+
+                // Data relocation with one-past-end addend (+8 on cst8) keeps exact addend 8 against `.LC*`.
+                let utab = if split {
+                    obj.section_by_name(".data.rel.ro.user_tab").unwrap()
+                } else {
+                    obj.section_by_name(".data.rel.ro").unwrap()
+                };
+                let utab_rels: Vec<(u64, String, i64)> = utab
+                    .relocations()
+                    .map(|(off, r)| {
+                        let object::RelocationTarget::Symbol(si) = r.target() else { panic!() };
+                        let sym = obj.symbol_by_index(si).unwrap();
+                        (off, sym.name().unwrap().to_string(), r.addend())
+                    })
+                    .collect();
+                assert!(utab_rels.iter().any(|(_, n, a)| n.starts_with(".LC") && *a == 8));
+                assert!(utab_rels.iter().any(|(_, n, a)| n.starts_with(".LC") && *a == 0));
+
+                // `.llvm_addrsig` must NEVER list any `.LC*` symbol.
+                let addrsig = obj.section_by_name(".llvm_addrsig").unwrap().data().unwrap();
+                let mut pos = 0usize;
+                while pos < addrsig.len() {
+                    let idx = read_uleb128(addrsig, &mut pos) as usize;
+                    let sym = obj.symbol_by_index(object::SymbolIndex(idx)).unwrap();
+                    assert!(!sym.name().unwrap().starts_with(".LC"), "addrsig leaked .LC symbol {:?}", sym.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dwarf_shared_line_sequences_when_function_sections_disabled() {
+        let dwarfdump = std::process::Command::new("llvm-dwarfdump")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        for (triple_str, x86) in [("x86_64-unknown-linux-gnu", true), ("aarch64-unknown-linux-gnu", false)] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let body = if x86 {
+                vec![0x90, 0x90, 0x90, 0xC3]
+            } else {
+                code(&[0xD503_201F, 0xD65F_03C0])
+            };
+
+            for include_cold in [false, true] {
+                let mut m = forge_ir::Module::default();
+                let f0 = m.declare_func("hot0", Default::default(), Linkage::Export);
+                let f1 = m.declare_func("hot1", Default::default(), Linkage::Export);
+                let f2 = m.declare_func("hot2", Default::default(), Linkage::Export);
+                let mut debug_funcs = vec![
+                    forge_ir::DebugFunc { func: f0, name: "hot0".into(), linkage_name: "hot0".into(), file: 0, line: 10 },
+                    forge_ir::DebugFunc { func: f1, name: "hot1".into(), linkage_name: "hot1".into(), file: 0, line: 20 },
+                    forge_ir::DebugFunc { func: f2, name: "hot2".into(), linkage_name: "hot2".into(), file: 0, line: 30 },
+                ];
+                let mut funcs = vec![
+                    (f0, CompiledFunction { code: body.clone(), align: 4, lines: vec![(0, forge_ir::pack_loc(0, 11, 1))], ..Default::default() }),
+                    (f1, CompiledFunction { code: body.clone(), align: 4, lines: vec![(0, forge_ir::pack_loc(0, 21, 1))], ..Default::default() }),
+                    (f2, CompiledFunction { code: body.clone(), align: 4, lines: vec![(0, forge_ir::pack_loc(0, 31, 1))], ..Default::default() }),
+                ];
+                if include_cold {
+                    let c0 = m.declare_func("cold0", Default::default(), Linkage::Local);
+                    let c1 = m.declare_func("cold1", Default::default(), Linkage::Local);
+                    debug_funcs.push(forge_ir::DebugFunc { func: c0, name: "cold0".into(), linkage_name: "cold0".into(), file: 0, line: 40 });
+                    debug_funcs.push(forge_ir::DebugFunc { func: c1, name: "cold1".into(), linkage_name: "cold1".into(), file: 0, line: 50 });
+                    funcs.push((c0, CompiledFunction { code: body.clone(), align: 4, cold: true, lines: vec![(0, forge_ir::pack_loc(0, 41, 1))], ..Default::default() }));
+                    funcs.push((c1, CompiledFunction { code: body.clone(), align: 4, cold: true, lines: vec![(0, forge_ir::pack_loc(0, 51, 1))], ..Default::default() }));
+                }
+                m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+                    producer: "forge".into(),
+                    name: "unit.rs".into(),
+                    comp_dir: "/src".into(),
+                    files: vec!["unit.rs".into()],
+                    funcs: debug_funcs,
+                    vars: Vec::new(),
+                    level: forge_ir::DebugLevel::LineTablesOnly,
+                }));
+
+                let opts = ObjectOptions {
+                    unwind_info: false,
+                    fold_identical: false,
+                    function_sections: false,
+                    ..Default::default()
+                };
+                let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+                let mut streamed = Vec::new();
+                write_to(&triple, &m.decls, &funcs, &opts, &mut streamed).unwrap();
+                assert_eq!(streamed, bytes, "{triple_str} cold={include_cold}: streaming mismatch");
+
+                let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+                let line_sec = obj.section_by_name(".debug_line").unwrap();
+                let line_relocs = line_sec.relocations().count();
+                if include_cold {
+                    // One shared sequence for `.text` + one shared sequence for `.text.unlikely.`.
+                    assert_eq!(line_relocs, 2, "{triple_str}: expected 2 shared line sequences");
+                    let ranges = obj.section_by_name(".debug_ranges").expect("expected .debug_ranges for hot+cold");
+                    assert_eq!(ranges.relocations().count(), 4, "{triple_str}: expected 2 ranges (4 relocs)");
+                } else {
+                    // Single shared sequence for all 3 hot functions; no `.debug_ranges` needed.
+                    assert_eq!(line_relocs, 1, "{triple_str}: expected 1 shared line sequence for 3 functions");
+                    assert!(obj.section_by_name(".debug_ranges").is_none(), "{triple_str}: unexpected .debug_ranges");
+                }
+                if !x86 {
+                    assert_eq!(line_sec.data().unwrap()[10], 4, "AArch64 shared .debug_line should use min_inst_len = 4");
+                }
+                if dwarfdump {
+                    let p = std::env::temp_dir().join(format!("forge_elf_shared_line_{x86}_{include_cold}_{}.o", std::process::id()));
+                    std::fs::write(&p, &bytes).unwrap();
+                    let out = std::process::Command::new("llvm-dwarfdump").args(["--verify"]).arg(&p).output().unwrap();
+                    let _ = std::fs::remove_file(&p);
+                    assert!(
+                        out.status.success(),
+                        "llvm-dwarfdump --verify failed ({triple_str} cold={include_cold}):\n{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_cfi_n0_uses_def_cfa_register_and_shrink_wrapped_saves_4_bytes() {
+        // n == 0 (FP/LR only): uses 2-byte DW_CFA_def_cfa_register(DW_FP) instead of 3-byte DW_CFA_def_cfa(DW_FP, 16).
+        let cfi0 = aarch64_cfi(0x0400_0000, 0).unwrap();
+        assert_eq!(cfi0, vec![0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, DW_CFA_DEF_CFA_REGISTER, DW_FP]);
+
+        // Shrink-wrapped n == 0 (prologue_offset = 4): unpadded FDE = 17 + 11 = 28 bytes (4 bytes saved vs 32).
+        let mut m = forge_ir::Module::default();
+        let f0 = m.declare_func("sw0", Default::default(), Linkage::Export);
+        let f1 = m.declare_func("sw1", Default::default(), Linkage::Export);
+        let sw_cf = CompiledFunction {
+            code: code(&[0xD503_201F, 0xA9BF_7BFD, 0x9100_03FD, 0xA8C1_7BFD, 0xD65F_03C0]),
+            align: 4,
+            unwind: UnwindInfo::CompactUnwindAt { encoding: 0x0400_0000, prologue_offset: 4 },
+            ..Default::default()
+        };
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &[(f0, sw_cf.clone()), (f1, sw_cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let eh = obj.section_by_name(".eh_frame").unwrap().data().unwrap();
+        let (_, fdes) = parse_and_verify_eh_frame(eh, false);
+        assert_eq!(fdes.len(), 2);
+        assert_eq!(fdes[0].total_len, 28, "shrink-wrapped n == 0 FDE must pack into 28 bytes");
+        assert_eq!(fdes[0].final_cfa, (u64::from(DW_FP), 16));
+        assert_eq!(fdes[1].final_cfa, (u64::from(DW_FP), 16));
+    }
+
+    #[test]
+    fn eh_frame_omits_plain_cie_when_all_functions_have_lsda() {
+        let lsda = vec![0xff, 0xff, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00];
+        let dwarfdump = std::process::Command::new("llvm-dwarfdump")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        for (triple_str, x86) in [("x86_64-unknown-linux-gnu", true), ("aarch64-unknown-linux-gnu", false)] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let mut m = forge_ir::Module::default();
+            let f0 = m.declare_func("u0", Default::default(), Linkage::Export);
+            let f1 = m.declare_func("u1", Default::default(), Linkage::Export);
+            let body = if x86 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
+            let unwind = if x86 { UnwindInfo::CompactUnwind(0x0102_000A) } else { UnwindInfo::CompactUnwind(0x0400_0000) };
+            let funcs = vec![
+                (f0, CompiledFunction { code: body.clone(), align: 4, unwind: unwind.clone(), lsda: lsda.clone(), ..Default::default() }),
+                (f1, CompiledFunction { code: body, align: 4, unwind, lsda: lsda.clone(), ..Default::default() }),
+            ];
+            let opts = ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
+            let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+            let mut streamed = Vec::new();
+            write_to(&triple, &m.decls, &funcs, &opts, &mut streamed).unwrap();
+            assert_eq!(streamed, bytes, "{triple_str}: streaming mismatch");
+
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            // Personality slot lives in Full RELRO `.data.rel.ro.DW.ref.rust_eh_personality`.
+            assert!(obj.section_by_name(".data.DW.ref.rust_eh_personality").is_none());
+            let slot_sec = obj.section_by_name(".data.rel.ro.DW.ref.rust_eh_personality").unwrap();
+            assert_eq!(slot_sec.size(), 8);
+
+            // Only the LSDA "zPLR" CIE is emitted (at offset 0); plain "zR" CIE is omitted.
+            let eh = obj.section_by_name(".eh_frame").unwrap().data().unwrap();
+            let (cies, fdes) = parse_and_verify_eh_frame(eh, x86);
+            assert_eq!(cies.len(), 1, "{triple_str}: plain zR CIE should be omitted");
+            assert_eq!(cies[0].offset, 0);
+            assert_eq!(cies[0].aug, b"zPLR");
+            assert_eq!(fdes.len(), 2);
+            assert!(fdes.iter().all(|f| f.cie_offset == 0 && f.aug_len == 4));
+
+            if dwarfdump {
+                let p = std::env::temp_dir().join(format!("forge_elf_lsda_only_cie_{x86}_{}.o", std::process::id()));
+                std::fs::write(&p, &bytes).unwrap();
+                let out = std::process::Command::new("llvm-dwarfdump").args(["--eh-frame"]).arg(&p).output().unwrap();
+                let _ = std::fs::remove_file(&p);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success() && stderr.is_empty(), "{triple_str}: {stderr}");
+                assert_eq!(stdout.matches(" CIE\n").count(), 1, "{triple_str}:\n{stdout}");
+                assert_eq!(stdout.matches(" FDE ").count(), 2, "{triple_str}:\n{stdout}");
+            }
+        }
+    }
+
+    #[test]
+    fn rodata_descending_alignment_packing_when_function_sections_disabled() {
+        let ir = r#"
+data @a1 local rodata align 1 = "X"
+data @a16 local rodata align 16 = "0123456789abcdef"
+data @a1b local rodata align 1 = "abc"
+data @a8 local rodata align 8 = "ABCDEFGH"
+data @a4 local rodata align 4 = "WXYZ"
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let opts = ObjectOptions { function_sections: false, unwind_info: false, ..Default::default() };
+        let bytes = write(&triple, &m.decls, &[], &opts).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let ro = obj.section_by_name(".rodata").unwrap();
+        // Descending alignment: 16 (at 0) + 8 (at 16) + 4 (at 24) + 1 (at 28) + 3 (at 29) = 32 bytes, ZERO padding!
+        assert_eq!(ro.align(), 16);
+        assert_eq!(ro.data().unwrap(), b"0123456789abcdefABCDEFGHWXYZXabc");
+        let addr = |n: &str| obj.symbol_by_name(n).unwrap().address();
+        assert_eq!(addr("a16"), 0);
+        assert_eq!(addr("a8"), 16);
+        assert_eq!(addr("a4"), 24);
+        assert_eq!(addr("a1"), 28);
+        assert_eq!(addr("a1b"), 29);
+    }
+
+    #[test]
+    fn shf_merge_links_and_deduplicates_with_lld() {
+        let find_lld = || -> Option<std::path::PathBuf> {
+            let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let sysroot = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            let lib = sysroot.join("lib").join("rustlib");
+            for entry in std::fs::read_dir(&lib).ok()?.flatten() {
+                let p = entry.path().join("bin").join("gcc-ld").join("ld.lld");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
+        let Some(lld) = find_lld() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("forge-shf-merge-lld-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (triple_str, x86, emul) in
+            [("x86_64-unknown-linux-gnu", true, "elf_x86_64"), ("aarch64-unknown-linux-gnu", false, "aarch64linux")]
+        {
+            let triple = Triple::parse(triple_str).unwrap();
+            let make_obj = |fn_name: &str| -> Vec<u8> {
+                let ir = format!(
+                    r#"
+data @__forge_alloc.s0 local rodata align 1 = "forge_unique_merge_str_12345"
+data @__forge_alloc.c16 local rodata align 16 = "\10\20\30\40\50\60\70\80\90\a0\b0\c0\d0\e0\f0\ff"
+func @{fn_name}() export {{
+block0:
+  return
+}}
+"#
+                );
+                let m = forge_ir::parse::parse_module(&ir).unwrap();
+                let d = &m.decls;
+                let s0 = RelocTarget::Data(d.data_by_name("__forge_alloc.s0").unwrap());
+                let c16 = RelocTarget::Data(d.data_by_name("__forge_alloc.c16").unwrap());
+                let cf = if x86 {
+                    CompiledFunction {
+                        code: vec![
+                            0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                            0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                            0x48, 0x8D, 0x05, 0, 0, 0, 0,
+                            0xC3,
+                        ],
+                        relocs: vec![
+                            Reloc { offset: 3, kind: K::X86PcRel32, target: s0, addend: 0 },
+                            Reloc { offset: 10, kind: K::X86PcRel32, target: c16, addend: 0 },
+                            Reloc { offset: 17, kind: K::X86PcRel32, target: c16, addend: 16 },
+                        ],
+                        align: 16,
+                        ..Default::default()
+                    }
+                } else {
+                    CompiledFunction {
+                        code: code(&[0x9000_0000, 0x9000_0000, 0x9000_0000, 0xD65F_03C0]),
+                        relocs: vec![
+                            Reloc { offset: 0, kind: K::Arm64Page21, target: s0, addend: 0 },
+                            Reloc { offset: 4, kind: K::Arm64Page21, target: c16, addend: 0 },
+                            Reloc { offset: 8, kind: K::Arm64Page21, target: c16, addend: 16 },
+                        ],
+                        align: 4,
+                        ..Default::default()
+                    }
+                };
+                write(&triple, d, &[(d.func_by_name(fn_name).unwrap(), cf)], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap()
+            };
+
+            let pa = dir.join(format!("a-{emul}.o"));
+            let pb = dir.join(format!("b-{emul}.o"));
+            let pout = dir.join(format!("out-{emul}"));
+            std::fs::write(&pa, make_obj("_start")).unwrap();
+            std::fs::write(&pb, make_obj("helper")).unwrap();
+            let out = std::process::Command::new(&lld)
+                .args(["-m", emul, "-e", "_start", "-o"])
+                .arg(&pout)
+                .arg(&pa)
+                .arg(&pb)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{triple_str} ld.lld failed: {}", String::from_utf8_lossy(&out.stderr));
+
+            let linked_bytes = std::fs::read(&pout).unwrap();
+            let linked = ElfFile64::<object::Endianness>::parse(&*linked_bytes).unwrap();
+            let rodata = linked.section_by_name(".rodata").unwrap().data().unwrap();
+            let needle_str = b"forge_unique_merge_str_12345\0";
+            let needle_c16: [u8; 16] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0xff];
+            assert_eq!(rodata.windows(needle_str.len()).filter(|w| *w == needle_str).count(), 1, "{triple_str}: expected string merged to 1 copy");
+            assert_eq!(rodata.windows(needle_c16.len()).filter(|w| *w == needle_c16).count(), 1, "{triple_str}: expected cst16 merged to 1 copy");
+            assert!(!linked.symbols().any(|s| s.name().is_ok_and(|n| n.starts_with(".LC"))), "{triple_str}: .LC* symbols must be stripped by linker");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

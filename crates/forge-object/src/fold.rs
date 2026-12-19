@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
-type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, u32, &'a [forge_codegen::JumpTable]);
+type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, &'a [forge_codegen::JumpTable]);
 
 /// A hash-map key over a borrowed relocation list. Normalizing its targets
 /// on traversal avoids allocating and retaining a copy of every list.
@@ -51,7 +51,9 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// Functions are folded when their machine code, relocations, unwind
 /// encoding and LSDA are identical (rustc's functions are `unnamed_addr`:
 /// LLVM's MergeFunctions does the same); anonymous read-only allocations
-/// when their bytes, alignment and relocations are. Relocation targets are
+/// when their bytes and relocations are. Callers compute each equivalence
+/// class's representative alignment (`max`) and cold placement (`&&`) via
+/// [`func_rep_props`] / [`data_rep_align`]. Relocation targets are
 /// compared as what they fold to: two vtables of identical functions
 /// fold, and the functions that only differ by the vtable; so do two
 /// copies of a function that calls itself (the drop glue of a recursive
@@ -59,17 +61,19 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// which names another target.
 #[cfg(test)]
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
-    fold_identical_tagged(decls, funcs, enabled, &[])
+    fold_identical_tagged(decls, funcs, enabled, &[], &[])
 }
 
 /// [`fold_identical`] where functions also fold only when their `tags`
-/// are equal (the WebAssembly function type, which the code does not
-/// encode). An empty `tags` tags every function 0.
+/// are equal (e.g. the WebAssembly function type, which the code does not
+/// encode) and data objects only when their `data_tags` are equal. An empty
+/// slice tags every entry 0.
 pub(crate) fn fold_identical_tagged(
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
     enabled: bool,
     tags: &[u32],
+    data_tags: &[u32],
 ) -> (Vec<u32>, Vec<u32>) {
     if !enabled || std::env::var_os("FORGE_NO_ICF").is_some() {
         return ((0..funcs.len() as u32).collect(), (0..decls.datas.len() as u32).collect());
@@ -83,7 +87,34 @@ pub(crate) fn fold_identical_tagged(
         funcs.iter().map(|(id, cf)| decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty()).collect();
     let d_ok: Vec<bool> = decls.datas.iter().map(is_anon_const).collect();
     let tag = |k: usize| tags.get(k).copied().unwrap_or(0);
-    refine(decls, funcs, &slot, &f_ok, &d_ok, &tag).unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok, &tag))
+    let dtag = |i: usize| data_tags.get(i).copied().unwrap_or(0);
+    refine(decls, funcs, &slot, &f_ok, &d_ok, &tag, &dtag)
+        .unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok, &tag, &dtag))
+}
+
+/// Computes per-equivalence-class representative alignment (`max` over all
+/// class members) and cold placement (`&&` over all members, so hot absorbs
+/// cold) for folded functions.
+pub(crate) fn func_rep_props(funcs: &[(FuncId, CompiledFunction)], fcanon: &[u32]) -> (Vec<u32>, Vec<bool>) {
+    let mut rep_align: Vec<u32> = funcs.iter().map(|(_, cf)| cf.align).collect();
+    let mut rep_cold: Vec<bool> = funcs.iter().map(|(_, cf)| cf.cold).collect();
+    for (k, (_, cf)) in funcs.iter().enumerate() {
+        let rep = fcanon[k] as usize;
+        rep_align[rep] = rep_align[rep].max(cf.align);
+        rep_cold[rep] &= cf.cold;
+    }
+    (rep_align, rep_cold)
+}
+
+/// Computes per-equivalence-class representative alignment (`max` over all
+/// class members) for folded data declarations.
+pub(crate) fn data_rep_align(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<u32> {
+    let mut rep_align: Vec<u32> = decls.datas.iter().map(|d| d.align).collect();
+    for (i, d) in decls.datas.iter().enumerate() {
+        let rep = dcanon[i] as usize;
+        rep_align[rep] = rep_align[rep].max(d.align);
+    }
+    rep_align
 }
 
 /// Folding by partition refinement: the functions (and constants) that
@@ -100,6 +131,7 @@ fn refine(
     f_ok: &[bool],
     d_ok: &[bool],
     tag: &dyn Fn(usize) -> u32,
+    dtag: &dyn Fn(usize) -> u32,
 ) -> Option<(Vec<u32>, Vec<u32>)> {
     const MAX_ROUNDS: usize = 64;
     let (nf, nd) = (funcs.len(), decls.datas.len());
@@ -121,7 +153,7 @@ fn refine(
                 };
                 r
             }));
-            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), &cf.jump_tables[..])).or_insert(k as u32);
+            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], tag(k), &cf.jump_tables[..])).or_insert(k as u32);
         }
     }
     {
@@ -138,7 +170,7 @@ fn refine(
                 };
                 r
             }));
-            class[nf + i] = *seen.entry((&d.bytes[..], relocs, d.align)).or_insert((nf + i) as u32);
+            class[nf + i] = *seen.entry((&d.bytes[..], relocs, dtag(i))).or_insert((nf + i) as u32);
         }
     }
     // Only a class with multiple members and relocations can split. Include
@@ -237,6 +269,7 @@ fn fixed_point(
     f_ok: &[bool],
     d_ok: &[bool],
     tag: &dyn Fn(usize) -> u32,
+    dtag: &dyn Fn(usize) -> u32,
 ) -> (Vec<u32>, Vec<u32>) {
     let mut fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
     let mut dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();
@@ -265,7 +298,7 @@ fn fixed_point(
                         r
                     })
                     .collect();
-                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), &cf.jump_tables[..])) {
+                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], tag(k), &cf.jump_tables[..])) {
                     Entry::Occupied(e) => {
                         fcanon[k] = *e.get();
                         changed = true;
@@ -298,7 +331,7 @@ fn fixed_point(
                         r
                     })
                     .collect();
-                match seen.entry((&d.bytes[..], relocs, d.align)) {
+                match seen.entry((&d.bytes[..], relocs, dtag(i))) {
                     Entry::Occupied(e) => {
                         dcanon[i] = *e.get();
                         changed = true;
@@ -343,7 +376,7 @@ pub(crate) fn is_anon_const(d: &forge_ir::DataDecl) -> bool {
 /// and by its symbol name otherwise. An allocation that refers to a local
 /// symbol has no key (the name means something else in another object),
 /// nor does one on a reference cycle.
-pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u128>> {
+pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32], rep_align: &[u32]) -> Vec<Option<u128>> {
     use std::hash::Hasher;
     #[derive(Clone, Copy)]
     enum State {
@@ -351,7 +384,15 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
         Busy,
         Done(Option<u128>),
     }
-    fn key(decls: &ModuleDecls, dcanon: &[u32], state: &mut [State], meta: &mut Vec<u8>, i: usize, depth: u32) -> Option<u128> {
+    fn key(
+        decls: &ModuleDecls,
+        dcanon: &[u32],
+        rep_align: &[u32],
+        state: &mut [State],
+        meta: &mut Vec<u8>,
+        i: usize,
+        depth: u32,
+    ) -> Option<u128> {
         match state[i] {
             State::Done(k) => return k,
             State::Busy => return None,
@@ -366,8 +407,9 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
             }
             // Everything but the bytes, as fixed-size fields and
             // length-prefixed names: hashed in one call (a hasher call
-            // costs more than hashing a few bytes).
-            meta.extend_from_slice(&d.align.to_le_bytes());
+            // costs more than hashing a few bytes). Keep `rep_align[i]` in the
+            // key so cross-object weak coalescing never picks a lower-aligned atom.
+            meta.extend_from_slice(&rep_align[i].to_le_bytes());
             meta.extend_from_slice(&(d.bytes.len() as u64).to_le_bytes());
             meta.extend_from_slice(&(d.relocs.len() as u64).to_le_bytes());
             let name = |meta: &mut Vec<u8>, tag: u8, name: &str| {
@@ -390,7 +432,7 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
                         let t = dcanon[t.index()] as usize;
                         let td = &decls.datas[t];
                         if is_anon_const(td) {
-                            let k = key(decls, dcanon, state, meta, t, depth + 1)?;
+                            let k = key(decls, dcanon, rep_align, state, meta, t, depth + 1)?;
                             meta.push(b'c');
                             meta.extend_from_slice(&k.to_le_bytes());
                         } else if td.linkage == Linkage::Local {
@@ -419,7 +461,7 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
     let mut state = vec![State::New; decls.datas.len()];
     let mut meta = Vec::with_capacity(256);
     (0..decls.datas.len())
-        .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, &mut state, &mut meta, i, 0) } else { None })
+        .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, rep_align, &mut state, &mut meta, i, 0) } else { None })
         .collect()
 }
 
@@ -486,7 +528,61 @@ mod tests {
         assert_eq!(fcanon, [0, 0, 2, 3, 2, 3, 6, 7, 8, 9, 6]);
         // The fixed point from below folds none of the cycles.
         let slot: Vec<u32> = (0..d.funcs.len()).map(|i| funcs.iter().position(|f| f.0.index() == i).map_or(u32::MAX, |k| k as u32)).collect();
-        let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[], &|_| 0);
+        let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[], &|_| 0, &|_| 0);
         assert_eq!(fcanon, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6]);
+    }
+
+    #[test]
+    fn alignment_agnostic_and_hot_cold_unified_folding() {
+        let ir = r#"
+data @__forge_alloc.0 local rodata align 1 = "\01\02\03\04\05\06\07\08"
+data @__forge_alloc.1 local rodata align 16 = "\01\02\03\04\05\06\07\08"
+data @__forge_alloc.2 local rodata align 16 = "\01\02\03\04\05\06\07\08"
+func @cold_lo() export {
+block0:
+  return
+}
+func @hot_hi() export {
+block0:
+  return
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        let body = vec![0x90, 0xC3];
+        let funcs = vec![
+            (
+                d.func_by_name("cold_lo").unwrap(),
+                CompiledFunction { code: body.clone(), align: 4, cold: true, ..Default::default() },
+            ),
+            (
+                d.func_by_name("hot_hi").unwrap(),
+                CompiledFunction { code: body, align: 16, cold: false, ..Default::default() },
+            ),
+        ];
+        let (fcanon, dcanon) = fold_identical(d, &funcs, true);
+        assert_eq!(fcanon, [0, 0]);
+        assert_eq!(dcanon, [0, 0, 0]);
+        let (rep_falign, rep_cold) = func_rep_props(&funcs, &fcanon);
+        assert_eq!(rep_falign[0], 16);
+        assert!(!rep_cold[0]);
+        let rep_dalign = data_rep_align(d, &dcanon);
+        assert_eq!(rep_dalign[0], 16);
+        // `content_keys` hashes `rep_align[i]` (16), not the representative's
+        // original lower alignment (1), so cross-object coalescing matches an
+        // align-16 standalone constant and never coalesces with an align-1 one.
+        let keys = content_keys(d, &dcanon, &rep_dalign);
+        let standalone16 = forge_ir::parse::parse_module(
+            r#"data @__forge_alloc.0 local rodata align 16 = "\01\02\03\04\05\06\07\08""#,
+        )
+        .unwrap();
+        let k16 = content_keys(&standalone16.decls, &[0], &[16]);
+        let standalone1 = forge_ir::parse::parse_module(
+            r#"data @__forge_alloc.0 local rodata align 1 = "\01\02\03\04\05\06\07\08""#,
+        )
+        .unwrap();
+        let k1 = content_keys(&standalone1.decls, &[0], &[1]);
+        assert_eq!(keys[0], k16[0]);
+        assert_ne!(keys[0], k1[0]);
     }
 }
