@@ -2518,7 +2518,7 @@ impl<'a> Lower<'a> {
                 if let Some(k) = self.c.value_switches.iter().position(|p| p.inst == inst) {
                     return self.lower_value_switch(k);
                 }
-                self.lower_switch(arg, table);
+                self.lower_switch(inst, arg, table);
                 Ok(none)
             }
             InstData::Return { args } => {
@@ -3170,6 +3170,75 @@ impl<'a> Lower<'a> {
         let sz = nat_sz(ty);
         if let Some(imm) = self.imm(b) {
             self.consume(b);
+            let for_cmov = matches!(self.f.inst(at), InstData::Select { .. } | InstData::Binary { op: BinaryOp::Iadd, .. });
+            // Narrow `icmp(uext(x: i8|i16) -> i16|i32|i64, imm)` when `0 <= imm <= mask(src_ty)`
+            // (`wave8_narrow_forward_and_bits.lean` §1): avoids `movzbl`/`movzwl` and
+            // unlocks `cmp [mem], imm8/imm16` load fusion.
+            if matches!(ty, Type::I16 | Type::I32 | Type::I64)
+                && imm >= 0
+                && let Some(u) = user
+                && let Some(ext_d) = self.fusable(a, u)
+                && let InstData::Unary { op: UnaryOp::Uext, arg: src, .. } = *self.f.inst(ext_d)
+                && let src_ty = self.ty(src)
+                && matches!(src_ty, Type::I8 | Type::I16)
+                && src_ty.bits() < ty.bits()
+                && (imm as u64) <= src_ty.mask()
+            {
+                let narrow_cc = match cc {
+                    IntCC::Eq | IntCC::Ne | IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge => Some(cc),
+                    IntCC::Slt if !need_cf => Some(IntCC::Ult),
+                    IntCC::Sle if !need_cf => Some(IntCC::Ule),
+                    IntCC::Sgt if !need_cf => Some(IntCC::Ugt),
+                    IntCC::Sge if !need_cf => Some(IntCC::Uge),
+                    _ => None,
+                };
+                if let Some(ncc) = narrow_cc {
+                    let nsz = nat_sz(src_ty);
+                    let (ncc, nimm) = if !need_cf && nsz == Sz::W {
+                        match (ncc, imm) {
+                            (IntCC::Ult, 128) if self.c.opt_size || !for_cmov => (IntCC::Ule, 127),
+                            (IntCC::Uge, 128) if self.c.opt_size || !for_cmov => (IntCC::Ugt, 127),
+                            _ => (ncc, imm),
+                        }
+                    } else {
+                        (ncc, imm)
+                    };
+                    if let Some(load_d) = self.fusable(src, ext_d)
+                        && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(load_d)
+                        && lty == src_ty
+                        && same_color(self, load_d)
+                    {
+                        self.fuse(ext_d);
+                        self.fuse(load_d);
+                        let mem = self.amode(addr, offset as i64, load_d);
+                        self.emit(MInst::CmpMemImm { sz: nsz, mem, imm: nimm });
+                        return int_cc(ncc);
+                    }
+                    self.fuse(ext_d);
+                    let rn = self.reg(src);
+                    if nimm == 0 {
+                        self.emit(MInst::Test { sz: nsz, rn, rm: rn });
+                        return match ncc {
+                            IntCC::Ule if !need_cf => Cc::E,
+                            IntCC::Ugt if !need_cf => Cc::Ne,
+                            _ => int_cc(ncc),
+                        };
+                    }
+                    if !need_cf {
+                        let test_cc = match (ncc, nimm) {
+                            (IntCC::Ult, 1) => Some(Cc::E),
+                            (IntCC::Uge, 1) => Some(Cc::Ne),
+                            _ => None,
+                        };
+                        if let Some(c) = test_cc {
+                            self.emit(MInst::Test { sz: nsz, rn, rm: rn });
+                            return c;
+                        }
+                    }
+                    self.emit(MInst::CmpImm { sz: nsz, rn, imm: nimm });
+                    return int_cc(ncc);
+                }
+            }
             let simm = match sz {
                 Sz::B => i32::from(imm as i8),
                 Sz::W => i32::from(imm as i16),
@@ -3179,7 +3248,6 @@ impl<'a> Lower<'a> {
             // imm32/imm16 into a sign-extended imm8. Don't cross the sign bit
             // of an i8 comparison (already a one-byte immediate), and skip when
             // the caller needs the exact carry flag (`add_with_carry`).
-            let for_cmov = matches!(self.f.inst(at), InstData::Select { .. } | InstData::Binary { op: BinaryOp::Iadd, .. });
             let (cc, imm, simm) = if !need_cf && sz != Sz::B {
                 match (cc, simm) {
                     (IntCC::Ult, 128) if self.c.opt_size || !for_cmov => (IntCC::Ule, 127, 127),

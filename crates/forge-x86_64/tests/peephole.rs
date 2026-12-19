@@ -512,15 +512,19 @@ fn adding_an_unsigned_comparison_preserves_carry_operand_order() {
 fn a_zero_extension_only_tested_tests_the_narrow_register() {
     // (narrow type, compare, constant, the `movzx` goes, model)
     type Model = fn(u64) -> bool;
-    let cases: [(&str, &str, u64, bool, Model); 7] = [
+    let cases: [(&str, &str, i64, bool, Model); 9] = [
         ("i8", "eq", 0, true, |x| x as u8 == 0),
         ("i8", "ne", 0, true, |x| x as u8 != 0),
         ("i8", "ult", 200, true, |x| (x as u8) < 200),
         ("i8", "ugt", 0x7f, true, |x| x as u8 > 0x7f),
         ("i16", "uge", 0x8000, true, |x| x as u16 >= 0x8000),
-        // Signed readers see SF and OF, which differ between the widths.
-        ("i8", "slt", 100, false, |x| ((x as u8) as i32) < 100),
-        ("i8", "sgt", 0, false, |x| ((x as u8) as i32) > 0),
+        // Signed compare on uext(u8) against `0..=255` narrows to unsigned compare
+        // (`wave8_narrow_forward_and_bits.lean` §1.2).
+        ("i8", "slt", 100, true, |x| ((x as u8) as i32) < 100),
+        ("i8", "sgt", 0, true, |x| ((x as u8) as i32) > 0),
+        // Out-of-range immediate for `u8`: `movzx` stays.
+        ("i8", "slt", 300, false, |x| ((x as u8) as i32) < 300),
+        ("i8", "sgt", -1, false, |x| ((x as u8) as i32) > -1),
     ];
     let mut funcs = Vec::new();
     for (ty, cc, k, narrow, model) in cases {
@@ -3381,6 +3385,104 @@ block0(p: i64, x: i64):
             (&cf_phi, Run::Values(phi_cases)),
             (&cf_loop, Run::Values(loop_cases)),
             (&cf_zreg, Run::Buffer(buffer(&[(0, 0), (2, 0)]), None)),
+        ],
+    );
+}
+
+#[test]
+fn wave8_narrow_forward_bits_and_store_zero() {
+    // 1. Wave 8.1a: single-arm i8 switch fuses Load directly into `cmpb $imm, [mem]` (no `movzbl`).
+    let sw_ir = r#"
+func @sw_u8(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  b = load.i8 p+0
+  switch b, block2 [255: block1]
+block1:
+  r1 = iconst.i64 101
+  return r1
+block2:
+  r2 = iconst.i64 202
+  return r2
+}
+"#;
+    let cf_sw = compile(sw_ir);
+    assert_eq!(
+        count(&cf_sw.code, &[0x0f, 0xb6]),
+        0,
+        "single-arm i8 switch load should fuse into cmpb [mem], $255 without movzbl: {:02x?}",
+        cf_sw.code
+    );
+
+    // 2. Wave 8.1b: `icmp slt/sge uext.i32(load.i8), 200` fuses into `cmpb $200, [mem]` + unsigned jb/jae.
+    let uext_mem_ir = r#"
+func @uext_mem_slt(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  b = load.i8 p+0
+  z = uext.i32 b
+  k = iconst.i32 200
+  c = icmp slt z, k
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cf_uext_mem = compile(uext_mem_ir);
+    assert_eq!(
+        count(&cf_uext_mem.code, &[0x0f, 0xb6]),
+        0,
+        "uext(load.i8) slt 200 should fuse into cmpb [mem], $200 without movzbl: {:02x?}",
+        cf_uext_mem.code
+    );
+
+    // 3. Wave 8.3: `setcc` on a register already known u8 (from `load.i8` / `movzbl`) skips trailing `movzbl`.
+    let setcc_u8_ir = r#"
+func @setcc_on_u8(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  x = trunc.i8 a
+  z = uext.i32 x
+  k = iconst.i32 255
+  c = icmp eq z, k
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cf_setcc_u8 = compile(setcc_u8_ir);
+
+    // 4. Wave 8.4: `store.i64 0, [p]; return 0` hoists `xor eax, eax` before `mov [p], rax` (no `movq $0, [p]`).
+    let stz_ir = r#"
+func @store_zero_ret_zero(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  z = iconst.i64 0
+  store z, p+0
+  return z
+}
+"#;
+    let cf_stz = compile(stz_ir);
+    assert!(
+        !cf_stz.code.windows(3).any(|w| w == [0x48, 0xc7, 0x07]),
+        "store 0 followed by return 0 should hoist `xor eax, eax` instead of `movq $0, (%rdi)`: {:02x?}",
+        cf_stz.code
+    );
+
+    // Execute all compiled functions on hardware across edge inputs (0, 127, 128, 199, 200, 255).
+    let sw_cases: Vec<(u64, u64, u64)> = [0u64, 1, 127, 128, 254, 255, 0xdead_00ff, 0xdead_00fe]
+        .into_iter()
+        .map(|x| (x, 0, if (x as u8) == 255 { 101 } else { 202 }))
+        .collect();
+    let uext_mem_cases: Vec<(u64, u64, u64)> = [0u64, 1, 127, 128, 199, 200, 201, 255, 0xdead_00c7, 0xdead_00c8]
+        .into_iter()
+        .map(|x| (x, 0, u64::from((x as u8) < 200)))
+        .collect();
+    let setcc_cases: Vec<(u64, u64, u64)> = [0u64, 1, 127, 128, 254, 255, 0x1ff, 0xdead_00ff, 0xdead_00fe]
+        .into_iter()
+        .map(|x| (x, 0, u64::from((x as u8) == 255)))
+        .collect();
+    run(
+        "wave8",
+        &[
+            (&cf_sw, Run::MemValues(sw_cases)),
+            (&cf_uext_mem, Run::MemValues(uext_mem_cases)),
+            (&cf_setcc_u8, Run::Values(setcc_cases)),
+            (&cf_stz, Run::Buffer(buffer(&[(0, 0)]), Some(0))),
         ],
     );
 }
