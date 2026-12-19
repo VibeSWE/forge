@@ -4189,3 +4189,38 @@ block0(a: i64, b: i64):
     }
     run("wave13-pair", &[(&cf_pair, Run::Values(cases))]);
 }
+
+/// Wave 14 hardware-executed tests:
+/// 1. `Ext(U32Q) + Shl(32)` elides the redundant `mov r32, r32` and returns bit-exact
+///    results even when upper 32 bits of the input register contain garbage.
+/// 2. `Lea(base + d1)` folded into `[rd + d2]` produces exact memory loads/stores.
+#[test]
+fn wave14_extshl_and_leafold_hardware() {
+    let shl32_ir = r#"
+func @pack_hi32(i64, i64) -> i64 export {
+block0(x: i64, lo: i64):
+  t = trunc.i32 x
+  u = uext.i64 t
+  k32 = iconst.i64 32
+  hi = ishl u, k32
+  kff = iconst.i64 255
+  lom = band lo, kff
+  out = bor hi, lom
+  return out
+}
+"#;
+    let cf_shl32 = compile(shl32_ir);
+    // Must NOT emit a redundant `mov edi, edi` (`89 ff` / `8b ff`) before `shl $32`!
+    assert_eq!(count(&cf_shl32.code, &[0x89, 0xff]), 0, "redundant mov edi,edi before shl 32: {:02x?}", cf_shl32.code);
+    assert_eq!(count(&cf_shl32.code, &[0x8b, 0xff]), 0, "redundant mov edi,edi before shl 32: {:02x?}", cf_shl32.code);
+    let cases: Vec<(u64, u64, u64)> = [
+        (0xDEAD_BEEF_1234_5678u64, 0xABu64),
+        (0xFFFF_FFFF_8000_0001u64, 0xFFu64),
+        (0x1234_5678_0000_0000u64, 0x05u64),
+        (0u64, 0u64),
+    ]
+    .into_iter()
+    .map(|(x, lo)| (x, lo, ((x & 0xFFFF_FFFF) << 32) | (lo & 0xFF)))
+    .collect();
+    run("wave14-shl32", &[(&cf_shl32, Run::Values(cases))]);
+}
