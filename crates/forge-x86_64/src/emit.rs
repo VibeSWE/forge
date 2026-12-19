@@ -473,7 +473,13 @@ struct Emitter<'a> {
     /// Bitmask of XMM registers (`0..16`) guaranteed to have bits `[127:64] == 0`
     /// (`wave17_devirt_select_licm_avx_inttof.lean` T14, safe as AVX `vcvtsi2sd` `vvvv`).
     zero_hi64_xmms: u16,
+    /// Bitmask of XMM registers (`0..16`) guaranteed to have bits `[511:128] == 0`
+    /// on AVX (`wave19_edge_hoist_bzhi_xmm_eq.lean` §3 T20, T23).
+    zero_hi128_xmms: u16,
     zero_xmms: u16,
+    /// Symmetric full-width vector copy-equivalence bitmask over `xmm0..xmm15`
+    /// excluding `frame.xscratch` (`wave19_edge_hoist_bzhi_xmm_eq.lean` §3 T20–T23).
+    vec_eq: [u16; 16],
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
@@ -629,12 +635,13 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         // Edge blocks whose moves can run before the branch into them become
         // lone jumps, which the forwarding then skips. (Without the loops of
         // the function, nothing says which moves would land on a back edge.)
-        if edge_hoist::enabled()
-            && lc.has_emit_order
-            && !lc.loop_of.is_empty()
-            && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads()) > 0
-        {
-            compute_forwarding(lc, ec);
+        if edge_hoist::enabled() && lc.has_emit_order && !lc.loop_of.is_empty() {
+            if edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads()) > 0 {
+                compute_forwarding(lc, ec);
+            }
+            if edge_hoist::hoist_insts(lc, &ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
+                compute_forwarding(lc, ec);
+            }
         }
         // Blocks that end the same way before a jump to the same block share
         // one copy of that end.
@@ -2011,6 +2018,8 @@ fn emit_once(
         reg_eq: [0; 16],
         last_flags: None,
         zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
@@ -6082,6 +6091,177 @@ fn fold_dead_lea_into_mem(
     }
 }
 
+/// Positive x86 ISA whitelist of 128-bit vector ops accepting an `r/m128`
+/// memory operand in both SSE2 and 3-operand VEX.128 encodings (`VAluPoolV`).
+fn valu_pool_ok(op: SseOp) -> bool {
+    vex128_kind(op) == Some(Vex128Kind::V3)
+        && matches!(
+            op,
+            sse::PADDB
+                | sse::PADDW
+                | sse::PADDD
+                | sse::PADDQ
+                | sse::PSUBB
+                | sse::PSUBW
+                | sse::PSUBD
+                | sse::PSUBQ
+                | sse::PSUBUSB
+                | sse::PSUBUSW
+                | sse::PMULLW
+                | sse::PMULLD
+                | sse::PMULUDQ
+                | sse::PMULDQ
+                | sse::PMULHW
+                | sse::PMULHUW
+                | sse::PMADDUBSW
+                | sse::PAND
+                | sse::PANDN
+                | sse::POR
+                | sse::PXOR
+                | sse::ANDPS
+                | sse::ANDNPS
+                | sse::ORPS
+                | sse::XORPS
+                | sse::ADDPS
+                | sse::ADDPD
+                | sse::SUBPS
+                | sse::SUBPD
+                | sse::MULPS
+                | sse::MULPD
+                | sse::DIVPS
+                | sse::DIVPD
+                | sse::MINPS
+                | sse::MINPD
+                | sse::MAXPS
+                | sse::MAXPD
+                | sse::PCMPEQB
+                | sse::PCMPEQW
+                | sse::PCMPEQD
+                | sse::PCMPEQQ
+                | sse::PCMPGTB
+                | sse::PCMPGTW
+                | sse::PCMPGTD
+                | sse::PCMPGTQ
+                | sse::PMINUB
+                | sse::PMAXUB
+                | sse::PMINSW
+                | sse::PMAXSW
+                | sse::PMINSB
+                | sse::PMINSD
+                | sse::PMINUW
+                | sse::PMINUD
+                | sse::PMAXSB
+                | sse::PMAXSD
+                | sse::PMAXUW
+                | sse::PMAXUD
+                | sse::PSHUFB
+        )
+}
+
+/// Commutative 256-bit VEX ops safe to swap `rn`/`rm` without altering NaN semantics.
+fn valu_pool256_comm(op: SseOp) -> bool {
+    matches!(
+        op,
+        sse::PADDB
+            | sse::PADDW
+            | sse::PADDD
+            | sse::PADDQ
+            | sse::PMULLW
+            | sse::PMULLD
+            | sse::PMULUDQ
+            | sse::PMULDQ
+            | sse::PMULHW
+            | sse::PMULHUW
+            | sse::PAND
+            | sse::POR
+            | sse::PXOR
+            | sse::ANDPS
+            | sse::ORPS
+            | sse::XORPS
+            | sse::PCMPEQB
+            | sse::PCMPEQW
+            | sse::PCMPEQD
+            | sse::PCMPEQQ
+            | sse::PMINUB
+            | sse::PMAXUB
+            | sse::PMINSW
+            | sse::PMAXSW
+            | sse::PMINSB
+            | sse::PMINSD
+            | sse::PMINUW
+            | sse::PMINUD
+            | sse::PMAXSB
+            | sse::PMAXSD
+            | sse::PMAXUW
+            | sse::PMAXUD
+    )
+}
+
+/// Wave 19.3a: Folds a dead or overwritten non-zero 128-bit `VConst` load into
+/// a subsequent `VAlu` as a RIP-relative `VAluPoolV` operand (`wave19` §3 T17–T19).
+fn fold_dead_vconst_into_valu(mi: MInst, p: PReg, bits: [u64; 2], p_dead: bool) -> Option<MInst> {
+    if bits == [0, 0] || is_upper(p) {
+        return None;
+    }
+    let MInst::VAlu { op, comm, rd, rn, rm } = mi else {
+        return None;
+    };
+    if !valu_pool_ok(op) {
+        return None;
+    }
+    let (Some(dp), Some(np), Some(mp)) = (rd.as_preg(), rn.as_preg(), rm.as_preg()) else {
+        return None;
+    };
+    if is_upper(dp) || is_upper(np) || is_upper(mp) || !(p_dead || dp == p) {
+        return None;
+    }
+    let pr = Reg::preg(p);
+    if rm == pr && rn != pr {
+        Some(MInst::VAluPoolV { op, rd, rn, bits, wide: false })
+    } else if comm && rn == pr && rm != pr {
+        Some(MInst::VAluPoolV { op, rd, rn: rm, bits, wide: false })
+    } else {
+        None
+    }
+}
+
+/// Wave 19.3a: Folds a dead or overwritten non-zero 256-bit `VConst256` load into
+/// a subsequent `VexAlu256` as a RIP-relative `VexAluPool256` operand (`wave19` §3 T17–T19).
+fn fold_dead_vconst256_into_vexalu(
+    mi: MInst,
+    p: PReg,
+    bits: [u64; 4],
+    p_dead: bool,
+    consts256: &mut Vec<[u64; 4]>,
+) -> Option<MInst> {
+    if bits == [0, 0, 0, 0] || is_upper(p) {
+        return None;
+    }
+    let MInst::VexAlu256 { op, rd, rn, rm } = mi else {
+        return None;
+    };
+    if !valu_pool_ok(op) || op.to_vex().is_none() {
+        return None;
+    }
+    let (Some(dp), Some(np), Some(mp)) = (rd.as_preg(), rn.as_preg(), rm.as_preg()) else {
+        return None;
+    };
+    if is_upper(dp) || is_upper(np) || is_upper(mp) || !(p_dead || dp == p) {
+        return None;
+    }
+    let pr = Reg::preg(p);
+    let other = if rm == pr && rn != pr {
+        rn
+    } else if valu_pool256_comm(op) && rn == pr && rm != pr {
+        rm
+    } else {
+        return None;
+    };
+    let idx = consts256.len() as u32;
+    consts256.push(bits);
+    Some(MInst::VexAluPool256 { op, rd, rn: other, idx })
+}
+
 /// Wave 14.4 + Wave 15.2: substitutes a dead (or overwritten) GPR copy destination
 /// `p_dst` with its source `p_src` in a non-destructive or 3-op/overwriting consumer
 /// (`wave14` §4 T20–T24, `wave15` §3 T11–T15).
@@ -6580,7 +6760,35 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                         folded_this = true;
                                         break;
                                     }
-                                    if let Loc::Reg(q) = e.to
+            // Wave 19.3a: Global-liveness fold of dead/overwritten `Remat(VConst)` /
+            // `Remat(VConst256)` into `VAluPoolV` / `VexAluPool256` (`wave19` §3 T17–T19).
+            if e.class != RegClass::Int
+                && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
+                && is_ra_preg(p)
+                && is_xmm(p)
+                && !is_upper(p)
+                && (gap_touched_regs & (1u32 << p.0)) == 0
+                && let Some(&di) = ec.remat_def.get(v as usize)
+            {
+                let p_dead = (live_after & (1u32 << p.0)) == 0;
+                let folded_opt = match lc.insts.get(di as usize).copied() {
+                    Some(MInst::VConst { bits, .. }) => fold_dead_vconst_into_valu(mi, p, bits, p_dead),
+                    Some(MInst::VConst256 { bits, .. }) => {
+                        fold_dead_vconst256_into_vexalu(mi, p, bits, p_dead, &mut lc.consts256)
+                    }
+                    _ => None,
+                };
+                if let Some(folded) = folded_opt {
+                    lc.insts[i as usize] = folded;
+                    mi = folded;
+                    dead_edit[k] = true;
+                    any_edit_folded = true;
+                    newly_dead = true;
+                    folded_this = true;
+                    break;
+                }
+            }
+            if let Loc::Reg(q) = e.to
                                         && is_ra_preg(q)
                                     {
                                         gap_written_regs |= 1u32 << q.0;
@@ -6723,6 +6931,45 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                                     x_dst,
                                                     x_src,
                                                     matches!(lc.insts[prev as usize], MInst::VMov { .. }),
+                                                ) =>
+                                        {
+                                            lc.insts[i as usize] = folded;
+                                            mi = folded;
+                                            ec.dead_inst[prev as usize] = true;
+                                            newly_dead = true;
+                                        }
+                                        // Wave 19.3a: Immediately preceding dead/overwritten `VConst` / `VConst256`
+                                        // folded into `VAluPoolV` / `VexAluPool256` (`wave19` §3 T17–T19).
+                                        MInst::VConst { rd, bits }
+                                            if let Some(p) = rd.as_preg()
+                                                && is_ra_preg(p)
+                                                && is_xmm(p)
+                                                && !is_upper(p)
+                                                && (iv_touched & (1u32 << p.0)) == 0
+                                                && let Some(folded) = fold_dead_vconst_into_valu(
+                                                    mi,
+                                                    p,
+                                                    bits,
+                                                    (live_after & (1u32 << p.0)) == 0,
+                                                ) =>
+                                        {
+                                            lc.insts[i as usize] = folded;
+                                            mi = folded;
+                                            ec.dead_inst[prev as usize] = true;
+                                            newly_dead = true;
+                                        }
+                                        MInst::VConst256 { rd, bits }
+                                            if let Some(p) = rd.as_preg()
+                                                && is_ra_preg(p)
+                                                && is_xmm(p)
+                                                && !is_upper(p)
+                                                && (iv_touched & (1u32 << p.0)) == 0
+                                                && let Some(folded) = fold_dead_vconst256_into_vexalu(
+                                                    mi,
+                                                    p,
+                                                    bits,
+                                                    (live_after & (1u32 << p.0)) == 0,
+                                                    &mut lc.consts256,
                                                 ) =>
                                         {
                                             lc.insts[i as usize] = folded;
@@ -7059,7 +7306,13 @@ fn emit_body(
         /// Bitmask of XMM registers (`0..16`) guaranteed to have bits `[127:64] == 0`
     /// (`wave17_devirt_select_licm_avx_inttof.lean` T14, safe as AVX `vcvtsi2sd` `vvvv`).
     zero_hi64_xmms: u16,
+    /// Bitmask of XMM registers (`0..16`) guaranteed to have bits `[511:128] == 0`
+    /// on AVX (`wave19_edge_hoist_bzhi_xmm_eq.lean` §3 T20, T23).
+    zero_hi128_xmms: u16,
     zero_xmms: u16,
+    /// Symmetric full-width vector copy-equivalence bitmask over `xmm0..xmm15`
+    /// excluding `frame.xscratch` (`wave19_edge_hoist_bzhi_xmm_eq.lean` §3 T20–T23).
+    vec_eq: [u16; 16],
         reg_const: [Option<u64>; 16],
         reg_eq: [u16; 16],
         last_flags: Option<MInst>,
@@ -7291,7 +7544,9 @@ fn emit_body(
             em.u8_regs = st.u8_regs;
             em.u32_regs = st.u32_regs;
             em.zero_hi64_xmms = st.zero_hi64_xmms;
+            em.zero_hi128_xmms = st.zero_hi128_xmms;
             em.zero_xmms = st.zero_xmms;
+            em.vec_eq = st.vec_eq;
             em.reg_const = st.reg_const;
             em.reg_eq = st.reg_eq;
             em.last_flags = st.last_flags;
@@ -7617,7 +7872,9 @@ fn emit_body(
                     u8_regs: em.u8_regs,
                     u32_regs: em.u32_regs,
                     zero_hi64_xmms: em.zero_hi64_xmms,
+                    zero_hi128_xmms: em.zero_hi128_xmms,
                     zero_xmms: em.zero_xmms,
+                    vec_eq: em.vec_eq,
                     reg_const: em.reg_const,
                     reg_eq: em.reg_eq,
                     last_flags: em.last_flags,
@@ -8918,10 +9175,15 @@ impl Emitter<'_> {
         // Wave 15.0 (T1): keep `zero_xmms` consistent when `vconst512` writes a
         // lower ZMM register (`0..16`), including via `remat(VConst512 -> Reg)`.
         if rd < 16 {
+            self.clear_vec_eq(rd);
             if bits == [0; 8] {
                 self.zero_xmms |= 1u16 << rd;
+                if self.frame.avx {
+                    self.zero_hi128_xmms |= 1u16 << rd;
+                }
             } else {
                 self.zero_xmms &= !(1u16 << rd);
+                self.zero_hi128_xmms &= !(1u16 << rd);
             }
         }
     }
@@ -9268,9 +9530,74 @@ impl Emitter<'_> {
         self.u32_regs = 0;
         self.zero_xmms = 0;
         self.zero_hi64_xmms = 0;
+        self.zero_hi128_xmms = 0;
         self.reg_const = [None; 16];
         self.reg_eq = [0; 16];
+        self.vec_eq = [0; 16];
         self.last_flags = None;
+    }
+
+    fn clear_vec_eq(&mut self, r: u8) {
+        let mut peers = self.vec_eq[r as usize];
+        self.vec_eq[r as usize] = 0;
+        let bit = !(1u16 << r);
+        while peers != 0 {
+            let k = peers.trailing_zeros() as usize;
+            self.vec_eq[k] &= bit;
+            peers &= peers - 1;
+        }
+    }
+
+    /// Records a full-width vector copy `d <- s` (`xmm0..xmm15`, excluding
+    /// `frame.xscratch`) in `vec_eq` and updates `zero_hi128_xmms`
+    /// (`wave19_edge_hoist_bzhi_xmm_eq.lean` §3 T20–T23).
+    fn copy_vec_eq(&mut self, d: u8, s: u8) {
+        if d == s {
+            return;
+        }
+        self.clear_vec_eq(d);
+        let xs = self.frame.xscratch;
+        if d != xs && s != xs {
+            let cl = (self.vec_eq[s as usize] | (1u16 << s))
+                & !(1u16 << d)
+                & !(1u16 << xs);
+            self.vec_eq[d as usize] = cl;
+            let mask = 1u16 << d;
+            let mut m = cl;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                self.vec_eq[k] |= mask;
+                m &= m - 1;
+            }
+        }
+        if !self.frame.ymm && !self.frame.zmm {
+            if self.frame.avx {
+                self.zero_hi128_xmms |= 1u16 << d;
+            }
+        } else if (self.zero_hi128_xmms & (1u16 << s)) != 0 {
+            self.zero_hi128_xmms |= 1u16 << d;
+        } else {
+            self.zero_hi128_xmms &= !(1u16 << d);
+        }
+    }
+
+    /// True iff a full-width vector move `d <- s` (`xmm0..xmm15`) is a bit-exact
+    /// no-op across all architectural vector bits (`wave19` §3 T20, T21, T23).
+    fn can_elide_vmov(&self, d: u8, s: u8) -> bool {
+        if !peepholes() || d == s {
+            return false;
+        }
+        let xs = self.frame.xscratch;
+        if d == xs || s == xs || (self.vec_eq[d as usize] & (1u16 << s)) == 0 {
+            return false;
+        }
+        // In 128-bit AVX mode, `vmovaps xmmD, xmmS` zeroes `d[128..511]`, so
+        // elision requires `d[128..511] == 0` (`zero_hi128_xmms`, T20/T23).
+        if !self.frame.ymm && !self.frame.zmm && self.frame.avx {
+            (self.zero_hi128_xmms & (1u16 << d)) != 0
+        } else {
+            true
+        }
     }
 
     fn clear_gpr_eq(&mut self, r: u8) {
@@ -9534,11 +9861,20 @@ impl Emitter<'_> {
                         if !is_xmm(p) {
                             self.clear_gpr_known(hw(p));
                         } else if !is_upper(p) {
-                            self.zero_xmms &= !(1u16 << hw(p));
+                            let x = hw(p);
+                            self.zero_xmms &= !(1u16 << x);
+                            self.zero_hi64_xmms &= !(1u16 << x);
+                            self.clear_vec_eq(x);
                         }
+                    }
+                    // Callees may clobber upper 128..511 bits even on Win64 callee-saved XMMs.
+                    self.zero_hi128_xmms = 0;
+                    if self.frame.ymm || self.frame.zmm {
+                        self.vec_eq = [0; 16];
                     }
                     self.clear_gpr_known(R11H);
                     self.zero_xmms &= !(1u16 << self.frame.xscratch);
+                    self.zero_hi64_xmms &= !(1u16 << self.frame.xscratch);
                 } else {
                     self.reset_gpr_state();
                 }
@@ -9555,27 +9891,61 @@ impl Emitter<'_> {
                 let (dp, np) = (rd.to_preg(), rn.to_preg());
                 if !is_upper(dp) {
                     let d = hw(dp);
-                    if !is_upper(np) && (self.zero_xmms & (1u16 << hw(np))) != 0 {
-                        self.zero_xmms |= 1u16 << d;
+                    if !is_upper(np) {
+                        let s = hw(np);
+                        if (self.zero_xmms & (1u16 << s)) != 0 {
+                            self.zero_xmms |= 1u16 << d;
+                        } else {
+                            self.zero_xmms &= !(1u16 << d);
+                        }
+                        if (self.zero_hi64_xmms & (1u16 << s)) != 0 {
+                            self.zero_hi64_xmms |= 1u16 << d;
+                        } else {
+                            self.zero_hi64_xmms &= !(1u16 << d);
+                        }
+                        self.copy_vec_eq(d, s);
                     } else {
                         self.zero_xmms &= !(1u16 << d);
+                        self.zero_hi64_xmms &= !(1u16 << d);
+                        self.clear_vec_eq(d);
+                        if !self.frame.ymm && !self.frame.zmm && self.frame.avx {
+                            self.zero_hi128_xmms |= 1u16 << d;
+                        } else {
+                            self.zero_hi128_xmms &= !(1u16 << d);
+                        }
                     }
                 }
             }
-            MInst::FMov { rd, .. } => {
-                let dp = rd.to_preg();
+            MInst::FMov { rd, rn } => {
+                let (dp, np) = (rd.to_preg(), rn.to_preg());
                 if !is_upper(dp) {
-                    self.zero_xmms &= !(1u16 << hw(dp));
+                    let d = hw(dp);
+                    self.zero_xmms &= !(1u16 << d);
+                    self.zero_hi64_xmms &= !(1u16 << d);
+                    if !self.frame.ymm && !self.frame.zmm && !is_upper(np) {
+                        self.copy_vec_eq(d, hw(np));
+                    } else {
+                        self.clear_vec_eq(d);
+                        if self.frame.avx {
+                            self.zero_hi128_xmms |= 1u16 << d;
+                        } else {
+                            self.zero_hi128_xmms &= !(1u16 << d);
+                        }
+                    }
                 }
             }
             MInst::VConst { rd, bits } => {
                 let dp = rd.to_preg();
                 if !is_upper(dp) {
                     let d = hw(dp);
+                    self.clear_vec_eq(d);
                     if bits == [0, 0] {
                         self.zero_xmms |= 1u16 << d;
                     } else {
                         self.zero_xmms &= !(1u16 << d);
+                    }
+                    if self.frame.avx {
+                        self.zero_hi128_xmms |= 1u16 << d;
                     }
                 }
             }
@@ -9583,10 +9953,15 @@ impl Emitter<'_> {
                 let dp = rd.to_preg();
                 if !is_upper(dp) {
                     let d = hw(dp);
+                    self.clear_vec_eq(d);
                     if bits == [0, 0, 0, 0] {
                         self.zero_xmms |= 1u16 << d;
+                        if self.frame.avx {
+                            self.zero_hi128_xmms |= 1u16 << d;
+                        }
                     } else {
                         self.zero_xmms &= !(1u16 << d);
+                        self.zero_hi128_xmms &= !(1u16 << d);
                     }
                 }
             }
@@ -9594,6 +9969,7 @@ impl Emitter<'_> {
                 let dp = rd.to_preg();
                 if !is_upper(dp) {
                     let d = hw(dp);
+                    self.clear_vec_eq(d);
                     let b = match sz {
                         FSz::H => bits & 0xffff,
                         FSz::S => bits & 0xffff_ffff,
@@ -9603,6 +9979,9 @@ impl Emitter<'_> {
                         self.zero_xmms |= 1u16 << d;
                     } else {
                         self.zero_xmms &= !(1u16 << d);
+                    }
+                    if self.frame.avx {
+                        self.zero_hi128_xmms |= 1u16 << d;
                     }
                 }
             }
@@ -9729,6 +10108,48 @@ impl Emitter<'_> {
                 }
                 self.zero_xmms &= !clr_x;
                 self.zero_hi64_xmms &= !clr_x;
+                self.zero_hi128_xmms &= !clr_x;
+                let mut x = clr_x;
+                while x != 0 {
+                    let b = x.trailing_zeros() as u8;
+                    self.clear_vec_eq(b);
+                    x &= x - 1;
+                }
+                if self.frame.avx {
+                    // 128-bit VEX-encoded writes unconditionally zero bits `[511:128]`
+                    // of `rd` (`wave19_edge_hoist_bzhi_xmm_eq.lean` §3 T20, T22).
+                    let vex128_rd: Option<Reg> = match *mi {
+                        MInst::VAlu { op, rd, .. }
+                        | MInst::VAluImm { op, rd, .. }
+                        | MInst::VAluMem { op, rd, .. }
+                        | MInst::VAluPool { op, rd, .. }
+                        | MInst::VAluPoolV { op, rd, wide: false, .. }
+                        | MInst::VUn { op, rd, .. }
+                        | MInst::VUnImm { op, rd, .. }
+                        | MInst::VUnMem { op, rd, .. }
+                            if vex128_kind(op).is_some() =>
+                        {
+                            Some(rd)
+                        }
+                        MInst::VShiftImm { rd, .. }
+                        | MInst::VInsr { rd, .. }
+                        | MInst::VHalfHi { rd, .. }
+                        | MInst::VexBlendv { rd, .. }
+                        | MInst::VPsadbwZero { wide256: false, rd, .. }
+                        | MInst::GprToXmm { rd, .. }
+                        | MInst::FNegAbs { rd, .. }
+                        | MInst::FCopysign { rd, .. }
+                        | MInst::FMinMax { rd, .. }
+                        | MInst::IntToF { rd, .. } => Some(rd),
+                        _ => None,
+                    };
+                    if let Some(rd) = vex128_rd {
+                        let dp = rd.to_preg();
+                        if !is_upper(dp) {
+                            self.zero_hi128_xmms |= 1u16 << hw(dp);
+                        }
+                    }
+                }
                 if !r11_preserving(mi) {
                     self.clear_gpr_known(R11H);
                 }
@@ -10782,9 +11203,19 @@ impl Emitter<'_> {
                             self.mov_rr(Sz::Q, dh, sh);
                         }
                     }
-                    (true, true) if class == RegClass::Vector && self.frame.zmm => self.vmovaps512(hw(b), hw(a)),
-                    (true, true) if class == RegClass::Vector && self.frame.ymm => self.vmovaps256(hw(b), hw(a)),
-                    (true, true) => self.movaps(hw(b), hw(a)),
+                    (true, true) => {
+                        let (dh, sh) = (hw(b), hw(a));
+                        let full_width = class == RegClass::Vector || (!self.frame.ymm && !self.frame.zmm);
+                        if full_width && self.can_elide_vmov(dh, sh) {
+                            // Bit-exact no-op across all architectural vector bits (`wave19` T20/T21).
+                        } else if class == RegClass::Vector && self.frame.zmm {
+                            self.vmovaps512(dh, sh);
+                        } else if class == RegClass::Vector && self.frame.ymm {
+                            self.vmovaps256(dh, sh);
+                        } else {
+                            self.movaps(dh, sh);
+                        }
+                    }
                     // movq gpr <- xmm / xmm <- gpr (cycle through r11).
                     (true, false) => self.movdq_from_xmm(true, hw(a), hw(b)),
                     (false, true) => self.movdq_to_xmm(true, hw(b), hw(a)),
@@ -10876,10 +11307,21 @@ impl Emitter<'_> {
                 (true, true) => {
                     if !is_upper(b) {
                         let bh = hw(b);
+                        let full_width = class == RegClass::Vector || (!self.frame.ymm && !self.frame.zmm);
                         if !is_upper(a) && (self.zero_xmms & (1u16 << hw(a))) != 0 {
                             self.zero_xmms |= 1u16 << bh;
                         } else {
                             self.zero_xmms &= !(1u16 << bh);
+                        }
+                        if full_width && !is_upper(a) {
+                            self.copy_vec_eq(bh, hw(a));
+                        } else {
+                            self.clear_vec_eq(bh);
+                            if !full_width && self.frame.avx {
+                                self.zero_hi128_xmms |= 1u16 << bh;
+                            } else {
+                                self.zero_hi128_xmms &= !(1u16 << bh);
+                            }
                         }
                     }
                 }
@@ -10888,7 +11330,15 @@ impl Emitter<'_> {
                 }
                 (false, true) => {
                     if !is_upper(b) {
-                        self.zero_xmms &= !(1u16 << hw(b));
+                        let bh = hw(b);
+                        self.zero_xmms &= !(1u16 << bh);
+                        self.zero_hi64_xmms &= !(1u16 << bh);
+                        self.clear_vec_eq(bh);
+                        if self.frame.avx {
+                            self.zero_hi128_xmms |= 1u16 << bh;
+                        } else {
+                            self.zero_hi128_xmms &= !(1u16 << bh);
+                        }
                     }
                 }
             },
@@ -10896,7 +11346,15 @@ impl Emitter<'_> {
                 if !is_xmm(b) {
                     self.clear_gpr_known(hw(b));
                 } else if !is_upper(b) {
-                    self.zero_xmms &= !(1u16 << hw(b));
+                    let bh = hw(b);
+                    self.zero_xmms &= !(1u16 << bh);
+                    self.zero_hi64_xmms &= !(1u16 << bh);
+                    self.clear_vec_eq(bh);
+                    if self.frame.avx && (!self.frame.ymm && !self.frame.zmm || class != RegClass::Vector) {
+                        self.zero_hi128_xmms |= 1u16 << bh;
+                    } else {
+                        self.zero_hi128_xmms &= !(1u16 << bh);
+                    }
                 }
             }
             (None, None) => {
@@ -11176,6 +11634,10 @@ impl Emitter<'_> {
             self.sse_pool(op, rd, bits as u128, size);
             self.zero_xmms &= !(1u16 << rd);
         }
+        self.clear_vec_eq(rd);
+        if self.frame.avx {
+            self.zero_hi128_xmms |= 1u16 << rd;
+        }
     }
     fn vconst(&mut self, rd: u8, bits: [u64; 2]) {
         if bits == [0, 0] {
@@ -11185,6 +11647,10 @@ impl Emitter<'_> {
             // One byte shorter than `pxor`, and a zeroing idiom like it.
             self.sse(sse::XORPS, rd, rd);
             self.zero_xmms |= 1u16 << rd;
+            self.clear_vec_eq(rd);
+            if self.frame.avx {
+                self.zero_hi128_xmms |= 1u16 << rd;
+            }
             return;
         } else if bits == [u64::MAX, u64::MAX] {
             self.sse(sse::PCMPEQD, rd, rd);
@@ -11210,6 +11676,10 @@ impl Emitter<'_> {
             self.sse_pool(sse::MOVUPS, rd, bits[0] as u128 | (bits[1] as u128) << 64, 16);
         }
         self.zero_xmms &= !(1u16 << rd);
+        self.clear_vec_eq(rd);
+        if self.frame.avx {
+            self.zero_hi128_xmms |= 1u16 << rd;
+        }
     }
     fn vconst256(&mut self, rd: u8, bits: [u64; 4]) {
         if bits == [0, 0, 0, 0] {
@@ -11219,6 +11689,10 @@ impl Emitter<'_> {
             // VEX.128 vxorps zeroes the full 256-bit YMM register.
             enc::vex_rr(self.code, VexMap::Of, VexPp::None, false, false, 0x57, rd, rd, rd);
             self.zero_xmms |= 1u16 << rd;
+            self.clear_vec_eq(rd);
+            if self.frame.avx {
+                self.zero_hi128_xmms |= 1u16 << rd;
+            }
             return;
         } else if bits == [u64::MAX; 4] && self.frame.avx2 {
             enc::vex_rr(self.code, VexMap::Of, VexPp::P66, false, true, 0x76, rd, rd, rd);
@@ -11278,6 +11752,8 @@ impl Emitter<'_> {
             self.push_pool_fix(at, idx, false);
         }
         self.zero_xmms &= !(1u16 << rd);
+        self.clear_vec_eq(rd);
+        self.zero_hi128_xmms &= !(1u16 << rd);
     }
 
     // ----------------------------------------------------- instructions
@@ -12382,7 +12858,9 @@ impl Emitter<'_> {
                 });
             }
             MInst::FMov { rd, rn } => {
-                if rd != rn {
+                if rd != rn
+                    && !(!up(rd) && !up(rn) && !self.frame.ymm && !self.frame.zmm && self.can_elide_vmov(h(rd), h(rn)))
+                {
                     self.movaps(h(rd), h(rn));
                 } else {
                     self.num_insts -= 1;
@@ -12392,7 +12870,7 @@ impl Emitter<'_> {
                 self.vmov_upper(rd.to_preg(), rn.to_preg());
             }
             MInst::VMov { rd, rn } => {
-                if rd != rn {
+                if rd != rn && !self.can_elide_vmov(h(rd), h(rn)) {
                     if self.frame.zmm {
                         self.vmovaps512(h(rd), h(rn));
                     } else if self.frame.ymm {
@@ -14236,6 +14714,8 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         reg_eq: [0; 16],
         last_flags: None,
         zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
@@ -16954,6 +17434,8 @@ block0:
             reg_eq: [0; 16],
             last_flags: None,
             zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
@@ -17130,6 +17612,8 @@ block0:
             reg_eq: [0; 16],
             last_flags: None,
             zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
@@ -17430,6 +17914,8 @@ block0:
             reg_eq: [0; 16],
             last_flags: None,
             zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
@@ -17592,6 +18078,8 @@ block0:
                 reg_eq: [0; 16],
                 last_flags: None,
                 zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
                 rsp_bias: 0,
                 num_insts: 0,
@@ -17719,6 +18207,8 @@ block0:
             reg_eq: [0; 16],
             last_flags: None,
             zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
@@ -18016,6 +18506,8 @@ block0:
             reg_eq: [0; 16],
             last_flags: None,
             zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
         zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
@@ -18237,6 +18729,8 @@ block0:
             reg_eq: [0; 16],
             last_flags: None,
             zero_hi64_xmms: 0,
+            zero_hi128_xmms: 0,
+            vec_eq: [0; 16],
             zero_xmms: (1u16 << 3) | (1u16 << 15),
             rsp_bias: 0,
             num_insts: 0,
@@ -18397,6 +18891,170 @@ block0:
         compute_dead_insts(&mut lc_neg, &mut ec_neg);
         assert!(!ec_neg.dead_inst[0], "64-bit MovImm(0x8000_0000) must NOT fold into sign-extended CmpImm(Q)");
         assert!(!ec_neg.dead_inst[2], "Load(U8) + CmpImm(0x80) before signed CondBr(L) must NOT fold to CmpMemImm(B)");
+    }
+
+    #[test]
+    fn wave19_vconst_pool_fold_and_vec_eq_avx_zero_hi128() {
+        let rr = Reg::preg;
+        let k_bits = [0x428a_2f98_7137_4491u64, 0xb5c0_fbcf_e9b5_dba5u64];
+
+        // 1. Wave 19.3a: `fold_dead_vconst_into_valu` folds dead/overwritten non-zero VConst,
+        //    commutes when `comm == true`, and rejects live `p` (T19), zero `[0, 0]`, or `rn == rm == p`.
+        let vadd_rhs = MInst::VAlu { op: sse::PADDD, comm: true, rd: rr(xmm(14)), rn: rr(xmm(5)), rm: rr(xmm(0)) };
+        assert_eq!(
+            fold_dead_vconst_into_valu(vadd_rhs, xmm(0), k_bits, true),
+            Some(MInst::VAluPoolV { op: sse::PADDD, rd: rr(xmm(14)), rn: rr(xmm(5)), bits: k_bits, wide: false })
+        );
+        // Live `p` with `rd != p` MUST NOT fold (T19).
+        assert_eq!(fold_dead_vconst_into_valu(vadd_rhs, xmm(0), k_bits, false), None);
+        // Overwritten `p == rd` MAY fold even if `p` is live after `VAlu` (T17).
+        let vadd_overwrite = MInst::VAlu { op: sse::PADDD, comm: true, rd: rr(xmm(0)), rn: rr(xmm(5)), rm: rr(xmm(0)) };
+        assert_eq!(
+            fold_dead_vconst_into_valu(vadd_overwrite, xmm(0), k_bits, false),
+            Some(MInst::VAluPoolV { op: sse::PADDD, rd: rr(xmm(0)), rn: rr(xmm(5)), bits: k_bits, wide: false })
+        );
+        // Commutative LHS fold (`rn == p`, `rm != p`, T18).
+        let vadd_lhs = MInst::VAlu { op: sse::PADDD, comm: true, rd: rr(xmm(14)), rn: rr(xmm(0)), rm: rr(xmm(5)) };
+        assert_eq!(
+            fold_dead_vconst_into_valu(vadd_lhs, xmm(0), k_bits, true),
+            Some(MInst::VAluPoolV { op: sse::PADDD, rd: rr(xmm(14)), rn: rr(xmm(5)), bits: k_bits, wide: false })
+        );
+        // Non-commutative LHS (`psubd`) MUST NOT fold `rn == p`.
+        let vsub_lhs = MInst::VAlu { op: sse::PSUBD, comm: false, rd: rr(xmm(14)), rn: rr(xmm(0)), rm: rr(xmm(5)) };
+        assert_eq!(fold_dead_vconst_into_valu(vsub_lhs, xmm(0), k_bits, true), None);
+        // Zero `[0, 0]` stays `vpxor`, and `rn == rm == p` rejects.
+        assert_eq!(fold_dead_vconst_into_valu(vadd_rhs, xmm(0), [0, 0], true), None);
+        let vadd_both = MInst::VAlu { op: sse::PADDD, comm: true, rd: rr(xmm(14)), rn: rr(xmm(0)), rm: rr(xmm(0)) };
+        assert_eq!(fold_dead_vconst_into_valu(vadd_both, xmm(0), k_bits, true), None);
+
+        // 2. Wave 19.3b: `vec_eq` + AVX `zero_hi128_xmms` (T20–T23).
+        let frame = Frame {
+            win64: false,
+            win64_abi: false,
+            msvc: false,
+            avx: true,
+            avx2: true,
+            ymm: false,
+            zmm: false,
+            features: crate::X86Features::default(),
+            needs_vzeroupper: false,
+            sysv_wide_param: false,
+            xscratch: 15,
+            needs_frame: false,
+            red_zone: false,
+            fp: false,
+            fp_bias: 0,
+            saved: Vec::new(),
+            saved_xmm: Vec::new(),
+            locals: 0,
+            realign: 0,
+            spill_off: Vec::new(),
+            funclet: false,
+            parent_slots: Vec::new(),
+            unwind_help: None,
+        };
+        let mut code = Vec::new();
+        let mut seh = Vec::new();
+        let mut pe = 0u32;
+        let mut cfi = Vec::new();
+        let mut lines = Vec::new();
+        let mut vt = ValueTables::default();
+        let mut jt = Vec::new();
+        let mut fixups = Vec::new();
+        let mut relocs = Vec::new();
+        let mut pool = Vec::new();
+        let mut pool_fix = Vec::new();
+        let mut ub = Vec::new();
+        let mut co = Vec::new();
+        let mut ap = Vec::new();
+        let mut em = Emitter {
+            seh_record: &mut seh,
+            prologue_end: &mut pe,
+            cfi_rows: &mut cfi,
+            insts: &[],
+            infos: &[],
+            asm: &[],
+            call_locs: &[],
+            inst_locs: &[],
+            cur_row: 0,
+            lines: &mut lines,
+            remat_def: &[],
+            table_values: &[],
+            short_tables: false,
+            consts512: &[],
+            consts256: &[],
+            value_tables: &mut vt,
+            jt_tables: &mut jt,
+            code: &mut code,
+            fixups: &mut fixups,
+            relocs: &mut relocs,
+            pool: &mut pool,
+            pool_fix: &mut pool_fix,
+            unwind_barriers: &mut ub,
+            call_offs: &mut co,
+            asm_pads: &mut ap,
+            frame: &frame,
+            slot_off: &[],
+            bound: vec![NONE; 4],
+            scratch_busy: false,
+            gap_flags_live: true,
+            xscratch_busy: false,
+            xscratch_mask: None,
+            r11_const: None,
+            zero_regs: 0,
+            u8_regs: 0,
+            u32_regs: 0,
+            reg_const: [None; 16],
+            reg_eq: [0; 16],
+            last_flags: None,
+            zero_hi64_xmms: 0,
+            zero_hi128_xmms: 0,
+            vec_eq: [0; 16],
+            zero_xmms: 0,
+            rsp_bias: 0,
+            num_insts: 0,
+            darwin: false,
+            last_call: (NONE, 0),
+            call_sites: Vec::new(),
+            short_br: &[],
+            br_ord: 0,
+            trap_at: NONE,
+            epilogue_at: NONE,
+            epilogue_len: 0,
+            epilogue_vzero_at: NONE,
+            epilogue_vzero_len: 0,
+            dirty_upper: false,
+            cold: false,
+            cur_src_block: NONE,
+            dead_end: NONE,
+            setcc_zeroed: false,
+            in_pre_prologue: false,
+            min_size: false,
+            loop_header_of: &mut [],
+            label_falls_in: &mut [],
+            loop_of: &[],
+            loop_parent: &[],
+            u64tof_stubs: Vec::new(),
+            fminmax_stubs: Vec::new(),
+            ftoint_stubs: Vec::new(),
+            allow_cold_stubs: false,
+            entry_tests: &[],
+            last_fuse_start: NONE,
+            last_fuse_end: NONE,
+            carry_live: true,
+        };
+        // After `vmovaps xmm0 -> xmm4` WITHOUT prior 128-bit VEX write to xmm0:
+        // `zero_hi128_xmms` is set for xmm4, NOT xmm0 -> reverse `xmm4 -> xmm0` MUST NOT elide (T23)!
+        em.copy_vec_eq(4, 0);
+        assert!(!em.can_elide_vmov(0, 4), "AVX 128-bit reverse copy must NOT elide when dst zero_hi128 is unknown (T23)");
+        assert!(em.can_elide_vmov(4, 0), "duplicate xmm0 -> xmm4 may elide once xmm4 has zero_hi128 (T20)");
+        // Once xmm0 ALSO has `zero_hi128` (e.g., produced by `vpaddd -> xmm0`), reverse copy `xmm4 -> xmm0` ELIDES!
+        em.zero_hi128_xmms |= 1u16 << 0;
+        assert!(em.can_elide_vmov(0, 4), "AVX 128-bit reverse copy elides when dst has zero_hi128 (T20)");
+        // Writing xmm4 invalidates the equivalence class symmetrically.
+        em.clear_vec_eq(4);
+        assert!(!em.can_elide_vmov(0, 4));
+        assert!(!em.can_elide_vmov(4, 0));
     }
 
 }

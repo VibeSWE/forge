@@ -4423,3 +4423,127 @@ block2:
         ],
     );
 }
+
+/// Wave 19.2: BMI2 `bzhi` lowering for `x & ((1 << n) - 1)` (64-bit & 32-bit,
+/// direct when `n` proven `< bits` and masked `n & (bits - 1)` otherwise).
+/// Explicitly tests edge counts `n = 0, 31, 32, 63, 64, 65, 255` where raw
+/// unmasked `bzhi` would diverge (`wave19_edge_hoist_bzhi_xmm_eq.lean` T9–T16).
+#[test]
+fn wave19_bmi2_bzhi_64_and_32_hardware_exact() {
+    let ir_masked64 = r#"
+func @bzhi64_masked(i64, i64) -> i64 export target_features "bmi2" {
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  sh = ishl one, n
+  m = isub sh, one
+  r = band x, m
+  return r
+}
+"#;
+    let ir_direct64 = r#"
+func @bzhi64_direct(i64, i64) -> i64 export target_features "bmi2" {
+block0(x: i64, n: i64):
+  k63 = iconst.i64 63
+  nm = band n, k63
+  one = iconst.i64 1
+  sh = ishl one, nm
+  m = isub sh, one
+  r = band m, x
+  return r
+}
+"#;
+    let ir_masked32 = r#"
+func @bzhi32_masked(i64, i64) -> i64 export target_features "bmi2" {
+block0(x64: i64, n64: i64):
+  x = trunc.i32 x64
+  n = trunc.i32 n64
+  one = iconst.i32 1
+  neg1 = iconst.i32 -1
+  sh = ishl one, n
+  m = iadd sh, neg1
+  r = band x, m
+  out = uext.i64 r
+  return out
+}
+"#;
+    let cf_m64 = compile(ir_masked64);
+    let cf_d64 = compile(ir_direct64);
+    let cf_m32 = compile(ir_masked32);
+
+    // Every compiled function must emit the BMI2 `bzhi` VEX opcode (`0xC4 ... 0xF5`).
+    for (name, cf) in [("bzhi64_masked", &cf_m64), ("bzhi64_direct", &cf_d64), ("bzhi32_masked", &cf_m32)] {
+        let has_bzhi = cf.code.windows(4).any(|w| w[0] == 0xc4 && (w[1] & 0x1f) == 0x02 && w[3] == 0xf5);
+        assert!(has_bzhi, "{name} should emit BMI2 bzhi (0xC4 map2 0xF5): {:02x?}", cf.code);
+    }
+
+    let counts = [0u64, 1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 1000];
+    let xs = [0u64, 1, 0xFFFF_FFFF, 0xDEAD_BEEF_CAFE_BABE, u64::MAX];
+    let mut cases64 = Vec::new();
+    let mut cases32 = Vec::new();
+    for &x in &xs {
+        for &n in &counts {
+            let exp64 = x & ((1u64 << (n & 63)).wrapping_sub(1));
+            cases64.push((x, n, exp64));
+            let x32 = x as u32;
+            let n32 = n as u32;
+            let exp32 = x32 & ((1u32 << (n32 & 31)).wrapping_sub(1));
+            cases32.push((x, n, u64::from(exp32)));
+        }
+    }
+    run(
+        "wave19-bmi2-bzhi",
+        &[
+            (&cf_m64, Run::Values(cases64.clone())),
+            (&cf_d64, Run::Values(cases64)),
+            (&cf_m32, Run::Values(cases32)),
+        ],
+    );
+}
+
+/// Wave 19.1: Post-RA `edge_hoist::hoist_insts` eliminates 1-instruction
+/// pure backedge trampolines (like `ahash`'s `add $32, %rcx; jmp header`)
+/// while preserving exact loop execution on all lengths.
+#[test]
+fn wave19_edge_hoist_insts_loop_hardware_exact() {
+    let ir = r#"
+func @sum_stride32(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  k0 = iconst.i64 0
+  k32 = iconst.i64 32
+  go0 = icmp ugt n, k32
+  brif go0, block1(n, seed, k0), block3(seed)
+block1(rem: i64, ptr: i64, acc: i64):
+  rem2 = isub rem, k32
+  acc2 = iadd acc, ptr
+  go = icmp ugt rem2, k32
+  brif go, block2, block3(acc2)
+block2:
+  ptr2 = iadd ptr, k32
+  jump block1(rem2, ptr2, acc2)
+block3(res: i64):
+  return res
+}
+"#;
+    let cf = compile(ir);
+    let mut cases = Vec::new();
+    for &(n, seed) in &[(0u64, 7u64), (32, 11), (33, 13), (64, 17), (65, 19), (160, 23), (320, 100)] {
+        let mut rem = n;
+        let mut ptr = seed;
+        let mut acc = 0u64;
+        let expected = if rem <= 32 {
+            seed
+        } else {
+            loop {
+                rem -= 32;
+                acc = acc.wrapping_add(ptr);
+                if rem > 32 {
+                    ptr = ptr.wrapping_add(32);
+                } else {
+                    break acc;
+                }
+            }
+        };
+        cases.push((n, seed, expected));
+    }
+    run("wave19-edge-hoist-insts", &[(&cf, Run::Values(cases))]);
+}

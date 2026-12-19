@@ -1748,6 +1748,9 @@ impl<'a> Lower<'a> {
                 if matches!(op, BinaryOp::Band | BinaryOp::Bxor) && self.lower_bmi1_bit_idiom(inst, op, ty, a, b, rd) {
                     return Ok(());
                 }
+                if op == BinaryOp::Band && self.lower_bmi2_bzhi(inst, ty, a, b, rd) {
+                    return Ok(());
+                }
                 let (mut a, mut b) = (a, b);
                 if aop.commutes() && self.iconst(a).is_some() && self.iconst(b).is_none() {
                     std::mem::swap(&mut a, &mut b);
@@ -2447,6 +2450,98 @@ impl<'a> Lower<'a> {
             }
         }
 
+        false
+    }
+
+    /// True if the unsigned value of `v` (hence its low 8 bits `v[7:0]`) is
+    /// statically proven `< bound` (`bound <= 64`).
+    fn known_lt_u8(&self, v: Value, bound: u64) -> bool {
+        let f = self.f;
+        let v = f.resolve(v);
+        let ty = self.ty(v);
+        let Some(d) = f.value_inst(v) else { return false };
+        match *f.inst(d) {
+            InstData::Binary { op: BinaryOp::Band, args: [x, y] } => {
+                let m = ty.mask();
+                self.iconst(x).is_some_and(|c| (c & m) < bound)
+                    || self.iconst(y).is_some_and(|c| (c & m) < bound)
+            }
+            InstData::Binary { op: BinaryOp::Ushr, args: [_, s] } => {
+                self.iconst(s).is_some_and(|k| {
+                    let sh = k % u64::from(ty.bits());
+                    (ty.mask() >> sh) < bound
+                })
+            }
+            InstData::Unary { op: UnaryOp::Uext, arg, .. } => self.known_lt_u8(arg, bound),
+            _ => false,
+        }
+    }
+
+    /// Wave 19.2: BMI2 `bzhi` lowering for `x & ((1 << n) - 1)` (32/64-bit,
+    /// gated on `features.bmi2`, proved in `wave19_edge_hoist_bzhi_xmm_eq.lean`
+    /// §2 T9–T16):
+    /// - When `n` is proven `< bits` (`T9`, `T11`): emits 1-instruction `bzhi rd, x, n`.
+    /// - Otherwise (`T10`, `T12`, avoiding the `n >= bits` divergence `T15`–`T16`):
+    ///   masks `n & (bits - 1)` first (`and $(bits-1), tmp; bzhi rd, x, tmp`),
+    ///   saving 2 instructions and eliminating the live `$1` GPR vs `mov 1; shlx; dec; and`.
+    fn lower_bmi2_bzhi(&mut self, inst: Inst, ty: Type, a: Value, b: Value, rd: Reg) -> bool {
+        if !self.c.features.bmi2 || ty.bits() < 32 {
+            return false;
+        }
+        let bits = ty.bits();
+        let sz = op_sz(ty);
+        let mask = ty.mask();
+        let f = self.f;
+        let is_minus_one = |c: u64| (c & mask) == mask;
+
+        for (x, m) in [(a, b), (b, a)] {
+            let Some(d_sub) = self.fusable(m, inst) else { continue };
+            let sub_match = match *f.inst(d_sub) {
+                InstData::Binary { op: BinaryOp::Isub, args: [sh, one] } if self.iconst(one) == Some(1) => {
+                    Some((sh, one))
+                }
+                InstData::Binary { op: BinaryOp::Iadd, args: [u0, u1] } => {
+                    if self.iconst(u1).is_some_and(is_minus_one) {
+                        Some((u0, u1))
+                    } else if self.iconst(u0).is_some_and(is_minus_one) {
+                        Some((u1, u0))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some((sh, one_sub)) = sub_match else { continue };
+            let Some(d_shl) = self.fusable(sh, d_sub) else { continue };
+            let InstData::Binary { op: BinaryOp::Ishl, args: [one_shl, cnt] } = *f.inst(d_shl) else {
+                continue;
+            };
+            if self.iconst(one_shl) != Some(1) || self.iconst(cnt).is_some() {
+                continue;
+            }
+            self.fuse(d_sub);
+            self.fuse(d_shl);
+            self.consume(one_sub);
+            self.consume(one_shl);
+            let rx = self.reg(x);
+            let rc = self.reg(cnt);
+            let idx = if self.known_lt_u8(cnt, u64::from(bits)) {
+                rc
+            } else {
+                let masked = self.new_int();
+                self.emit(MInst::AluImm {
+                    op: AluOp::And,
+                    sz: Sz::L,
+                    flags: false,
+                    rd: masked,
+                    rn: rc,
+                    imm: (bits - 1) as i32,
+                });
+                masked
+            };
+            self.emit(MInst::Bmi { op: BmiOp::Bzhi, sz, rd, rn: rx, rm: idx });
+            return true;
+        }
         false
     }
 

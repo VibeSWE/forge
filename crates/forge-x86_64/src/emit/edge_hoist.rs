@@ -44,7 +44,7 @@
 //!
 //! `FORGE_X86_NO_EDGE_HOIST=1` turns it off.
 
-use forge_codegen::{Edit, Loc, OperandKind, PReg};
+use forge_codegen::{Edit, Loc, OperandKind, PReg, Reg};
 
 use super::NONE;
 use crate::inst::*;
@@ -425,6 +425,311 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
     count
 }
 
+/// Pure, non-trapping, register-only update that can be hoisted from a
+/// single-predecessor edge block `E` before a flag-redefining instruction
+/// in `P` (`wave19_edge_hoist_bzhi_xmm_eq.lean` §1 T1–T8).
+/// Returns `(reads, writes)` bitmasks over RA pregs; rejects virtual regs
+/// and `RSP` (preserving stack-pointer ABI invariants, T5).
+fn hoistable_edge_inst(mi: MInst) -> Option<(u64, u64)> {
+    let chk = |r: Reg| -> Option<PReg> {
+        let p = r.as_preg()?;
+        (is_ra_preg(p) && !is_xmm(p) && p != RSP).then_some(p)
+    };
+    match mi {
+        MInst::AluImm { op: AluOp::Add | AluOp::Sub, sz: Sz::L | Sz::Q, flags: false, rd, rn, .. } => {
+            let (d, n) = (chk(rd)?, chk(rn)?);
+            Some((bit(n), bit(d)))
+        }
+        MInst::Lea { sz: Sz::L | Sz::Q, rd, mem: AMode::Base { base, .. } } => {
+            let (d, b) = (chk(rd)?, chk(base)?);
+            Some((bit(b), bit(d)))
+        }
+        MInst::Lea { sz: Sz::L | Sz::Q, rd, mem: AMode::Index { base, index, .. } } => {
+            let (d, b, ix) = (chk(rd)?, chk(base)?, chk(index)?);
+            Some((bit(b) | bit(ix), bit(d)))
+        }
+        MInst::LeaIndex { sz: Sz::L | Sz::Q, rd, index, .. } => {
+            let (d, ix) = (chk(rd)?, chk(index)?);
+            Some((bit(ix), bit(d)))
+        }
+        _ => None,
+    }
+}
+
+/// True iff `mi` reads NO condition flags and unconditionally overwrites ALL
+/// arithmetic condition flags `(CF, OF, SF, ZF, PF)` before `CondBr` (T1–T4, T8).
+/// Excludes `imm == ±1` on `AluImm { flags: true }` so emitter `inc`/`dec`
+/// selection (which preserves `CF`) can never observe stale flags.
+fn is_full_flag_setter(mi: MInst) -> bool {
+    match mi {
+        MInst::Cmp { .. }
+        | MInst::CmpImm { .. }
+        | MInst::CmpMem { .. }
+        | MInst::CmpMemRev { .. }
+        | MInst::CmpMemImm { .. }
+        | MInst::Test { .. }
+        | MInst::TestImm { .. }
+        | MInst::TestMem { .. }
+        | MInst::TestMemImm { .. }
+        | MInst::Alu { op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor, flags: true, .. } => true,
+        MInst::AluImm { op: AluOp::Add | AluOp::Sub, flags: true, imm, .. } => imm != 1 && imm != -1,
+        MInst::AluImm { op: AluOp::And | AluOp::Or | AluOp::Xor, flags: true, .. } => true,
+        _ => false,
+    }
+}
+
+/// Edge block `li` containing zero allocator edits, one pure hoistable
+/// register update (`inst_idx`), any number of elided copies, and a trailing
+/// `MInst::Jump { target }`.
+struct EdgeSingleInst {
+    target: u32,
+    inst_idx: usize,
+    reads: u64,
+    writes: u64,
+}
+
+fn edge_single_inst(lc: &LowerCtx, edits: &[Edit], li: usize) -> Option<EdgeSingleInst> {
+    let mb = &lc.mblocks[li];
+    let (last_inst, body) = lc.insts[mb.start as usize..mb.end as usize].split_last()?;
+    let MInst::Jump { target } = *last_inst else { return None };
+    let first = edits.partition_point(|e| e.gap < mb.start);
+    let last = first + edits[first..].partition_point(|e| e.gap < mb.end);
+    if first != last {
+        return None;
+    }
+    let mut found: Option<(usize, u64, u64)> = None;
+    for (off, mi) in body.iter().enumerate() {
+        if super::elided_copy(mi) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let (reads, writes) = hoistable_edge_inst(*mi)?;
+        found = Some((mb.start as usize + off, reads, writes));
+    }
+    let (inst_idx, reads, writes) = found?;
+    Some(EdgeSingleInst { target, inst_idx, reads, writes })
+}
+
+/// Wave 19.1: Hoist a single pure register update (`add/sub imm`, `lea`,
+/// `lea_index`) out of a single-predecessor, non-fallthrough, non-exit edge
+/// block `E` into `P` right before `P`'s flag-redefining instruction, so `E`
+/// becomes a lone jump that `compute_forwarding` eliminates (e.g., removing
+/// `add $0x20, %rcx; jmp header` backedge trampolines in hot loops).
+/// Proved sound in `wave19_edge_hoist_bzhi_xmm_eq.lean` §1 (T1–T8).
+pub(super) fn hoist_insts(
+    lc: &mut LowerCtx,
+    forward: &[u32],
+    edits: &mut [Edit],
+    remat_def: &mut [u32],
+) -> u32 {
+    let nb = lc.mblocks.len();
+    if nb < 3 {
+        return 0;
+    }
+    let n = lc.num_mblock_ids as usize;
+    let mut index_of = vec![NONE; n];
+    for (li, mb) in lc.mblocks.iter().enumerate() {
+        index_of[mb.id as usize] = li as u32;
+    }
+    let emitted = |li: usize| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id;
+    let block_at = |id: u32| index_of.get(id as usize).copied().filter(|&x| x != NONE).map(|x| x as usize);
+
+    let mut cands: Vec<(usize, bool, usize, EdgeSingleInst)> = Vec::new();
+    for p in 0..nb {
+        let mb = &lc.mblocks[p];
+        if !emitted(p) || mb.end.saturating_sub(mb.start) < 2 {
+            continue;
+        }
+        let MInst::CondBr { taken, not_taken, .. } = lc.insts[mb.end as usize - 1] else { continue };
+        for (side, t, other) in [(true, taken, not_taken), (false, not_taken, taken)] {
+            let Some(e) = block_at(forward[t as usize]) else { continue };
+            if e == 0 || e == p || forward[other as usize] == lc.mblocks[e].id {
+                continue;
+            }
+            if lc.mblocks[e].cold && !mb.cold {
+                continue;
+            }
+            if let Some(ei) = edge_single_inst(lc, edits, e) {
+                cands.push((p, side, e, ei));
+                break;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
+
+    let mut refs = vec![0u32; n];
+    let mut tmp = Vec::new();
+    for li in 0..nb {
+        let mb = &lc.mblocks[li];
+        if !emitted(li) || mb.end <= mb.start {
+            continue;
+        }
+        if succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
+            return 0;
+        }
+        for &t in &tmp {
+            if let Some(r) = refs.get_mut(forward[t as usize] as usize) {
+                *r += 1;
+            }
+        }
+    }
+    let live = live_in(lc, edits, &index_of);
+    let mut owner = vec![NONE; nb];
+    let mut at = NONE;
+    for (li, mb) in lc.mblocks.iter().enumerate() {
+        if let Some(&b) = lc.order_block.get(mb.id as usize) {
+            at = b;
+        }
+        owner[li] = at;
+    }
+    let loop_of = |li: usize| lc.loop_of.get(owner[li] as usize).copied().unwrap_or(NONE);
+    let inside = |li: usize, l: u32| {
+        let mut k = loop_of(li);
+        while k != NONE && k != l {
+            k = lc.loop_parent.get(k as usize).copied().unwrap_or(NONE);
+        }
+        k == l
+    };
+    let mut next_emitted = vec![NONE; nb];
+    let mut prev_em = NONE;
+    for &li in &lc.emit_seq {
+        if emitted(li as usize) {
+            if prev_em != NONE {
+                next_emitted[prev_em as usize] = li;
+            }
+            prev_em = li;
+        }
+    }
+
+    let old_len = lc.insts.len();
+    let mut insert_before: Vec<Option<usize>> = vec![None; old_len];
+    let mut removed = vec![false; old_len];
+    let mut count = 0u32;
+
+    for (p, side, e, ei) in &cands {
+        let (p, e) = (*p, *e);
+        let mb = &lc.mblocks[p];
+        let last = mb.end - 1;
+        let MInst::CondBr { taken, not_taken, .. } = lc.insts[last as usize] else { unreachable!() };
+        let other = if *side { not_taken } else { taken };
+        let (s, j) = (forward[other as usize], forward[ei.target as usize]);
+        let (Some(si), Some(ji)) = (block_at(s), block_at(j)) else { continue };
+        if refs[lc.mblocks[e].id as usize] != 1 {
+            continue;
+        }
+        if s == lc.mblocks[e].id || j == lc.mblocks[e].id || s == j {
+            continue;
+        }
+        // If E already falls through into J, hoisting saves no jump.
+        if next_emitted[e] == ji as u32 {
+            continue;
+        }
+        // Keep loop-exit updates off the loop backedge.
+        let l = loop_of(p);
+        if l != NONE && inside(si, l) && !inside(ji, l) {
+            continue;
+        }
+        // Destination register must be dead on the other branch (`T3`).
+        if ei.writes & live[si] != 0 {
+            continue;
+        }
+        // No allocator edits between the flag-setter and `CondBr`.
+        let gap_free = |g: u32| edits.get(edits.partition_point(|ed| ed.gap < g)).is_none_or(|ed| ed.gap != g);
+        if !gap_free(last) {
+            continue;
+        }
+        let prev_idx = (last - 1) as usize;
+        let prev_mi = lc.insts[prev_idx];
+        if !is_full_flag_setter(prev_mi) {
+            continue;
+        }
+        let (u_prev, d_prev) = uses_defs(prev_mi, &lc.call_infos);
+        if ei.writes & (u_prev | d_prev) != 0 || ei.reads & d_prev != 0 {
+            continue;
+        }
+        insert_before[prev_idx] = Some(ei.inst_idx);
+        removed[ei.inst_idx] = true;
+        if let MInst::CondBr { taken, not_taken, .. } = &mut lc.insts[last as usize] {
+            *(if *side { taken } else { not_taken }) = ei.target;
+        }
+        count += 1;
+    }
+
+    if count == 0 {
+        return 0;
+    }
+
+    let dbg = lc.inst_locs.len() == old_len;
+    let mut new_insts = Vec::with_capacity(old_len);
+    let mut new_locs = if dbg { Vec::with_capacity(old_len) } else { Vec::new() };
+    let mut old_to_new = vec![NONE; old_len];
+
+    for mb in &mut lc.mblocks {
+        let new_start = new_insts.len() as u32;
+        for i in mb.start as usize..mb.end as usize {
+            if let Some(src) = insert_before[i] {
+                let hoisted_pos = new_insts.len() as u32;
+                // Edits originally at gap `i` (before `prev_mi`) run BEFORE the
+                // hoisted instruction so it sees post-edit inputs and doesn't
+                // clobber `rd` before an edit reads it.
+                old_to_new[i] = hoisted_pos;
+                old_to_new[src] = hoisted_pos;
+                new_insts.push(lc.insts[src]);
+                if dbg {
+                    new_locs.push(lc.inst_locs[src]);
+                }
+                new_insts.push(lc.insts[i]);
+                if dbg {
+                    new_locs.push(lc.inst_locs[i]);
+                }
+            } else if !removed[i] {
+                old_to_new[i] = new_insts.len() as u32;
+                new_insts.push(lc.insts[i]);
+                if dbg {
+                    new_locs.push(lc.inst_locs[i]);
+                }
+            }
+        }
+        mb.start = new_start;
+        mb.end = new_insts.len() as u32;
+    }
+
+    // Preserve out-of-block instructions stashed past `mblocks` (e.g. by
+    // `elide_dead_remat_defs`) so every `remat_def` index stays valid.
+    for i in 0..old_len {
+        if old_to_new[i] == NONE && !removed[i] {
+            old_to_new[i] = new_insts.len() as u32;
+            new_insts.push(lc.insts[i]);
+            if dbg {
+                new_locs.push(lc.inst_locs[i]);
+            }
+        }
+    }
+
+    lc.insts = new_insts;
+    if dbg {
+        lc.inst_locs = new_locs;
+    }
+    for e in edits.iter_mut() {
+        let mapped = old_to_new[e.gap as usize];
+        debug_assert_ne!(mapped, NONE, "hoist_insts removed an instruction with an attached edit");
+        e.gap = mapped;
+    }
+    for d in remat_def.iter_mut() {
+        if *d != NONE && (*d as usize) < old_to_new.len() {
+            let mapped = old_to_new[*d as usize];
+            if mapped != NONE {
+                *d = mapped;
+            }
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +938,55 @@ mod tests {
         let at = lc.mblocks[1].end - 1;
         let mut edits = vec![edit(at, RCX, RBX), edit(g, RCX, RBX)];
         assert_eq!(run(&mut lc, &mut edits), 0);
+    }
+
+    #[test]
+    fn wave19_hoist_insts_eliminates_self_loop_backedge_trampoline() {
+        // Mirrors `ahash::fallback_hash::write_over_16`:
+        // 0 (loop body): cmp r8, 32; ja 2, 1   1 (exit): ret (rcx dead)
+        // 2 (edge): add rcx, 32; jmp 0
+        let inc_ptr = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r(RCX), rn: r(RCX), imm: 32 };
+        let cmp_len = MInst::CmpImm { sz: Sz::Q, rn: r(R8), imm: 32 };
+        let br_loop = MInst::CondBr { cc: Cc::A, taken: 2, not_taken: 1 };
+        let mut lc = build(&[&[cmp_len, br_loop], &[RET], &[inc_ptr, MInst::Jump { target: 0 }]]);
+        lc.order_block = vec![0, 1, 0];
+        lc.loop_of = vec![0, NONE];
+        lc.loop_parent = vec![NONE];
+        let mut edits = Vec::new();
+        // Include an out-of-block stashed `remat_def` (as created by `elide_dead_remat_defs`).
+        let stashed_idx = lc.insts.len() as u32;
+        let stashed_const = MInst::MovImm { sz: Sz::Q, rd: r(RAX), value: 0x1234 };
+        lc.insts.push(stashed_const);
+        let mut remat = vec![stashed_idx];
+        let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+        assert_eq!(hoist_insts(&mut lc, &forward, &mut edits, &mut remat), 1);
+        let b0 = &lc.insts[lc.mblocks[0].start as usize..lc.mblocks[0].end as usize];
+        assert_eq!(b0, &[inc_ptr, cmp_len, MInst::CondBr { cc: Cc::A, taken: 0, not_taken: 1 }]);
+        let b2 = &lc.insts[lc.mblocks[2].start as usize..lc.mblocks[2].end as usize];
+        assert_eq!(b2, &[MInst::Jump { target: 0 }]);
+        assert_eq!(lc.insts[remat[0] as usize], stashed_const, "stashed out-of-block remat_def must remain valid");
+    }
+
+    #[test]
+    fn wave19_hoist_insts_respects_liveness_cmp_operands_and_partial_flags() {
+        let inc_ptr = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r(RCX), rn: r(RCX), imm: 32 };
+        let cmp_len = MInst::CmpImm { sz: Sz::Q, rn: r(R8), imm: 32 };
+        let br_loop = MInst::CondBr { cc: Cc::A, taken: 2, not_taken: 1 };
+        // 1. Live on exit path S -> must NOT hoist (T6).
+        let mut lc = build(&[&[cmp_len, br_loop], &[add(RAX, RAX, RCX), RET], &[inc_ptr, MInst::Jump { target: 0 }]]);
+        let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+        assert_eq!(hoist_insts(&mut lc, &forward, &mut Vec::new(), &mut Vec::new()), 0);
+        // 2. Compare reads rd -> must NOT hoist (T7).
+        let cmp_rcx = MInst::CmpImm { sz: Sz::Q, rn: r(RCX), imm: 32 };
+        let mut lc = build(&[&[cmp_rcx, br_loop], &[RET], &[inc_ptr, MInst::Jump { target: 0 }]]);
+        assert_eq!(hoist_insts(&mut lc, &forward, &mut Vec::new(), &mut Vec::new()), 0);
+        // 3. Partial-flag setter (`AluImm { Add, flags: true, imm: 1 }` -> `inc`) -> must NOT hoist (T8).
+        let inc_flags = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: true, rd: r(R8), rn: r(R8), imm: 1 };
+        let mut lc = build(&[&[inc_flags, br_loop], &[RET], &[inc_ptr, MInst::Jump { target: 0 }]]);
+        assert_eq!(hoist_insts(&mut lc, &forward, &mut Vec::new(), &mut Vec::new()), 0);
+        // 4. RSP destination -> must NOT hoist (T5).
+        let bad_rsp = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r(RSP), rn: r(RCX), imm: 32 };
+        let mut lc = build(&[&[cmp_len, br_loop], &[RET], &[bad_rsp, MInst::Jump { target: 0 }]]);
+        assert_eq!(hoist_insts(&mut lc, &forward, &mut Vec::new(), &mut Vec::new()), 0);
     }
 }
