@@ -69,6 +69,7 @@ pub enum AluOp {
     Bic,
     Orn,
     Eon,
+    Bics,
     // 2-source data processing (register form only)
     Udiv,
     Sdiv,
@@ -751,8 +752,8 @@ pub enum MInst {
     CSel { op: CselOp, sz: Size, cond: Cond, rd: Reg, rn: Reg, rm: Reg },
     /// ccmp rn, rm, #nzcv, cond
     CCmp { sz: Size, rn: Reg, rm: Reg, nzcv: u8, cond: Cond },
-    /// ccmp rn, #imm5, #nzcv, cond
-    CCmpImm { sz: Size, rn: Reg, imm: u8, nzcv: u8, cond: Cond },
+    /// ccmp / ccmn rn, #imm5, #nzcv, cond (`neg`: `ccmn`)
+    CCmpImm { sz: Size, rn: Reg, imm: u8, nzcv: u8, cond: Cond, neg: bool },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     Store { op: StoreOp, rt: Reg, mem: AMode },
     /// ldp (`op` is X64, F64 or Q128): rd1 = [mem], rd2 = [mem + size]
@@ -764,6 +765,8 @@ pub enum MInst {
     FpuRR { op: FpuOp1, sz: FSize, rd: Reg, rn: Reg },
     FpuRRR { op: FpuOp2, sz: FSize, rd: Reg, rn: Reg, rm: Reg },
     FpuCmp { sz: FSize, rn: Reg, rm: Reg },
+    /// fccmp rn, rm, #nzcv, cond
+    FpuCCmp { sz: FSize, rn: Reg, rm: Reg, nzcv: u8, cond: Cond },
     FpuCsel { sz: FSize, cond: Cond, rd: Reg, rn: Reg, rm: Reg },
     /// 64-bit FP register copy.
     FMov { rd: Reg, rn: Reg },
@@ -1080,7 +1083,7 @@ impl MInst {
                 v(ra, Use)
             }
             MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } => v(rd, Def),
-            MInst::CCmp { rn, rm, .. } | MInst::FpuCmp { rn, rm, .. } => {
+            MInst::CCmp { rn, rm, .. } | MInst::FpuCmp { rn, rm, .. } | MInst::FpuCCmp { rn, rm, .. } => {
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1317,7 +1320,7 @@ impl MInst {
                 v(rm, Use);
                 v(ra, Use)
             }
-            MInst::CCmp { rn, rm, .. } | MInst::FpuCmp { rn, rm, .. } => {
+            MInst::CCmp { rn, rm, .. } | MInst::FpuCmp { rn, rm, .. } | MInst::FpuCCmp { rn, rm, .. } => {
                 v(rn, Use);
                 v(rm, Use)
             }

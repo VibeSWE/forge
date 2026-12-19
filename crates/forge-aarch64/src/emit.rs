@@ -3990,7 +3990,7 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
 /// returning the defined `VReg` if virtual.
 #[inline]
 fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
-    let s = |op: AluOp| !matches!(op, AluOp::Adds | AluOp::Subs | AluOp::Ands);
+    let s = |op: AluOp| !matches!(op, AluOp::Adds | AluOp::Subs | AluOp::Ands | AluOp::Bics);
     let rd = match *mi {
         MInst::AluRRR { op, rd, .. }
         | MInst::AluRRRShift { op, rd, .. }
@@ -4301,13 +4301,14 @@ fn reuse_branch_compare(lc: &mut LowerCtx, uses: &mut Vec<u32>) {
             MInst::AluRRImm12 { op: AluOp::Adds, sz, rd, rn, imm, lsl12 } if rd == zr() && rn.is_virtual() => {
                 CmpKind::Imm12 { op: AluOp::Add, sz, rn, imm, lsl12 }
             }
-            MInst::AluRRR { op: op @ (AluOp::Subs | AluOp::Adds | AluOp::Ands), sz, rd, rn, rm }
+            MInst::AluRRR { op: op @ (AluOp::Subs | AluOp::Adds | AluOp::Ands | AluOp::Bics), sz, rd, rn, rm }
                 if rd == zr() && rn.is_virtual() && rm.is_virtual() =>
             {
                 let non_flag = match op {
                     AluOp::Subs => AluOp::Sub,
                     AluOp::Adds => AluOp::Add,
                     AluOp::Ands => AluOp::And,
+                    AluOp::Bics => AluOp::Bic,
                     _ => unreachable!(),
                 };
                 CmpKind::Rrr { op: non_flag, sz, rn, rm }
@@ -7087,7 +7088,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
     let mut alu = lc.insts[i as usize];
     let (op, rd, _) = alu_fields(&mut alu)?;
     let rd = *rd;
-    if !matches!(*op, AluOp::Add | AluOp::Adds | AluOp::Sub | AluOp::Subs | AluOp::And | AluOp::Ands)
+    if !matches!(*op, AluOp::Add | AluOp::Adds | AluOp::Sub | AluOp::Subs | AluOp::And | AluOp::Ands | AluOp::Bic | AluOp::Bics)
         || !is_ra_preg(rd.to_preg())
     {
         return None;
@@ -7149,8 +7150,10 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
         AluOp::Add | AluOp::Adds => AluOp::Adds,
         AluOp::Sub | AluOp::Subs => AluOp::Subs,
         AluOp::And | AluOp::Ands => AluOp::Ands,
+        AluOp::Bic | AluOp::Bics => AluOp::Bics,
         _ => return None,
     };
+    let is_logic = matches!(*op, AluOp::Ands | AluOp::Bics);
     let (cmp_op, cmp_dst, _) = alu_fields(&mut expected)?;
     *cmp_op = *op;
     *cmp_dst = zr();
@@ -7162,23 +7165,29 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
     if !matches!(cmp, MInst::AluRRImm12 { op: AluOp::Subs, sz: cmp_sz, rd, rn, imm: 0, .. } if cmp_sz == sz && rd == zr() && rn == dst) {
         return None;
     }
-    // CMP r,#0 supplies C=1 and V=0. Only N and Z are guaranteed to
-    // agree. Check every reader up to a fresh flag definition or block
-    // exit. The emitter forgets partial matches at the fusion site.
-    let nz = |c| matches!(c, Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl);
+    // CMP r,#0 supplies C=1 and V=0. ADDS/SUBS only guarantee N and Z agree
+    // (V may be 1 on signed overflow); ANDS/BICS always clear V=0 so all 10
+    // non-carry conditions agree (only Hs/Lo/Hi/Ls read C and differ).
+    let ok = |c| match c {
+        Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl => true,
+        Cond::Ge | Cond::Lt | Cond::Gt | Cond::Le | Cond::Vs | Cond::Vc => is_logic,
+        _ => false,
+    };
     for mut mi in after.iter().copied().take(64) {
         match mi {
-            MInst::CSel { cond, .. } | MInst::FpuCsel { cond, .. } if nz(cond) => continue,
+            MInst::CSel { cond, .. } | MInst::FpuCsel { cond, .. } if ok(cond) => continue,
             MInst::CSel { .. } | MInst::FpuCsel { .. } => return None,
-            MInst::CCmp { cond, .. } | MInst::CCmpImm { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
-                return nz(cond).then_some((alu, false)),
+            MInst::CCmp { cond, .. }
+            | MInst::CCmpImm { cond, .. }
+            | MInst::FpuCCmp { cond, .. }
+            | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } => return ok(cond).then_some((alu, false)),
             MInst::CmpBr3 { .. } => return None,
             // `adc` / `sbc` read C, which `cmp r, #0` sets.
             MInst::AluRRR { op, .. } if op.reads_flags() => return None,
             MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
             | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
             _ if keeps_flags(&mi) => continue,
-            // Among ALU operations only ADDS/SUBS/ANDS fail keeps_flags.
+            // Among ALU operations only ADDS/SUBS/ANDS/BICS fail keeps_flags.
             _ => return alu_fields(&mut mi).is_some().then_some((alu, false)),
         }
     }
@@ -7224,7 +7233,7 @@ fn repeated_extension(lc: &LowerCtx, edits: &[Edit], i: u32, start: u32) -> bool
 
 /// A flag-setting compare with no other effect.
 fn is_compare(mi: &MInst) -> bool {
-    let s = |op: AluOp, rd: Reg| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands) && rd == zr();
+    let s = |op: AluOp, rd: Reg| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands | AluOp::Bics) && rd == zr();
     match *mi {
         MInst::AluRRR { op, rd, .. }
         | MInst::AluRRRShift { op, rd, .. }
@@ -7247,7 +7256,7 @@ fn reads_flags(mi: &MInst) -> bool {
 
 /// Instructions that leave the flags alone.
 fn keeps_flags(mi: &MInst) -> bool {
-    let s = |op: AluOp| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands);
+    let s = |op: AluOp| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands | AluOp::Bics);
     match *mi {
         MInst::AluRRR { op, .. }
         | MInst::AluRRRShift { op, .. }
@@ -8512,7 +8521,9 @@ impl Emitter<'_> {
             MInst::VecGetHi { rd, rn } => self.put(enc_umov_d1(h(rd), h(rn))),
             MInst::CSel { op, sz, cond, rd, rn, rm } => self.put(enc_csel(op, sz, cond, h(rd), h(rn), h(rm))),
             MInst::CCmp { sz, rn, rm, nzcv, cond } => self.put(enc_ccmp(sz, h(rn), h(rm), nzcv, cond)),
-            MInst::CCmpImm { sz, rn, imm, nzcv, cond } => self.put(enc_ccmp_imm(sz, h(rn), imm, nzcv, cond)),
+            MInst::CCmpImm { sz, rn, imm, nzcv, cond, neg } => {
+                self.put(if neg { enc_ccmn_imm(sz, h(rn), imm, nzcv, cond) } else { enc_ccmp_imm(sz, h(rn), imm, nzcv, cond) })
+            }
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
             MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
             MInst::LoadPair { op, rd1, rd2, mem } => {
@@ -8524,6 +8535,7 @@ impl Emitter<'_> {
             MInst::FpuRR { op, sz, rd, rn } => self.put(enc_fpu_rr(op, sz, h(rd), h(rn))),
             MInst::FpuRRR { op, sz, rd, rn, rm } => self.put(enc_fpu_rrr(op, sz, h(rd), h(rn), h(rm))),
             MInst::FpuCmp { sz, rn, rm } => self.put(enc_fcmp(sz, h(rn), h(rm))),
+            MInst::FpuCCmp { sz, rn, rm, nzcv, cond } => self.put(enc_fccmp(sz, h(rn), h(rm), nzcv, cond)),
             MInst::FpuCsel { sz, cond, rd, rn, rm } => self.put(enc_fcsel(sz, cond, h(rd), h(rn), h(rm))),
             MInst::FpuLoadConst { sz, rd, bits } => self.fp_const(h(rd), bits, sz),
             MInst::MovToFpu { sz, rd, rn } => self.put(enc_mov_to_fpu(sz, h(rd), h(rn))),
@@ -10285,6 +10297,53 @@ mod branch_tests {
         let plain = |op, rd| MInst::AluRRR { op, sz: Size::W, rd, rn: a, rm: b };
         assert_eq!(fuse(plain(AluOp::Sub, d), plain(AluOp::Subs, zr())), Some(plain(AluOp::Subs, d)));
         assert_eq!(fuse(plain(AluOp::Sub, d), subs(zr(), 0)), None);
+    }
+
+    #[test]
+    fn bics_and_ten_cond_logic_compare_fusion() {
+        let (d, a, b) = (xr(0), xr(1), xr(2));
+        let cmp0 = |sz| MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn: d, imm: 0, lsl12: false };
+        let br = |cond| MInst::CondBr { kind: CondBrKind::Cond(cond), taken: 1, not_taken: 2 };
+        let bic_r = |sz| MInst::AluRRR { op: AluOp::Bic, sz, rd: d, rn: a, rm: b };
+        let bics_r = |sz, rd| MInst::AluRRR { op: AluOp::Bics, sz, rd, rn: a, rm: b };
+        let bic_s = |sz, shift, amt| MInst::AluRRRShift { op: AluOp::Bic, sz, rd: d, rn: a, rm: b, shift, amt };
+        let bics_s = |sz, rd, shift, amt| MInst::AluRRRShift { op: AluOp::Bics, sz, rd, rn: a, rm: b, shift, amt };
+
+        // Exact `bic` + `bics zr` fusion (register and all 4 shifts).
+        assert_eq!(super::alu_with_compare(bic_r(Size::X), bics_r(Size::X, zr()), &[]), Some((bics_r(Size::X, d), true)));
+        for (sh, amt) in [(ShiftOp::Lsl, 3), (ShiftOp::Lsr, 5), (ShiftOp::Asr, 7), (ShiftOp::Ror, 11)] {
+            assert_eq!(
+                super::alu_with_compare(bic_s(Size::X, sh, amt), bics_s(Size::X, zr(), sh, amt), &[]),
+                Some((bics_s(Size::X, d, sh, amt), true))
+            );
+        }
+
+        // All 10 non-carry conditions fuse for `Ands` and `Bics` (both X and W).
+        let ten_ok = [Cond::Eq, Cond::Ne, Cond::Mi, Cond::Pl, Cond::Ge, Cond::Lt, Cond::Gt, Cond::Le, Cond::Vs, Cond::Vc];
+        let four_carry = [Cond::Hs, Cond::Lo, Cond::Hi, Cond::Ls];
+        for sz in [Size::X, Size::W] {
+            let and_i = MInst::AluRRR { op: AluOp::And, sz, rd: d, rn: a, rm: b };
+            let ands_i = MInst::AluRRR { op: AluOp::Ands, sz, rd: d, rn: a, rm: b };
+            let add_i = MInst::AluRRR { op: AluOp::Add, sz, rd: d, rn: a, rm: b };
+            let adds_i = MInst::AluRRR { op: AluOp::Adds, sz, rd: d, rn: a, rm: b };
+            for cond in ten_ok {
+                assert_eq!(super::alu_with_compare(and_i, cmp0(sz), &[br(cond)]), Some((ands_i, false)), "and {sz:?} {cond:?}");
+                assert_eq!(super::alu_with_compare(bic_r(sz), cmp0(sz), &[br(cond)]), Some((bics_r(sz, d), false)), "bic {sz:?} {cond:?}");
+                let want_add = matches!(cond, Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl).then_some((adds_i, false));
+                assert_eq!(super::alu_with_compare(add_i, cmp0(sz), &[br(cond)]), want_add, "add {sz:?} {cond:?}");
+            }
+            for cond in four_carry {
+                assert_eq!(super::alu_with_compare(and_i, cmp0(sz), &[br(cond)]), None, "and carry {sz:?} {cond:?}");
+                assert_eq!(super::alu_with_compare(bic_r(sz), cmp0(sz), &[br(cond)]), None, "bic carry {sz:?} {cond:?}");
+                assert_eq!(super::alu_with_compare(add_i, cmp0(sz), &[br(cond)]), None, "add carry {sz:?} {cond:?}");
+            }
+            // `FpuCCmp` respects the same condition guard.
+            let fccmp_gt = MInst::FpuCCmp { sz: FSize::D, rn: crate::regs::vr(0), rm: crate::regs::vr(1), nzcv: 0, cond: Cond::Gt };
+            let fccmp_hs = MInst::FpuCCmp { sz: FSize::D, rn: crate::regs::vr(0), rm: crate::regs::vr(1), nzcv: 0, cond: Cond::Hs };
+            assert_eq!(super::alu_with_compare(bic_r(sz), cmp0(sz), &[fccmp_gt]), Some((bics_r(sz, d), false)));
+            assert_eq!(super::alu_with_compare(bic_r(sz), cmp0(sz), &[fccmp_hs]), None);
+            assert_eq!(super::alu_with_compare(add_i, cmp0(sz), &[fccmp_gt]), None);
+        }
     }
 }
 

@@ -1447,6 +1447,12 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::FpuCmp { sz: FSize::S, rn, rm });
                     return;
                 }
+                MInst::FpuCCmp { sz: FSize::H, rn, rm, nzcv, cond } => {
+                    let rn = self.promote_half(rn);
+                    let rm = self.promote_half(rm);
+                    self.emit(MInst::FpuCCmp { sz: FSize::S, rn, rm, nzcv, cond });
+                    return;
+                }
                 MInst::FpuCsel { sz: FSize::H, cond, rd, rn, rm } => {
                     self.emit(MInst::FpuCsel { sz: FSize::S, cond, rd, rn, rm }); return;
                 }
@@ -3047,7 +3053,7 @@ impl<'a> Lower<'a> {
                     if let Some(r) = self.var_bit(d, [x, m]) {
                         return CondBrKind::TestBit(r, 0, true);
                     }
-                    if self.tst_of(cond, Some(user)) {
+                    if self.tst_of(cond, Some(user), true) {
                         return CondBrKind::Cond(Cond::Ne);
                     }
                 }
@@ -3195,25 +3201,29 @@ impl<'a> Lower<'a> {
         (self.reg_for_bits(x, 1u64 << j), j as u8)
     }
 
-    /// `(x & m) == 0` or `!= 0` (`a cc b`):
-    /// `tst x, #m`, which sets Z as `cmp (x & m), #0` does, with no `and`
-    /// to make (a single bit through [`Self::bit_source`]: `ubfx x10, x12,
-    /// #62, #1; cmp x10, #0` is `tst x12, #(1 << 62)`). Returns the
-    /// condition, or None (nothing fused or emitted) when `m` is no
-    /// bitmask immediate. The flags differ from the compare's in C (and N):
-    /// only `eq` and `ne` read them.
+    /// `(x & m) cc 0` (`a cc b`): `tst`/`bics`, which sets N, Z, and V=0 as
+    /// `cmp (x & m), #0` does (so Eq/Ne always agree, and for 32/64-bit values
+    /// signed Slt/Sge/Sgt/Sle also agree). Returns the condition, or None when
+    /// not fusable.
     fn tst_and(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>) -> Option<Cond> {
-        if !matches!(cc, IntCC::Eq | IntCC::Ne) || self.iconst(b) != Some(0) || !self.tst_of(a, user) {
+        let z_only = matches!(cc, IntCC::Eq | IntCC::Ne);
+        let ok_cc = z_only || (self.ty(a).bits() >= 32 && matches!(cc, IntCC::Slt | IntCC::Sge | IntCC::Sgt | IntCC::Sle));
+        if !ok_cc || self.iconst(b) != Some(0) || !self.tst_of(a, user, z_only) {
             return None;
         }
         self.consume(b);
         Some(int_cond(cc))
     }
 
-    /// Emit TST for an AND used as a condition. A register test of a
-    /// narrow type needs at least one operand with the other bits clear.
-    fn tst_of(&mut self, a: Value, user: Option<Inst>) -> bool {
-        let bits = self.ty(a).bits();
+    /// Emit `tst` (`ands zr`) or `bics zr` for an AND used as a condition.
+    /// `z_only` is true when only the Z flag is read (`eq`/`ne`), allowing
+    /// `bit_source` to shift a single-bit test to a different bit position.
+    /// A register test of a narrow type needs at least one operand with the
+    /// upper bits clear; for `bics` (or a shifted `tst`) the non-inverted /
+    /// unshifted operand itself must be zero-extended.
+    fn tst_of(&mut self, a: Value, user: Option<Inst>, z_only: bool) -> bool {
+        let ty = self.ty(a);
+        let bits = ty.bits();
         if bits > 64 {
             return false;
         }
@@ -3238,7 +3248,7 @@ impl<'a> Lower<'a> {
                 self.consume(a);
                 self.c.uses[self.f.resolve(x).index()] += 1;
             }
-            let (rn, bits) = if single && mask.is_power_of_two() {
+            let (rn, bits) = if z_only && single && mask.is_power_of_two() {
                 let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
                 (rn, logical_imm(1u64 << bit, sz.bits()).unwrap())
             } else {
@@ -3247,12 +3257,53 @@ impl<'a> Lower<'a> {
             self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits });
             return true;
         }
-        if single && (bits >= 32 || self.known_zext32(x) || self.known_zext32(m)) {
-            self.fuse(d);
-            let rn = self.reg(x);
-            let rm = self.reg(m);
-            self.emit(MInst::AluRRR { op: AluOp::Ands, sz, rd: zr(), rn, rm });
-            return true;
+        if single {
+            // `(p & ~q) cc 0` -> `bics zr, p, q{, shift/ror #k}`.
+            // Narrow guard: the NON-INVERTED operand `p` MUST be zero-extended
+            // (upper bits of `~q` become 1, letting dirty upper bits of `p` survive).
+            for (p, q) in [(x, m), (m, x)] {
+                if (bits >= 32 || self.known_zext32(p))
+                    && let Some(db) = self.fusable(q, d)
+                    && let InstData::Unary { op: UnaryOp::Bnot, arg, .. } = *self.f.inst(db)
+                {
+                    self.fuse(d);
+                    self.fuse(db);
+                    let rn = self.logic_operand(BinaryOp::Band, p, ty);
+                    if let Some((rm, shift, amt)) = self.shifted_operand(arg, db, ty) {
+                        self.emit(MInst::AluRRRShift { op: AluOp::Bics, sz, rd: zr(), rn, rm, shift, amt });
+                    } else if let Some((rm, amt)) = self.rotated_operand(arg, db, ty) {
+                        self.emit(MInst::AluRRRShift { op: AluOp::Bics, sz, rd: zr(), rn, rm, shift: ShiftOp::Ror, amt });
+                    } else {
+                        let rm = self.reg(arg);
+                        self.emit(MInst::AluRRR { op: AluOp::Bics, sz, rd: zr(), rn, rm });
+                    }
+                    return true;
+                }
+            }
+            // `(p & shift/ror(q, #k)) cc 0` -> `tst p, q, shift/ror #k`.
+            for (p, q) in [(x, m), (m, x)] {
+                if bits >= 32 || self.known_zext32(p) {
+                    if let Some((rm, shift, amt)) = self.shifted_operand(q, d, ty) {
+                        self.fuse(d);
+                        let rn = self.logic_operand(BinaryOp::Band, p, ty);
+                        self.emit(MInst::AluRRRShift { op: AluOp::Ands, sz, rd: zr(), rn, rm, shift, amt });
+                        return true;
+                    }
+                    if let Some((rm, amt)) = self.rotated_operand(q, d, ty) {
+                        self.fuse(d);
+                        let rn = self.logic_operand(BinaryOp::Band, p, ty);
+                        self.emit(MInst::AluRRRShift { op: AluOp::Ands, sz, rd: zr(), rn, rm, shift: ShiftOp::Ror, amt });
+                        return true;
+                    }
+                }
+            }
+            if bits >= 32 || self.known_zext32(x) || self.known_zext32(m) {
+                self.fuse(d);
+                let rn = self.reg(x);
+                let rm = self.reg(m);
+                self.emit(MInst::AluRRR { op: AluOp::Ands, sz, rd: zr(), rn, rm });
+                return true;
+            }
         }
         false
     }
@@ -3772,6 +3823,37 @@ impl<'a> Lower<'a> {
         float_cond(cc)
     }
 
+    /// Encode `v` as a 5-bit `ccmp` (`neg = false`, `1..=31`) or `ccmn`
+    /// (`neg = true`, `1..=31`, representing `-imm5`) immediate.
+    /// `ccmn #0` is never emitted (`adds #0` has `C = 0` != `subs #0`'s `C = 1`),
+    /// and narrow unsigned comparisons never emit `ccmn` (zero-extended `0xff != -1`).
+    fn ccmp_imm5(&self, v: Value, bits: u32, signed: bool) -> Option<(u8, bool)> {
+        let c = self.iconst(v)?;
+        if bits < 32 {
+            if signed {
+                let s = sext_bits(c, bits);
+                if (1..32).contains(&s) {
+                    Some((s as u8, false))
+                } else if (-31..0).contains(&s) {
+                    Some(((-s) as u8, true))
+                } else {
+                    None
+                }
+            } else {
+                (1..32).contains(&c).then_some((c as u8, false))
+            }
+        } else {
+            let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
+            if (1..32).contains(&c) {
+                Some((c as u8, false))
+            } else if (-31..0).contains(&cv) {
+                Some(((-cv) as u8, true))
+            } else {
+                None
+            }
+        }
+    }
+
     /// Combine two single-use scalar comparisons without materializing
     /// their booleans. Both comparisons already execute unconditionally.
     fn boolean_compare_flags(&mut self, inst: Inst) -> Option<Cond> {
@@ -3789,10 +3871,24 @@ impl<'a> Lower<'a> {
         let mut ia = self.fusable(a, inst)?;
         let mut ib = self.fusable(b, inst)?;
         if constant.is_none()
-            && matches!(self.f.inst(ia), InstData::Icmp { .. })
+            && let InstData::Icmp { cc, args } = *self.f.inst(ia)
             && matches!(self.f.inst(ib), InstData::Fcmp { .. })
         {
-            std::mem::swap(&mut ia, &mut ib);
+            let bits = self.ty(args[0]).bits();
+            let fits_ccmp = bits <= 64
+                && match (self.iconst(args[0]), self.iconst(args[1])) {
+                    (None, None) => true,
+                    (None, Some(0)) | (Some(0), None) => {
+                        let non_z = if self.iconst(args[0]).is_some() { args[1] } else { args[0] };
+                        !matches!(self.f.value_inst_data(self.f.resolve(non_z)), Some(InstData::Binary { op: BinaryOp::Band, .. }))
+                    }
+                    (None, Some(_)) => self.ccmp_imm5(args[1], bits, cc.is_signed()).is_some(),
+                    (Some(_), None) => self.ccmp_imm5(args[0], bits, cc.is_signed()).is_some(),
+                    _ => false,
+                };
+            if fits_ccmp {
+                std::mem::swap(&mut ia, &mut ib);
+            }
         }
         let first_cmp = match *self.f.inst(ia) {
             InstData::Icmp { cc, args } => {
@@ -3804,46 +3900,75 @@ impl<'a> Lower<'a> {
             InstData::Fcmp { cc, args } => Err((cc, args)),
             _ => return None,
         };
-        let InstData::Icmp { cc: cb, args: ab } = *self.f.inst(ib) else { return None };
-        if self.ty(ab[0]).bits() > 64 {
-            return None;
-        }
+        let second_cmp = match *self.f.inst(ib) {
+            InstData::Icmp { cc, args } => {
+                if self.ty(args[0]).bits() > 64 {
+                    return None;
+                }
+                Ok((cc, args))
+            }
+            InstData::Fcmp { cc, args } => Err((cc, args)),
+            _ => return None,
+        };
         self.fuse(ia);
         self.fuse(ib);
         // Materialize all operands before setting NZCV. In particular,
         // a rematerialized operand must not overwrite the first compare.
         if let Some(v) = constant { self.consume(v); }
-        let narrow = self.ty(ab[0]).bits() < 32;
-        let ab_bits = self.ty(ab[0]).bits();
-        let imm5 = self.iconst(ab[1]).and_then(|c| {
-            if narrow && cb.is_signed() {
-                let s = sext_bits(c, ab_bits);
-                (1..32).contains(&s).then_some(s as u8)
-            } else {
-                (1..32).contains(&c).then_some(c as u8)
+        enum SecondEmit {
+            Int { sz: Size, rn: Reg, rm: Option<Reg>, imm5: Option<(u8, bool)> },
+            Float { sz: FSize, rn: Reg, rm: Reg },
+        }
+        let (second_emit, second) = match second_cmp {
+            Ok((mut cb, mut ab)) => {
+                if self.iconst(ab[0]).is_some() && self.iconst(ab[1]).is_none() {
+                    ab.swap(0, 1);
+                    cb = cb.swap();
+                }
+                let ab_bits = self.ty(ab[0]).bits();
+                let narrow = ab_bits < 32;
+                let imm5 = self.ccmp_imm5(ab[1], ab_bits, cb.is_signed());
+                let rn = if narrow { self.ext32(ab[0], cb.is_signed()) } else { self.reg(ab[0]) };
+                let rm = if imm5.is_some() {
+                    self.consume(ab[1]);
+                    None
+                } else {
+                    Some(if narrow { self.ext32(ab[1], cb.is_signed()) } else { self.reg(ab[1]) })
+                };
+                (SecondEmit::Int { sz: size_of(self.ty(ab[0])), rn, rm, imm5 }, int_cond(cb))
             }
-        });
-        let rn = if narrow { self.ext32(ab[0], cb.is_signed()) } else { self.reg(ab[0]) };
-        let rm = if imm5.is_some() {
-            self.consume(ab[1]);
-            None
-        } else {
-            Some(if narrow { self.ext32(ab[1], cb.is_signed()) } else { self.reg(ab[1]) })
+            Err((cb, ab)) => {
+                let mut fsz = ops::fsize(self.ty(ab[0]));
+                let mut rn = self.reg(ab[0]);
+                let mut rm = self.reg(ab[1]);
+                if fsz == FSize::H && !self.fp16 {
+                    rn = self.promote_half(rn);
+                    rm = self.promote_half(rm);
+                    fsz = FSize::S;
+                }
+                (SecondEmit::Float { sz: fsz, rn, rm }, float_cond(cb))
+            }
         };
         let first = match first_cmp {
             Ok((ca, aa)) => self.emit_icmp(ca, aa[0], aa[1], Some(ia)),
             Err((ca, aa)) => self.emit_fcmp(ca, aa[0], aa[1]),
         };
         let first = if invert { first.invert() } else { first };
-        let second = int_cond(cb);
         const TRUE: [u8; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
         let cond = if or { first.invert() } else { first };
         let nzcv = TRUE[if or { second as usize } else { second.invert() as usize }];
-        let sz = size_of(self.ty(ab[0]));
-        if let Some(imm) = imm5 {
-            self.emit(MInst::CCmpImm { sz, rn, imm, nzcv, cond });
-        } else {
-            self.emit(MInst::CCmp { sz, rn, rm: rm.unwrap(), nzcv, cond });
+        match second_emit {
+            SecondEmit::Int { sz, rn, rm, imm5 } => {
+                if let Some((imm, neg)) = imm5 {
+                    debug_assert!(!neg || (1..32).contains(&imm));
+                    self.emit(MInst::CCmpImm { sz, rn, imm, nzcv, cond, neg });
+                } else {
+                    self.emit(MInst::CCmp { sz, rn, rm: rm.unwrap(), nzcv, cond });
+                }
+            }
+            SecondEmit::Float { sz, rn, rm } => {
+                self.emit(MInst::FpuCCmp { sz, rn, rm, nzcv, cond });
+            }
         }
         Some(second)
     }
@@ -3914,7 +4039,7 @@ impl<'a> Lower<'a> {
         {
             match *self.f.inst(d) {
                 // A mask shared by several selects can reuse one TST too.
-                InstData::Binary { op: BinaryOp::Band, .. } if self.tst_of(cv, Some(user)) => return Cond::Ne,
+                InstData::Binary { op: BinaryOp::Band, .. } if self.tst_of(cv, Some(user), true) => return Cond::Ne,
                 InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
                     self.recompare(cv, args);
                     return self.emit_icmp(cc, args[0], args[1], None);
@@ -4719,7 +4844,7 @@ fn fold_into_users(c: &mut LowerCtx) {
             *mi,
             MInst::LoadConst { value: 0, .. }
                 | MInst::CondBr { kind: CondBrKind::Zero(..) | CondBrKind::NotZero(..), .. }
-        ) || matches!(*mi, MInst::Bfm { signed: false, immr, imms, .. } if immr == imms + 1)
+        ) || shift_of(*mi).is_some()
     });
     if !any_cand {
         return;
@@ -4771,7 +4896,7 @@ fn fold_into_users(c: &mut LowerCtx) {
                 MInst::LoadConst { rd, value: 0, .. } => {
                     fold_zero(c, &mut uses, &defs, i, end, rd, &mut users);
                 }
-                MInst::Bfm { signed: false, immr, imms, .. } if immr == imms + 1 => {
+                mi if shift_of(mi).is_some() => {
                     fold_shift(c, &mut uses, &defs, &edge, start, i, end, &mut users);
                 }
                 MInst::CondBr { kind: CondBrKind::Zero(..) | CondBrKind::NotZero(..), .. } => {
@@ -4859,22 +4984,45 @@ fn increments(insts: &[MInst], edge: &[bool], x: Reg) -> bool {
     })
 }
 
-/// `lsl t, x, #k` at `i` (its block ending at `end`) into every
-/// instruction reading `t`, each an addition, subtraction or logical
-/// operation of the same width reading it once: `t` as the second operand
-/// becomes `x, lsl #k` (as the first, of a commutative operation, the
-/// operands swap). The result of each is the same: the shifted operand is
-/// `t`'s value, the width the same, and the flags of `adds`, `subs` and
-/// `ands` are those of the same operation on the same values (`adds`
-/// and `ands` give the same flags either way round). `t` has one
-/// definition, so every use of it reads this one; `x` is not written
+/// Recognizes a constant shift (`lsl`, `lsr`, `asr`) or rotate (`ror`) in
+/// machine form: `(sz, rd, rn, shift, amt, reads_of_rn)`.
+fn shift_of(mi: MInst) -> Option<(Size, Reg, Reg, ShiftOp, u8, u32)> {
+    match mi {
+        // `ubfm t, x, #(size - k), #(size - 1 - k)` is `lsl t, x, #k`.
+        MInst::Bfm { signed: false, sz, rd, rn, immr, imms }
+            if immr == imms + 1 && u32::from(immr) < sz.bits() =>
+        {
+            Some((sz, rd, rn, ShiftOp::Lsl, (sz.bits() - u32::from(immr)) as u8, 1))
+        }
+        // `ubfm`/`sbfm t, x, #k, #(size - 1)` is `lsr`/`asr t, x, #k`.
+        MInst::Bfm { signed, sz, rd, rn, immr, imms }
+            if imms == (sz.bits() - 1) as u8 && immr > 0 && u32::from(immr) < sz.bits() =>
+        {
+            Some((sz, rd, rn, if signed { ShiftOp::Asr } else { ShiftOp::Lsr }, immr, 1))
+        }
+        // `extr t, x, x, #k` is `ror t, x, #k`.
+        MInst::Extr { sz, rd, rn, rm, lsb }
+            if rn == rm && lsb > 0 && u32::from(lsb) < sz.bits() =>
+        {
+            Some((sz, rd, rn, ShiftOp::Ror, lsb, 2))
+        }
+        _ => None,
+    }
+}
+
+/// `lsl`/`lsr`/`asr`/`ror t, x, #k` at `i` (its block ending at `end`) into
+/// every instruction reading `t`, each an addition, subtraction or logical
+/// operation of the same width reading it once (`ror` into logical ops only):
+/// `t` as the second operand becomes `x, shift #k` (as the first, of a
+/// commutative operation, the operands swap). The result of each is the same:
+/// the shifted operand is `t`'s value, the width the same, and the flags of
+/// `adds`, `subs`, `ands` and `bics` are those of the same operation on the
+/// same values (`adds` and `ands` give the same flags either way round). `t`
+/// has one definition, so every use of it reads this one; `x` is not written
 /// between it and the last reader, so each reads the same `x`. Shared by
 /// several, only into additions and subtractions and only `lsl` by up to 4
 /// (free in the adder of Apple and recent Arm cores, LLVM's `lsl-fast`;
-/// otherwise the shift would be paid at each use). Returns whether it
-/// folded. (Each rewrite stands on its own: `uses` only decides whether
-/// the shift is worth folding, as it then has no reader left; it is kept
-/// up to date for the folds after.)
+/// otherwise the shift would be paid at each use). Returns whether it folded.
 #[allow(clippy::too_many_arguments)]
 fn fold_shift(
     c: &mut LowerCtx,
@@ -4887,15 +5035,13 @@ fn fold_shift(
     users: &mut SmallVec<[usize; 8]>,
 ) -> bool {
     const WINDOW: usize = 32;
-    let MInst::Bfm { signed: false, sz, rd: t, rn: x, immr, imms } = c.insts[i] else { return false };
+    let Some((sz, t, x, shift, k, old_x_reads)) = shift_of(c.insts[i]) else { return false };
     let (Some(tv), Some(xv)) = (t.as_vreg(), x.as_vreg()) else { return false };
-    if immr != imms + 1 || t == x {
+    if t == x {
         return false;
     }
-    // `ubfm t, x, #(size - k), #(size - 1 - k)` is `lsl t, x, #k`.
-    let k = (sz.bits() - u32::from(immr)) as u8;
     let n = uses[tv.index()] as usize;
-    if n == 0 || defs[tv.index()] != 1 || (n > 1 && k > 4) {
+    if n == 0 || defs[tv.index()] != 1 || (n > 1 && (shift != ShiftOp::Lsl || k > 4)) {
         return false;
     }
     users.clear();
@@ -4910,8 +5056,8 @@ fn fold_shift(
             let MInst::AluRRR { op, sz: usz, rm, .. } = mi else { return false };
             let commutes = matches!(op, AluOp::Add | AluOp::Adds | AluOp::And | AluOp::Orr | AluOp::Eor | AluOp::Ands);
             let foldable = match op {
-                AluOp::Add | AluOp::Sub | AluOp::Adds | AluOp::Subs => true,
-                AluOp::And | AluOp::Orr | AluOp::Eor | AluOp::Ands | AluOp::Bic | AluOp::Orn | AluOp::Eon => n == 1,
+                AluOp::Add | AluOp::Sub | AluOp::Adds | AluOp::Subs => shift != ShiftOp::Ror,
+                AluOp::And | AluOp::Orr | AluOp::Eor | AluOp::Ands | AluOp::Bic | AluOp::Orn | AluOp::Eon | AluOp::Bics => n == 1,
                 _ => false,
             };
             if !foldable || usz != sz || reads != 1 || (rm != t && !commutes) {
@@ -4934,11 +5080,11 @@ fn fold_shift(
     for &j in users.iter() {
         let MInst::AluRRR { op, sz, rd, rn, rm } = c.insts[j] else { unreachable!("checked above") };
         let rn = if rm == t { rn } else { rm };
-        c.insts[j] = MInst::AluRRRShift { op, sz, rd, rn, rm: x, shift: ShiftOp::Lsl, amt: k };
+        c.insts[j] = MInst::AluRRRShift { op, sz, rd, rn, rm: x, shift, amt: k };
     }
     // The readers of `t` now read `x`; the shift goes.
     uses[tv.index()] = 0;
-    uses[xv.index()] += n as u32 - 1;
+    uses[xv.index()] = uses[xv.index()] + n as u32 - old_x_reads;
     true
 }
 
@@ -6029,6 +6175,57 @@ mod extract_tests {
         // The last reader may write `x`: it reads it first.
         let out = folded(&[&[lsl(Size::X, t, x, 2), alu(AluOp::Add, Size::X, x, y, t)]], &[]);
         assert_eq!(out[1], shifted(AluOp::Add, Size::X, x, y, x, 2));
+    }
+
+    #[test]
+    fn lsr_asr_ror_shifts_fold_with_exact_guards() {
+        let (x, y, t, d, e, z) = (virt(0), virt(1), virt(2), virt(3), virt(4), virt(5));
+        let lsr = |sz: Size, rd, rn, k| MInst::Bfm { signed: false, sz, rd, rn, immr: k, imms: (sz.bits() - 1) as u8 };
+        let asr = |sz: Size, rd, rn, k| MInst::Bfm { signed: true, sz, rd, rn, immr: k, imms: (sz.bits() - 1) as u8 };
+        let ror = |sz: Size, rd, rn, k| MInst::Extr { sz, rd, rn, rm: rn, lsb: k };
+        let sh = |op, sz, rd, rn, rm, shift, amt| MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt };
+
+        // LSR / ASR fold into single-use add/sub/logic (including Bics) for both X and W.
+        for (sz, k) in [(Size::X, 17u8), (Size::W, 9u8)] {
+            for op in [AluOp::Add, AluOp::Sub, AluOp::Adds, AluOp::Subs, AluOp::And, AluOp::Bic, AluOp::Orn, AluOp::Eon, AluOp::Bics] {
+                let out_lsr = folded(&[&[lsr(sz, t, x, k), alu(op, sz, d, y, t)]], &[]);
+                assert_eq!(out_lsr[1], sh(op, sz, d, y, x, ShiftOp::Lsr, k), "lsr {op:?} {sz:?}");
+                let out_asr = folded(&[&[asr(sz, t, x, k), alu(op, sz, d, y, t)]], &[]);
+                assert_eq!(out_asr[1], sh(op, sz, d, y, x, ShiftOp::Asr, k), "asr {op:?} {sz:?}");
+            }
+            // Commutative first-operand swap works for Adds/Ands; non-commutative Bics stays unfolded.
+            for op in [AluOp::Adds, AluOp::Ands] {
+                let out = folded(&[&[lsr(sz, t, x, k), alu(op, sz, d, t, y)]], &[]);
+                assert_eq!(out[1], sh(op, sz, d, y, x, ShiftOp::Lsr, k));
+            }
+            let bics_lhs = [lsr(sz, t, x, k), alu(AluOp::Bics, sz, d, t, y)];
+            assert_eq!(folded(&[&bics_lhs], &[]), bics_lhs);
+        }
+
+        // ROR folds into single-use logical ops ONLY (never add/sub).
+        for (sz, k) in [(Size::X, 13u8), (Size::W, 7u8)] {
+            for op in [AluOp::And, AluOp::Orr, AluOp::Eor, AluOp::Ands, AluOp::Bic, AluOp::Orn, AluOp::Eon, AluOp::Bics] {
+                let out = folded(&[&[ror(sz, t, x, k), alu(op, sz, d, y, t)]], &[]);
+                assert_eq!(out[1], sh(op, sz, d, y, x, ShiftOp::Ror, k), "ror {op:?} {sz:?}");
+            }
+            for op in [AluOp::Add, AluOp::Sub, AluOp::Adds, AluOp::Subs] {
+                let block = [ror(sz, t, x, k), alu(op, sz, d, y, t)];
+                assert_eq!(folded(&[&block], &[]), block, "ror must not fold into {op:?}");
+            }
+        }
+
+        // Multi-use LSR / ASR / ROR never fold (even with k <= 4).
+        for shift_mi in [lsr(Size::X, t, x, 2), asr(Size::X, t, x, 2), ror(Size::X, t, x, 2)] {
+            let block = [shift_mi, alu(AluOp::Add, Size::X, d, y, t), alu(AluOp::Sub, Size::X, e, z, t)];
+            assert_eq!(folded(&[&block], &[]), block);
+        }
+
+        // Narrow `ubfx` (imms = 7, not 31) is NOT a 32-bit LSR and must NOT fold.
+        let narrow_lsr = [
+            MInst::Bfm { signed: false, sz: Size::W, rd: t, rn: x, immr: 1, imms: 7 },
+            alu(AluOp::Orr, Size::W, d, y, t),
+        ];
+        assert_eq!(folded(&[&narrow_lsr], &[]), narrow_lsr);
     }
 
     #[test]

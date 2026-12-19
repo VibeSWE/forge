@@ -162,7 +162,7 @@ fn alu_lat(op: AluOp) -> u16 {
 }
 
 fn sets_flags(op: AluOp) -> bool {
-    matches!(op, AluOp::Adds | AluOp::Subs | AluOp::Ands)
+    matches!(op, AluOp::Adds | AluOp::Subs | AluOp::Ands | AluOp::Bics)
 }
 
 fn amode_regs(m: &AMode, n: &mut Node) {
@@ -341,7 +341,7 @@ fn foldable_alu(mi: &MInst) -> bool {
         | MInst::AluRRRExt { op, .. }
         | MInst::AluRRImm12 { op, .. }
         | MInst::AluRRImmLogic { op, .. } => {
-            matches!(op, AluOp::Add | AluOp::Adds | AluOp::Sub | AluOp::Subs | AluOp::And | AluOp::Ands)
+            matches!(op, AluOp::Add | AluOp::Adds | AluOp::Sub | AluOp::Subs | AluOp::And | AluOp::Ands | AluOp::Bic | AluOp::Bics)
         }
         _ => false,
     }
