@@ -3425,6 +3425,24 @@ const PGO_COLD_BLOCK_TINY_SLACK: usize = TINY_SLACK;
 /// Maximum stack-slot bytes allowed on a tiny helper inlined at a PGO-cold site.
 const PGO_COLD_TINY_MAX_SLOTS: u32 = 32;
 
+/// Number of distinct caller stack slots passed directly (or via `nonnull`)
+/// as arguments to a call site.
+fn distinct_stack_slot_args(f: &Function, args: &[Value]) -> usize {
+    let mut slots: SmallVec<[StackSlot; 4]> = SmallVec::new();
+    for &a in args {
+        let mut v = f.resolve(a);
+        while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+            v = f.resolve(arg);
+        }
+        if let Some(&InstData::StackAddr { slot, .. }) = f.value_inst_data(v)
+            && !slots.contains(&slot)
+        {
+            slots.push(slot);
+        }
+    }
+    slots.len()
+}
+
 /// The blocks of `f` that run in at most one call of `f` out of
 /// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
 /// an enum, a `?`, an `if let`) divides the calls that reach it evenly
@@ -5227,7 +5245,41 @@ fn inline_into(
                     let d = decls.func(callee);
                     let (cost, _) = choice.unwrap();
                     let huge_caller = size >= LOOP_COND_HUGE_CALLER || caller_slot_bytes >= LOOP_COND_HUGE_SLOTS;
-                    let loop_limit = if resolved_callback && caller_size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
+                    // Wave 22.1: A single-site local looping helper that receives >= 2 distinct
+                    // caller stack-slot addresses (e.g. `&mut in_iter`, `&mut out_buf`,
+                    // `&mut local_vars` in a decompressor state machine) moves into its sole
+                    // caller with zero code duplication and unlocks SROA scalarization of those
+                    // structs. Guarded against wide dispatchers (`single_loop_callees <= 2`).
+                    // Verified in `wave22_eqprop_uge_and_sroa_inline.lean` §2 (T13–T18).
+                    let single_local = d.linkage == Linkage::Local
+                        && info.call_sites[callee.index()] == 1
+                        && !info.addr_taken.contains(callee.index());
+                    let sroa_single_loop_helper = level >= OptLevel::O3
+                        && single_local
+                        && dn.has_loop
+                        && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT
+                        && distinct_stack_slot_args(f, f.list(args)) >= 2
+                        && {
+                            let mut seen: SmallVec<[FuncId; 4]> = SmallVec::new();
+                            for &bb in &f.layout {
+                                for &ins in f.block_insts(bb) {
+                                    if let InstData::Call { callee: g, .. } = *f.inst(ins)
+                                        && decls.func(g).linkage == Linkage::Local
+                                        && decls.func(g).inline != InlineHint::Always
+                                        && info.call_sites[g.index()] == 1
+                                        && !info.addr_taken.contains(g.index())
+                                        && callees.get(g).is_some_and(|gd| gd.has_loop && gd.cost > RARE_LOOP_NONLEAF_THRESHOLD)
+                                        && !seen.contains(&g)
+                                    {
+                                        seen.push(g);
+                                    }
+                                }
+                            }
+                            seen.len() <= 2
+                        };
+                    let loop_limit = if sroa_single_loop_helper {
+                        None
+                    } else if resolved_callback && caller_size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
                         Some(220 + 4 * nconst)
                     } else if lrtier >= 2 || (lrtier >= 1 && huge_caller) {
                         let base_limit = if dn.has_loop {
@@ -15271,5 +15323,78 @@ block0(x: i64):
             (true, false),
             "O3 must keep large-frame single-site callee out of line while inlining tiny helper"
         );
+    }
+
+    #[test]
+    fn wave22_single_site_multi_slot_loop_helper_inlines_for_sroa() {
+        // A single-site local looping helper receiving 2 distinct caller stack slots
+        // inside a rare branch of an outer state-machine loop inlines at O3 so SROA
+        // can scalarize the caller's slots without code duplication.
+        let mut body = String::new();
+        for i in 0..24 {
+            body.push_str(&format!("  a{i} = load.i64 p1\n  b{i} = load.i64 p2\n  s{i} = iadd a{i}, b{i}\n  store s{i}, p1\n"));
+        }
+        let src = format!(
+            r#"
+func @fast_loop(i64, i64, i64) -> i64 local {{
+block0(p1: i64, p2: i64, n: i64):
+  c0 = iconst.i64 0
+  jump block1(c0)
+block1(i: i64):
+  done = icmp uge i, n
+  brif done, block3, block2
+block2:
+{body}
+  c1 = iconst.i64 1
+  i2 = iadd i, c1
+  jump block1(i2)
+block3:
+  r = load.i64 p1
+  return r
+}}
+func @state_machine(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(st: i64, n: i64):
+  p1 = stack_addr ss0
+  p2 = stack_addr ss1
+  c1 = iconst.i64 1
+  c2 = iconst.i64 2
+  store c1, p1
+  store c2, p2
+  jump block1(st)
+block1(s: i64):
+  switch s, block9 [0: block2, 1: block3, 2: block4, 3: block5, 4: block6, 5: block7, 6: block8]
+block2:
+  r0 = call @fast_loop(p1, p2, n)
+  jump block9
+block3:
+  jump block1(c1)
+block4:
+  jump block1(c2)
+block5:
+  jump block1(c1)
+block6:
+  jump block1(c2)
+block7:
+  jump block1(c1)
+block8:
+  jump block1(c2)
+block9:
+  out = load.i64 p1
+  return out
+}}
+"#
+        );
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        let caller = m.body(m.decls.func_by_name("state_machine").unwrap()).unwrap();
+        let fast_id = m.decls.func_by_name("fast_loop").unwrap();
+        let still_calls = caller
+            .layout_insts()
+            .any(|(_, i)| matches!(*caller.inst(i), InstData::Call { callee, .. } if callee == fast_id));
+        assert!(!still_calls, "single-site multi-slot loop helper must inline at O3:\n{caller}");
     }
 }
