@@ -6262,6 +6262,38 @@ fn fold_dead_vconst256_into_vexalu(
     Some(MInst::VexAluPool256 { op, rd, rn: other, idx })
 }
 
+/// Wave 20.3: Folds a preceding dead or overwritten narrow integer load into
+/// an immediately following `Ext` (`movzwl + movswl -> movswl`, etc.) with
+/// exact memory-access width preservation (`wave20_bt_adc_bmi2_loadext.lean` §3 T16–T24).
+fn fold_dead_load_into_ext(
+    load_op: LoadOp,
+    load_rd: Reg,
+    mem: AMode,
+    mi: MInst,
+    p_dead: bool,
+) -> Option<MInst> {
+    let MInst::Ext { signed, from, to, rd: ext_rd, rn: ext_rn } = mi else {
+        return None;
+    };
+    if ext_rn != load_rd || !(p_dead || ext_rd == load_rd) {
+        return None;
+    }
+    let fused_op = match (load_op, signed, from, to) {
+        (LoadOp::U8, true, Sz::B, Sz::L) => LoadOp::S8L,
+        (LoadOp::U8, true, Sz::B, Sz::Q) => LoadOp::S8Q,
+        (LoadOp::U16, true, Sz::W, Sz::L) => LoadOp::S16L,
+        (LoadOp::U16, true, Sz::W, Sz::Q) => LoadOp::S16Q,
+        (LoadOp::U32, true, Sz::L, Sz::Q) => LoadOp::S32Q,
+        (LoadOp::S8L, true, Sz::L, Sz::Q) => LoadOp::S8Q,
+        (LoadOp::S16L, true, Sz::L, Sz::Q) => LoadOp::S16Q,
+        (LoadOp::U8, false, Sz::B, Sz::L | Sz::Q) => LoadOp::U8,
+        (LoadOp::U16, false, Sz::W, Sz::L | Sz::Q) => LoadOp::U16,
+        (LoadOp::U32, false, Sz::L, Sz::Q) => LoadOp::U32,
+        _ => return None,
+    };
+    Some(MInst::Load { op: fused_op, rd: ext_rd, mem })
+}
+
 /// Wave 14.4 + Wave 15.2: substitutes a dead (or overwritten) GPR copy destination
 /// `p_dst` with its source `p_src` in a non-destructive or 3-op/overwriting consumer
 /// (`wave14` §4 T20–T24, `wave15` §3 T11–T15).
@@ -6867,6 +6899,29 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                     }
                                     if !retargeted_copy {
                                     match lc.insts[prev as usize] {
+                                        // Wave 20.3: Fold dead/overwritten narrow `Load` + `Ext` into a
+                                        // single sign/zero-extending `Load` (`wave20` §3 T16–T24).
+                                        MInst::Load { op, rd, mem }
+                                            if !lc.has_volatile
+                                                && !iv_wrote_stack
+                                                && let Some(p) = rd.as_preg()
+                                                && is_ra_preg(p)
+                                                && !is_xmm(p)
+                                                && (iv_touched & (1u32 << p.0)) == 0
+                                                && (iv_written & amode_preg_mask(mem)) == 0
+                                                && let Some(folded) = fold_dead_load_into_ext(
+                                                    op,
+                                                    rd,
+                                                    mem,
+                                                    mi,
+                                                    (live_after & (1u32 << p.0)) == 0,
+                                                ) =>
+                                        {
+                                            lc.insts[i as usize] = folded;
+                                            mi = folded;
+                                            ec.dead_inst[prev as usize] = true;
+                                            newly_dead = true;
+                                        }
                                         MInst::Load { op, rd, mem }
                                             if !lc.has_volatile
                                                 && !iv_wrote_stack
@@ -12791,8 +12846,10 @@ impl Emitter<'_> {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
                 let w = sz == Sz::Q;
                 // In-place BMI2 shifts with count already in `rcx` and dead flags:
-                // legacy `shl/shr/sar d, cl` is 2-3 bytes vs 5-byte VEX (`wave2c_tuning.lean` §2).
-                if d == n && m == hw(RCX) && !flags_live {
+                // legacy `shl/shr/sar d, cl` is 2-3 bytes vs 5-byte VEX (`wave2c_tuning.lean` §2),
+                // but costs 3 uops and reads RFLAGS on Intel; restrict to `-Os`/`-Oz` (`min_size`,
+                // `wave20_bt_adc_bmi2_loadext.lean` §1 T4).
+                if self.min_size && d == n && m == hw(RCX) && !flags_live {
                     match op {
                         BmiOp::Shlx => { self.shift_cl(ShOp::Shl, sz, d); return Ok(()); }
                         BmiOp::Shrx => { self.shift_cl(ShOp::Shr, sz, d); return Ok(()); }
@@ -12824,9 +12881,10 @@ impl Emitter<'_> {
                 let bits: u8 = if sz == Sz::Q { 64 } else { 32 };
                 let k = amt & (bits - 1);
                 // In-place `rorx d, d, k` with dead flags shrinks from 6 bytes to
-                // 2-4 bytes via legacy `ror`/`rol` with identical 1-cycle latency
-                // (`wave2c_tuning.lean` §1).
-                if d == n && !flags_live && k != 0 {
+                // 2-4 bytes via legacy `ror`/`rol` under `-Os`/`-Oz` (`min_size`),
+                // while `-O3` keeps 1-uop flag-free `rorx` to avoid partial-flag
+                // RFLAGS stalls (`wave20_bt_adc_bmi2_loadext.lean` §1 T1–T3).
+                if self.min_size && d == n && !flags_live && k != 0 {
                     if k == 1 {
                         self.shift_imm(ShOp::Ror, sz, d, 1);
                     } else if k == bits - 1 {
@@ -19055,6 +19113,40 @@ block0:
         em.clear_vec_eq(4);
         assert!(!em.can_elide_vmov(0, 4));
         assert!(!em.can_elide_vmov(4, 0));
+    }
+
+    #[test]
+    fn wave20_fold_dead_load_into_ext_exact_width_and_liveness() {
+        let rr = Reg::preg;
+        let mem = AMode::Index { base: rr(RBX), index: rr(R10), shift: 1, disp: 0xa00 };
+        let ext_s16l = MInst::Ext { signed: true, from: Sz::W, to: Sz::L, rd: rr(R13), rn: rr(R10) };
+        let ext_s16q = MInst::Ext { signed: true, from: Sz::W, to: Sz::Q, rd: rr(R13), rn: rr(R10) };
+        let ext_s32q = MInst::Ext { signed: true, from: Sz::L, to: Sz::Q, rd: rr(R13), rn: rr(R10) };
+        // Positive: `Load(U16) + Ext(signed, W -> L)` -> `Load(S16L)` (T16).
+        assert_eq!(
+            fold_dead_load_into_ext(LoadOp::U16, rr(R10), mem, ext_s16l, true),
+            Some(MInst::Load { op: LoadOp::S16L, rd: rr(R13), mem })
+        );
+        // Positive: `Load(U16) + Ext(signed, W -> Q)` -> `Load(S16Q)` (T17).
+        assert_eq!(
+            fold_dead_load_into_ext(LoadOp::U16, rr(R10), mem, ext_s16q, true),
+            Some(MInst::Load { op: LoadOp::S16Q, rd: rr(R13), mem })
+        );
+        // Positive: `Load(S16L) + Ext(signed, L -> Q)` -> `Load(S16Q)` (T20).
+        assert_eq!(
+            fold_dead_load_into_ext(LoadOp::S16L, rr(R10), mem, ext_s32q, true),
+            Some(MInst::Load { op: LoadOp::S16Q, rd: rr(R13), mem })
+        );
+        // Positive: overwritten destination (`ext_rd == load_rd`) folds even when live_after (T22).
+        let ext_inplace = MInst::Ext { signed: true, from: Sz::W, to: Sz::L, rd: rr(R10), rn: rr(R10) };
+        assert_eq!(
+            fold_dead_load_into_ext(LoadOp::U16, rr(R10), mem, ext_inplace, false),
+            Some(MInst::Load { op: LoadOp::S16L, rd: rr(R10), mem })
+        );
+        // Negative: live `load_rd` with `ext_rd != load_rd` MUST NOT fold (T22).
+        assert_eq!(fold_dead_load_into_ext(LoadOp::U16, rr(R10), mem, ext_s16l, false), None);
+        // Negative: `Load(U8) + Ext(signed, W -> L)` MUST NOT widen memory access to S16L (T24).
+        assert_eq!(fold_dead_load_into_ext(LoadOp::U8, rr(R10), mem, ext_s16l, true), None);
     }
 
 }

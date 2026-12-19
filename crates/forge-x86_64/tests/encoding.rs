@@ -3335,21 +3335,20 @@ fn bmi_movbe_and_vex2_encodings_match_clang() {
     push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rdi, amt: 19 }, "rorx rax, rdi, 19");
     push(&mut cases, MInst::Rorx { sz: Sz::L, rd: r8, rn: r9, amt: 31 }, "rorx r8d, r9d, 31");
     push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: r12, rn: r13, amt: 63 }, "rorx r12, r13, 63");
-    // In-place `rd == rn` with dead flags shrinks from 6B `rorx` to 2-4B `ror`/`rol`:
-    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 1 }, "ror rax, 1");
-    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 63 }, "rol rax, 1");
-    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 19 }, "ror rax, 19");
-    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rax, amt: 1 }, "ror eax, 1");
-    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rax, amt: 31 }, "rol eax, 1");
-    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: r8, rn: r8, amt: 7 }, "ror r8d, 7");
-    // When `flags_live = true`, in-place `rorx` MUST keep 6B flag-preserving `rorx`!
+    // Wave 20.1: At `-O3` (`min_size = false`), in-place `rorx` and `shlx/shrx/sarx`
+    // stay 1-uop flag-free BMI2 instructions (avoiding partial-flag stalls and 3-uop `shl cl`):
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 1 }, "rorx rax, rax, 1");
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 63 }, "rorx rax, rax, 63");
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 19 }, "rorx rax, rax, 19");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rax, amt: 1 }, "rorx eax, eax, 1");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rax, amt: 31 }, "rorx eax, eax, 31");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: r8, rn: r8, amt: 7 }, "rorx r8d, r8d, 7");
     let rorx_live = encode_inst(&MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 19 }, true).unwrap();
     assert_eq!(rorx_live.len(), 6, "live-flags in-place rorx must stay 6B: {rorx_live:02x?}");
     cases.push((rorx_live, "rorx rax, rax, 19".into()));
-    // In-place BMI2 shifts with `rm == rcx` and dead flags shrink from 5B to 2-3B `shl/shr/sar d, cl`:
-    push(&mut cases, MInst::Bmi { op: BmiOp::Shlx, sz: Sz::Q, rd: rax, rn: rax, rm: rcx }, "shl rax, cl");
-    push(&mut cases, MInst::Bmi { op: BmiOp::Shrx, sz: Sz::L, rd: rax, rn: rax, rm: rcx }, "shr eax, cl");
-    push(&mut cases, MInst::Bmi { op: BmiOp::Sarx, sz: Sz::Q, rd: r8, rn: r8, rm: rcx }, "sar r8, cl");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Shlx, sz: Sz::Q, rd: rax, rn: rax, rm: rcx }, "shlx rax, rax, rcx");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Shrx, sz: Sz::L, rd: rax, rn: rax, rm: rcx }, "shrx eax, eax, ecx");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Sarx, sz: Sz::Q, rd: r8, rn: r8, rm: rcx }, "sarx r8, r8, rcx");
     let shlx_live = encode_inst(&MInst::Bmi { op: BmiOp::Shlx, sz: Sz::Q, rd: rax, rn: rax, rm: rcx }, true).unwrap();
     assert_eq!(shlx_live.len(), 5, "live-flags shlx must stay 5B: {shlx_live:02x?}");
     cases.push((shlx_live, "shlx rax, rax, rcx".into()));

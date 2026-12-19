@@ -4547,3 +4547,128 @@ block3(res: i64):
     }
     run("wave19-edge-hoist-insts", &[(&cf, Run::Values(cases))]);
 }
+
+/// Wave 20.2: `bt` + `adc $0` / `sbb $0` bit-test-accumulate lowering across
+/// 64-bit, 32-bit, cross-width (`inflate` Form A & Form B), `sshr`, `isub`,
+/// and constant `BtImm` (`wave20_bt_adc_bmi2_loadext.lean` §2 T5–T15).
+#[test]
+fn wave20_bt_adc_sbb_hardware_exact() {
+    let ir_add64 = r#"
+func @bt_add64(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one = iconst.i64 1
+  sh = ushr bits, k
+  b = band sh, one
+  r = iadd bits, b
+  return r
+}
+"#;
+    let ir_sub64 = r#"
+func @bt_sub64(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one = iconst.i64 1
+  sh = sshr bits, k
+  b = band sh, one
+  r = isub bits, b
+  return r
+}
+"#;
+    // Form A (`inflate::decompress_fast`): `x32 + trunc.i32((bits64 >> k64) & 1)`
+    let ir_trunc_a = r#"
+func @bt_trunc_a(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one = iconst.i64 1
+  x = trunc.i32 bits
+  sh = ushr bits, k
+  b64 = band sh, one
+  b32 = trunc.i32 b64
+  r = iadd x, b32
+  out = uext.i64 r
+  return out
+}
+"#;
+    // Form B (`inflate::decompress_fast`): `x32 + (trunc.i32(bits64 >> k64) & 1)`
+    let ir_trunc_b = r#"
+func @bt_trunc_b(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one32 = iconst.i32 1
+  x = trunc.i32 bits
+  sh = ushr bits, k
+  sh32 = trunc.i32 sh
+  b32 = band sh32, one32
+  r = iadd b32, x
+  out = uext.i64 r
+  return out
+}
+"#;
+    // Constant shift (`BtImm`): `x64 + ((bits64 >> 37) & 1)`
+    let ir_imm = r#"
+func @bt_imm(i64, i64) -> i64 export {
+block0(x: i64, bits: i64):
+  k = iconst.i64 37
+  one = iconst.i64 1
+  sh = ushr bits, k
+  b = band sh, one
+  r = iadd x, b
+  return r
+}
+"#;
+    let cf_add64 = compile(ir_add64);
+    let cf_sub64 = compile(ir_sub64);
+    let cf_tr_a = compile(ir_trunc_a);
+    let cf_tr_b = compile(ir_trunc_b);
+    let cf_imm = compile(ir_imm);
+
+    for (name, cf) in [("bt_add64", &cf_add64), ("bt_sub64", &cf_sub64), ("bt_trunc_a", &cf_tr_a), ("bt_trunc_b", &cf_tr_b)] {
+        assert!(cf.code.windows(2).any(|w| w == [0x0f, 0xa3]), "{name} should emit `bt r, r` (0F A3): {:02x?}", cf.code);
+    }
+    assert!(cf_imm.code.windows(2).any(|w| w == [0x0f, 0xba]), "bt_imm should emit `bt r, imm` (0F BA): {:02x?}", cf_imm.code);
+
+    let vals = [0u64, 1, 0x8000_0000_0000_0000, 0xDEAD_BEEF_CAFE_BABE, u64::MAX];
+    let counts = [0u64, 1, 7, 31, 32, 37, 63, 64, 65, 127, 255];
+    let (mut c_add, mut c_sub, mut c_tr, mut c_imm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &v in &vals {
+        for &k in &counts {
+            let bit = (v >> (k & 63)) & 1;
+            c_add.push((v, k, v.wrapping_add(bit)));
+            c_sub.push((v, k, v.wrapping_sub(bit)));
+            c_tr.push((v, k, u64::from((v as u32).wrapping_add(bit as u32))));
+        }
+        c_imm.push((0x100u64, v, 0x100u64.wrapping_add((v >> 37) & 1)));
+    }
+    run(
+        "wave20-bt-adc-sbb",
+        &[
+            (&cf_add64, Run::Values(c_add)),
+            (&cf_sub64, Run::Values(c_sub)),
+            (&cf_tr_a, Run::Values(c_tr.clone())),
+            (&cf_tr_b, Run::Values(c_tr)),
+            (&cf_imm, Run::Values(c_imm)),
+        ],
+    );
+}
+
+/// Wave 20.3: Post-RA `Load + Ext` fusion preserves exact signed/unsigned 32/64-bit
+/// semantics (`movswl`, `movswq`, `movsbl`, `movslq`) on negative & positive values.
+#[test]
+fn wave20_load_ext_fusion_hardware_exact() {
+    let ir = r#"
+func @sext_i16_to_i32(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(val: i64, _y: i64):
+  p = stack_addr ss0
+  w = trunc.i16 val
+  store w, p
+  ld = load.i16 p
+  ext = sext.i32 ld
+  out = uext.i64 ext
+  return out
+}
+"#;
+    let cf = compile(ir);
+    let cases = [0i16, 1, 127, 32767, -1, -2, -128, -32768]
+        .into_iter()
+        .map(|v| (u64::from(v as u16), 0u64, u64::from((v as i32) as u32)))
+        .collect();
+    run("wave20-load-ext", &[(&cf, Run::Values(cases))]);
+}

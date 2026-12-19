@@ -1728,6 +1728,14 @@ impl<'a> Lower<'a> {
                 if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.deferred_scale_mul(a, inst).is_none() && self.deferred_scale_mul(b, inst).is_none() && self.add_with_carry(inst, op, a, b, rd) {
                     return Ok(());
                 }
+                if bits >= 32
+                    && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                    && self.deferred_scale_mul(a, inst).is_none()
+                    && self.deferred_scale_mul(b, inst).is_none()
+                    && self.bit_test_add_sub(inst, op, ty, a, b, rd)
+                {
+                    return Ok(());
+                }
                 let aop = match op {
                     BinaryOp::Iadd => AluOp::Add,
                     BinaryOp::Isub => AluOp::Sub,
@@ -2738,6 +2746,97 @@ impl<'a> Lower<'a> {
             };
             self.emit_overflow(low, low_op, args[0], args[1]);
             self.emit(reader);
+            return true;
+        }
+        false
+    }
+
+    /// Wave 20.2: Lowers `x + ((bits >> k) & 1)` -> `bt bits, k; adc $0, x` and
+    /// `x - ((bits >> k) & 1)` -> `bt bits, k; sbb $0, x` (for 32/64-bit `x` and
+    /// 32/64-bit `bits`, across `Ushr`/`Sshr`, optional single-use `Trunc`/`Uext`
+    /// above or below `& 1`, and constant `BtImm` or runtime `Bt`), eliminating
+    /// a temporary GPR and shrinking 3 instructions (12B) to 2 instructions (7B)
+    /// (`wave20_bt_adc_bmi2_loadext.lean` §2 T5–T15).
+    fn bit_test_add_sub(&mut self, inst: Inst, op: BinaryOp, ty: Type, a: Value, b: Value, rd: Reg) -> bool {
+        let f = self.f;
+        let add = op == BinaryOp::Iadd;
+        let sz = op_sz(ty);
+
+        for (x, bit_val) in [(a, b), (b, a)] {
+            if !add && bit_val != b {
+                break;
+            }
+            // Optional outer single-use `Trunc` or `Uext` wrapping `Band(_, 1)`.
+            let mut outer_cast: Option<Inst> = None;
+            let mut cur_val = bit_val;
+            let mut cur_user = inst;
+            if let Some(d_cast) = self.fusable(cur_val, cur_user)
+                && let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::Uext, arg, .. } = *f.inst(d_cast)
+            {
+                outer_cast = Some(d_cast);
+                cur_val = arg;
+                cur_user = d_cast;
+            }
+            let Some(d_band) = self.fusable(cur_val, cur_user) else {
+                continue;
+            };
+            let InstData::Binary { op: BinaryOp::Band, args: [u0, u1] } = *f.inst(d_band) else {
+                continue;
+            };
+            let Some((sh_in, one_val)) = (if self.iconst(u1) == Some(1) {
+                Some((u0, u1))
+            } else if self.iconst(u0) == Some(1) {
+                Some((u1, u0))
+            } else {
+                None
+            }) else {
+                continue;
+            };
+            // Optional inner single-use `Trunc` or `Uext` between `Ushr`/`Sshr` and `Band(_, 1)`.
+            let mut inner_cast: Option<Inst> = None;
+            let mut sh_val = sh_in;
+            let mut sh_user = d_band;
+            if let Some(d_ic) = self.fusable(sh_val, sh_user)
+                && let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::Uext, arg, .. } = *f.inst(d_ic)
+            {
+                inner_cast = Some(d_ic);
+                sh_val = arg;
+                sh_user = d_ic;
+            }
+            let Some(d_shr) = self.fusable(sh_val, sh_user) else {
+                continue;
+            };
+            let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [bits_val, cnt_val] } =
+                *f.inst(d_shr)
+            else {
+                continue;
+            };
+            let bits_ty = self.ty(bits_val);
+            // Mandatory width guard (`T14`): hardware `BT` masks bit index mod 32 or 64.
+            if bits_ty.bits() < 32 {
+                continue;
+            }
+            if let Some(d) = outer_cast {
+                self.fuse(d);
+            }
+            self.fuse(d_band);
+            self.consume(one_val);
+            if let Some(d) = inner_cast {
+                self.fuse(d);
+            }
+            self.fuse(d_shr);
+            let r_bits = self.reg(bits_val);
+            let r_x = self.reg(x);
+            if let Some(c) = self.iconst(cnt_val) {
+                self.consume(cnt_val);
+                let bit = (c % u64::from(bits_ty.bits())) as u8;
+                self.emit(MInst::BtImm { rn: r_bits, bit });
+            } else {
+                let r_k = self.reg(cnt_val);
+                self.emit(MInst::Bt { sz: nat_sz(bits_ty), rn: r_bits, rm: r_k });
+            }
+            let aop = if add { AluOp::Adc } else { AluOp::Sbb };
+            self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn: r_x, imm: 0 });
             return true;
         }
         false
