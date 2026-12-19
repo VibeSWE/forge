@@ -2,6 +2,7 @@
 //! Tree searches over strings often decide the ordering on this byte.
 
 use crate::{PassCtx, util::make1};
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
 
 fn min_length(f: &Function, len: Value) -> bool {
@@ -47,12 +48,25 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Split from the end so earlier sites stay in the original block.
     // The inline short compare costs ~35 instructions per site: O3 only,
     // not on wasm32 (where it grows a module by kilobytes and runs more
-    // instructions than `memcmp`), and capped to functions with at most 16
-    // sites so giant dispatch tables (e.g. `regex_syntax::unicode::class`
-    // with 35+ binary searches) keep compact first-byte checks instead of
-    // expanding ~10 KB of duplicate inline ladders.
-    let short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64 && sites.len() <= 16;
+    // instructions than `memcmp`). For giant functions with > 16 sites (such as
+    // `regex_syntax::unicode::class` dispatch tables), keep non-loop sites
+    // compact to avoid ~10 KB of duplicate inline ladders while still expanding
+    // hot loop sites (e.g. `drift_sort`/`ipnsort` slice comparators).
+    let allow_short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64;
+    let loop_blocks: Option<Vec<bool>> = if allow_short && sites.len() > 16 {
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        let li = LoopInfo::compute(f, &cfg, &dt);
+        Some(li.block_loop.iter().map(Option::is_some).collect())
+    } else {
+        None
+    };
     for &(b, i, args) in sites.iter().rev() {
+        let short = allow_short
+            && match &loop_blocks {
+                Some(in_loop) => in_loop[b.index()],
+                None => true,
+            };
         expand(f, b, i, args, &uses, short);
     }
     crate::util::resolve_aliases(f);
@@ -597,5 +611,48 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
                 check_refines(&a, &b).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn cap_above_16_sites_still_expands_loop_sites_at_o3() {
+        // 17 non-loop sites + 1 loop site in the same function: at O3, the loop site
+        // must still get the inline short-prefix ladder (emitting `bswap`), while
+        // non-loop sites stay compact (only 1 site expands to `bswap`, not 18).
+        let mut ir = String::from(
+            "decl @memcmp(i64, i64, i64) -> i32 import nounwind\n\
+             func @many(i64, i64, i64, i64) -> i32 export {\n\
+             block0(a: i64, b: i64, n: i64, m: i64):\n\
+               k = umin n, m\n\
+               z32 = iconst.i32 0\n\
+               acc0 = iconst.i32 0\n",
+        );
+        for idx in 0..17 {
+            ir.push_str(&format!(
+                "  c{idx} = call @memcmp(a, b, k)\n  e{idx} = icmp eq c{idx}, z32\n  u{idx} = uext.i32 e{idx}\n  acc{} = iadd acc{idx}, u{idx}\n",
+                idx + 1
+            ));
+        }
+        ir.push_str(
+            "  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, acc17)\n\
+             block1(i: i64, acc: i32):\n\
+               cl = call @memcmp(a, b, k)\n\
+               el = icmp eq cl, z32\n\
+               ul = uext.i32 el\n\
+               accn = iadd acc, ul\n\
+               inext = iadd i, one\n\
+               cond = icmp ult inext, n\n\
+               brif cond, block1(inext, accn), block2(accn)\n\
+             block2(res: i32):\n\
+               return res\n}\n",
+        );
+        let mut m = parse::parse_module(&ir).unwrap();
+        assert!(apply_at(&mut m, crate::OptLevel::O3));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let bswaps = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bswap, .. }))
+            .count();
+        // Each short_compare emits 8 bswaps (w8: 4x i64 + w4: 4x i32); exactly 1 loop site => 8 bswaps (vs 144 uncapped).
+        assert_eq!(bswaps, 8, "expected only the 1 loop site to expand short_compare (got {bswaps} bswaps)");
     }
 }
