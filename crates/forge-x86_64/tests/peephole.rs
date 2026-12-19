@@ -3789,3 +3789,135 @@ block0(x: i64, _y: i64):
         ],
     );
 }
+
+#[test]
+fn wave11_bitmut_memconst_and_edit_fwd() {
+    // 1. Wave 11.4: 64-bit single-bit `or`/`and`/`xor` and `add`/`sub i64::MIN`
+    //    lower to 5B `bts`/`btr`/`btc r64, imm8` without 10B `movabs`!
+    let bts_ir = r#"
+func @bts40(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x0000010000000000
+  r = bor x, m
+  return r
+}
+"#;
+    let btr_ir = r#"
+func @btr63(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x7fffffffffffffff
+  r = band x, m
+  return r
+}
+"#;
+    let btc_xor_ir = r#"
+func @btc55(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x0080000000000000
+  r = bxor x, m
+  return r
+}
+"#;
+    let btc_add_ir = r#"
+func @btc_add_min(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 -9223372036854775808
+  r = iadd x, m
+  return r
+}
+"#;
+    let btc_sub_ir = r#"
+func @btc_sub_min(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 -9223372036854775808
+  r = isub x, m
+  return r
+}
+"#;
+    // Negative check: `add (1 << 62)` MUST NOT lower to `btc 62` (carry propagates into bit 63!).
+    let add62_ir = r#"
+func @add_bit62(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x4000000000000000
+  r = iadd x, m
+  return r
+}
+"#;
+    let cf_bts = compile(bts_ir);
+    let cf_btr = compile(btr_ir);
+    let cf_btc_xor = compile(btc_xor_ir);
+    let cf_btc_add = compile(btc_add_ir);
+    let cf_btc_sub = compile(btc_sub_ir);
+    let cf_add62 = compile(add62_ir);
+
+    for (name, cf) in [
+        ("bts40", &cf_bts),
+        ("btr63", &cf_btr),
+        ("btc55", &cf_btc_xor),
+        ("btc_add", &cf_btc_add),
+        ("btc_sub", &cf_btc_sub),
+    ] {
+        assert!(
+            count(&cf.code, &[0x0f, 0xba]) >= 1,
+            "{name} must emit 0F BA bts/btr/btc: {:02x?}",
+            cf.code
+        );
+    }
+    assert_eq!(
+        count(&cf_add62.code, &[0x0f, 0xba]),
+        0,
+        "add (1 << 62) must NOT lower to btc 62: {:02x?}",
+        cf_add62.code
+    );
+
+    // 2. Wave 11.2: `cmpq $0, [mem]` reuses known-zero GPR (`cmp %reg, [mem]`) with exact signed & unsigned flags.
+    let cmp_mem0_ir = r#"
+func @cmp_mem0(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  z = iconst.i64 0
+  store z, p+16
+  v = load.i64 p
+  lt = icmp slt v, z
+  brif lt, block1, block2
+block1:
+  r1 = iconst.i64 11
+  return r1
+block2:
+  eq = icmp eq v, z
+  brif eq, block3, block4
+block3:
+  r2 = iconst.i64 22
+  return r2
+block4:
+  r3 = iconst.i64 33
+  return r3
+}
+"#;
+    let cf_cmp_mem0 = compile(cmp_mem0_ir);
+
+    let vals = [
+        0u64,
+        1,
+        1u64 << 40,
+        1u64 << 55,
+        1u64 << 62,
+        1u64 << 63,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xDEAD_BEEF_CAFE_BABE,
+        u64::MAX,
+    ];
+    let mk = |f: fn(u64) -> u64| vals.iter().map(|&x| (x, 0u64, f(x))).collect::<Vec<_>>();
+
+    run(
+        "wave11",
+        &[
+            (&cf_bts, Run::Values(mk(|x| x | (1u64 << 40)))),
+            (&cf_btr, Run::Values(mk(|x| x & !(1u64 << 63)))),
+            (&cf_btc_xor, Run::Values(mk(|x| x ^ (1u64 << 55)))),
+            (&cf_btc_add, Run::Values(mk(|x| x.wrapping_add(1u64 << 63)))),
+            (&cf_btc_sub, Run::Values(mk(|x| x.wrapping_sub(1u64 << 63)))),
+            (&cf_add62, Run::Values(mk(|x| x.wrapping_add(1u64 << 62)))),
+            (&cf_cmp_mem0, Run::Buffer(buffer(&[(2, 0)]), Some(33))),
+        ],
+    );
+}

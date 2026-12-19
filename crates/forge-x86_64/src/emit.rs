@@ -609,6 +609,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
         if peepholes() {
             forward_dead_copies(lc, &mut ec.ra_out.edits, env.callee_saved);
+            forward_dead_edit_copies(lc, &mut ec.ra_out.edits, env.callee_saved);
             backward_fold_copies(lc, &mut ec.ra_out.edits);
         }
     }
@@ -1262,6 +1263,230 @@ fn forward_dead_copies(
                 }
                 CopyTarget::Edit { ek_idx, .. } => {
                     edits[ek_idx].from = edits[ek_idx].to;
+                    any_edit_removed = true;
+                }
+            }
+        }
+    }
+    if any_edit_removed {
+        edits.retain(|e| e.from != e.to);
+    }
+}
+
+/// Forwards a post-RA `Edit(Remat | RematBase | Stack -> Reg(p_src))` across an
+/// immediately following `MInst::Mov { rd: p_dst, rm: p_src }` (or same-gap
+/// `Edit(Reg(p_src) -> Reg(p_dst))`) whenever `p_src` is provably dead after
+/// the copy (`wave11_edit_fwd_memconst_and_bitmut.lean` §1, Theorems 1-4).
+fn forward_dead_edit_copies(
+    lc: &mut LowerCtx,
+    edits: &mut Vec<forge_codegen::Edit>,
+    callee_saved: forge_codegen::PRegSet,
+) {
+    let edit_reads = |e: &forge_codegen::Edit, p: PReg| {
+        e.from != e.to && (e.from == Loc::Reg(p) || matches!(e.from, Loc::RematBase(_, Some(b)) if b == p))
+    };
+    let edit_writes = |e: &forge_codegen::Edit, p: PReg| e.from != e.to && e.to == Loc::Reg(p);
+    let is_barrier = |mi: &MInst| {
+        matches!(
+            mi,
+            MInst::Call { .. }
+                | MInst::CallInd { .. }
+                | MInst::RawCall { .. }
+                | MInst::TlsAddr { .. }
+                | MInst::Asm { .. }
+                | MInst::MemInline { .. }
+                | MInst::Jump { .. }
+                | MInst::CondBr { .. }
+                | MInst::CmpBr3 { .. }
+                | MInst::JumpTable { .. }
+                | MInst::Invoke { .. }
+                | MInst::Ret { .. }
+                | MInst::TailCall { .. }
+                | MInst::TailCallInd { .. }
+                | MInst::TailCallIndMem { .. }
+                | MInst::Trap { .. }
+        )
+    };
+    let is_dead_after = |lc: &LowerCtx,
+                         edits: &[forge_codegen::Edit],
+                         mb_end: u32,
+                         block_has_invoke: bool,
+                         j_start: u32,
+                         mut sek: usize,
+                         p_src: PReg|
+     -> bool {
+        for j in j_start..mb_end {
+            while sek < edits.len() && edits[sek].gap < j {
+                sek += 1;
+            }
+            while sek < edits.len() && edits[sek].gap == j {
+                let e = &edits[sek];
+                if edit_reads(e, p_src) {
+                    return false;
+                }
+                if edit_writes(e, p_src) {
+                    return true;
+                }
+                sek += 1;
+            }
+            let mut mj = lc.insts[j as usize];
+            if matches!(mj, MInst::Mov { rd, rm } if rd == rm) {
+                continue;
+            }
+            if matches!(mj, MInst::Asm { .. } | MInst::MemInline { .. }) {
+                return false;
+            }
+            let mut reads = false;
+            let mut defs = false;
+            mj.visit_operands(&lc.call_infos, &mut |r, kind| {
+                if r.as_preg() == Some(p_src) {
+                    if kind == OperandKind::Use {
+                        reads = true;
+                    } else {
+                        defs = true;
+                    }
+                }
+            });
+            if reads {
+                return false;
+            }
+            if defs && !matches!(mj, MInst::Cmov { .. }) {
+                return true;
+            }
+            if mj.clobbers(&lc.call_infos).is_some_and(|c| c.contains(p_src)) {
+                return true;
+            }
+            if matches!(
+                mj,
+                MInst::Ret { .. }
+                    | MInst::TailCall { .. }
+                    | MInst::TailCallInd { .. }
+                    | MInst::TailCallIndMem { .. }
+            ) {
+                return !callee_saved.contains(p_src);
+            }
+            if matches!(
+                mj,
+                MInst::Call { .. } | MInst::CallInd { .. } | MInst::RawCall { .. } | MInst::TlsAddr { .. }
+            ) {
+                if block_has_invoke {
+                    return false;
+                }
+                continue;
+            }
+            if is_barrier(&mj) {
+                return false;
+            }
+        }
+        false
+    };
+
+    let mut any_edit_removed = false;
+    for mb in &lc.mblocks {
+        if mb.end <= mb.start {
+            continue;
+        }
+        let block_has_invoke = matches!(lc.insts[mb.end as usize - 1], MInst::Invoke { .. });
+        let mut ek = edits.partition_point(|e| e.gap < mb.start);
+        for i in mb.start..mb.end {
+            while ek < edits.len() && edits[ek].gap < i {
+                ek += 1;
+            }
+            let ek_start = ek;
+            while ek < edits.len() && edits[ek].gap == i {
+                ek += 1;
+            }
+            let ek_end = ek;
+            if ek_start == ek_end {
+                continue;
+            }
+            let MInst::Mov { rd, rm } = lc.insts[i as usize] else {
+                continue;
+            };
+            if rd == rm {
+                continue;
+            }
+            let (Some(p_dst), Some(p_src)) = (rd.as_preg(), rm.as_preg()) else {
+                continue;
+            };
+            if p_dst == p_src || is_xmm(p_dst) || is_xmm(p_src) || !is_ra_preg(p_dst) || !is_ra_preg(p_src) {
+                continue;
+            }
+            // Scan edits at `gap == i` backwards for a producer of `p_src` with no
+            // later same-gap read/write of `p_src` or `p_dst`.
+            for idx in (ek_start..ek_end).rev() {
+                let e = edits[idx];
+                if e.from == e.to {
+                    continue;
+                }
+                if e.class == RegClass::Int
+                    && e.to == Loc::Reg(p_src)
+                    && matches!(e.from, Loc::Remat(_) | Loc::RematBase(..) | Loc::Stack(_))
+                {
+                    if is_dead_after(lc, edits, mb.end, block_has_invoke, i + 1, ek_end, p_src) {
+                        edits[idx].to = Loc::Reg(p_dst);
+                        lc.insts[i as usize] = MInst::Mov { rd, rm: rd };
+                    }
+                    break;
+                }
+                if edit_reads(&e, p_src) || edit_writes(&e, p_src) || edit_reads(&e, p_dst) || edit_writes(&e, p_dst) {
+                    break;
+                }
+            }
+        }
+        // Also handle same-gap `Edit(Remat|RematBase|Stack -> p_src)` followed by
+        // `Edit(p_src -> p_dst)` at the same gap when `p_src` is dead afterwards.
+        let mut ek2 = edits.partition_point(|e| e.gap < mb.start);
+        while ek2 < edits.len() && edits[ek2].gap < mb.end {
+            let gap = edits[ek2].gap;
+            let g_start = ek2;
+            while ek2 < edits.len() && edits[ek2].gap == gap {
+                ek2 += 1;
+            }
+            let g_end = ek2;
+            if g_end - g_start < 2 {
+                continue;
+            }
+            for a in g_start..g_end - 1 {
+                let ea = edits[a];
+                if ea.from == ea.to
+                    || ea.class != RegClass::Int
+                    || !matches!(ea.from, Loc::Remat(_) | Loc::RematBase(..) | Loc::Stack(_))
+                {
+                    continue;
+                }
+                let Loc::Reg(p_src) = ea.to else { continue };
+                if is_xmm(p_src) || !is_ra_preg(p_src) {
+                    continue;
+                }
+                let eb = edits[a + 1];
+                if eb.from != Loc::Reg(p_src) || eb.class != RegClass::Int {
+                    continue;
+                }
+                let Loc::Reg(p_dst) = eb.to else { continue };
+                if p_dst == p_src || is_xmm(p_dst) || !is_ra_preg(p_dst) {
+                    continue;
+                }
+                let mut rest_decided = false;
+                let mut dead = false;
+                for ec in &edits[a + 2..g_end] {
+                    if edit_reads(ec, p_src) {
+                        rest_decided = true;
+                        dead = false;
+                        break;
+                    }
+                    if edit_writes(ec, p_src) {
+                        rest_decided = true;
+                        dead = true;
+                        break;
+                    }
+                }
+                if !rest_decided {
+                    dead = is_dead_after(lc, edits, mb.end, block_has_invoke, gap, g_end, p_src);
+                }
+                if dead {
+                    edits[a].to = Loc::Reg(p_dst);
+                    edits[a + 1].from = edits[a + 1].to;
                     any_edit_removed = true;
                 }
             }
@@ -5794,9 +6019,6 @@ fn emit_body(
             *slot = slot.saturating_add(n);
         }
     };
-    if let Some(&first_li) = post_live.first() {
-        bump(&mut pred_count, &mut sole_pred, lc.mblocks[first_li].id, NONE, 2);
-    }
     if let Some(plan) = shrink {
         for pb in &plan.pre_blocks {
             if let Some(&(_, last)) = pb.insts.last() {
@@ -5864,6 +6086,17 @@ fn emit_body(
                 }
             }
         }
+    }
+    // Wave 11.3: When shrink-wrapping emits `plan.deferred` directly before
+    // `post_live[0]` and no other edge targets `post_live[0]`, preserve
+    // `plan.deferred`'s GPR state into `post_live[0]`
+    // (`wave11_edit_fwd_memconst_and_bitmut.lean` §3, Theorems 11-14).
+    let deferred_enters_first = shrink.is_some()
+        && post_live
+            .first()
+            .is_some_and(|&first_li| pred_count.get(lc.mblocks[first_li].id as usize).copied().unwrap_or(1) == 0);
+    if let Some(&first_li) = post_live.first() {
+        bump(&mut pred_count, &mut sole_pred, lc.mblocks[first_li].id, NONE, 2);
     }
     let mut seen_loop = vec![false; lc.loop_parent.len()];
     let mut prev_fallthrough_ir_block = NONE;
@@ -5936,7 +6169,9 @@ fn emit_body(
             }
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
-        let restored = if pos > 0
+        let restored = if pos == 0 && peepholes() && deferred_enters_first {
+            true
+        } else if pos > 0
             && peepholes()
             && pred_count.get(mb.id as usize).copied().unwrap_or(2) == 1
             && let Some(&sp) = sole_pred.get(mb.id as usize)
@@ -6751,7 +6986,7 @@ fn r11_preserving(mi: &MInst) -> bool {
         MInst::Alu { op, rd, rn, rm, .. } => {
             rd.as_preg() != Some(R11) && (rd == rn || (rd == rm && op.commutes()))
         }
-        MInst::AluImm { rd, rn, .. } | MInst::ShiftImm { rd, rn, .. } => {
+        MInst::AluImm { rd, rn, .. } | MInst::ShiftImm { rd, rn, .. } | MInst::BitMutImm { rd, rn, .. } => {
             rd == rn && rd.as_preg() != Some(R11)
         }
         _ => false,
@@ -7731,6 +7966,63 @@ impl Emitter<'_> {
         best
     }
 
+    /// Picks a cached constant GPR `s` strictly shorter than an immediate operand
+    /// for `CmpMemImm` / `AluMemImm` (`wave11_edit_fwd_memconst_and_bitmut.lean` §2,
+    /// Theorems 5-7).
+    fn pick_const_for_mem_op(&self, sz: Sz, imm: i32, m: Mem) -> Option<u8> {
+        let forbid_r11 = m.base == R11H || m.index == R11H;
+        let mem_has_rex = (m.base != enc::NONE && m.base >= 8) || (m.index != enc::NONE && m.index >= 8);
+        match sz {
+            Sz::Q => self.pick_const_reg(imm as i64 as u64, forbid_r11),
+            Sz::L => {
+                let s = self.pick_const_low32_reg(imm as u32, forbid_r11)?;
+                let fits_imm8 = (-128..=127).contains(&imm);
+                (!fits_imm8 || s < 8 || mem_has_rex).then_some(s)
+            }
+            Sz::W => {
+                let target = u64::from(imm as u16);
+                let fits_imm8 = (-128..=127).contains(&i32::from(imm as i16));
+                let mut best: Option<u8> = None;
+                for (idx, &c) in self.reg_const.iter().enumerate() {
+                    let r = idx as u8;
+                    if r == RSPH || (r == R11H && (forbid_r11 || self.scratch_busy)) {
+                        continue;
+                    }
+                    if let Some(cv) = c && (cv & 0xFFFF) == target {
+                        if r < 8 {
+                            return Some(r);
+                        }
+                        if best.is_none() {
+                            best = Some(r);
+                        }
+                    }
+                }
+                let s = best?;
+                (!fits_imm8 || s < 8 || mem_has_rex).then_some(s)
+            }
+            Sz::B => {
+                let target = u64::from(imm as u8);
+                let mut best: Option<u8> = None;
+                for (idx, &c) in self.reg_const.iter().enumerate() {
+                    let r = idx as u8;
+                    if r == RSPH || (r == R11H && (forbid_r11 || self.scratch_busy)) {
+                        continue;
+                    }
+                    if let Some(cv) = c && (cv & 0xFF) == target {
+                        if r < 4 {
+                            return Some(r);
+                        }
+                        if best.is_none() {
+                            best = Some(r);
+                        }
+                    }
+                }
+                let s = best?;
+                (s < 4 || mem_has_rex).then_some(s)
+            }
+        }
+    }
+
     fn canon_flag_inst(mi: &MInst) -> Option<MInst> {
         match *mi {
             MInst::Cmp { sz, rn, rm } => Some(MInst::Cmp { sz, rn, rm }),
@@ -7884,6 +8176,7 @@ impl Emitter<'_> {
             | MInst::Rorx { .. }
             | MInst::Crc32 { .. }
             | MInst::Bit { .. }
+            | MInst::BitMutImm { .. }
             | MInst::Setcc { .. }
             | MInst::SbbMask { .. }
             | MInst::Cmov { .. }
@@ -8134,6 +8427,7 @@ impl Emitter<'_> {
                         | MInst::Rorx { .. }
                         | MInst::Crc32 { .. }
                         | MInst::Bit { .. }
+                        | MInst::BitMutImm { .. }
                         | MInst::Setcc { .. }
                         | MInst::SbbMask { .. }
                         | MInst::Cmov { .. }
@@ -9952,6 +10246,32 @@ impl Emitter<'_> {
                         _ if !keep_cf && sz != Sz::B && imm == 128 && op == AluOp::Add => {
                             self.grp1_ri(5, sz, d, -128);
                         }
+                        // `xor $-1, r32/r64` -> `not r32/r64` when flags are dead (-1B;
+                        // `wave11_edit_fwd_memconst_and_bitmut.lean` §2, Theorems 9-10).
+                        _ if peepholes()
+                            && op == AluOp::Xor
+                            && imm == -1
+                            && !flags
+                            && !flags_live
+                            && matches!(sz, Sz::L | Sz::Q) =>
+                        {
+                            enc::rr(self.code, 0, sz == Sz::Q, 0xF7, 2, d, 0);
+                        }
+                        // Reuse a cached GPR holding a 32-bit immediate (-3..-4B, exact flags;
+                        // `wave11_edit_fwd_memconst_and_bitmut.lean` §2, Theorems 7-8).
+                        _ if peepholes()
+                            && matches!(sz, Sz::L | Sz::Q)
+                            && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
+                            && !(-128..=127).contains(&imm)
+                            && let Some(s) = if sz == Sz::Q {
+                                self.pick_const_reg(imm as i64 as u64, false)
+                            } else {
+                                self.pick_const_low32_reg(imm as u32, false)
+                            }
+                            && (d == n || s != d) =>
+                        {
+                            self.alu_rr(op, sz, d, s);
+                        }
                         _ => self.alu_ri(op, sz, d, imm),
                     }
                 }
@@ -9989,6 +10309,11 @@ impl Emitter<'_> {
                     }
                     (AluOp::Add, 128) if sz != Sz::B => self.grp1_mi(5, sz, m, -128),
                     (AluOp::Sub, 128) if sz != Sz::B => self.grp1_mi(0, sz, m, -128),
+                    _ if peepholes()
+                        && let Some(s) = self.pick_const_for_mem_op(sz, imm, m) =>
+                    {
+                        self.grp1_mr(op as u8, sz, m, s);
+                    }
                     _ => self.grp1_mi(op as u8, sz, m, imm),
                 }
             }
@@ -10008,13 +10333,27 @@ impl Emitter<'_> {
                     self.num_insts -= 1;
                 } else if imm == 0 {
                     self.test_rr(sz, h(rn), h(rn));
+                } else if peepholes()
+                    && matches!(sz, Sz::L | Sz::Q)
+                    && !(-128..=127).contains(&imm)
+                    && let Some(s) = if sz == Sz::Q {
+                        self.pick_const_reg(imm as i64 as u64, false)
+                    } else {
+                        self.pick_const_low32_reg(imm as u32, false)
+                    }
+                {
+                    self.grp1_rr(7, sz, h(rn), s);
                 } else {
                     self.grp1_ri(7, sz, h(rn), imm);
                 }
             }
             MInst::CmpMemImm { sz, mem, imm } => {
                 let m = self.amode(mem);
-                self.grp1_mi(7, sz, m, imm);
+                if peepholes() && let Some(s) = self.pick_const_for_mem_op(sz, imm, m) {
+                    self.grp1_mr(7, sz, m, s);
+                } else {
+                    self.grp1_mi(7, sz, m, imm);
+                }
             }
             MInst::CmpMem { sz, rn, mem } => {
                 let m = self.amode(mem);
@@ -10069,6 +10408,13 @@ impl Emitter<'_> {
             MInst::Bt { sz, rn, rm } => {
                 debug_assert!(matches!(sz, Sz::L | Sz::Q));
                 enc::rr(self.code, 0, sz == Sz::Q, 0x0fa3, h(rm), h(rn), 0);
+            }
+            MInst::BitMutImm { op, rd, rn, bit } => {
+                debug_assert!(bit < 64);
+                self.two_addr(Sz::Q, h(rd), h(rn), false, |me, d| {
+                    enc::rr(me.code, 0, true, 0x0fba, op as u8, d, 0);
+                    me.b(bit);
+                });
             }
             MInst::TestImm { sz, rn, imm } => {
                 if peepholes() && self.matches_last_flags(mi) {
@@ -15342,6 +15688,208 @@ block0:
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rr(RCX), rn: rr(RCX), imm: 4 },
             "edit before live-flag AddImm must NOT fold"
         );
+    }
+
+    #[test]
+    fn wave11_edit_fwd_memconst_not_and_bitmut() {
+        let rr = Reg::preg;
+        let callee_saved = forge_codegen::PRegSet::EMPTY.with(RBX).with(R12);
+
+        // 1. Wave 11.1: `forward_dead_edit_copies` forwards `Remat -> RAX` through `Mov(RAX -> RDX)`
+        //    before a `Ret` (where caller-saved `RAX` is dead if overwritten by `Ret`? Use `AluImm` def on RAX!).
+        let mut lc = LowerCtx::default();
+        lc.insts = vec![
+            MInst::Mov { rd: rr(RDX), rm: rr(RAX) },
+            MInst::MovImm { sz: Sz::L, rd: rr(RAX), value: 0 },
+            MInst::Ret { info: 0 },
+        ];
+        lc.mblocks.push(MBlock {
+            id: 0,
+            start: 0,
+            end: 3,
+            params: (0, 0),
+            args: (0, 0),
+            cold: false,
+            sunk: false,
+            shared_tail: false,
+            ir_block: NONE,
+        });
+        let mut edits = vec![
+            forge_codegen::Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(RAX), class: RegClass::Int },
+        ];
+        forward_dead_edit_copies(&mut lc, &mut edits, callee_saved);
+        assert_eq!(edits[0].to, Loc::Reg(RDX), "Remat -> RAX before Mov(RAX->RDX) + dead RAX must forward to RDX");
+        assert_eq!(lc.insts[0], MInst::Mov { rd: rr(RDX), rm: rr(RDX) }, "forwarded Mov must become self-move no-op");
+
+        // Negative barrier check: a later edit at the same gap reads RAX -> MUST NOT forward!
+        lc.insts[0] = MInst::Mov { rd: rr(RDX), rm: rr(RAX) };
+        let mut edits_blocked = vec![
+            forge_codegen::Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(RAX), class: RegClass::Int },
+            forge_codegen::Edit { gap: 0, from: Loc::Reg(RAX), to: Loc::Reg(RSI), class: RegClass::Int },
+        ];
+        forward_dead_edit_copies(&mut lc, &mut edits_blocked, callee_saved);
+        assert_eq!(edits_blocked[0].to, Loc::Reg(RAX), "same-gap reader of RAX must block forwarding to Mov");
+        assert_eq!(lc.insts[0], MInst::Mov { rd: rr(RDX), rm: rr(RAX) });
+
+        // Negative liveness check: `Jump` after `Mov` -> RAX might be live across edge -> MUST NOT forward!
+        lc.insts = vec![
+            MInst::Mov { rd: rr(RDX), rm: rr(RAX) },
+            MInst::Jump { target: 0 },
+        ];
+        lc.mblocks[0].end = 2;
+        let mut edits_live = vec![
+            forge_codegen::Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(RAX), class: RegClass::Int },
+        ];
+        forward_dead_edit_copies(&mut lc, &mut edits_live, callee_saved);
+        assert_eq!(edits_live[0].to, Loc::Reg(RAX), "potentially live RAX across Jump must NOT forward");
+
+        // 2. Wave 11.2 & 11.4: Emitter encoding checks (`CmpMemImm` const reuse, `CmpImm` imm32 reuse,
+        //    `Xor(-1) -> Not`, `BitMutImm` 5B encoding).
+        let frame = Frame {
+            win64: false,
+            win64_abi: false,
+            msvc: false,
+            avx: false,
+            avx2: false,
+            ymm: false,
+            zmm: false,
+            features: crate::X86Features::default(),
+            needs_vzeroupper: false,
+            sysv_wide_param: false,
+            xscratch: 15,
+            needs_frame: false,
+            red_zone: false,
+            fp: false,
+            fp_bias: 0,
+            saved: Vec::new(),
+            saved_xmm: Vec::new(),
+            locals: 0,
+            realign: 0,
+            spill_off: Vec::new(),
+            funclet: false,
+            parent_slots: Vec::new(),
+            unwind_help: None,
+        };
+        let mut code = Vec::new();
+        let mut seh = Vec::new();
+        let mut pe = 0u32;
+        let mut cfi = Vec::new();
+        let mut lines = Vec::new();
+        let mut vt = ValueTables::default();
+        let mut jt = Vec::new();
+        let mut fixups = Vec::new();
+        let mut relocs = Vec::new();
+        let mut pool = Vec::new();
+        let mut pool_fix = Vec::new();
+        let mut ub = Vec::new();
+        let mut co = Vec::new();
+        let mut ap = Vec::new();
+        let mut em = Emitter {
+            seh_record: &mut seh,
+            prologue_end: &mut pe,
+            cfi_rows: &mut cfi,
+            insts: &[],
+            infos: &[],
+            asm: &[],
+            call_locs: &[],
+            inst_locs: &[],
+            cur_row: 0,
+            lines: &mut lines,
+            remat_def: &[],
+            table_values: &[],
+            short_tables: false,
+            consts512: &[],
+            consts256: &[],
+            value_tables: &mut vt,
+            jt_tables: &mut jt,
+            code: &mut code,
+            fixups: &mut fixups,
+            relocs: &mut relocs,
+            pool: &mut pool,
+            pool_fix: &mut pool_fix,
+            unwind_barriers: &mut ub,
+            call_offs: &mut co,
+            asm_pads: &mut ap,
+            frame: &frame,
+            slot_off: &[],
+            bound: vec![NONE; 4],
+            scratch_busy: false,
+            gap_flags_live: true,
+            xscratch_busy: false,
+            xscratch_mask: None,
+            r11_const: None,
+            zero_regs: 0,
+            u8_regs: 0,
+            u32_regs: 0,
+            reg_const: [None; 16],
+            reg_eq: [0; 16],
+            last_flags: None,
+            zero_xmms: 0,
+            rsp_bias: 0,
+            num_insts: 0,
+            darwin: false,
+            last_call: (NONE, 0),
+            call_sites: Vec::new(),
+            short_br: &[],
+            br_ord: 0,
+            trap_at: NONE,
+            epilogue_at: NONE,
+            epilogue_len: 0,
+            epilogue_vzero_at: NONE,
+            epilogue_vzero_len: 0,
+            dirty_upper: false,
+            cold: false,
+            cur_src_block: NONE,
+            dead_end: NONE,
+            setcc_zeroed: false,
+            in_pre_prologue: false,
+            min_size: false,
+            loop_header_of: &mut [],
+            label_falls_in: &mut [],
+            loop_of: &[],
+            loop_parent: &[],
+            u64tof_stubs: Vec::new(),
+            fminmax_stubs: Vec::new(),
+            ftoint_stubs: Vec::new(),
+            allow_cold_stubs: false,
+            entry_tests: &[],
+            last_fuse_start: NONE,
+            last_fuse_end: NONE,
+            carry_live: true,
+        };
+
+        // `CmpMemImm` with known-zero RAX emits 3B `cmp %rax, (%rdi)` instead of 4B `cmpq $0, (%rdi)`.
+        let z0 = MInst::MovImm { sz: Sz::L, rd: rr(RAX), value: 0 };
+        em.emit_inst(&z0, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&z0);
+        let p0 = em.code.len();
+        let cmp_mem0 = MInst::CmpMemImm { sz: Sz::Q, mem: AMode::Base { base: rr(RDI), disp: 0 }, imm: 0 };
+        em.emit_inst(&cmp_mem0, NONE, &[], &[], true).unwrap();
+        assert_eq!(&em.code[p0..], &[0x48, 0x39, 0x07], "CmpMemImm(0) with zero RAX must emit 3B `cmp %rax, (%rdi)`");
+
+        // `CmpImm` with cached 32-bit immediate emits 3B `cmp %rax, %rcx` instead of 7B `cmp $0x123456, %rcx`.
+        let kbig = MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 0x123456 };
+        em.emit_inst(&kbig, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&kbig);
+        let p1 = em.code.len();
+        let cmp_big = MInst::CmpImm { sz: Sz::Q, rn: rr(RCX), imm: 0x123456 };
+        em.emit_inst(&cmp_big, NONE, &[], &[], true).unwrap();
+        assert_eq!(em.code.len() - p1, 3, "CmpImm(imm32) with cached GPR must emit 3B `cmp %rax, %rcx`");
+
+        // `AluImm` Xor(-1) with dead flags emits 3B `not %rcx`; with live flags keeps 4B `xor $-1, %rcx`.
+        let xor_m1 = MInst::AluImm { op: AluOp::Xor, sz: Sz::Q, flags: false, rd: rr(RCX), rn: rr(RCX), imm: -1 };
+        let p2 = em.code.len();
+        em.emit_inst(&xor_m1, NONE, &[], &[], false).unwrap();
+        assert_eq!(&em.code[p2..], &[0x48, 0xf7, 0xd1], "Xor(-1) with dead flags must emit 3B `not %rcx`");
+        let p3 = em.code.len();
+        em.emit_inst(&xor_m1, NONE, &[], &[], true).unwrap();
+        assert_eq!(em.code.len() - p3, 4, "Xor(-1) with live flags must keep 4B `xor $-1, %rcx`");
+
+        // `BitMutImm` emits exact 5-byte `bts`/`btr`/`btc r64, imm8`.
+        let p4 = em.code.len();
+        let btc63 = MInst::BitMutImm { op: BitMutOp::Btc, rd: rr(RAX), rn: rr(RAX), bit: 63 };
+        em.emit_inst(&btc63, NONE, &[], &[], false).unwrap();
+        assert_eq!(&em.code[p4..], &[0x48, 0x0f, 0xba, 0xf8, 0x3f], "BitMutImm::Btc 63 must emit 5B `btc %rax, 63`");
     }
 
 }

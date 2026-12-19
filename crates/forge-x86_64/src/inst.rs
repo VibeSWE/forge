@@ -199,6 +199,18 @@ pub enum BitOp {
     Popcnt,
 }
 
+/// Immediate 64-bit single-bit mutation ops (`0F BA /ext imm8`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum BitMutOp {
+    /// `bts r64, imm8` (`0F BA /5`): sets bit `imm8 & 63` (`x | (1 << k)`).
+    Bts = 5,
+    /// `btr r64, imm8` (`0F BA /6`): clears bit `imm8 & 63` (`x & ~(1 << k)`).
+    Btr = 6,
+    /// `btc r64, imm8` (`0F BA /7`): toggles bit `imm8 & 63` (`x ^ (1 << k)`).
+    Btc = 7,
+}
+
 /// BMI1 / BMI2 three-operand VEX GPR instructions.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BmiOp {
@@ -777,6 +789,8 @@ pub enum MInst {
     /// rdx:rax = rax * rm
     Mul1 { signed: bool, sz: Sz, rm: Reg },
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
+    /// 64-bit single-bit set/reset/complement by immediate (`bts`/`btr`/`btc r64, bit`).
+    BitMutImm { op: BitMutOp, rd: Reg, rn: Reg, bit: u8 },
     /// BMI1 / BMI2 non-destructive 3-address VEX GPR op (`sz` is L or Q).
     Bmi { op: BmiOp, sz: Sz, rd: Reg, rn: Reg, rm: Reg },
     /// BMI1 non-destructive unary VEX GPR op (`blsr`/`blsi`/`blsmsk`, `sz` is L or Q).
@@ -1156,6 +1170,7 @@ impl MInst {
             | MInst::Rorx { rd, rn, .. }
             | MInst::Ext { rd, rn, .. }
             | MInst::Bit { rd, rn, .. }
+            | MInst::BitMutImm { rd, rn, .. }
             | MInst::EvexPoolBcst { rd, rn, .. }
             | MInst::FMov { rd, rn }
             | MInst::VMov { rd, rn }
@@ -1413,6 +1428,7 @@ impl MInst {
             | MInst::Un { .. }
             | MInst::Shift { .. }
             | MInst::ShiftImm { .. }
+            | MInst::BitMutImm { .. }
             | MInst::DoubleShift { .. }
             | MInst::Cmov { .. }
             | MInst::FCmov { .. }

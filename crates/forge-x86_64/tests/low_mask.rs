@@ -109,8 +109,9 @@ fn masks_of_every_width() {
         if (33..=62).contains(&n) {
             assert_eq!((shifts(&f, amt), movabs(&f)), ((1, 1), 0), "mask of {n} bits: shl; shr, {:02x?}", f.code);
         } else if n == 63 {
-            // `movabs; and` as before (no `shl 1; shr 1`)
-            assert_eq!((shifts(&f, 1), movabs(&f)), ((0, 0), 1), "mask of 63 bits: {:02x?}", f.code);
+            // Single-bit clear `btr r64, 63` (5B, no `shl 1; shr 1`, no 10B `movabs`).
+            assert_eq!((shifts(&f, 1), movabs(&f)), ((0, 0), 0), "mask of 63 bits: {:02x?}", f.code);
+            assert!(f.code.windows(2).any(|w| w == [0x0f, 0xba]), "mask of 63 bits should emit btr: {:02x?}", f.code);
         } else {
             assert_eq!(shifts(&f, amt), (0, 0), "mask of {n} bits: no shifts, {:02x?}", f.code);
             assert_eq!(movabs(&f), 0, "mask of {n} bits: an immediate or none, {:02x?}", f.code);

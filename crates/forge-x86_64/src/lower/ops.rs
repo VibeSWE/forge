@@ -1746,6 +1746,36 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut b);
                 }
                 if let Some(c) = self.iconst(b) {
+                    // Single-bit 64-bit `or`/`and`/`xor` (bits 31..=63) and `add`/`sub`
+                    // of `i64::MIN` (`1 << 63`): `bts`/`btr`/`btc r64, k` (5B, 1 insn,
+                    // 0 extra regs) replaces 10B `movabs` + 3B ALU (13B)
+                    // (`wave11_edit_fwd_memconst_and_bitmut.lean` §4, Theorems 15-22).
+                    if ty == Type::I64
+                        && self.imm(b).is_none()
+                        && self.c.uses[b.index()] <= 3
+                    {
+                        let bit_op = match op {
+                            BinaryOp::Bor if c.is_power_of_two() && c.trailing_zeros() >= 31 => {
+                                Some((BitMutOp::Bts, c.trailing_zeros() as u8))
+                            }
+                            BinaryOp::Band if (!c).is_power_of_two() && (!c).trailing_zeros() >= 31 => {
+                                Some((BitMutOp::Btr, (!c).trailing_zeros() as u8))
+                            }
+                            BinaryOp::Bxor if c.is_power_of_two() && c.trailing_zeros() >= 31 => {
+                                Some((BitMutOp::Btc, c.trailing_zeros() as u8))
+                            }
+                            BinaryOp::Iadd | BinaryOp::Isub if c == (1u64 << 63) => {
+                                Some((BitMutOp::Btc, 63))
+                            }
+                            _ => None,
+                        };
+                        if let Some((bop, bit)) = bit_op {
+                            self.consume(b);
+                            let rn = self.reg(a);
+                            self.emit(MInst::BitMutImm { op: bop, rd, rn, bit });
+                            return Ok(());
+                        }
+                    }
                     // A low mask wider than an immediate, `x & (2^n - 1)` for 32 < n < 63: `shl 64-n; shr 64-n`,
                     // 8 bytes instead of movabs + and (13), when every use of the constant is such a mask and there are
                     // at most two (with two, the shifts are no longer than movabs and two register `and`s: 2 * 8 =

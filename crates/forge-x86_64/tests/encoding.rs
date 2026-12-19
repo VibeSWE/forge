@@ -435,7 +435,8 @@ fn cases() -> Vec<Case> {
     t.c(alui(Or, L, false, rdi, rdi, 1), "or edi, 1");
     t.c(alui(Or, Q, false, r12, r12, 0x10000), "or r12, 0x10000");
     t.c(alui(Or, L, false, rbx, rax, 0x80), "mov ebx, eax; or ebx, 0x80");
-    t.c(alui(Xor, L, false, rbx, rbx, -1), "xor ebx, -1");
+    t.c(alui(Xor, L, false, rbx, rbx, -1), "not ebx");
+    t.live(alui(Xor, L, false, rbx, rbx, -1), "xor ebx, -1");
     t.c(alui(Xor, Q, false, r15, rcx, 0x7fff_ffff), "mov r15, rcx; xor r15, 0x7fffffff");
     t.c(alui(Xor, Q, false, rsi, rsi, -0x8000_0000), "xor rsi, -0x80000000");
     t.c(alui(Imul, Q, false, rax, rcx, 10), "imul rax, rcx, 10");
@@ -1748,6 +1749,9 @@ fn cases() -> Vec<Case> {
     t.c(MInst::BtImm { rn: r9, bit: 44 }, "bt r9, 44");
     t.c(MInst::Bt { sz: L, rn: rcx, rm: r12 }, "bt ecx, r12d");
     t.c(MInst::Bt { sz: Q, rn: r9, rm: rcx }, "bt r9, rcx");
+    t.c(MInst::BitMutImm { op: BitMutOp::Bts, rd: rax, rn: rax, bit: 31 }, "bts rax, 31");
+    t.c(MInst::BitMutImm { op: BitMutOp::Btr, rd: r9, rn: r9, bit: 63 }, "btr r9, 63");
+    t.c(MInst::BitMutImm { op: BitMutOp::Btc, rd: rdx, rn: rsi, bit: 63 }, "mov rdx, rsi; btc rdx, 63");
     t.c(MInst::LoadTable { op: LoadOp::U8, rd: rcx, idx: r9, start: 0, len: 0 }, "lea rcx, [rip]; movzx ecx, byte ptr [rcx + r9]");
     t.c(MInst::LoadTable { op: LoadOp::S32Q, rd: r9, idx: r9, start: 0, len: 0 }, "lea r11, [rip]; movsxd r9, dword ptr [r11 + 4*r9]");
     t.live(alu(Add, Q, false, rax, rcx, rdx), "mov rax, rcx; add rax, rdx");
