@@ -78,6 +78,7 @@ fn ptr(bytes: u32) -> &'static str {
 
 /// `[base + scale*index + disp]` the way `llvm-objdump` prints it.
 fn mem_text(m: Mem) -> String {
+    let m = m.canonicalize();
     let mut s = String::from("[");
     s += if m.base == NONE { "rip" } else { G64[m.base as usize] };
     if m.index != NONE {
@@ -721,4 +722,45 @@ fn reference_vectors() {
     assert_eq!(k(&|c| enc::kmov_kg(c, KWidth::Q, 1, RAX)), [0xC4, 0xE1, 0xFB, 0x92, 0xC8]);
     assert_eq!(k(&|c| enc::kmov_gk(c, KWidth::Q, RAX, 1)), [0xC4, 0xE1, 0xFB, 0x93, 0xC1]);
     assert_eq!(k(&|c| enc::kmov_kg(c, KWidth::W, 1, RAX)), [0xC5, 0xF8, 0x92, 0xC8]);
+}
+
+#[test]
+fn evex_bcst_and_vpternlog_match_clang() {
+    use VecLen::{L128, L256, L512};
+    let mut cases = Vec::new();
+    // EVEX `{1toN}` broadcast forms with disp8*4 / disp8*8 compressed displacement and disp32 fallback.
+    for (op, ll, disp, rd, rn) in [
+        (&evex::VPXORD, L512, 4, 0u8, 1u8),
+        (&evex::VPANDD, L512, 508, 16, 17),
+        (&evex::VPXORQ, L512, 8, 2, 3),
+        (&evex::VPANDQ, L512, 1016, 20, 21),
+        (&evex::VADDPS, L256, 12, 4, 5),
+        (&evex::VMULPD, L128, 16, 18, 19),
+        (&evex::VPADDD, L512, 6, 6, 7), // non-multiple of 4 -> disp32!
+        (&evex::VPTERNLOGD, L512, 4, 0, 1),
+        (&evex::VPTERNLOGQ, L256, 8, 16, 17),
+        (&evex::VPTERNLOGD, L128, 0, 2, 3),
+    ] {
+        let imm = if op.form.imm8 { 0xD8 } else { 0 };
+        cases.push(case(
+            op,
+            EvexArgs { ll, reg: rd, vvvv: rn, rm: mem(RAX, NONE, 0, disp), mask: Mask::NONE, bcst: true, imm },
+        ));
+    }
+    // RIP-relative `{1toN}` broadcast for `vpternlogd`/`vpternlogq` (`Fcopysign`) and `vpxord`/`vpandq` (`Fneg`/`Fabs`).
+    for (op, ll, rd, rn, imm) in [
+        (&evex::VPXORD, L512, 0u8, 1u8, 0u8),
+        (&evex::VPANDD, L256, 16, 17, 0),
+        (&evex::VPXORQ, L128, 2, 3, 0),
+        (&evex::VPTERNLOGD, L512, 0, 1, 0xD8),
+        (&evex::VPTERNLOGD, L256, 20, 21, 0xE4),
+        (&evex::VPTERNLOGQ, L512, 2, 3, 0xD8),
+        (&evex::VPTERNLOGQ, L128, 18, 19, 0xE4),
+    ] {
+        cases.push(case(
+            op,
+            EvexArgs { ll, reg: rd, vvvv: rn, rm: mem(NONE, NONE, 0, 0), mask: Mask::NONE, bcst: true, imm },
+        ));
+    }
+    check("bcst-vpternlog", &cases);
 }

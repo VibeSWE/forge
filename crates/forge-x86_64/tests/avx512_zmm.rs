@@ -445,7 +445,14 @@ fn v512_constants() {
     let cf = ok(SYSV, &splat(-1, "i32x16"));
     expect("ones", &cf, &[("vpternlogd", "0xff")]);
     let cf = ok(SYSV, &splat(7, "i32x16"));
-    expect("bcast", &cf, &[("vbroadcasti32x4", "xmmword ptr [rip")]);
+    expect("synth-shift", &cf, &[("vpternlogd", "0xff"), ("vpsrld", "0x1d")]);
+    let cf = ok(SYSV, &splat(0x1234_5678, "i32x16"));
+    expect("bcast32", &cf, &[("vpbroadcastd", "dword ptr [rip")]);
+    let bcast128 = format!(
+        "func @k(i64) export {F} {{\nblock0(p: i64):\n  a = vconst 0x0706050403020100, 0x0f0e0d0c0b0a0908\n  ab = vconcat a, a\n  v = vconcat ab, ab\n  store v, p\n  return\n}}\n"
+    );
+    let cf = ok(SYSV, &bcast128);
+    expect("bcast128", &cf, &[("vbroadcasti32x4", "xmmword ptr [rip")]);
 
     let full = format!(
         "func @k(i64) export {F} {{\nblock0(p: i64):\n  a = vconst 0x0706050403020100, 0x0f0e0d0c0b0a0908\n  b = vconst 0x1716151413121110, 0x1f1e1d1c1b1a1918\n  c = vconst 0x2726252423222120, 0x2f2e2d2c2b2a2928\n  d = vconst 0x3736353433323130, 0x3f3e3d3c3b3a3938\n  ab = vconcat a, b\n  cd = vconcat c, d\n  v = vconcat ab, cd\n  store v, p\n  return\n}}\n"
@@ -1073,24 +1080,36 @@ fn ifma_accumulators_start_from_fresh_zeros() {
 #[test]
 fn integer_constant_splats_are_pool_constants() {
     let cases = [
-        ("avx2", "v256", "i64", "splat.i64x4", "ymmword ptr [rip"),
-        ("avx2", "v256", "i32", "splat.i32x8", "ymmword ptr [rip"),
-        ("avx2", "v128", "i64", "splat.i64x2", "xmmword ptr [rip"),
-        ("avx512f,avx512vl", "v256", "i64", "splat.i64x4", "ymmword ptr [rip"),
+        ("avx2", "v256", "i64", "splat.i64x4", "0x1234567", "qword ptr [rip"),
+        ("avx2", "v256", "i32", "splat.i32x8", "0x1234567", "dword ptr [rip"),
+        ("avx2", "v128", "i64", "splat.i64x2", "0x1234567", "qword ptr [rip"),
+        ("avx512f,avx512vl", "v256", "i64", "splat.i64x4", "0x1234567", "qword ptr [rip"),
     ];
     let and = "vpand";
-    for (i, (feat, v, lane, splat, load)) in cases.into_iter().enumerate() {
+    for (i, (feat, v, lane, splat, val, load)) in cases.into_iter().enumerate() {
         let ir = format!(
-            "func @mask(i64) export target_features \"{feat}\" {{\nblock0(p: i64):\n  c = iconst.{lane} 0x7ffffff\n  m = {splat} c\n  \
+            "func @mask(i64) export target_features \"{feat}\" {{\nblock0(p: i64):\n  c = iconst.{lane} {val}\n  m = {splat} c\n  \
              a = load.{v} p\n  r = vband.{} a, m\n  store r, p\n  return\n}}\n",
             &splat[6..]
         );
         let cf = ok(SYSV, &ir);
         let Some(lines) = disasm(&format!("splat-const-{i}"), &cf) else { continue };
-        assert!(lines.iter().any(|l| l.text.starts_with("vmov") && l.text.contains(load)), "{i}: no pool load:\n{}", listing(&lines));
+        assert!(
+            lines.iter().any(|l| (l.text.starts_with("vmov") || l.text.starts_with("vbroadcast") || l.text.starts_with("vpbroadcast")) && l.text.contains(load)),
+            "{i}: no sub-width pool load:\n{}",
+            listing(&lines)
+        );
         assert!(lines.iter().any(|l| l.text.starts_with(and)), "{i}:\n{}", listing(&lines));
-        let broadcast = |t: &str| t.starts_with("movabs") || t.starts_with("vmovq") || t.starts_with("vpbroadcast");
-        assert!(!lines.iter().any(|l| broadcast(&l.text)), "{i}: a broadcast of a general register:\n{}", listing(&lines));
+        let gpr_bcast = |t: &str| t.starts_with("movabs") || t.starts_with("vmovq") || (t.starts_with("vpbroadcast") && !t.contains("[rip"));
+        assert!(!lines.iter().any(|l| gpr_bcast(&l.text)), "{i}: a broadcast of a general register:\n{}", listing(&lines));
+    }
+    // Contiguous mask `0x7ffffff` synthesizes in-register with zero `.rodata` bytes.
+    let synth_ir = "func @mask(i64) export target_features \"avx2\" {\nblock0(p: i64):\n  c = iconst.i64 0x7ffffff\n  m = splat.i64x4 c\n  a = load.v256 p\n  r = vband.i64x4 a, m\n  store r, p\n  return\n}\n";
+    let cf = ok(SYSV, synth_ir);
+    if let Some(lines) = disasm("splat-synth", &cf) {
+        assert!(lines.iter().any(|l| l.text.starts_with("vpcmpeqd")), "expected vpcmpeqd:\n{}", listing(&lines));
+        assert!(lines.iter().any(|l| l.text.starts_with("vpsrlq")), "expected vpsrlq:\n{}", listing(&lines));
+        assert!(!lines.iter().any(|l| l.text.contains("[rip")), "expected zero .rodata load:\n{}", listing(&lines));
     }
     // Constants in upper registers: 20 masks live through a loop with
     // `EVEX` users only stay in registers, the ones past `ymm14` loaded
@@ -1116,7 +1135,11 @@ fn integer_constant_splats_are_pool_constants() {
         let Some(lines) = disasm(&format!("splat-const-loop-{inside}"), &cf) else { return };
         let body = loop_body(&lines);
         assert!(!body.iter().any(|l| l.text.contains("[rip") || l.text.contains("[rsp")), "inside {inside}: the loop reloads a constant:\n{}", listing(&lines));
-        assert!(lines.iter().any(|l| l.text.starts_with("vmovdqu64") && l.text.contains("[rip")), "inside {inside}: no constant in an upper register:\n{}", listing(&lines));
+        assert!(
+            lines.iter().any(|l| (l.text.starts_with("vmovdqu64") || l.text.starts_with("vpbroadcastq")) && l.text.contains("[rip") && (16..32).any(|r| l.text.contains(&format!("ymm{r}")))),
+            "inside {inside}: no constant in an upper register:\n{}",
+            listing(&lines)
+        );
     }
 }
 
@@ -1468,5 +1491,103 @@ fn global_avx512_upper_xmm_pressure_encodes_cleanly() {
                 );
             }
         }
+    }
+}
+
+/// Generalized `vpternlog` DAG fusion, EVEX `{1toN}` broadcast folding, and
+/// AVX-512VL 128/256-bit `VSelect`/`Fcopysign`/`Fmin`-`Fmax`/`Fneg`-`Fabs`.
+#[test]
+fn vpternlog_dag_evex_bcst_and_vl_optimizations() {
+    // 1. SHA-256 Ch `(m & a) ^ (~m & b)` -> 1 `vpternlogq $0xca`
+    let ch_ir = format!(
+        "func @ch(i64) export {FULL} {{\nblock0(p: i64):\n  m = load.v512 p\n  a = load.v512 p+64\n  b = load.v512 p+128\n  \
+         t1 = vband.i64x8 m, a\n  nm = vbnot.i64x8 m\n  t2 = vband.i64x8 nm, b\n  r = vbxor.i64x8 t1, t2\n  store r, p\n  return\n}}\n"
+    );
+    let cf = ok(SYSV, &ch_ir);
+    if let Some(lines) = disasm("sha256-ch", &cf) {
+        assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpternlogq")).count(), 1, "{}", listing(&lines));
+        assert!(has(&lines, "vpternlogq", "0xca") || has(&lines, "vpternlogq", "0xac") || has(&lines, "vpternlogq", "0xd8") || has(&lines, "vpternlogq", "0xb8"), "{}", listing(&lines));
+    }
+
+    // 2. SHA-256 Maj `(a & b) | (c & (a | b))` and `(a & b) ^ (a & c) ^ (b & c)` -> 1 `vpternlogq $0xe8`
+    for (tag, body) in [
+        ("maj-or", "ab = vband.i64x8 a, b\n  aob = vbor.i64x8 a, b\n  t = vband.i64x8 c, aob\n  r = vbor.i64x8 ab, t"),
+        ("maj-xor", "ab = vband.i64x8 a, b\n  ac = vband.i64x8 a, c\n  bc = vband.i64x8 b, c\n  t = vbxor.i64x8 ab, ac\n  r = vbxor.i64x8 t, bc"),
+    ] {
+        let ir = format!(
+            "func @maj(i64) export {FULL} {{\nblock0(p: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  c = load.v512 p+128\n  \
+             {body}\n  store r, p\n  return\n}}\n"
+        );
+        let cf = ok(SYSV, &ir);
+        if let Some(lines) = disasm(tag, &cf) {
+            assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpternlogq")).count(), 1, "{tag}:\n{}", listing(&lines));
+            assert!(has(&lines, "vpternlogq", "0xe8"), "{tag}:\n{}", listing(&lines));
+        }
+    }
+
+    // 3. 2-input negated ops: NAND `~(a & b)` (`0x3f` reg / `0x5f` mem), NOR (`0x03`/`0x05`),
+    //    XNOR (`0xc3`/`0xa5`), OR-NOT `a | ~b` (`0xf3`/`0xf5`).
+    for (tag, expr, reg_imm, mem_imm) in [
+        ("nand", "t = vband.i64x8 a, b\n  r = vbnot.i64x8 t", "0x3f", "0x5f"),
+        ("nor", "t = vbor.i64x8 a, b\n  r = vbnot.i64x8 t", "0x3", "0x5"),
+        ("xnor", "t = vbxor.i64x8 a, b\n  r = vbnot.i64x8 t", "0xc3", "0xa5"),
+        ("ornot", "nb = vbnot.i64x8 b\n  r = vbor.i64x8 a, nb", "0xf3", "0xf5"),
+    ] {
+        // Reg-reg form (parameters in zmm0, zmm1).
+        let ir_reg = format!(
+            "func @op(v512, v512) -> v512 export {FULL} {{\nblock0(a: v512, b: v512):\n  \
+             {expr}\n  return r\n}}\n"
+        );
+        let cf = ok(SYSV, &ir_reg);
+        if let Some(lines) = disasm(&format!("{tag}-reg"), &cf) {
+            assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpternlogq")).count(), 1, "{tag}-reg:\n{}", listing(&lines));
+            assert!(has(&lines, "vpternlogq", reg_imm), "{tag}-reg:\n{}", listing(&lines));
+        }
+        // Memory-folded form (load b folded into slot C with permuted truth table).
+        let ir_mem = format!(
+            "func @op(i64) export {FULL} {{\nblock0(p: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  \
+             {expr}\n  store r, p\n  return\n}}\n"
+        );
+        let cf = ok(SYSV, &ir_mem);
+        if let Some(lines) = disasm(&format!("{tag}-mem"), &cf) {
+            assert_eq!(lines.iter().filter(|l| l.text.starts_with("vpternlogq")).count(), 1, "{tag}-mem:\n{}", listing(&lines));
+            assert!(has(&lines, "vpternlogq", mem_imm) && has(&lines, "vpternlogq", "zmmword ptr ["), "{tag}-mem:\n{}", listing(&lines));
+        }
+    }
+
+    // 4. EVEX `{1toN}` broadcast for 512-bit `Fneg`/`Fabs`/`Fcopysign`, and scalar load broadcast!
+    let bcst_ir = format!(
+        "func @bcst(i64, i64) export {FULL} {{\nblock0(p: i64, q: i64):\n  a = load.v512 p\n  b = load.v512 p+64\n  \
+         s = load.f32 q+4\n  sv = splat.f32x16 s\n  t0 = vfadd.f32x16 a, sv\n  \
+         t1 = vfneg.f32x16 t0\n  t2 = vfabs.f32x16 t1\n  t3 = vfcopysign.f32x16 t2, b\n  store t3, p\n  return\n}}\n"
+    );
+    let cf = ok(SYSV, &bcst_ir);
+    if let Some(lines) = disasm("evex-bcst-512", &cf) {
+        assert_clean("evex-bcst-512", &lines);
+        assert!(has(&lines, "vaddps", "{1to16}"), "expected vaddps {{1to16}}:\n{}", listing(&lines));
+        assert!(has(&lines, "vpxord", "{1to16}"), "expected vpxord {{1to16}}:\n{}", listing(&lines));
+        assert!(has(&lines, "vpandd", "{1to16}"), "expected vpandd {{1to16}}:\n{}", listing(&lines));
+        assert!(has(&lines, "vpternlogd", "{1to16}"), "expected vpternlogd {{1to16}}:\n{}", listing(&lines));
+        // Verify the RIP-relative literal pool offset of `vpternlogd ... [rip + disp]{1to16}, 0xd8`
+        // points to the exact 4-byte sign mask `0x80000000` (tests `end_off = 5` fixup!).
+        let tern_line = lines.iter().find(|l| l.text.starts_with("vpternlogd")).unwrap();
+        let next_rip = tern_line.addr as usize + tern_line.bytes.len();
+        let disp_at = tern_line.bytes.len() - 5; // 4-byte disp32 + 1-byte imm8
+        let disp = i32::from_le_bytes(tern_line.bytes[disp_at..disp_at + 4].try_into().unwrap());
+        let target = (next_rip as isize + disp as isize) as usize;
+        assert_eq!(&cf.code[target..target + 4], &0x8000_0000u32.to_le_bytes(), "vpternlogd RIP-rel target mismatch:\n{}", listing(&lines));
+    }
+
+    // 5. AVX-512VL 256-bit `VSelect`, `Fcopysign`, `Fmin`/`Fmax` -> `vpternlog`!
+    let vl_ir = format!(
+        "func @vl(i64) export {FULL} {{\nblock0(p: i64):\n  m = load.v256 p\n  a = load.v256 p+32\n  b = load.v256 p+64\n  \
+         s = vselect m, a, b\n  c = vfcopysign.f64x4 s, b\n  mn = vfmin.f64x4 c, a\n  mx = vfmax.f64x4 mn, b\n  store mx, p\n  return\n}}\n"
+    );
+    let cf = ok(SYSV, &vl_ir);
+    if let Some(lines) = disasm("evex-vl-256", &cf) {
+        assert!(has(&lines, "vpternlogq", "{1to4}"), "expected 256-bit Fcopysign {{1to4}}:\n{}", listing(&lines));
+        assert!(has(&lines, "vpternlogq", "0xf2") || has(&lines, "vpternlogq", "0xfe") || has(&lines, "vpternlogq", "0xdc"), "expected Fmin vpternlogq:\n{}", listing(&lines));
+        assert!(has(&lines, "vpternlogq", "0xe0") || has(&lines, "vpternlogq", "0xd0") || has(&lines, "vpternlogq", "0x8c"), "expected Fmax vpternlogq:\n{}", listing(&lines));
+        assert!(has(&lines, "vpternlogq", "0xca") || has(&lines, "vpternlogq", "0xac"), "expected VSelect vpternlogq:\n{}", listing(&lines));
     }
 }

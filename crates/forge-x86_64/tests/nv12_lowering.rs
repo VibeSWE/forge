@@ -154,7 +154,7 @@ fn nv12_row_folds_loads_and_duplicated_words_into_byte_shuffle() {
     }
     let mask_loads: Vec<_> = lines
         .iter()
-        .filter(|l| (l.contains("vmovups") || l.contains("vmovdqu")) && l.contains("ptr [rip"))
+        .filter(|l| (l.contains("vmovups") || l.contains("vmovdqu") || l.contains("vbroadcasti128")) && l.contains("ptr [rip"))
         .collect();
     assert_eq!(mask_loads.len(), 1, "mask must be materialized once in a register:\n{dis}");
     let mask_pos = lines.iter().position(|l| *l == *mask_loads[0]).unwrap();

@@ -51,7 +51,13 @@ pub(crate) fn regs() -> PRegSet {
 /// instruction only, never on its registers.
 pub(crate) fn takes_upper(mi: &MInst, features: &X86Features) -> bool {
     match *mi {
-        MInst::Evex { .. } | MInst::EvexTern { .. } | MInst::EvexTernMem { .. } | MInst::VMov { .. } => true,
+        MInst::Evex { .. }
+        | MInst::EvexTern { .. }
+        | MInst::EvexTernMem { .. }
+        | MInst::EvexMem { .. }
+        | MInst::EvexPoolBcst { .. }
+        | MInst::EvexTernPoolBcst { .. }
+        | MInst::VMov { .. } => true,
         MInst::Load { op: LoadOp::V128 | LoadOp::V256 | LoadOp::V512, .. }
         | MInst::Store { op: StoreOp::V128 | StoreOp::V256 | StoreOp::V512, .. } => true,
         MInst::VConst { .. } | MInst::VConst256 { .. } | MInst::VConst512 { .. } => true,

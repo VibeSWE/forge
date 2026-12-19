@@ -130,6 +130,9 @@ impl<'a> Lower<'a> {
                 self.evex(&evex::VINSERTI32X4, rd, rn, t, lane / per)?;
             }
             InstData::VUnary { op, shape, arg } => {
+                if op == UnaryOp::Bnot && self.fuse_ternlog_dag(inst, 512, rd) {
+                    return Ok(());
+                }
                 let rn = self.reg(arg);
                 self.vunary512(op, shape, rd, rn)?;
             }
@@ -277,7 +280,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Interns the words of a 512-bit constant.
-    fn const512_idx(&mut self, bits: [u64; 8]) -> u32 {
+    pub(super) fn const512_idx(&mut self, bits: [u64; 8]) -> u32 {
         let pool = &mut self.c.consts512;
         let idx = pool.iter().position(|c| *c == bits).unwrap_or_else(|| {
             pool.push(bits);
@@ -402,9 +405,14 @@ impl<'a> Lower<'a> {
             }
             UnaryOp::Fneg | UnaryOp::Fabs => {
                 let sign = 1u64 << (shape.lane_bits() - 1);
-                let (mask, o) = if op == UnaryOp::Fneg { (sign, &evex::VPXORQ) } else { (!sign, &evex::VPANDQ) };
-                let c = self.splat_const512(shape, mask);
-                return self.evex(o, rd, rn, c, 0);
+                let (mask, o): (u64, &'static EvexOp) = match (op == UnaryOp::Fneg, f32s) {
+                    (true, true) => (sign, &evex::VPXORD),
+                    (true, false) => (sign, &evex::VPXORQ),
+                    (false, true) => (!sign & 0xffff_ffff, &evex::VPANDD),
+                    (false, false) => (!sign, &evex::VPANDQ),
+                };
+                self.emit(MInst::EvexPoolBcst { op: o, ll: L512, rd, rn, bits: mask });
+                return Ok(());
             }
             UnaryOp::Sqrt => return self.evex(if f32s { &evex::VSQRTPS } else { &evex::VSQRTPD }, rd, rn, rn, 0),
             UnaryOp::SToF | UnaryOp::UToF => {
@@ -433,6 +441,11 @@ impl<'a> Lower<'a> {
     fn lower_vbinary512(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> R<()> {
         // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)`: `vpternlogq`.
         if matches!(op, BinaryOp::Bxor | BinaryOp::Bor) && self.fuse_bitselect(inst, op, 512, args, rd) {
+            return Ok(());
+        }
+        // Generalized 3-input bitwise DAGs -> single `vpternlogq` (before `fuse_xor3`
+        // so e.g. `(a & b) ^ (a & c) ^ (b & c)` fuses all 5 ops into one `vpternlogq $0xe8`).
+        if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor) && self.fuse_ternlog_dag(inst, 512, rd) {
             return Ok(());
         }
         // a ^ b ^ c: `vpternlogq $0x96`.
@@ -496,6 +509,9 @@ impl<'a> Lower<'a> {
                 return self.evex(o, rd, rn, count, 0);
             }
         }
+        if self.try_fuse_evex_bcst_binary(inst, op, shape, args, rd) {
+            return Ok(());
+        }
         let rn = self.reg(args[0]);
         let rm = self.reg(args[1]);
         self.vbinary512(op, shape, rd, rn, rm)
@@ -540,9 +556,11 @@ impl<'a> Lower<'a> {
             return self.evex(&evex::VPADDQ, rd, lo, shifted, 0);
         }
         if op == BinaryOp::Fcopysign {
-            // The sign of `rm`, the rest of `rn`: a bitwise select on the sign mask.
-            let sign = self.splat_const512(shape, 1 << (shape.lane_bits() - 1));
-            return self.ternary(rd, sign, rm, rn, 0xCA);
+            // The sign of `rm`, the rest of `rn`: `vpternlog{d,q} $0xD8` with `{1toN}` broadcast sign mask.
+            let sign = 1u64 << (shape.lane_bits() - 1);
+            let o: &'static EvexOp = if f32s { &evex::VPTERNLOGD } else { &evex::VPTERNLOGQ };
+            self.emit(MInst::EvexTernPoolBcst { op: o, ll: L512, rd, ra: rn, rb: rm, bits: sign, imm: 0xD8 });
+            return Ok(());
         }
         // Rust float min/max (NaN and signed-zero rules), 8-bit shifts and
         // multiplies, and byte/word lanes without AVX512BW: two halves.

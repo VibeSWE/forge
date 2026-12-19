@@ -93,6 +93,7 @@ pub struct X64Isa {
     darwin: bool,
     tls: TlsOptions,
     frame_pointers: FramePointers,
+    disable_redzone: bool,
 }
 
 #[derive(Default)]
@@ -132,6 +133,14 @@ pub struct X86Features {
     pub avx512ifma: bool,
     /// AVX-512 byte permutes (`vpermb`, `vpermi2b`) and `vpmultishiftqb`.
     pub avx512vbmi: bool,
+    /// BMI1 (`tzcnt`, `bextr`, `andn`, `blsr`, `blsi`, `blsmsk`, ...).
+    pub bmi1: bool,
+    /// BMI2 (`shlx`, `shrx`, `sarx`, `rorx`, `mulx`, `bzhi`, `pdep`, `pext`, ...).
+    pub bmi2: bool,
+    /// LZCNT (`lzcnt` with well-defined 0 behavior).
+    pub lzcnt: bool,
+    /// MOVBE (`movbe` big-endian load/store).
+    pub movbe: bool,
 }
 
 impl X86Features {
@@ -157,6 +166,10 @@ impl X86Features {
                     f.avx512vbmi = true;
                     f.avx512bw = true;
                 }
+                "bmi1" => f.bmi1 = true,
+                "bmi2" => f.bmi2 = true,
+                "lzcnt" => f.lzcnt = true,
+                "movbe" => f.movbe = true,
                 _ => {}
             }
         }
@@ -231,6 +244,7 @@ impl X64Isa {
             darwin,
             tls: TlsOptions::default(),
             frame_pointers: FramePointers::default(),
+            disable_redzone: false,
         }
     }
 
@@ -262,6 +276,13 @@ impl X64Isa {
         self
     }
 
+    /// Disables the System V x86-64 128-byte red zone (`-C no-redzone` /
+    /// `target.disable_redzone`). Win64 never uses a red zone regardless.
+    pub fn with_disable_redzone(mut self, disable_redzone: bool) -> Self {
+        self.disable_redzone = disable_redzone;
+        self
+    }
+
     fn elf(&self) -> bool {
         self.triple.format == forge_codegen::BinaryFormat::Elf
     }
@@ -276,7 +297,8 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 })
+        let base = if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 };
+        Some(base | u64::from(self.disable_redzone) << 24)
     }
     fn compile_function(
         &self,
@@ -342,6 +364,7 @@ impl TargetIsa for X64Isa {
             s.lower.canary_slot = canary_slot;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             s.lower.frame_pointers = self.frame_pointers;
+            s.lower.disable_redzone = self.disable_redzone;
             s.lower.fast = ctx.fast;
             s.lower.cold_padding = Some(cold_padding);
             s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
@@ -538,6 +561,7 @@ impl X64Isa {
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
+            s.lower.disable_redzone = true;
             s.lower.allow_rbp = false;
             s.lower.fast = ctx.fast;
             s.lower.cold_padding = Some(cold_padding);
@@ -578,6 +602,16 @@ pub fn isa_with_tls(triple: Triple, tls: TlsOptions) -> Box<dyn TargetIsa> {
 /// [`isa_with_tls`] with the frame-pointer policy of the output.
 pub fn isa_with_options(triple: Triple, tls: TlsOptions, frame_pointers: FramePointers) -> Box<dyn TargetIsa> {
     Box::new(X64Isa::new(triple).with_tls(tls).with_frame_pointers(frame_pointers))
+}
+
+/// [`isa_with_options`] with red-zone configuration (`disable_redzone`).
+pub fn isa_with_full_options(
+    triple: Triple,
+    tls: TlsOptions,
+    frame_pointers: FramePointers,
+    disable_redzone: bool,
+) -> Box<dyn TargetIsa> {
+    Box::new(X64Isa::new(triple).with_tls(tls).with_frame_pointers(frame_pointers).with_disable_redzone(disable_redzone))
 }
 
 /// `FORGE_NO_V512=1` (as the frontend reads it: set, non-empty, not `0`):
@@ -703,12 +737,16 @@ mod wide_vector_tests {
             ("vpclmulqdq", true, false, false, false, true),
             ("sse4.2", false, false, false, false, false),
             ("pclmulqdq", false, false, false, false, false),
-            ("bmi2", false, false, false, false, false),
+            ("popcnt", false, false, false, false, false),
         ];
         for (name, avx, avx2, fma, f16c, vpclmulqdq) in table {
             let want = X86Features { avx, avx2, fma, f16c, vpclmulqdq, ..X86Features::default() };
             assert_eq!(features(&[name]), want, "{name}");
         }
+        assert_eq!(features(&["bmi1"]), X86Features { bmi1: true, ..X86Features::default() });
+        assert_eq!(features(&["bmi2"]), X86Features { bmi2: true, ..X86Features::default() });
+        assert_eq!(features(&["lzcnt"]), X86Features { lzcnt: true, ..X86Features::default() });
+        assert_eq!(features(&["movbe"]), X86Features { movbe: true, ..X86Features::default() });
         assert_eq!(features(&[]), X86Features::default());
         assert_eq!(
             features(&["sse2", "avx", "fma", "vpclmulqdq"]),

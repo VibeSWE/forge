@@ -121,6 +121,8 @@ pub struct LowerCtx {
     pub tls: Option<forge_codegen::TlsOptions>,
     /// Which functions keep their `rbp` frame record.
     pub frame_pointers: forge_codegen::FramePointers,
+    /// Disables the System V x86-64 128-byte red zone (`-C no-redzone`).
+    pub disable_redzone: bool,
     /// An inline asm block uses the stack or names the frame pointer: the
     /// function keeps its frame record.
     pub asm_stack: bool,
@@ -2926,34 +2928,51 @@ impl<'a> Lower<'a> {
         let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
         let ty = self.ty(x);
         if let Some(bits) = self.iconst(m) {
-            let test = if bits <= 255 {
-                Some((Sz::B, bits as i32))
-            } else if bits <= u64::from(u32::MAX) && ty.bits() >= 32 {
-                Some((Sz::L, bits as i32))
+            let mask_bits = bits & ty.mask();
+            // Narrow `test [mem], imm` to a single byte lane `k ∈ 0..7` (`testb [mem+k], imm8`)
+            // or the high 32-bit dword (`testl [mem+4], imm32`) when `ZF` is the only consumer.
+            let mem_test = if mask_bits == 0 {
+                Some((Sz::B, 0i32, 0i32))
             } else {
-                self.imm(m).map(|imm| (nat_sz(ty), imm))
+                let k = mask_bits.trailing_zeros() / 8;
+                if (mask_bits & !(0xFFu64 << (k * 8))) == 0 {
+                    Some((Sz::B, ((mask_bits >> (k * 8)) & 0xFF) as i32, k as i32))
+                } else if mask_bits <= u64::from(u32::MAX) && ty.bits() >= 32 {
+                    Some((Sz::L, mask_bits as i32, 0))
+                } else if ty == Type::I64 && (mask_bits & 0xFFFF_FFFF) == 0 {
+                    Some((Sz::L, (mask_bits >> 32) as u32 as i32, 4))
+                } else {
+                    self.imm(m).map(|imm| (nat_sz(ty), imm, 0))
+                }
             };
             if let Some(mask) = mask
-                && let Some((sz, imm)) = test
+                && let Some((sz, imm, extra_off)) = mem_test
                 && self.c.inst_color[mask.index()] == self.c.inst_color[at.index()]
-                && let Some(mem) = self.mem_operand(x, mask, ty)
+                && let Some(mem) = self.mem_operand_at(x, mask, ty, extra_off)
             {
                 self.consume(m);
                 self.emit(MInst::TestMemImm { sz, mem, imm });
                 return Cc::Ne;
             }
-            if bits.is_power_of_two() && bits > 255 {
+            if mask_bits.is_power_of_two() && (mask_bits > 255 || mask_bits == 0x80) {
                 self.consume(m);
                 let rn = self.reg(x);
-                let bit = bits.trailing_zeros() as u8;
-                if matches!(bit, 15 | 31 | 63) {
+                let bit = mask_bits.trailing_zeros() as u8;
+                if matches!(bit, 7 | 15 | 31 | 63) {
                     self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
                     return Cc::S;
                 }
                 self.emit(MInst::BtImm { rn, bit });
                 return Cc::B;
             }
-            if let Some((sz, imm)) = test {
+            let reg_test = if mask_bits <= 255 {
+                Some((Sz::B, mask_bits as i32))
+            } else if mask_bits <= u64::from(u32::MAX) && ty.bits() >= 32 {
+                Some((Sz::L, mask_bits as i32))
+            } else {
+                self.imm(m).map(|imm| (nat_sz(ty), imm))
+            };
+            if let Some((sz, imm)) = reg_test {
                 self.consume(m);
                 let rn = self.reg(x);
                 self.emit(MInst::TestImm { sz, rn, imm });
@@ -3068,6 +3087,13 @@ impl<'a> Lower<'a> {
 
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
+        self.emit_icmp_ex(cc, a, b, user, at, false)
+    }
+
+    /// Emits a flag-setting comparison for `a cc b`. When `need_cf` is true,
+    /// preserves the exact carry flag of `cmp a, b` (no endpoint narrowing or
+    /// `test`-flag rewrites that alter `CF`).
+    fn emit_icmp_ex(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst, need_cf: bool) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
         let (mut a, mut b, mut cc, mut user) = (a, b, cc, user);
         // Each pass peels one `x ^ y` or `x - y` tested against zero down to
@@ -3144,23 +3170,30 @@ impl<'a> Lower<'a> {
         let sz = nat_sz(ty);
         if let Some(imm) = self.imm(b) {
             self.consume(b);
-            // In size-optimized builds, compare against the adjacent endpoint
-            // when that turns an imm32 into a sign-extended imm8. Don't cross
-            // the sign bit of an i8 comparison (already a one-byte immediate).
-            let (cc, imm) = if self.c.opt_size {
-                match (cc, imm) {
-                    (IntCC::Ult, 128) if sz != Sz::B => (IntCC::Ule, 127),
-                    (IntCC::Uge, 128) if sz != Sz::B => (IntCC::Ugt, 127),
-                    (IntCC::Slt, 128) if sz != Sz::B => (IntCC::Sle, 127),
-                    (IntCC::Sge, 128) if sz != Sz::B => (IntCC::Sgt, 127),
-                    (IntCC::Ule, -129) => (IntCC::Ult, -128),
-                    (IntCC::Ugt, -129) => (IntCC::Uge, -128),
-                    (IntCC::Sle, -129) => (IntCC::Slt, -128),
-                    (IntCC::Sgt, -129) => (IntCC::Sge, -128),
-                    _ => (cc, imm),
+            let simm = match sz {
+                Sz::B => i32::from(imm as i8),
+                Sz::W => i32::from(imm as i16),
+                Sz::L | Sz::Q => imm,
+            };
+            // Compare against the adjacent endpoint when that turns an
+            // imm32/imm16 into a sign-extended imm8. Don't cross the sign bit
+            // of an i8 comparison (already a one-byte immediate), and skip when
+            // the caller needs the exact carry flag (`add_with_carry`).
+            let for_cmov = matches!(self.f.inst(at), InstData::Select { .. } | InstData::Binary { op: BinaryOp::Iadd, .. });
+            let (cc, imm, simm) = if !need_cf && sz != Sz::B {
+                match (cc, simm) {
+                    (IntCC::Ult, 128) if self.c.opt_size || !for_cmov => (IntCC::Ule, 127, 127),
+                    (IntCC::Uge, 128) if self.c.opt_size || !for_cmov => (IntCC::Ugt, 127, 127),
+                    (IntCC::Slt, 128) => (IntCC::Sle, 127, 127),
+                    (IntCC::Sge, 128) => (IntCC::Sgt, 127, 127),
+                    (IntCC::Ule, -129) => (IntCC::Ult, -128, -128),
+                    (IntCC::Ugt, -129) => (IntCC::Uge, -128, -128),
+                    (IntCC::Sle, -129) => (IntCC::Slt, -128, -128),
+                    (IntCC::Sgt, -129) => (IntCC::Sge, -128, -128),
+                    _ => (cc, imm, simm),
                 }
             } else {
-                (cc, imm)
+                (cc, imm, simm)
             };
             // cmp [mem], imm
             if let Some(u) = user
@@ -3180,19 +3213,36 @@ impl<'a> Lower<'a> {
                 return match cc {
                     IntCC::Slt => Cc::S,
                     IntCC::Sge => Cc::Ns,
+                    IntCC::Ule if !need_cf => Cc::E,
+                    IntCC::Ugt if !need_cf => Cc::Ne,
                     _ => int_cc(cc),
                 };
             }
-            if let Some(sign) = self.sign_bit_test(cc, b) {
-                self.emit(MInst::Test { sz, rn, rm: rn });
-                return sign;
+            if !need_cf {
+                let test_cc = match (cc, simm) {
+                    (IntCC::Ult, 1) => Some(Cc::E),
+                    (IntCC::Uge, 1) => Some(Cc::Ne),
+                    (IntCC::Slt, 1) => Some(Cc::Le),
+                    (IntCC::Sge, 1) => Some(Cc::G),
+                    (IntCC::Sle, -1) => Some(Cc::S),
+                    (IntCC::Sgt, -1) => Some(Cc::Ns),
+                    _ => None,
+                };
+                if let Some(c) = test_cc {
+                    self.emit(MInst::Test { sz, rn, rm: rn });
+                    return c;
+                }
+                if let Some(sign) = self.sign_bit_test(cc, b) {
+                    self.emit(MInst::Test { sz, rn, rm: rn });
+                    return sign;
+                }
             }
             self.emit(MInst::CmpImm { sz, rn, imm });
             return int_cc(cc);
         }
         // A 64-bit bound next to the sign bit has no immediate form:
         // `movabs r, i64::MAX; cmp x, r; ja` is `test x, x; js`.
-        if let Some(sign) = self.sign_bit_test(cc, b) {
+        if !need_cf && let Some(sign) = self.sign_bit_test(cc, b) {
             self.consume(b);
             let rn = self.reg(a);
             self.emit(MInst::Test { sz, rn, rm: rn });
@@ -3499,11 +3549,13 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
             | MInst::VexAluMem256 { mem, .. }
             | MInst::VexUnMem256 { mem, .. }
             | MInst::VUnMem { mem, .. }
-            | MInst::EvexTernMem { mem, .. } => {
+            | MInst::EvexTernMem { mem, .. }
+            | MInst::EvexMem { mem, .. } => {
                 last.get_or_insert((i, mem));
             }
             MInst::VAlu { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. }
             | MInst::VexAlu256 { .. } | MInst::VexAluPool256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. }
+            | MInst::EvexPoolBcst { .. } | MInst::EvexTernPoolBcst { .. }
             | MInst::Store { .. } | MInst::StoreImm { .. } => {}
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd, rn, .. }
                 if rd.is_virtual() && rn.is_virtual() => {

@@ -169,6 +169,8 @@ impl AluOp {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum UnOp {
     Neg,
+    /// `neg` emitted for its `CF = (rn != 0)` side effect; not pure-def-eliminable.
+    NegFlags,
     Not,
     Bswap,
 }
@@ -208,6 +210,25 @@ pub enum BmiOp {
     Pdep,
     /// `pext rd, rn, rm` (`RVM`: `rn` = src, `rm` = mask; preserves flags).
     Pext,
+    /// BMI2 `shlx rd, rn, rm` (`RMV`: `rd = rn << rm`; preserves flags).
+    Shlx,
+    /// BMI2 `shrx rd, rn, rm` (`RMV`: `rd = rn >>u rm`; preserves flags).
+    Shrx,
+    /// BMI2 `sarx rd, rn, rm` (`RMV`: `rd = rn >>s rm`; preserves flags).
+    Sarx,
+    /// BMI1 `andn rd, rn, rm` (`RVM`: `rd = ~rn & rm`; sets ZF/SF, clears CF/OF, PF undef).
+    Andn,
+}
+
+/// BMI1 unary VEX GPR instructions (`VEX.LZ.0F38.W0/W1 F3 /ext`, `VM` encoding: `vvvv = rd`, `rm = rn`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum BmiUnOp {
+    /// `blsr rd, rn`: `rn & (rn - 1)` (`/1`; sets ZF/SF, CF=(rn==0), OF=0, PF undef).
+    Blsr,
+    /// `blsmsk rd, rn`: `rn ^ (rn - 1)` (`/2`; sets ZF=0, SF, CF=(rn==0), OF=0, PF undef).
+    Blsmsk,
+    /// `blsi rd, rn`: `rn & -rn` (`/3`; sets ZF/SF, CF=(rn!=0), OF=0, PF undef).
+    Blsi,
 }
 
 /// Load kinds (destination width / extension).
@@ -222,6 +243,10 @@ pub enum LoadOp {
     S16Q,
     S32Q,
     Q64,
+    /// Big-endian 32-bit zero-extending load (`movbe r32, m32`).
+    Be32,
+    /// Big-endian 64-bit load (`movbe r64, m64`).
+    Be64,
     F16,
     F32,
     F64,
@@ -236,8 +261,8 @@ impl LoadOp {
         match self {
             LoadOp::U8 | LoadOp::S8L | LoadOp::S8Q => 1,
             LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q | LoadOp::F16 => 2,
-            LoadOp::U32 | LoadOp::S32Q | LoadOp::F32 => 4,
-            LoadOp::Q64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
+            LoadOp::U32 | LoadOp::S32Q | LoadOp::Be32 | LoadOp::F32 => 4,
+            LoadOp::Q64 | LoadOp::Be64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
             LoadOp::V128 => 16,
             LoadOp::V256 => 32,
             LoadOp::V512 => 64,
@@ -251,6 +276,12 @@ pub enum StoreOp {
     W16,
     L32,
     Q64,
+    /// Big-endian 16-bit store (`movbe m16, r16`).
+    Be16,
+    /// Big-endian 32-bit store (`movbe m32, r32`).
+    Be32,
+    /// Big-endian 64-bit store (`movbe m64, r64`).
+    Be64,
     F16,
     F32,
     F64,
@@ -613,6 +644,9 @@ pub struct CallInfo {
     /// Call passes a `v256` or `v512` argument in `ymm`/`zmm`, or the return
     /// produces one, so `vzeroupper` must not precede this instruction.
     pub keeps_ymm: bool,
+    /// Call returns a `v256` or `v512` value in `ymm`/`zmm`, so upper vector
+    /// state is dirty immediately after the call returns.
+    pub returns_ymm: bool,
     /// A hot direct call (or tail call) of a likely-dynamic external C/FFI
     /// function or libc memory routine on ELF: through its GOT entry
     /// (`call [rip + f@GOTPCREL]`, 6 bytes, `R_X86_64_GOTPCRELX`) to skip the
@@ -722,6 +756,8 @@ pub enum MInst {
     StoreImm { sz: Sz, imm: i32, mem: AMode },
     /// rd = cc ? 1 : 0 (zero-extended to 32 bits)
     Setcc { cc: Cc, rd: Reg },
+    /// `sbb rd, rd`: `-1` if `CF == 1`, `0` otherwise (`sz` is L or Q).
+    SbbMask { sz: Sz, rd: Reg },
     /// rd = cc ? rn : rm
     Cmov { sz: Sz, cc: Cc, rd: Reg, rn: Reg, rm: Reg },
     /// rd = cc ? rn : rm on xmm registers (a branch over a move).
@@ -735,6 +771,13 @@ pub enum MInst {
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
     /// BMI1 / BMI2 non-destructive 3-address VEX GPR op (`sz` is L or Q).
     Bmi { op: BmiOp, sz: Sz, rd: Reg, rn: Reg, rm: Reg },
+    /// BMI1 non-destructive unary VEX GPR op (`blsr`/`blsi`/`blsmsk`, `sz` is L or Q).
+    BmiUn { op: BmiUnOp, sz: Sz, rd: Reg, rn: Reg },
+    /// BMI2 non-destructive flag-preserving rotate right by immediate (`rorx rd, rn, amt`, `sz` is L or Q).
+    Rorx { sz: Sz, rd: Reg, rn: Reg, amt: u8 },
+    /// BMI2 unsigned widening multiply (`mulx hi, lo, rm` with implicit `edx`/`rdx`, preserves flags).
+    /// When `lo` is `None`, encodes `mulx hi, hi, rm` (single output `umulhi`).
+    Mulx { sz: Sz, hi: Reg, lo: Option<Reg>, rm: Reg },
     /// SSE4.2 CRC-32C: `rd = crc32(rn, rm)` with source width `sz`
     /// (`B`/`W`/`L` use a 32-bit accumulator; `Q` uses 64-bit).
     Crc32 { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
@@ -809,8 +852,18 @@ pub enum MInst {
     EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
     /// `vpternlog` with its third input read from memory:
     /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
-    /// when the allocator can.
-    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, imm: u8 },
+    /// when the allocator can. `bcst`: EVEX `{1toN}` broadcast of a 32/64-bit element.
+    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, bcst: bool, imm: u8 },
+    /// An `EVEX` instruction with a memory operand (optionally `{1toN}` broadcast):
+    /// `rd = op(rn, [mem]{1toN}, imm)` (`rn` ignored when the form has no `vvvv`).
+    EvexMem { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, mem: AMode, bcst: bool, imm: u8 },
+    /// An `EVEX` instruction with a 4-byte (`!op.w`) or 8-byte (`op.w`) RIP-relative
+    /// `{1toN}` broadcast scalar literal: `rd = op(rn, [rip+disp]{1toN})`.
+    EvexPoolBcst { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, bits: u64 },
+    /// `vpternlog` with a 4-byte (`!op.w`) or 8-byte (`op.w`) RIP-relative
+    /// `{1toN}` broadcast scalar literal as its third input `C`:
+    /// `rd = op(ra, rb, [rip+disp]{1toN}, imm)`.
+    EvexTernPoolBcst { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, bits: u64, imm: u8 },
     /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
     /// each lane of `rd` all ones where `k1` is set and zero elsewhere:
     /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
@@ -1003,6 +1056,7 @@ impl MInst {
             }
             MInst::MovImm { rd, .. }
             | MInst::Setcc { rd, .. }
+            | MInst::SbbMask { rd, .. }
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::VConst256 { rd, .. }
@@ -1078,8 +1132,11 @@ impl MInst {
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }
             | MInst::ShiftImm { rd, rn, .. }
+            | MInst::BmiUn { rd, rn, .. }
+            | MInst::Rorx { rd, rn, .. }
             | MInst::Ext { rd, rn, .. }
             | MInst::Bit { rd, rn, .. }
+            | MInst::EvexPoolBcst { rd, rn, .. }
             | MInst::FMov { rd, rn }
             | MInst::VMov { rd, rn }
             | MInst::VHalfHi { rd, rn }
@@ -1109,10 +1166,16 @@ impl MInst {
             }
             MInst::AluMem { rd, rn, mem, .. }
             | MInst::VAluMem { rd, rn, mem, .. }
-            | MInst::VexAluMem256 { rd, rn, mem, .. } => {
+            | MInst::VexAluMem256 { rd, rn, mem, .. }
+            | MInst::EvexMem { rd, rn, mem, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 amode(mem, &mut v)
+            }
+            MInst::EvexTernPoolBcst { rd, ra, rb, .. } => {
+                v(rd, Def);
+                v(ra, Use);
+                v(rb, Use)
             }
             MInst::VConcatMem { rd, lo, mem } => {
                 v(rd, Def);
@@ -1189,6 +1252,14 @@ impl MInst {
                 v(rm, Use);
                 v(&mut rr(RAX), Def);
                 v(&mut rr(RDX), Def)
+            }
+            MInst::Mulx { hi, lo, rm, .. } => {
+                v(hi, Def);
+                if let Some(lo) = lo {
+                    v(lo, Def);
+                }
+                v(&mut rr(RDX), Use);
+                v(rm, Use)
             }
             MInst::FCopysign { rd, rn, rm, .. } | MInst::FMinMax { rd, rn, rm, .. } => {
                 v(rd, EarlyDef);
@@ -1309,6 +1380,7 @@ impl MInst {
                 | MInst::Fma { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
+                | MInst::EvexTernPoolBcst { .. }
                 | MInst::EvexK { mode: KMode::Merge, .. }
                 | MInst::EvexMaskLoad { merge: true, .. }
         )
@@ -1322,12 +1394,15 @@ impl MInst {
             MInst::VAlu { comm, .. } => *comm,
             // `cmov` inverts its condition when `rd` holds `rn`.
             MInst::Cmov { cc, .. } => !matches!(cc, Cc::FEq | Cc::FNe),
+            // `fcmov` skips its initial move when `rd` holds `rm`, inverting `cc`
+            // (`jump_if8` is an exact complement for all `Cc`, including `FEq`/`FNe`).
+            MInst::FCmov { .. } => true,
             // `vpternlog` permutes its truth table (`tern_permute`) when
             // `rd` holds another input, and `vpermi2*` becomes `vpermt2*`
             // when `rd` holds the first table. (`vpmadd52*` reads a
             // different operand from its destination.)
             MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some() || permt2(op).is_some(),
-            MInst::EvexTernMem { .. } => true,
+            MInst::EvexTernMem { .. } | MInst::EvexTernPoolBcst { .. } => true,
             _ => false,
         }
     }
@@ -1347,6 +1422,7 @@ impl MInst {
         matches!(
             self,
             MInst::Setcc { .. }
+                | MInst::SbbMask { .. }
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
                 | MInst::CondBr { .. }
@@ -1390,6 +1466,9 @@ impl MInst {
                 | MInst::Evex { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
+                | MInst::EvexMem { .. }
+                | MInst::EvexPoolBcst { .. }
+                | MInst::EvexTernPoolBcst { .. }
                 | MInst::EvexCmpVec { .. }
                 | MInst::EvexToGpr { .. }
                 | MInst::EvexK { .. }
@@ -1420,7 +1499,9 @@ impl MInst {
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
-                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext, .. }
+                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext | BmiOp::Shlx | BmiOp::Shrx | BmiOp::Sarx, .. }
+                | MInst::Rorx { .. }
+                | MInst::Mulx { .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
         )

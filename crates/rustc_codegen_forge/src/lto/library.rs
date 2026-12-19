@@ -107,7 +107,7 @@ impl Entry {
         assembly_symbols: &[String],
     ) -> Option<Self> {
         let crate::backend::CompileOptions {
-            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, frame_pointers, static_reloc, no_unique_section_names, fold_identical, pgo, fast_o0, relocatable_jump_tables, unwind_info,
+            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, frame_pointers, disable_redzone, static_reloc, no_unique_section_names, fold_identical, pgo, fast_o0, relocatable_jump_tables, unwind_info,
         } = opts;
         if *verify || !cfg!(feature = "backend") {
             return None;
@@ -123,7 +123,7 @@ impl Entry {
         // complete input even when different variants share that slot.
         let allocator = system_alloc.as_ref().map(|crate::backend::SystemAlloc { names, malloc_align }| (names, malloc_align));
         // The frame-pointer policy changes the code as the TLS models do.
-        let tls = (tls.shared, tls.local_definitions, tls.model as u8, *frame_pointers as u8);
+        let tls = (tls.shared, tls.local_definitions, tls.model as u8, *frame_pointers as u8, *disable_redzone);
         // Deferred lazy libs never read `opts.pgo`.
         let pgo_key: (u8, Vec<u8>, bool) = if marker.is_some() {
             (0, Vec::new(), false)

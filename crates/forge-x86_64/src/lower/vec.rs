@@ -6,6 +6,9 @@
 //! stored to scratch stack slots, each lane goes through the scalar
 //! lowering, and the result is loaded back.
 
+use crate::encode::VecLen;
+use crate::evex::{self, EvexOp};
+
 use super::*;
 
 fn size_of(shape: VecShape) -> u8 {
@@ -237,6 +240,9 @@ impl<'a> Lower<'a> {
                 self.insert_lane(shape, lane, rd, rn, rm);
             }
             InstData::VUnary { op, shape, arg } => {
+                if op == UnaryOp::Bnot && self.fuse_ternlog_dag(inst, shape.bits(), rd) {
+                    return Ok(());
+                }
                 if op == UnaryOp::UToF
                     && (shape == VecShape::F32x4 || (shape == VecShape::F32x8 && self.c.avx2))
                     && self.non_negative_i32_lanes(arg, 4)
@@ -276,8 +282,19 @@ impl<'a> Lower<'a> {
                 if matches!(op, BinaryOp::Bxor | BinaryOp::Bor) && self.fuse_bitselect(inst, op, shape.bits(), args, rd) {
                     return Ok(());
                 }
-                // a ^ b ^ c with AVX512VL: `vpternlogq $0x96`.
+                // Generalized 3-input bitwise DAGs with AVX512VL -> single `vpternlogq`
+                // (before `fuse_xor3` so `(a & b) ^ (a & c) ^ (b & c)` fuses all 5 ops into `0xe8`).
+                if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor)
+                    && self.fuse_ternlog_dag(inst, shape.bits(), rd)
+                {
+                    return Ok(());
+                }
+                // a ^ b ^ c (also covers `!avx512vl && zmm` widening fallback): `vpternlogq $0x96`.
                 if op == BinaryOp::Bxor && self.fuse_xor3(inst, shape.bits(), args, rd) {
+                    return Ok(());
+                }
+                // EVEX `{1toN}` broadcast folding for single-use `Splat(Load(scalar32/64))`.
+                if self.try_fuse_evex_bcst_binary(inst, op, shape, args, rd) {
                     return Ok(());
                 }
                 if shape.bits() == 256 {
@@ -1649,6 +1666,10 @@ impl<'a> Lower<'a> {
 
     /// rd = (m & a) | (!m & b)
     fn vselect(&mut self, rd: Reg, m: Reg, a: Reg, b: Reg) {
+        if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+            self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: VecLen::L128, rd, ra: m, rb: a, rc: b, imm: 0xCA });
+            return;
+        }
         let (t1, t2) = (self.new_vec(), self.new_vec());
         self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: t1, rn: a, rm: m });
         self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: t2, rn: m, rm: b });
@@ -1673,6 +1694,10 @@ impl<'a> Lower<'a> {
     }
 
     fn vnot(&mut self, rd: Reg, rn: Reg) {
+        if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+            self.emit(MInst::Evex { op: &evex::VPTERNLOGQ, ll: VecLen::L128, rd, rn, rm: rn, imm: 0x33 });
+            return;
+        }
         let ones = self.vconst([u64::MAX, u64::MAX]);
         self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd, rn, rm: ones });
     }
@@ -2055,6 +2080,10 @@ impl<'a> Lower<'a> {
         let m = self.reg(m_val);
         let a = self.reg(a_val);
         let b = self.reg(b_val);
+        if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+            self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: VecLen::L256, rd, ra: m, rb: a, rc: b, imm: 0xCA });
+            return;
+        }
         let (t1, t2) = (self.new_vec(), self.new_vec());
         let (and_op, andn_op, or_op) = if self.c.avx2 {
             (sse::PAND, sse::PANDN, sse::POR)
@@ -2200,6 +2229,10 @@ impl<'a> Lower<'a> {
             let f32s = shape == VecShape::F32x8;
             match op {
                 UnaryOp::Bnot => {
+                    if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                        self.emit(MInst::Evex { op: &evex::VPTERNLOGQ, ll: VecLen::L256, rd, rn, rm: rn, imm: 0x33 });
+                        return Ok(());
+                    }
                     let ones = self.new_vec();
                     self.emit(MInst::VConst256 { rd: ones, bits: [u64::MAX; 4] });
                     let o = if self.c.avx2 { sse::PXOR } else { sse::XORPS };
@@ -2214,6 +2247,16 @@ impl<'a> Lower<'a> {
                 }
                 UnaryOp::Fneg | UnaryOp::Fabs => {
                     let sign = 1u64 << (shape.lane_bits() - 1);
+                    if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                        let (mask, o): (u64, &'static EvexOp) = match (op == UnaryOp::Fneg, f32s) {
+                            (true, true) => (sign, &evex::VPXORD),
+                            (true, false) => (sign, &evex::VPXORQ),
+                            (false, true) => (!sign & 0xffff_ffff, &evex::VPANDD),
+                            (false, false) => (!sign, &evex::VPANDQ),
+                        };
+                        self.emit(MInst::EvexPoolBcst { op: o, ll: VecLen::L256, rd, rn, bits: mask });
+                        return Ok(());
+                    }
                     let (mask, o) = if op == UnaryOp::Fneg { (sign, sse::XORPS) } else { (!sign, sse::ANDPS) };
                     let [w0, w1] = Self::lane_splat(shape.half(), mask);
                     let c = self.new_vec();
@@ -2278,6 +2321,16 @@ impl<'a> Lower<'a> {
             UnaryOp::Bnot => self.vnot(rd, rn),
             UnaryOp::Fneg | UnaryOp::Fabs => {
                 let sign = 1u64 << (shape.lane_bits() - 1);
+                if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                    let (mask, o): (u64, &'static EvexOp) = match (op == UnaryOp::Fneg, f32s) {
+                        (true, true) => (sign, &evex::VPXORD),
+                        (true, false) => (sign, &evex::VPXORQ),
+                        (false, true) => (!sign & 0xffff_ffff, &evex::VPANDD),
+                        (false, false) => (!sign, &evex::VPANDQ),
+                    };
+                    self.emit(MInst::EvexPoolBcst { op: o, ll: VecLen::L128, rd, rn, bits: mask });
+                    return Ok(());
+                }
                 let (mask, o) = if op == UnaryOp::Fneg { (sign, sse::XORPS) } else { (!sign, sse::ANDPS) };
                 self.emit(MInst::VAluPoolV { op: o, rd, rn, bits: Self::lane_splat(shape, mask), wide: false });
             }
@@ -2362,28 +2415,47 @@ impl<'a> Lower<'a> {
                     (false, true) => (sse::MAXPS, sse::CMPPS),
                     (false, false) => (sse::MAXPD, sse::CMPPD),
                 };
-                let (t1, t2, ma, mb, u, v) =
-                    (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                let (t1, t2, ma, mb, u, r, zero) = (
+                    self.new_vec(),
+                    self.new_vec(),
+                    self.new_vec(),
+                    self.new_vec(),
+                    self.new_vec(),
+                    self.new_vec(),
+                    self.new_vec(),
+                );
                 self.emit(MInst::VexAlu256 { op: o, rd: t1, rn, rm });
                 self.emit(MInst::VexAlu256 { op: o, rd: t2, rn: rm, rm: rn });
                 self.emit(MInst::VexAluImm256 { op: cmp, rd: ma, rn, rm: rn, imm: 3 });
                 self.emit(MInst::VexAluImm256 { op: cmp, rd: mb, rn: rm, rm, imm: 3 });
-                if op == BinaryOp::Fmin {
-                    self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: v, rn: ma, rm: t2 });
-                    self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: u, rn: t1, rm: v });
+                if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                    let comb_imm = if op == BinaryOp::Fmin { 0xF2 } else { 0xE0 };
+                    self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: VecLen::L256, rd: u, ra: t1, rb: ma, rc: t2, imm: comb_imm });
+                    self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: VecLen::L256, rd: r, ra: mb, rb: t2, rc: u, imm: 0xCA });
                 } else {
-                    self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: v, rn: ma, rm: t2 });
-                    self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: u, rn: t1, rm: v });
+                    let (v, s1, s2) = (self.new_vec(), self.new_vec(), self.new_vec());
+                    if op == BinaryOp::Fmin {
+                        self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: v, rn: ma, rm: t2 });
+                        self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: u, rn: t1, rm: v });
+                    } else {
+                        self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: v, rn: ma, rm: t2 });
+                        self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: u, rn: t1, rm: v });
+                    }
+                    self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: s1, rn: t2, rm: mb });
+                    self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: s2, rn: mb, rm: u });
+                    self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: r, rn: s1, rm: s2 });
                 }
-                let (s1, s2, r, zero) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
-                self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: s1, rn: t2, rm: mb });
-                self.emit(MInst::VexAlu256 { op: sse::ANDNPS, rd: s2, rn: mb, rm: u });
-                self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: r, rn: s1, rm: s2 });
                 self.emit(MInst::VConst256 { rd: zero, bits: [0; 4] });
                 self.emit(MInst::VexAlu256 { op: if f32s { sse::SUBPS } else { sse::SUBPD }, rd, rn: r, rm: zero });
                 return Ok(());
             }
             BinaryOp::Fcopysign => {
+                if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                    let sign = 1u64 << (shape.lane_bits() - 1);
+                    let o: &'static EvexOp = if f32s { &evex::VPTERNLOGD } else { &evex::VPTERNLOGQ };
+                    self.emit(MInst::EvexTernPoolBcst { op: o, ll: VecLen::L256, rd, ra: rn, rb: rm, bits: sign, imm: 0xD8 });
+                    return Ok(());
+                }
                 let [w0, w1] = Self::lane_splat(shape.half(), 1 << (shape.lane_bits() - 1));
                 let (sign, s1, s2) = (self.new_vec(), self.new_vec(), self.new_vec());
                 self.emit(MInst::VConst256 { rd: sign, bits: [w0, w1, w0, w1] });
@@ -2423,20 +2495,26 @@ impl<'a> Lower<'a> {
                     (false, true) => (sse::MAXPS, sse::CMPPS),
                     (false, false) => (sse::MAXPD, sse::CMPPD),
                 };
-                let (t1, t2, ma, mb, u, v) =
-                    (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                let (t1, t2, ma, mb, u) =
+                    (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
                 self.emit(MInst::VAlu { op: o, comm: false, rd: t1, rn, rm });
                 self.emit(MInst::VAlu { op: o, comm: false, rd: t2, rn: rm, rm: rn });
                 self.emit(MInst::VAluImm { op: cmp, rd: ma, rn, rm: rn, imm: 3 });
                 self.emit(MInst::VAluImm { op: cmp, rd: mb, rn: rm, rm, imm: 3 });
-                if op == BinaryOp::Fmin {
-                    // u = t1 | (!ma & t2)
-                    self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: v, rn: ma, rm: t2 });
-                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: u, rn: t1, rm: v });
+                if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                    let comb_imm = if op == BinaryOp::Fmin { 0xF2 } else { 0xE0 };
+                    self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: VecLen::L128, rd: u, ra: t1, rb: ma, rc: t2, imm: comb_imm });
                 } else {
-                    // u = t1 & (ma | t2)
-                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: v, rn: ma, rm: t2 });
-                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: u, rn: t1, rm: v });
+                    let v = self.new_vec();
+                    if op == BinaryOp::Fmin {
+                        // u = t1 | (!ma & t2)
+                        self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: v, rn: ma, rm: t2 });
+                        self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: u, rn: t1, rm: v });
+                    } else {
+                        // u = t1 & (ma | t2)
+                        self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: v, rn: ma, rm: t2 });
+                        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: u, rn: t1, rm: v });
+                    }
                 }
                 // r = mb ? t2 : u, and rd = r - 0: r, but for the lanes
                 // where both are NaN, which get the first one (t2) quieted
@@ -2446,6 +2524,12 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VAlu { op: if f32s { sse::SUBPS } else { sse::SUBPD }, comm: false, rd, rn: r, rm: zero });
             }
             BinaryOp::Fcopysign => {
+                if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
+                    let sign = 1u64 << (shape.lane_bits() - 1);
+                    let o: &'static EvexOp = if f32s { &evex::VPTERNLOGD } else { &evex::VPTERNLOGQ };
+                    self.emit(MInst::EvexTernPoolBcst { op: o, ll: VecLen::L128, rd, ra: rn, rb: rm, bits: sign, imm: 0xD8 });
+                    return Ok(());
+                }
                 let sign = self.vconst(Self::lane_splat(shape, 1 << (shape.lane_bits() - 1)));
                 self.vselect(rd, sign, rm, rn);
             }

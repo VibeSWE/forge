@@ -687,12 +687,20 @@ impl Lower<'_> {
     }
 
     fn switch_test(&mut self, sel: Reg, sz: Sz, test: SwitchTest) -> Cc {
-        let (reg, val, cc) = match test {
+        let (reg, mut val, mut cc) = match test {
             SwitchTest::Below(val) => (sel, val, Cc::B),
             SwitchTest::BelowEq(val) => (sel, val, Cc::Be),
             SwitchTest::InRange(lo, hi) if lo == hi => (sel, lo, Cc::E),
             SwitchTest::InRange(lo, hi) => (self.switch_index(sel, sz, lo), hi - lo, Cc::Be),
         };
+        if (cc == Cc::B && val == 1) || (cc == Cc::Be && val == 0) {
+            self.emit(MInst::Test { sz, rn: reg, rm: reg });
+            return Cc::E;
+        }
+        if cc == Cc::B && val == 128 && sz != Sz::B {
+            val = 127;
+            cc = Cc::Be;
+        }
         self.cmp_imm(reg, val, sz);
         cc
     }

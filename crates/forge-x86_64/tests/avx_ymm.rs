@@ -274,8 +274,10 @@ block0(p: i64):
     let cf = compile(sysv, ret_v256).unwrap();
     assert_eq!(count_vzeroupper(&cf.code), 0, "returning v256 in ymm0 must skip vzeroupper");
 
-    // 3. AVX function with L=1 ops calling a scalar function AND a non-tail indirect function ->
-    //    emits vzeroupper before call, before call_indirect, and before ret.
+    // 3. AVX function with L=1 ops calling a scalar function AND a non-tail indirect function:
+    //    (a) consecutive calls without an intervening YMM op emit only 2 vzerouppers (before
+    //    `call @ext()` and before `ret`, skipping the redundant one before `call_indirect`);
+    //    (b) an intervening YMM op dirties upper state again and emits all 3 vzerouppers.
     let calls = r#"
 decl @ext() import
 func @with_calls(i64, i64) export target_features "avx" {
@@ -290,7 +292,24 @@ block0(p: i64, fp: i64):
 }
 "#;
     let cf = compile(sysv, calls).unwrap();
-    assert_eq!(count_vzeroupper(&cf.code), 3, "expected vzeroupper before call, call_indirect, and ret");
+    assert_eq!(count_vzeroupper(&cf.code), 2, "consecutive scalar calls must not emit redundant vzeroupper");
+
+    let calls_dirty = r#"
+decl @ext() import
+func @with_calls_dirty(i64, i64) export target_features "avx" {
+  sig0 = ()
+block0(p: i64, fp: i64):
+  v = load.v256 p
+  store v, p+32
+  call @ext()
+  store v, p+48
+  call_indirect sig0, fp()
+  store v, p+64
+  return
+}
+"#;
+    let cf = compile(sysv, calls_dirty).unwrap();
+    assert_eq!(count_vzeroupper(&cf.code), 3, "expected vzeroupper before call, dirty call_indirect, and ret");
 
     // 3b. Tail call_indirect without V256 args -> emits vzeroupper before indirect jmp (no ret).
     let tail_ind = r#"
@@ -1052,4 +1071,120 @@ block0(a: v128, b: v128):
         assert!(!asm.contains("<bad>"), "invalid encoding:\n{asm}");
         assert!(asm.contains("vshufps"), "expected `vshufps` in disassembly:\n{asm}");
     }
+}
+
+#[test]
+fn vzeroupper_cfg_dirty_upper_dataflow_and_dual_entry_epilogue() {
+    let sysv = "x86_64-unknown-linux-gnu";
+
+    // (a) Calls executed before any YMM op emit ZERO `vzeroupper`; only the
+    // return after the YMM op emits one.
+    let pre_calls = r#"
+decl @setup(i64) -> i64 import
+func @calls_before_ymm(i64, i64) -> i64 export target_features "avx" {
+block0(p: i64, x: i64):
+  a = call @setup(x)
+  b = call @setup(a)
+  v = load.v256 p
+  store v, p+32
+  return b
+}
+"#;
+    let cf = compile(sysv, pre_calls).unwrap();
+    assert_eq!(count_vzeroupper(&cf.code), 1, "calls before any YMM op must emit 0 vzerouppers (only 1 before ret): {:02x?}", cf.code);
+
+    // (b) Call after YMM emits 1 `vzeroupper`, and a second consecutive call
+    // without intervening YMM op emits NO second `vzeroupper`; final return
+    // after the clean call also emits NO `vzeroupper`!
+    let consec = r#"
+decl @c1(i64) -> i64 import
+decl @c2(i64) -> i64 import
+func @after_ymm_consec(i64, i64) -> i64 export target_features "avx" {
+block0(p: i64, x: i64):
+  v = load.v256 p
+  store v, p+32
+  a = call @c1(x)
+  b = call @c2(a)
+  return b
+}
+"#;
+    let cf = compile(sysv, consec).unwrap();
+    assert_eq!(count_vzeroupper(&cf.code), 1, "expected exactly 1 vzeroupper (before @c1 only, clean @c2 and clean ret): {:02x?}", cf.code);
+
+    // (c) Loop backedge from a YMM op back to a pre-call block propagates
+    // `dirty_upper = true` across the backedge so the call inside the loop
+    // emits `vzeroupper`!
+    let loop_backedge = r#"
+decl @step(i64) -> i64 import
+func @loop_dirty_backedge(i64, i64) -> i64 export target_features "avx" {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  k = icmp ult i, n
+  brif k, block2, block3
+block2:
+  _r = call @step(i)
+  v = load.v256 p
+  store v, p+32
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return i
+}
+"#;
+    let cf = compile(sysv, loop_backedge).unwrap();
+    assert!(
+        count_vzeroupper(&cf.code) >= 2,
+        "loop backedge from YMM op must mark block1 dirty so both `@step` and `return` emit vzeroupper: {:02x?}",
+        cf.code
+    );
+
+    // (d) Call returning `v256` sets `dirty_upper = true` after the call.
+    let call_ret_v256 = r#"
+decl @make_v256() -> v256 import
+decl @bar() import
+func @dirty_from_v256_ret(i64) export target_features "avx" {
+block0(p: i64):
+  v = call @make_v256()
+  call @bar()
+  return
+}
+"#;
+    let cf = compile(sysv, call_ret_v256).unwrap();
+    assert_eq!(
+        count_vzeroupper(&cf.code),
+        1,
+        "v256-returning call dirties upper state before @bar (0 before @make_v256, 1 before @bar, 0 before clean ret): {:02x?}",
+        cf.code
+    );
+
+    // (e) Dual-entry shared epilogue: one dirty return path and one clean
+    // return path with enough callee-saved pushes to share the epilogue emit
+    // only 1 `vzeroupper` (clean return skips `vzeroupper`).
+    let dual_epilogue = r#"
+decl @side(i64) -> i64 import
+func @dual_epilogue(i64, i64, i64, i64, i64, i64) -> i64 export target_features "avx" {
+block0(p: i64, c: i64, a: i64, b: i64, d: i64, e: i64):
+  r = call @side(a)
+  s0 = iadd r, b
+  s1 = iadd s0, d
+  s2 = iadd s1, e
+  brif c, block1, block2
+block1:
+  v = load.v256 p
+  store v, p+32
+  return s2
+block2:
+  return s1
+}
+"#;
+    let cf = compile(sysv, dual_epilogue).unwrap();
+    assert_eq!(
+        count_vzeroupper(&cf.code),
+        1,
+        "dual-entry shared epilogue must emit only 1 vzeroupper (dirty path only): {:02x?}",
+        cf.code
+    );
 }

@@ -476,13 +476,13 @@ block2:
         let code = compile(&ir, LINUX).code;
         assert_eq!(count(&code, &[0x0f, 0x44]), fixup, "{predicate}: {code:02x?}");
         if predicate == "uge x, k" {
-            assert!(!code.windows(3).any(|w| w[0] == 0x83 && w[2] == 127), "unexpected cmp imm8 at default opt: {code:02x?}");
+            assert!(code.windows(3).any(|w| w[0] == 0x83 && w[2] == 127), "expected cmp imm8 127: {code:02x?}");
         }
     }
 }
 
 #[test]
-fn imm8_compare_bound_narrowing_is_gated_to_opt_size() {
+fn imm8_compare_bound_narrowing_applies_unconditionally_for_branches() {
     let cases = [
         ("ult", 128i64, 127u8),
         ("uge", 128i64, 127u8),
@@ -508,33 +508,23 @@ block2:
   return b
 }}
 "#);
-        let speed = compile(&ir, LINUX).code;
         let orig_bytes = (imm as i32).to_le_bytes();
-        assert!(
-            speed.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes),
-            "{pred} {imm} default should keep imm32: {speed:02x?}"
-        );
-        assert!(
-            !speed.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed),
-            "{pred} {imm} default should not narrow to imm8: {speed:02x?}"
-        );
-        for policy in ["s", "z"] {
-            let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
-            let sized = compile(&sized_ir, LINUX).code;
+        for (label, variant) in [
+            ("default", ir.clone()),
+            ("opt_size s", ir.replace("export {\n", "export {\n  opt_size s\n")),
+            ("opt_size z", ir.replace("export {\n", "export {\n  opt_size z\n")),
+            ("cold", ir.replace("export {\n", "export cold {\n")),
+        ] {
+            let code = compile(&variant, LINUX).code;
             assert!(
-                sized.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed),
-                "{pred} {imm} opt_size {policy} should narrow to imm8 {narrowed:#x}: {sized:02x?}"
+                code.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed),
+                "{pred} {imm} {label} should narrow to imm8 {narrowed:#x}: {code:02x?}"
             );
             assert!(
-                !sized.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes),
-                "{pred} {imm} opt_size {policy} should not keep imm32: {sized:02x?}"
+                !code.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes),
+                "{pred} {imm} {label} should not keep imm32: {code:02x?}"
             );
         }
-        // Cold placement only skips padding; it must not enable opt-size
-        // instruction selection (imm8 narrowing).
-        let cold = compile(&ir.replace("export {\n", "export cold {\n"), LINUX).code;
-        assert!(cold.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes), "{pred} {imm} cold narrowed: {cold:02x?}");
-        assert!(!cold.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed), "{pred} {imm} cold narrowed: {cold:02x?}");
     }
 }
 
@@ -955,7 +945,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     // The last two arguments arrive on the stack. In size-optimized builds,
     // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use
     // short offsets. Default (speed) builds keep the standard rbp = rsp base.
-    let ir = leaf_loop(18, None);
+    let ir = leaf_loop(20, None);
     let speed = compile_fp(&ir, FramePointers::MayOmit);
     assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
     let UnwindInfo::DwarfCfi(speed_cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
@@ -977,7 +967,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
         assert_eq!(frame_disps(&cf.code).1, 0, "{policy}");
         let fixed = compile_fp(&sized_ir, FramePointers::Always);
         assert!(fixed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{policy}");
-        assert!(cf.code.len() < fixed.code.len(), "{policy}");
+        assert!(cf.code.len() < fixed.code.len(), "{policy}: cf={} ({:?}) fixed={} ({:?})", cf.code.len(), frame_disps(&cf.code), fixed.code.len(), frame_disps(&fixed.code));
     }
 }
 
@@ -1592,4 +1582,93 @@ block3:
     let cf = compile_fp(ir, FramePointers::MayOmit);
     assert_eq!(cf.code[0], 0x55, "push rbp expected: {:02x?}", cf.code);
     assert!(cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5]), "mov rbp, rsp expected: {:02x?}", cf.code);
+}
+
+#[test]
+fn sysv_leaf_red_zone_elides_sub_add_rsp_and_respects_all_guards() {
+    use forge_codegen::TargetIsa;
+    let compile_opts = |ir: &str, triple: &str, fp: FramePointers, disable_redzone: bool| -> CompiledFunction {
+        let module = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&module).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::X64Isa::new(Triple::parse(triple).unwrap())
+            .with_frame_pointers(fp)
+            .with_disable_redzone(disable_redzone);
+        isa.compile_function(&module.decls, body, &mut Default::default()).unwrap()
+    };
+
+    // (a) Pure SysV leaf with a 16-byte aligned slot (`locals = 24 <= 128` for skew=8):
+    // omits `sub rsp` / `add rsp`, accesses `[rsp - 24]` (16-byte aligned since
+    // `(rsp_entry - 24) & 15 == 0` when `rsp_entry & 15 == 8`), and uses negative `disp8`.
+    let leaf16 = r#"
+func @rz16(v128) -> v128 export {
+  ss0 = slot 16 align 16
+block0(v: v128):
+  p = stack_addr ss0
+  store v, p
+  r = load.v128 p
+  return r
+}
+"#;
+    let cf_linux = compile_opts(leaf16, LINUX, FramePointers::NonLeaf, false);
+    assert_eq!(count(&cf_linux.code, &[0x48, 0x83, 0xec]), 0, "red-zone leaf must omit sub rsp: {:02x?}", cf_linux.code);
+    assert_eq!(count(&cf_linux.code, &[0x48, 0x83, 0xc4]), 0, "red-zone leaf must omit add rsp: {:02x?}", cf_linux.code);
+    // Negative disp8 `-24` (`0xe8`) from `[rsp - 24]` preserves 16-byte alignment!
+    assert!(
+        cf_linux.code.windows(2).any(|w| w == [0x24, (-24i8) as u8]),
+        "expected `[rsp - 24]` (16B aligned red-zone disp8) in {:02x?}",
+        cf_linux.code
+    );
+
+    // Framed red-zone leaf (Darwin / `FramePointers::Always`): keeps `push rbp; mov rbp, rsp; ...; pop rbp; ret`
+    // while omitting `sub rsp` and `leave`/`lea rsp`.
+    let cf_darwin = compile_opts(leaf16, DARWIN, FramePointers::Always, false);
+    assert_eq!(cf_darwin.code[0], 0x55, "Darwin keeps push rbp: {:02x?}", cf_darwin.code);
+    assert_eq!(count(&cf_darwin.code, &[0x48, 0x83, 0xec]), 0, "Darwin red-zone leaf must omit sub rsp: {:02x?}", cf_darwin.code);
+    assert_eq!(count(&cf_darwin.code, &[0x48, 0x83, 0xc4]), 0, "Darwin red-zone leaf must omit add rsp: {:02x?}", cf_darwin.code);
+    assert!(cf_darwin.code.ends_with(&[0x5d, 0xc3]), "framed red-zone leaf ends with `pop rbp; ret`: {:02x?}", cf_darwin.code);
+
+    // Boundary check: 120 bytes with skew=8 (`locals = 120 <= 128`) uses red-zone,
+    // while 128 bytes with skew=8 (`locals = 136 > 128`) disables red-zone.
+    let cf_120 = compile_opts(&slot_leaf(120), LINUX, FramePointers::NonLeaf, false);
+    assert_eq!(count(&cf_120.code, &[0x48, 0x83, 0xec]), 0, "120B fits in red-zone: {:02x?}", cf_120.code);
+    let cf_128 = compile_opts(&slot_leaf(128), LINUX, FramePointers::NonLeaf, false);
+    assert_eq!(count(&cf_128.code, &[0x48, 0x81, 0xec]), 1, "128B+skew=136B exceeds red-zone and must emit sub rsp: {:02x?}", cf_128.code);
+
+    // (b) `disable_redzone = true` disables red-zone and emits `sub rsp` / `add rsp`.
+    let cf_disabled = compile_opts(leaf16, LINUX, FramePointers::NonLeaf, true);
+    assert_eq!(count(&cf_disabled.code, &[0x48, 0x83, 0xec, 24]), 1, "disable_redzone must emit sub rsp, 24: {:02x?}", cf_disabled.code);
+    assert_eq!(count(&cf_disabled.code, &[0x48, 0x83, 0xc4, 24]), 1, "disable_redzone must emit add rsp, 24: {:02x?}", cf_disabled.code);
+
+    // (c) `-Oz` `mov_ri_compact` must NEVER emit `push imm8; pop r64` (`0x6a imm8 0x58..0x5f`)
+    // in a framed red-zone leaf function (would clobber `[rsp - 8]`!).
+    let oz_leaf = r#"
+func @oz_rz(i64) -> i64 export {
+  opt_size z
+  ss0 = slot 16 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  c = iconst.i64 42
+  y = load.i64 p
+  r = iadd y, c
+  store r, p+8
+  z = load.i64 p+8
+  k = iconst.i64 7
+  s = imul z, k
+  return s
+}
+"#;
+    let cf_oz = compile_opts(oz_leaf, LINUX, FramePointers::Always, false);
+    assert_eq!(count(&cf_oz.code, &[0x48, 0x83, 0xec]), 0, "framed -Oz leaf uses red-zone: {:02x?}", cf_oz.code);
+    let has_push_imm8 = cf_oz.code.windows(3).any(|w| w[0] == 0x6a && (w[2] & 0xf8) == 0x58);
+    assert!(!has_push_imm8, "-Oz mov_ri_compact must NOT emit `push imm8; pop` in a red-zone leaf: {:02x?}", cf_oz.code);
+
+    // (d) Win64 NEVER uses red-zone.
+    let cf_win = compile_opts(leaf16, WINDOWS, FramePointers::Always, false);
+    assert!(
+        count(&cf_win.code, &[0x48, 0x83, 0xec]) >= 1,
+        "Win64 must NEVER use red-zone (expected sub rsp): {:02x?}",
+        cf_win.code
+    );
 }
