@@ -5614,6 +5614,7 @@ fn fold_dead_mem_load(
     mem: AMode,
     exact_sz: Option<Sz>,
     flags_live_after: bool,
+    unsigned_eq_flags_only: bool,
 ) -> Option<MInst> {
     let pr = Reg::preg(p);
     let sz_ok = |sz: Sz| exact_sz.is_none_or(|ls| ls == sz);
@@ -5630,6 +5631,16 @@ fn fold_dead_mem_load(
             // `cmp $0, [mem]` matches `test r, r` on all 5 arithmetic flags (`wave13` §1 T3-T6).
             Some(MInst::CmpMemImm { sz, mem, imm: 0 })
         }
+        // Wave 15.4: `LoadOp::U8`/`U16` + `Test(L|Q, p, p)` -> `CmpMemImm(B|W, mem, 0)`
+        // when the sole flag consumer uses an unsigned/equality predicate (`wave15` §5 T24-T25).
+        MInst::Test { sz: Sz::L | Sz::Q, rn, rm }
+            if unsigned_eq_flags_only
+                && matches!(exact_sz, Some(Sz::B | Sz::W))
+                && rn == pr
+                && rm == pr =>
+        {
+            Some(MInst::CmpMemImm { sz: exact_sz.unwrap(), mem, imm: 0 })
+        }
         MInst::Test { sz, rn, rm } if sz_ok(sz) && rm == pr && rn != pr => {
             Some(MInst::TestMem { sz, rn, mem })
         }
@@ -5639,8 +5650,31 @@ fn fold_dead_mem_load(
         MInst::CmpImm { sz, rn, imm } if sz_ok(sz) && rn == pr => {
             Some(MInst::CmpMemImm { sz, mem, imm })
         }
+        // Wave 15.4: `LoadOp::U8` + `CmpImm(L|Q, 0..=255)` -> `CmpMemImm(B, mem, imm)`
+        // and `LoadOp::U16` + `CmpImm(L|Q, 0..=65535)` -> `CmpMemImm(W, mem, imm)`
+        // when the sole flag consumer uses an unsigned/equality CC (`wave15` §5 T23, T25-T26).
+        MInst::CmpImm { sz: Sz::L | Sz::Q, rn, imm }
+            if unsigned_eq_flags_only && rn == pr =>
+        {
+            match exact_sz {
+                Some(Sz::B) if (0..=0xFF).contains(&imm) => {
+                    Some(MInst::CmpMemImm { sz: Sz::B, mem, imm: imm as u8 as i8 as i32 })
+                }
+                Some(Sz::W) if (0..=0xFFFF).contains(&imm) => {
+                    Some(MInst::CmpMemImm { sz: Sz::W, mem, imm: imm as u16 as i16 as i32 })
+                }
+                _ => None,
+            }
+        }
         MInst::TestImm { sz, rn, imm } if sz_ok(sz) && rn == pr => {
             Some(MInst::TestMemImm { sz, mem, imm })
+        }
+        // Wave 15.4: `LoadOp::U8` + `TestImm(L|Q, 0..=127)` -> `TestMemImm(B, mem, imm)`
+        // is unconditionally exact on all 5 flags (`wave15` §5 T22).
+        MInst::TestImm { sz: Sz::L | Sz::Q, rn, imm }
+            if exact_sz == Some(Sz::B) && rn == pr && (0..=0x7F).contains(&imm) =>
+        {
+            Some(MInst::TestMemImm { sz: Sz::B, mem, imm })
         }
         MInst::Alu {
             op: op @ (AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul),
@@ -5697,6 +5731,246 @@ fn fold_movimm_to_storeimm(msz: Sz, value: u64, op: StoreOp) -> Option<(Sz, i32)
         StoreOp::L32 => Some((Sz::L, v64 as u32 as i32)),
         StoreOp::Q64 if v64 == (v64 as i32 as i64 as u64) => Some((Sz::Q, v64 as i32)),
         _ => None,
+    }
+}
+
+/// Wave 15.3: returns the exact `i32` immediate encoding of `v64` at width `sz`
+/// (`wave15_bugfixes_retarget_movimm_narrowload.lean` §4 T16-T21).
+fn movimm_fits_sz(sz: Sz, v64: u64) -> Option<i32> {
+    match sz {
+        Sz::B => Some((v64 as u8) as i8 as i32),
+        Sz::W => Some((v64 as u16) as i16 as i32),
+        Sz::L => Some(v64 as u32 as i32),
+        Sz::Q => (v64 == (v64 as i32 as i64 as u64)).then_some(v64 as i32),
+    }
+}
+
+/// Wave 15.3: folds a dead `MovImm` / `Remat(MovImm)` in `p` into an immediately
+/// following `Cmp`, `Test`, or `Alu` (`wave15` §4 T16-T21).
+fn fold_dead_movimm_into_alu_cmp(
+    mi: MInst,
+    p: PReg,
+    msz: Sz,
+    value: u64,
+    p_dead_after: bool,
+) -> Option<MInst> {
+    let v64 = if msz == Sz::L { value & 0xffff_ffff } else { value };
+    let pr = Reg::preg(p);
+    match mi {
+        MInst::Cmp { sz, rn, rm } if p_dead_after && rm == pr && rn != pr => {
+            let imm = movimm_fits_sz(sz, v64)?;
+            Some(MInst::CmpImm { sz, rn, imm })
+        }
+        MInst::Test { sz, rn, rm } if p_dead_after && (rm == pr || rn == pr) && rn != rm => {
+            let imm = movimm_fits_sz(sz, v64)?;
+            let other = if rm == pr { rn } else { rm };
+            Some(MInst::TestImm { sz, rn: other, imm })
+        }
+        MInst::Alu {
+            op: op @ (AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul),
+            sz,
+            flags,
+            rd,
+            rn,
+            rm,
+        } if (p_dead_after || rd == pr)
+            && (op != AluOp::Imul || matches!(sz, Sz::L | Sz::Q)) =>
+        {
+            let imm = movimm_fits_sz(sz, v64)?;
+            if rm == pr && rn != pr {
+                Some(MInst::AluImm { op, sz, flags, rd, rn, imm })
+            } else if op.commutes() && rn == pr && rm != pr {
+                Some(MInst::AluImm { op, sz, flags, rd, rn: rm, imm })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Wave 15.1: retargets the single destination `rd == old_p` of a pure non-destructive
+/// producer directly to `new_p`, eliminating a following dead-source `Mov`/`VMov`/`FMov`
+/// or gap `Edit(old_p -> new_p)` (`wave15` §2 T5-T10).
+fn retarget_producer_rd(
+    mi: MInst,
+    old_p: PReg,
+    new_p: PReg,
+    class: RegClass,
+    flags_live_after_prev: bool,
+) -> Option<MInst> {
+    let old_r = Reg::preg(old_p);
+    let new_r = Reg::preg(new_p);
+    if class == RegClass::Int {
+        if is_xmm(old_p) || is_xmm(new_p) {
+            return None;
+        }
+        match mi {
+            MInst::Load { op, rd, mem }
+                if rd == old_r
+                    && !matches!(
+                        op,
+                        LoadOp::F16 | LoadOp::F32 | LoadOp::F64 | LoadOp::V128 | LoadOp::V256 | LoadOp::V512
+                    ) =>
+            {
+                Some(MInst::Load { op, rd: new_r, mem })
+            }
+            MInst::LoadSymbol { op, rd, target, offset }
+                if rd == old_r
+                    && !matches!(
+                        op,
+                        LoadOp::F16 | LoadOp::F32 | LoadOp::F64 | LoadOp::V128 | LoadOp::V256 | LoadOp::V512
+                    ) =>
+            {
+                Some(MInst::LoadSymbol { op, rd: new_r, target, offset })
+            }
+            MInst::LoadFs { rd, disp } if rd == old_r => Some(MInst::LoadFs { rd: new_r, disp }),
+            MInst::TlsLoad { rd, target, offset } if rd == old_r => {
+                Some(MInst::TlsLoad { rd: new_r, target, offset })
+            }
+            MInst::Lea { sz, rd, mem } if rd == old_r => Some(MInst::Lea { sz, rd: new_r, mem }),
+            MInst::LeaIndex { sz, rd, index, shift, disp } if rd == old_r => {
+                Some(MInst::LeaIndex { sz, rd: new_r, index, shift, disp })
+            }
+            MInst::StackAddr { rd, slot, off } if rd == old_r => {
+                Some(MInst::StackAddr { rd: new_r, slot, off })
+            }
+            MInst::SymbolAddr { rd, target, offset, got } if rd == old_r => {
+                Some(MInst::SymbolAddr { rd: new_r, target, offset, got })
+            }
+            MInst::MovImm { sz, rd, value } if rd == old_r => {
+                Some(MInst::MovImm { sz, rd: new_r, value })
+            }
+            MInst::Ext { signed, from, to, rd, rn } if rd == old_r => {
+                Some(MInst::Ext { signed, from, to, rd: new_r, rn })
+            }
+            MInst::ImulMemImm { sz, rd, mem, imm } if rd == old_r => {
+                Some(MInst::ImulMemImm { sz, rd: new_r, mem, imm })
+            }
+            MInst::AluImm { op: AluOp::Imul, sz, flags, rd, rn, imm } if rd == old_r => {
+                Some(MInst::AluImm { op: AluOp::Imul, sz, flags, rd: new_r, rn, imm })
+            }
+            MInst::AluImm { op: AluOp::Add, sz: sz @ (Sz::L | Sz::Q), flags: false, rd, rn, imm }
+                if rd == old_r && !flags_live_after_prev =>
+            {
+                Some(MInst::AluImm { op: AluOp::Add, sz, flags: false, rd: new_r, rn, imm })
+            }
+            MInst::AluImm { op: AluOp::Sub, sz: sz @ (Sz::L | Sz::Q), flags: false, rd, rn, imm }
+                if rd == old_r && !flags_live_after_prev && imm != i32::MIN =>
+            {
+                Some(MInst::AluImm { op: AluOp::Sub, sz, flags: false, rd: new_r, rn, imm })
+            }
+            MInst::Alu { op: AluOp::Add, sz: sz @ (Sz::L | Sz::Q), flags: false, rd, rn, rm }
+                if rd == old_r && !flags_live_after_prev =>
+            {
+                Some(MInst::Alu { op: AluOp::Add, sz, flags: false, rd: new_r, rn, rm })
+            }
+            MInst::ShiftImm { op: ShOp::Shl, sz: sz @ (Sz::L | Sz::Q), rd, rn, amt }
+                if rd == old_r && !flags_live_after_prev && (1..=3).contains(&amt) =>
+            {
+                Some(MInst::ShiftImm { op: ShOp::Shl, sz, rd: new_r, rn, amt })
+            }
+            MInst::Rorx { sz, rd, rn, amt } if rd == old_r => {
+                Some(MInst::Rorx { sz, rd: new_r, rn, amt })
+            }
+            MInst::Bmi { op, sz, rd, rn, rm } if rd == old_r => {
+                Some(MInst::Bmi { op, sz, rd: new_r, rn, rm })
+            }
+            MInst::BmiUn { op, sz, rd, rn } if rd == old_r => {
+                Some(MInst::BmiUn { op, sz, rd: new_r, rn })
+            }
+            MInst::Setcc { cc, rd } if rd == old_r => Some(MInst::Setcc { cc, rd: new_r }),
+            MInst::SbbMask { sz, rd } if rd == old_r => Some(MInst::SbbMask { sz, rd: new_r }),
+            MInst::XmmToGpr { sz, rd, rn } if rd == old_r => {
+                Some(MInst::XmmToGpr { sz, rd: new_r, rn })
+            }
+            MInst::CvtFToSi { truncate, isz, fsz, rd, rn } if rd == old_r => {
+                Some(MInst::CvtFToSi { truncate, isz, fsz, rd: new_r, rn })
+            }
+            MInst::VMovmsk { op, rd, rn } if rd == old_r => {
+                Some(MInst::VMovmsk { op, rd: new_r, rn })
+            }
+            MInst::VexMovmsk256 { op, rd, rn } if rd == old_r => {
+                Some(MInst::VexMovmsk256 { op, rd: new_r, rn })
+            }
+            _ => None,
+        }
+    } else {
+        if !is_xmm(old_p) || !is_xmm(new_p) {
+            return None;
+        }
+        let full_vec = class == RegClass::Vector;
+        match mi {
+            MInst::Load { op, rd, mem }
+                if rd == old_r
+                    && matches!(
+                        op,
+                        LoadOp::F32 | LoadOp::F64 | LoadOp::V128 | LoadOp::V256 | LoadOp::V512
+                    )
+                    && (full_vec || matches!(op, LoadOp::F32 | LoadOp::F64)) =>
+            {
+                Some(MInst::Load { op, rd: new_r, mem })
+            }
+            MInst::LoadSymbol { op, rd, target, offset }
+                if rd == old_r
+                    && matches!(op, LoadOp::F32 | LoadOp::F64 | LoadOp::V128 | LoadOp::V256)
+                    && (full_vec || matches!(op, LoadOp::F32 | LoadOp::F64)) =>
+            {
+                Some(MInst::LoadSymbol { op, rd: new_r, target, offset })
+            }
+            MInst::FConst { sz, rd, bits } if rd == old_r => {
+                Some(MInst::FConst { sz, rd: new_r, bits })
+            }
+            MInst::VConst { rd, bits } if full_vec && rd == old_r => {
+                Some(MInst::VConst { rd: new_r, bits })
+            }
+            MInst::VConst256 { rd, bits } if full_vec && rd == old_r => {
+                Some(MInst::VConst256 { rd: new_r, bits })
+            }
+            MInst::GprToXmm { sz, rd, rn } if rd == old_r => {
+                Some(MInst::GprToXmm { sz, rd: new_r, rn })
+            }
+            MInst::IntToF { isz, fsz, rd, rn } if rd == old_r => {
+                Some(MInst::IntToF { isz, fsz, rd: new_r, rn })
+            }
+            MInst::VexAlu256 { op, rd, rn, rm } if full_vec && rd == old_r => {
+                Some(MInst::VexAlu256 { op, rd: new_r, rn, rm })
+            }
+            MInst::VexAluImm256 { op, rd, rn, rm, imm } if full_vec && rd == old_r => {
+                Some(MInst::VexAluImm256 { op, rd: new_r, rn, rm, imm })
+            }
+            MInst::VexAluMem256 { op, rd, rn, mem } if full_vec && rd == old_r => {
+                Some(MInst::VexAluMem256 { op, rd: new_r, rn, mem })
+            }
+            MInst::VexUn256 { op, rd, rn } if full_vec && rd == old_r => {
+                Some(MInst::VexUn256 { op, rd: new_r, rn })
+            }
+            MInst::VexUnImm256 { op, rd, rn, imm } if full_vec && rd == old_r => {
+                Some(MInst::VexUnImm256 { op, rd: new_r, rn, imm })
+            }
+            MInst::VexUnMem256 { op, rd, mem } if full_vec && rd == old_r => {
+                Some(MInst::VexUnMem256 { op, rd: new_r, mem })
+            }
+            MInst::VexShiftImm256 { op, ext, rd, rn, amt } if full_vec && rd == old_r => {
+                Some(MInst::VexShiftImm256 { op, ext, rd: new_r, rn, amt })
+            }
+            MInst::VexBroadcastMem { op, wide, rd, mem } if full_vec && rd == old_r => {
+                Some(MInst::VexBroadcastMem { op, wide, rd: new_r, mem })
+            }
+            MInst::VexBroadcastSym { op, wide, rd, target, offset } if full_vec && rd == old_r => {
+                Some(MInst::VexBroadcastSym { op, wide, rd: new_r, target, offset })
+            }
+            MInst::VConcat { rd, lo, hi } if full_vec && rd == old_r => {
+                Some(MInst::VConcat { rd: new_r, lo, hi })
+            }
+            MInst::VConcatMem { rd, lo, mem } if full_vec && rd == old_r => {
+                Some(MInst::VConcatMem { rd: new_r, lo, mem })
+            }
+            MInst::VHalfHi { rd, rn } if full_vec && rd == old_r => {
+                Some(MInst::VHalfHi { rd: new_r, rn })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -5806,14 +6080,15 @@ fn fold_dead_lea_into_mem(
     }
 }
 
-/// Wave 14.4: substitutes a dead (or overwritten) GPR copy destination `p_dst` with
-/// its source `p_src` in a non-destructive or destination-overwriting consumer
-/// (`wave14_bugfixes_extshl_leafold_gprcopy.lean` §4 T20–T24).
+/// Wave 14.4 + Wave 15.2: substitutes a dead (or overwritten) GPR copy destination
+/// `p_dst` with its source `p_src` in a non-destructive or 3-op/overwriting consumer
+/// (`wave14` §4 T20–T24, `wave15` §3 T11–T15).
 fn subst_dead_gpr_consumer(
     mi: MInst,
     p_dst: PReg,
     p_src: PReg,
     dst_dead_after: bool,
+    flags_live_after: bool,
 ) -> Option<MInst> {
     let dst = Reg::preg(p_dst);
     let src = Reg::preg(p_src);
@@ -5898,6 +6173,86 @@ fn subst_dead_gpr_consumer(
         }
         MInst::AluMemReg { sz, op, rs, mem } if dst_dead_after => {
             MInst::AluMemReg { sz, op, rs: sub_r(rs, &mut ch), mem: sub_m(mem, &mut ch) }
+        }
+        MInst::AluMem { op, sz, rd, rn, mem }
+            if (dst_dead_after || rd == dst) && rn != dst =>
+        {
+            MInst::AluMem { op, sz, rd, rn, mem: sub_m(mem, &mut ch) }
+        }
+        MInst::ImulMemImm { sz, rd, mem, imm } if dst_dead_after || rd == dst => {
+            MInst::ImulMemImm { sz, rd, mem: sub_m(mem, &mut ch), imm }
+        }
+        MInst::Alu { op, sz, flags, rd, rn, rm }
+            if dst_dead_after && rd != dst && rm == dst && rn != dst =>
+        {
+            ch = true;
+            MInst::Alu { op, sz, flags, rd, rn, rm: src }
+        }
+        MInst::Alu { op, sz, flags, rd, rn, rm }
+            if dst_dead_after && rd != dst && op.commutes() && rn == dst && rm != dst && rd == rm =>
+        {
+            ch = true;
+            MInst::Alu { op, sz, flags, rd, rn: src, rm }
+        }
+        MInst::Alu { op: AluOp::Add, sz: sz @ (Sz::L | Sz::Q), flags: false, rd, rn, rm }
+            if (dst_dead_after || rd == dst) && !flags_live_after && (rn == dst || rm == dst) =>
+        {
+            MInst::Alu {
+                op: AluOp::Add,
+                sz,
+                flags: false,
+                rd,
+                rn: sub_r(rn, &mut ch),
+                rm: sub_r(rm, &mut ch),
+            }
+        }
+        MInst::AluImm { op: AluOp::Imul, sz, flags, rd, rn, imm }
+            if (dst_dead_after || rd == dst) && rn == dst =>
+        {
+            ch = true;
+            MInst::AluImm { op: AluOp::Imul, sz, flags, rd, rn: src, imm }
+        }
+        MInst::AluImm { op: AluOp::Add, sz: sz @ (Sz::L | Sz::Q), flags: false, rd, rn, imm }
+            if (dst_dead_after || rd == dst) && !flags_live_after && rn == dst =>
+        {
+            ch = true;
+            MInst::AluImm { op: AluOp::Add, sz, flags: false, rd, rn: src, imm }
+        }
+        MInst::AluImm { op: AluOp::Sub, sz: sz @ (Sz::L | Sz::Q), flags: false, rd, rn, imm }
+            if (dst_dead_after || rd == dst) && !flags_live_after && rn == dst && imm != i32::MIN =>
+        {
+            ch = true;
+            MInst::AluImm { op: AluOp::Sub, sz, flags: false, rd, rn: src, imm }
+        }
+        MInst::ShiftImm { op: ShOp::Shl, sz: sz @ (Sz::L | Sz::Q), rd, rn, amt }
+            if (dst_dead_after || rd == dst)
+                && !flags_live_after
+                && (1..=3).contains(&amt)
+                && rn == dst =>
+        {
+            ch = true;
+            MInst::ShiftImm { op: ShOp::Shl, sz, rd, rn: src, amt }
+        }
+        MInst::Cmov { sz, cc, rd, rn, rm }
+            if dst_dead_after && rd != dst && rm == dst && rn != dst =>
+        {
+            ch = true;
+            MInst::Cmov { sz, cc, rd, rn, rm: src }
+        }
+        MInst::Rorx { sz, rd, rn, amt } if dst_dead_after || rd == dst => {
+            MInst::Rorx { sz, rd, rn: sub_r(rn, &mut ch), amt }
+        }
+        MInst::Bmi { op, sz, rd, rn, rm } if dst_dead_after || rd == dst => {
+            MInst::Bmi { op, sz, rd, rn: sub_r(rn, &mut ch), rm: sub_r(rm, &mut ch) }
+        }
+        MInst::BmiUn { op, sz, rd, rn } if dst_dead_after || rd == dst => {
+            MInst::BmiUn { op, sz, rd, rn: sub_r(rn, &mut ch) }
+        }
+        MInst::GprToXmm { sz, rd, rn } if dst_dead_after => {
+            MInst::GprToXmm { sz, rd, rn: sub_r(rn, &mut ch) }
+        }
+        MInst::IntToF { isz, fsz, rd, rn } if dst_dead_after => {
+            MInst::IntToF { isz, fsz, rd, rn: sub_r(rn, &mut ch) }
         }
         MInst::CallInd { rn, info } if dst_dead_after => {
             MInst::CallInd { rn: sub_r(rn, &mut ch), info }
@@ -6086,6 +6441,31 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                     } else {
                         if fold_reloads {
                             let flags_live_after = ec.scratch_bool.get(i as usize).copied().unwrap_or(true);
+                            // Wave 15.4: check if the sole flag consumer of `i` in this block uses an
+                            // unsigned/equality predicate (`Cc::E | Ne | B | Ae | Be | A`).
+                            let unsigned_eq_flags_only = if !flags_live_after {
+                                true
+                            } else {
+                                let mut nx = i + 1;
+                                while nx < mb.end && ec.dead_inst[nx as usize] {
+                                    nx += 1;
+                                }
+                                if nx < mb.end {
+                                    let is_ueq = |cc: Cc| {
+                                        matches!(cc, Cc::E | Cc::Ne | Cc::B | Cc::Ae | Cc::Be | Cc::A)
+                                    };
+                                    match lc.insts[nx as usize] {
+                                        MInst::CondBr { cc, .. } => is_ueq(cc),
+                                        MInst::Setcc { cc, .. } | MInst::Cmov { cc, .. } => {
+                                            is_ueq(cc)
+                                                && !ec.scratch_bool.get(nx as usize).copied().unwrap_or(true)
+                                        }
+                                        _ => false,
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
                             let mut folded_this = false;
                             let mut gap_written_regs = 0u32;
                             let mut gap_touched_regs = 0u32;
@@ -6110,6 +6490,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                             AMode::Spill(s),
                                             None,
                                             flags_live_after,
+                                            unsigned_eq_flags_only,
                                         )
                                     {
                                         lc.insts[i as usize] = folded;
@@ -6120,28 +6501,37 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                         folded_this = true;
                                         break;
                                     }
-                                    // 2. Wave 13.3: Global-liveness fold of dead `Remat(MovImm)` -> `StoreImm`.
-                                    if !lc.has_volatile
-                                        && e.class == RegClass::Int
+                                    // 2. Wave 13.3 + Wave 15.3: Global-liveness fold of dead `Remat(MovImm)`
+                                    //    into `StoreImm`, `CmpImm`, `TestImm`, or `AluImm`.
+                                    if e.class == RegClass::Int
                                         && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
                                         && is_ra_preg(p)
-                                        && (live_after & (1u32 << p.0)) == 0
+                                        && !is_xmm(p)
                                         && (gap_touched_regs & (1u32 << p.0)) == 0
-                                        && let MInst::Store { op, rs, mem } = mi
-                                        && rs == Reg::preg(p)
-                                        && (amode_preg_mask(mem) & (1u32 << p.0)) == 0
                                         && let Some(&di) = ec.remat_def.get(v as usize)
                                         && let Some(MInst::MovImm { sz: msz, value, .. }) = lc.insts.get(di as usize).copied()
-                                        && let Some((sz, imm)) = fold_movimm_to_storeimm(msz, value, op)
                                     {
-                                        let folded = MInst::StoreImm { sz, imm, mem };
-                                        lc.insts[i as usize] = folded;
-                                        mi = folded;
-                                        dead_edit[k] = true;
-                                        any_edit_folded = true;
-                                        newly_dead = true;
-                                        folded_this = true;
-                                        break;
+                                        let p_dead = (live_after & (1u32 << p.0)) == 0;
+                                        let folded_opt = if !lc.has_volatile
+                                            && p_dead
+                                            && let MInst::Store { op, rs, mem } = mi
+                                            && rs == Reg::preg(p)
+                                            && (amode_preg_mask(mem) & (1u32 << p.0)) == 0
+                                            && let Some((sz, imm)) = fold_movimm_to_storeimm(msz, value, op)
+                                        {
+                                            Some(MInst::StoreImm { sz, imm, mem })
+                                        } else {
+                                            fold_dead_movimm_into_alu_cmp(mi, p, msz, value, p_dead)
+                                        };
+                                        if let Some(folded) = folded_opt {
+                                            lc.insts[i as usize] = folded;
+                                            mi = folded;
+                                            dead_edit[k] = true;
+                                            any_edit_folded = true;
+                                            newly_dead = true;
+                                            folded_this = true;
+                                            break;
+                                        }
                                     }
                                     // 3. Wave 13.4: Global-liveness fold of dead Float/Vec `Edit(Reg(x_src) -> Reg(x_dst))`.
                                     if e.class != RegClass::Int
@@ -6162,7 +6552,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                         folded_this = true;
                                         break;
                                     }
-                                    // 3b. Wave 14.4: Global-liveness fold of dead/overwritten GPR `Edit(Reg(p_src) -> Reg(p_dst))`.
+                                    // 3b. Wave 14.4 + 15.2: Global-liveness fold of dead/overwritten GPR `Edit(Reg(p_src) -> Reg(p_dst))`.
                                     if e.class == RegClass::Int
                                         && let (Loc::Reg(p_src), Loc::Reg(p_dst)) = (e.from, e.to)
                                         && p_src != p_dst
@@ -6177,6 +6567,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                             p_dst,
                                             p_src,
                                             (live_after & (1u32 << p_dst.0)) == 0,
+                                            flags_live_after,
                                         )
                                     {
                                         lc.insts[i as usize] = folded;
@@ -6236,6 +6627,35 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                     prev -= 1;
                                 }
                                 if !ec.dead_inst[prev as usize] {
+                                    // Wave 15.1a: Backward dead-destination retargeting into pure
+                                    // producer `prev` when `mi` is `Mov`/`VMov`/`FMov(r1 -> r2)`
+                                    // and `r1` is dead after `i` (`wave15` §2 T5, T7-T10).
+                                    let mut retargeted_copy = false;
+                                    if let Some((r1, r2, cls)) = match mi {
+                                        MInst::Mov { rd, rm } => Some((rm, rd, RegClass::Int)),
+                                        MInst::VMov { rd, rn } => Some((rn, rd, RegClass::Vector)),
+                                        MInst::FMov { rd, rn } => Some((rn, rd, RegClass::Float)),
+                                        _ => None,
+                                    } && r1 != r2
+                                        && let (Some(p1), Some(p2)) = (r1.as_preg(), r2.as_preg())
+                                        && is_ra_preg(p1)
+                                        && is_ra_preg(p2)
+                                        && (live_after & (1u32 << p1.0)) == 0
+                                        && (iv_touched & ((1u32 << p1.0) | (1u32 << p2.0))) == 0
+                                        && let Some(new_prev) = retarget_producer_rd(
+                                            lc.insts[prev as usize],
+                                            p1,
+                                            p2,
+                                            cls,
+                                            ec.scratch_bool.get(prev as usize).copied().unwrap_or(true),
+                                        )
+                                    {
+                                        lc.insts[prev as usize] = new_prev;
+                                        ec.dead_inst[i as usize] = true;
+                                        newly_dead = true;
+                                        retargeted_copy = true;
+                                    }
+                                    if !retargeted_copy {
                                     match lc.insts[prev as usize] {
                                         MInst::Load { op, rd, mem }
                                             if !lc.has_volatile
@@ -6253,6 +6673,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                                     mem,
                                                     Some(lsz),
                                                     flags_live_after,
+                                                    unsigned_eq_flags_only,
                                                 ) =>
                                         {
                                             lc.insts[i as usize] = folded;
@@ -6261,18 +6682,25 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                             newly_dead = true;
                                         }
                                         MInst::MovImm { sz: msz, rd, value }
-                                            if !lc.has_volatile
-                                                && let MInst::Store { op, rs, mem } = mi
-                                                && rd == rs
-                                                && let Some(p) = rd.as_preg()
+                                            if let Some(p) = rd.as_preg()
                                                 && is_ra_preg(p)
                                                 && !is_xmm(p)
-                                                && (live_after & (1u32 << p.0)) == 0
                                                 && (iv_touched & (1u32 << p.0)) == 0
-                                                && (amode_preg_mask(mem) & (1u32 << p.0)) == 0
-                                                && let Some((sz, imm)) = fold_movimm_to_storeimm(msz, value, op) =>
+                                                && let Some(folded) = {
+                                                    let p_dead = (live_after & (1u32 << p.0)) == 0;
+                                                    if !lc.has_volatile
+                                                        && p_dead
+                                                        && let MInst::Store { op, rs, mem } = mi
+                                                        && rd == rs
+                                                        && (amode_preg_mask(mem) & (1u32 << p.0)) == 0
+                                                        && let Some((sz, imm)) = fold_movimm_to_storeimm(msz, value, op)
+                                                    {
+                                                        Some(MInst::StoreImm { sz, imm, mem })
+                                                    } else {
+                                                        fold_dead_movimm_into_alu_cmp(mi, p, msz, value, p_dead)
+                                                    }
+                                                } =>
                                         {
-                                            let folded = MInst::StoreImm { sz, imm, mem };
                                             lc.insts[i as usize] = folded;
                                             mi = folded;
                                             ec.dead_inst[prev as usize] = true;
@@ -6365,7 +6793,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                             ec.dead_inst[prev as usize] = true;
                                             newly_dead = true;
                                         }
-                                        // Wave 14.4: Global-liveness dead/overwritten GPR `Mov(p_src -> p_dst)` forwarding.
+                                        // Wave 14.4 + 15.2: Global-liveness dead/overwritten GPR `Mov(p_src -> p_dst)` forwarding.
                                         MInst::Mov { rd, rm }
                                             if rd != rm
                                                 && let (Some(p_dst), Some(p_src)) = (rd.as_preg(), rm.as_preg())
@@ -6380,6 +6808,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                                     p_dst,
                                                     p_src,
                                                     (live_after & (1u32 << p_dst.0)) == 0,
+                                                    flags_live_after,
                                                 ) =>
                                         {
                                             lc.insts[i as usize] = folded;
@@ -6389,29 +6818,32 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                         }
                                         _ => {}
                                     }
+                                    }
                                 }
                             }
                         }
-                        if let Some(clob) = mi.clobbers(&lc.call_infos) {
-                            for p in clob.iter() {
+                        if !ec.dead_inst[i as usize] {
+                            if let Some(clob) = mi.clobbers(&lc.call_infos) {
+                                for p in clob.iter() {
+                                    if is_ra_preg(p) {
+                                        live &= !(1u32 << p.0);
+                                    }
+                                }
+                            }
+                            let mut uses_mask = 0u32;
+                            let mut defs_mask = 0u32;
+                            mi.visit_operands(&lc.call_infos, &mut |r, k| {
+                                let p = r.to_preg();
                                 if is_ra_preg(p) {
-                                    live &= !(1u32 << p.0);
+                                    if k == OperandKind::Use {
+                                        uses_mask |= 1u32 << p.0;
+                                    } else {
+                                        defs_mask |= 1u32 << p.0;
+                                    }
                                 }
-                            }
+                            });
+                            live = (live & !defs_mask) | uses_mask;
                         }
-                        let mut uses_mask = 0u32;
-                        let mut defs_mask = 0u32;
-                        mi.visit_operands(&lc.call_infos, &mut |r, k| {
-                            let p = r.to_preg();
-                            if is_ra_preg(p) {
-                                if k == OperandKind::Use {
-                                    uses_mask |= 1u32 << p.0;
-                                } else {
-                                    defs_mask |= 1u32 << p.0;
-                                }
-                            }
-                        });
-                        live = (live & !defs_mask) | uses_mask;
                     }
                 }
                 while ek > gap_start {
@@ -6420,6 +6852,74 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                         continue;
                     }
                     let e = edits[ek];
+                    // Wave 15.1b: Backward dead-destination retargeting of gap
+                    // `Edit(Reg(r1) -> Reg(r2))` into the immediately preceding pure
+                    // producer `prev` (`wave15` §2 T5-T10).
+                    if fold_reloads
+                        && i > mb.start
+                        && let (Loc::Reg(r1), Loc::Reg(r2)) = (e.from, e.to)
+                        && r1 != r2
+                        && is_ra_preg(r1)
+                        && is_ra_preg(r2)
+                        && is_xmm(r1) == is_xmm(r2)
+                        && (live & (1u32 << r1.0)) == 0
+                    {
+                        let mut iv_touched = 0u32;
+                        for k2 in gap_start..ek {
+                            if dead_edit[k2] {
+                                continue;
+                            }
+                            let e2 = edits[k2];
+                            if let Loc::Reg(q) = e2.to
+                                && is_ra_preg(q)
+                            {
+                                iv_touched |= 1u32 << q.0;
+                            }
+                            if let Loc::Reg(q) | Loc::RematBase(_, Some(q)) = e2.from
+                                && is_ra_preg(q)
+                            {
+                                iv_touched |= 1u32 << q.0;
+                            }
+                        }
+                        let mut prev = i - 1;
+                        let mut scan_ek = gap_start;
+                        while prev > mb.start && ec.dead_inst[prev as usize] {
+                            while scan_ek > 0 && edits[scan_ek - 1].gap == prev {
+                                scan_ek -= 1;
+                                if dead_edit[scan_ek] {
+                                    continue;
+                                }
+                                let e2 = edits[scan_ek];
+                                if let Loc::Reg(q) = e2.to
+                                    && is_ra_preg(q)
+                                {
+                                    iv_touched |= 1u32 << q.0;
+                                }
+                                if let Loc::Reg(q) | Loc::RematBase(_, Some(q)) = e2.from
+                                    && is_ra_preg(q)
+                                {
+                                    iv_touched |= 1u32 << q.0;
+                                }
+                            }
+                            prev -= 1;
+                        }
+                        if !ec.dead_inst[prev as usize]
+                            && (iv_touched & ((1u32 << r1.0) | (1u32 << r2.0))) == 0
+                            && let Some(new_prev) = retarget_producer_rd(
+                                lc.insts[prev as usize],
+                                r1,
+                                r2,
+                                e.class,
+                                ec.scratch_bool.get(prev as usize).copied().unwrap_or(true),
+                            )
+                        {
+                            lc.insts[prev as usize] = new_prev;
+                            dead_edit[ek] = true;
+                            any_edit_folded = true;
+                            newly_dead = true;
+                            continue;
+                        }
+                    }
                     if let Loc::Reg(p) = e.to
                         && is_ra_preg(p)
                     {
@@ -6826,6 +7326,7 @@ fn emit_body(
             let dup_cmp = peepholes() && em.matches_last_flags(&mi);
             if !dup_cmp
                 && i + 1 < mb.end
+                && !dead_inst.get(i as usize + 1).copied().unwrap_or(false)
                 && edits.get(ek).is_none_or(|e| e.gap != i + 1)
                 && let Some(d) = setcc_zero_first(mi, lc.insts[i as usize + 1], flags_after[i as usize + 1], &lc.call_infos)
                 && (em.u8_regs & (1u16 << d)) == 0
@@ -8041,6 +8542,15 @@ impl Emitter<'_> {
             let idx = intern_literal512(self.pool, [w(0), w(1), w(2), w(3)], 64);
             let at = self.vmovdqu512_ld(rd, Mem::rip());
             self.push_pool_fix(at, idx, false);
+        }
+        // Wave 15.0 (T1): keep `zero_xmms` consistent when `vconst512` writes a
+        // lower ZMM register (`0..16`), including via `remat(VConst512 -> Reg)`.
+        if rd < 16 {
+            if bits == [0; 8] {
+                self.zero_xmms |= 1u16 << rd;
+            } else {
+                self.zero_xmms &= !(1u16 << rd);
+            }
         }
     }
     /// Whether the function's features enable `kmov` at width `kw`.
@@ -10087,7 +10597,11 @@ impl Emitter<'_> {
                 if is_xmm(p) {
                     self.fconst(sz, hw(p), bits);
                 } else {
-                    let val = if sz == FSz::H { bits & 0xffff } else { bits };
+                    let val = match sz {
+                        FSz::H => bits & 0xffff,
+                        FSz::S => bits & 0xffff_ffff,
+                        FSz::D => bits,
+                    };
                     let d = hw(p);
                     if peepholes() && self.reg_const[d as usize] == Some(val) {
                         return Ok(());
@@ -10104,7 +10618,12 @@ impl Emitter<'_> {
             }
             (MInst::FConst { sz, bits, .. }, Loc::Stack(s)) => {
                 let m = self.spill(s);
-                self.store_imm64(m, if sz == FSz::H { bits & 0xffff } else { bits });
+                let val = match sz {
+                    FSz::H => bits & 0xffff,
+                    FSz::S => bits & 0xffff_ffff,
+                    FSz::D => bits,
+                };
+                self.store_imm64(m, val);
             }
             (MInst::VConst { bits, .. }, Loc::Reg(p)) if is_upper(p) => self.vconst_upper(p, &bits),
             (MInst::VConst256 { bits, .. }, Loc::Reg(p)) if is_upper(p) => self.vconst_upper(p, &bits),
@@ -10146,7 +10665,6 @@ impl Emitter<'_> {
             }
             (MInst::VConst512 { idx, .. }, Loc::Stack(s)) => {
                 self.vconst512(self.frame.xscratch, self.consts512[idx as usize]);
-                self.zero_xmms &= !(1u16 << self.frame.xscratch);
                 let m = self.spill(s);
                 self.vmovups512_st(self.frame.xscratch, m);
             }
@@ -10425,6 +10943,7 @@ impl Emitter<'_> {
         };
         let (ext, amt) = if abs { (2, 1) } else { (6, n) };
         self.vshift_imm(op, ext, self.frame.xscratch, self.frame.xscratch, amt);
+        self.zero_xmms &= !(1u16 << self.frame.xscratch);
         if self.frame.xscratch == 15 {
             self.xscratch_mask = Some((sz, abs));
         }
@@ -16866,17 +17385,17 @@ block0:
         //    for ALL condition codes (not just E/Ne), and exact-width `Load` rejects mismatched width.
         let cmp_rev = MInst::Cmp { sz: Sz::Q, rn: rr(RAX), rm: rr(RCX) };
         assert_eq!(
-            fold_dead_mem_load(cmp_rev, RAX, mem_rdi, Some(Sz::Q), true),
+            fold_dead_mem_load(cmp_rev, RAX, mem_rdi, Some(Sz::Q), true, false),
             Some(MInst::CmpMemRev { sz: Sz::Q, mem: mem_rdi, rm: rr(RCX) })
         );
         assert_eq!(
-            fold_dead_mem_load(MInst::Cmp { sz: Sz::L, rn: rr(RAX), rm: rr(RCX) }, RAX, mem_rdi, Some(Sz::B), true),
+            fold_dead_mem_load(MInst::Cmp { sz: Sz::L, rn: rr(RAX), rm: rr(RCX) }, RAX, mem_rdi, Some(Sz::B), true, false),
             None,
             "mismatched Load width (B8 vs L32) must NOT fold"
         );
         // Spill reload (`exact_sz = None`) allows little-endian narrowing (e.g. L32 on 8B spill).
         assert_eq!(
-            fold_dead_mem_load(MInst::Cmp { sz: Sz::L, rn: rr(RAX), rm: rr(RCX) }, RAX, AMode::Spill(0), None, true),
+            fold_dead_mem_load(MInst::Cmp { sz: Sz::L, rn: rr(RAX), rm: rr(RCX) }, RAX, AMode::Spill(0), None, true, false),
             Some(MInst::CmpMemRev { sz: Sz::L, mem: AMode::Spill(0), rm: rr(RCX) })
         );
 
@@ -17182,6 +17701,252 @@ block0:
         };
         compute_dead_insts(&mut lc3, &mut ec3);
         assert!(!ec3.dead_inst[0], "Ext(U32Q) before Shl(32) with LIVE flags (CF!) must NOT be elided");
+    }
+
+    #[test]
+    fn wave15_bugfixes_retarget_movimm_and_narrowload() {
+        let rr = Reg::preg;
+
+        // 1. Wave 15.0: `vconst512` & `sign_mask` keep `zero_xmms` consistent.
+        let frame = Frame {
+            win64: false,
+            win64_abi: false,
+            msvc: false,
+            avx: true,
+            avx2: true,
+            ymm: true,
+            zmm: true,
+            features: crate::X86Features { avx512f: true, ..crate::X86Features::default() },
+            needs_vzeroupper: false,
+            sysv_wide_param: false,
+            xscratch: 15,
+            needs_frame: true,
+            red_zone: false,
+            fp: true,
+            fp_bias: 0,
+            saved: Vec::new(),
+            saved_xmm: Vec::new(),
+            locals: 16,
+            realign: 0,
+            spill_off: Vec::new(),
+            funclet: false,
+            parent_slots: Vec::new(),
+            unwind_help: None,
+        };
+        let mut code = Vec::new();
+        let mut seh = Vec::new();
+        let mut pe = 0u32;
+        let mut cfi = Vec::new();
+        let mut lines = Vec::new();
+        let mut vt = ValueTables::default();
+        let mut jt = Vec::new();
+        let mut fixups = Vec::new();
+        let mut relocs = Vec::new();
+        let mut pool = Vec::new();
+        let mut pool_fix = Vec::new();
+        let mut ub = Vec::new();
+        let mut co = Vec::new();
+        let mut ap = Vec::new();
+        let mut em = Emitter {
+            seh_record: &mut seh,
+            prologue_end: &mut pe,
+            cfi_rows: &mut cfi,
+            insts: &[],
+            infos: &[],
+            asm: &[],
+            call_locs: &[],
+            inst_locs: &[],
+            cur_row: 0,
+            lines: &mut lines,
+            remat_def: &[],
+            table_values: &[],
+            short_tables: false,
+            consts512: &[],
+            consts256: &[],
+            value_tables: &mut vt,
+            jt_tables: &mut jt,
+            code: &mut code,
+            fixups: &mut fixups,
+            relocs: &mut relocs,
+            pool: &mut pool,
+            pool_fix: &mut pool_fix,
+            unwind_barriers: &mut ub,
+            call_offs: &mut co,
+            asm_pads: &mut ap,
+            frame: &frame,
+            slot_off: &[],
+            bound: vec![NONE; 4],
+            scratch_busy: false,
+            gap_flags_live: true,
+            xscratch_busy: false,
+            xscratch_mask: None,
+            r11_const: None,
+            zero_regs: 0,
+            u8_regs: 0,
+            u32_regs: 0,
+            reg_const: [None; 16],
+            reg_eq: [0; 16],
+            last_flags: None,
+            zero_xmms: (1u16 << 3) | (1u16 << 15),
+            rsp_bias: 0,
+            num_insts: 0,
+            darwin: false,
+            last_call: (NONE, 0),
+            call_sites: Vec::new(),
+            short_br: &[],
+            br_ord: 0,
+            trap_at: NONE,
+            epilogue_at: NONE,
+            epilogue_len: 0,
+            epilogue_vzero_at: NONE,
+            epilogue_vzero_len: 0,
+            dirty_upper: false,
+            cold: false,
+            cur_src_block: NONE,
+            dead_end: NONE,
+            setcc_zeroed: false,
+            in_pre_prologue: false,
+            min_size: false,
+            loop_header_of: &mut [],
+            label_falls_in: &mut [],
+            loop_of: &[],
+            loop_parent: &[],
+            u64tof_stubs: Vec::new(),
+            fminmax_stubs: Vec::new(),
+            ftoint_stubs: Vec::new(),
+            allow_cold_stubs: false,
+            entry_tests: &[],
+            last_fuse_start: NONE,
+            last_fuse_end: NONE,
+            carry_live: true,
+        };
+        em.vconst512(3, [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(em.zero_xmms & (1u16 << 3), 0, "non-zero vconst512 must clear zero_xmms bit");
+        em.vconst512(3, [0; 8]);
+        assert_ne!(em.zero_xmms & (1u16 << 3), 0, "zero vconst512 must set zero_xmms bit");
+        em.sign_mask(FSz::D, false);
+        assert_eq!(em.zero_xmms & (1u16 << 15), 0, "sign_mask must clear xscratch from zero_xmms");
+
+        // 2. Wave 15.1–15.4 positive tests inside `compute_dead_insts`.
+        let mut lc = LowerCtx::default();
+        lc.call_infos.push(CallInfo::default());
+        lc.insts = vec![
+            // [0..2] Wave 15.1a: `Load(R8, [RDI]) ; Mov(R9, R8)` -> `Load(R9, [RDI])`
+            MInst::Load { op: LoadOp::Q64, rd: rr(R8), mem: AMode::Base { base: rr(RDI), disp: 0 } },
+            MInst::Mov { rd: rr(R9), rm: rr(R8) },
+            // [2..4] Wave 15.2: `Mov(R10, R9) ; Alu(Add, RAX, RAX, R10)` -> `Alu(Add, RAX, RAX, R9)`
+            MInst::Mov { rd: rr(R10), rm: rr(R9) },
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rr(RAX), rn: rr(RAX), rm: rr(R10) },
+            // [4..6] Wave 15.3: `MovImm(RCX, 0) ; Cmp(Q, RAX, RCX)` -> `CmpImm(Q, RAX, 0)`
+            MInst::MovImm { sz: Sz::L, rd: rr(RCX), value: 0 },
+            MInst::Cmp { sz: Sz::Q, rn: rr(RAX), rm: rr(RCX) },
+            // [6..8] Wave 15.4a: `Load(U8, RDX, [RSI]) ; TestImm(L, RDX, 0x40)` -> `TestMemImm(B, [RSI], 0x40)`
+            MInst::Load { op: LoadOp::U8, rd: rr(RDX), mem: AMode::Base { base: rr(RSI), disp: 0 } },
+            MInst::TestImm { sz: Sz::L, rn: rr(RDX), imm: 0x40 },
+            // [8..11] Wave 15.4b: `Load(U8, RDX, [RSI+1]) ; CmpImm(L, RDX, 0x2B) ; CondBr(E)` -> `CmpMemImm(B, [RSI+1], 0x2B)`
+            MInst::Load { op: LoadOp::U8, rd: rr(RDX), mem: AMode::Base { base: rr(RSI), disp: 1 } },
+            MInst::CmpImm { sz: Sz::L, rn: rr(RDX), imm: 0x2B },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 1 },
+            // Block 1: [11] Ret
+            MInst::Ret { info: 0 },
+        ];
+        lc.mblocks.push(MBlock {
+            id: 0, start: 0, end: 11, params: (0, 0), args: (0, 0),
+            cold: false, sunk: false, shared_tail: false, ir_block: NONE,
+        });
+        lc.mblocks.push(MBlock {
+            id: 1, start: 11, end: 12, params: (0, 0), args: (0, 0),
+            cold: false, sunk: false, shared_tail: false, ir_block: NONE,
+        });
+        lc.num_mblock_ids = 2;
+        lc.emit_seq = vec![0, 1];
+        let mut flags_live = vec![false; lc.insts.len()];
+        flags_live[9] = true; // CondBr at [10] reads flags from CmpImm at [9]
+        let mut ec = EmitCtx {
+            forward: vec![0, 1],
+            scratch_bool: flags_live,
+            ..Default::default()
+        };
+        compute_dead_insts(&mut lc, &mut ec);
+
+        assert!(ec.dead_inst[0] && ec.dead_inst[1] && ec.dead_inst[2], "4-insn chain Load+Mov+Mov+Add must collapse completely");
+        assert_eq!(
+            lc.insts[3],
+            MInst::AluMem { op: AluOp::Add, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX), mem: AMode::Base { base: rr(RDI), disp: 0 } },
+            "Wave 15.1+15.2+13.2 fixpoint must collapse Load+Mov+Mov+Add into 1 AluMem"
+        );
+        assert!(ec.dead_inst[4], "Wave 15.3 must fold dead MovImm(0) into CmpImm(0)");
+        assert_eq!(lc.insts[5], MInst::CmpImm { sz: Sz::Q, rn: rr(RAX), imm: 0 });
+        assert!(ec.dead_inst[6], "Wave 15.4a must fold dead Load(U8) + TestImm(0x40) into TestMemImm(B)");
+        assert_eq!(
+            lc.insts[7],
+            MInst::TestMemImm { sz: Sz::B, mem: AMode::Base { base: rr(RSI), disp: 0 }, imm: 0x40 }
+        );
+        assert!(ec.dead_inst[8], "Wave 15.4b must fold dead Load(U8) + CmpImm(0x2B) before CondBr(E)");
+        assert_eq!(
+            lc.insts[9],
+            MInst::CmpMemImm { sz: Sz::B, mem: AMode::Base { base: rr(RSI), disp: 1 }, imm: 0x2B }
+        );
+
+        // 3. Wave 15.1b: Gap `Edit(R8 -> RAX)` before `Ret` retargets preceding `Lea` directly into `RAX`.
+        let mut lc_e = LowerCtx::default();
+        lc_e.call_infos.push(CallInfo::default());
+        lc_e.insts = vec![
+            MInst::Lea { sz: Sz::Q, rd: rr(R8), mem: AMode::Base { base: rr(RDI), disp: 16 } },
+            MInst::Ret { info: 0 },
+        ];
+        lc_e.mblocks.push(MBlock {
+            id: 0, start: 0, end: 2, params: (0, 0), args: (0, 0),
+            cold: false, sunk: false, shared_tail: false, ir_block: NONE,
+        });
+        lc_e.num_mblock_ids = 1;
+        lc_e.emit_seq = vec![0];
+        let mut ec_e = EmitCtx {
+            forward: vec![0],
+            scratch_bool: vec![false, false],
+            ..Default::default()
+        };
+        ec_e.ra_out.edits.push(forge_codegen::regalloc::Edit {
+            gap: 1,
+            from: Loc::Reg(R8),
+            to: Loc::Reg(RAX),
+            class: RegClass::Int,
+        });
+        compute_dead_insts(&mut lc_e, &mut ec_e);
+        assert_eq!(lc_e.insts[0], MInst::Lea { sz: Sz::Q, rd: rr(RAX), mem: AMode::Base { base: rr(RDI), disp: 16 } });
+        assert!(ec_e.ra_out.edits.is_empty(), "Wave 15.1b must retarget Lea into RAX and drop gap Edit");
+
+        // 4. Negative guards:
+        //    (a) `Load(U8) + CmpImm(L, 0x80)` before signed `CondBr(L)` MUST NOT fold (`T26`).
+        //    (b) `MovImm(Q, 0x8000_0000) + Cmp(Q)` MUST NOT fold into sign-extended `CmpImm(Q)` (`T21`).
+        let mut lc_neg = LowerCtx::default();
+        lc_neg.call_infos.push(CallInfo::default());
+        lc_neg.insts = vec![
+            MInst::MovImm { sz: Sz::Q, rd: rr(RCX), value: 0x8000_0000 },
+            MInst::Cmp { sz: Sz::Q, rn: rr(RAX), rm: rr(RCX) },
+            MInst::Load { op: LoadOp::U8, rd: rr(RDX), mem: AMode::Base { base: rr(RSI), disp: 0 } },
+            MInst::CmpImm { sz: Sz::L, rn: rr(RDX), imm: 0x80 },
+            MInst::CondBr { cc: Cc::L, taken: 1, not_taken: 1 },
+            MInst::Ret { info: 0 },
+        ];
+        lc_neg.mblocks.push(MBlock {
+            id: 0, start: 0, end: 5, params: (0, 0), args: (0, 0),
+            cold: false, sunk: false, shared_tail: false, ir_block: NONE,
+        });
+        lc_neg.mblocks.push(MBlock {
+            id: 1, start: 5, end: 6, params: (0, 0), args: (0, 0),
+            cold: false, sunk: false, shared_tail: false, ir_block: NONE,
+        });
+        lc_neg.num_mblock_ids = 2;
+        lc_neg.emit_seq = vec![0, 1];
+        let mut ec_neg = EmitCtx {
+            forward: vec![0, 1],
+            scratch_bool: vec![false, false, false, true, false, false],
+            ..Default::default()
+        };
+        compute_dead_insts(&mut lc_neg, &mut ec_neg);
+        assert!(!ec_neg.dead_inst[0], "64-bit MovImm(0x8000_0000) must NOT fold into sign-extended CmpImm(Q)");
+        assert!(!ec_neg.dead_inst[2], "Load(U8) + CmpImm(0x80) before signed CondBr(L) must NOT fold to CmpMemImm(B)");
     }
 
 }

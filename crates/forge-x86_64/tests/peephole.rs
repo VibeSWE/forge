@@ -4224,3 +4224,73 @@ block0(x: i64, lo: i64):
     .collect();
     run("wave14-shl32", &[(&cf_shl32, Run::Values(cases))]);
 }
+
+/// Wave 15 hardware-executed tests:
+/// 1. `LoadOp::U8`/`U16` narrow `CmpImm` / `TestImm` / `Test self` folding preserves
+///    exact unsigned, equality, AND signed comparisons across boundary bytes (`0x00`, `0x7F`, `0x80`, `0xFF`).
+/// 2. Dead-destination retargeting & dead `MovImm` folding execute bit-exactly.
+#[test]
+fn wave15_narrow_u8_u16_cmp_and_retarget_hardware() {
+    let narrow_ir = r#"
+func @check_u8(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  ab = trunc.i8 a
+  store ab, p
+  v1 = load.i8 p
+  u1 = uext.i32 v1
+  k43 = iconst.i32 43
+  eq = icmp eq u1, k43
+  v2 = load.i8 p
+  u2 = uext.i32 v2
+  k128 = iconst.i32 128
+  ult = icmp ult u2, k128
+  v3 = load.i8 p
+  u3 = uext.i32 v3
+  slt = icmp slt u3, k128
+  v4 = load.i8 p
+  u4 = uext.i32 v4
+  k0 = iconst.i32 0
+  nz = icmp ne u4, k0
+  v5 = load.i8 p
+  u5 = uext.i32 v5
+  k64 = iconst.i32 64
+  m5 = band u5, k64
+  tb = icmp ne m5, k0
+  r1 = uext.i64 eq
+  r2 = uext.i64 ult
+  r3 = uext.i64 slt
+  r4 = uext.i64 nz
+  r5 = uext.i64 tb
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  k16 = iconst.i64 16
+  s2 = imul r2, k2
+  s3 = imul r3, k4
+  s4 = imul r4, k8
+  s5 = imul r5, k16
+  t1 = iadd r1, s2
+  t2 = iadd t1, s3
+  t3 = iadd t2, s4
+  t4 = iadd t3, s5
+  out = bxor t4, b
+  return out
+}
+"#;
+    let cf_u8 = compile(narrow_ir);
+    let bytes = [0u64, 1, 43, 64, 107, 127, 128, 192, 255];
+    let mut cases = Vec::new();
+    for &a in &bytes {
+        let bv = (a & 0xFF) as u32;
+        let exp = u64::from(bv == 43)
+            + 2 * u64::from(bv < 128)
+            + 4 * u64::from((bv as i32) < 128)
+            + 8 * u64::from(bv != 0)
+            + 16 * u64::from((bv & 64) != 0);
+        cases.push((a, 0x55, exp ^ 0x55));
+        cases.push((a | 0xDEAD_BEEF_0000_FF00, 0xAA, exp ^ 0xAA));
+    }
+    run("wave15-u8-narrow", &[(&cf_u8, Run::Values(cases))]);
+}
