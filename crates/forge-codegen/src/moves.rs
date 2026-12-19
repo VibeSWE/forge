@@ -8,7 +8,24 @@
 //! [`crate::RegClass`], so the ISA knows how many bits to copy); the move
 //! saving a location into the scratch gets the tag of the value it saves.
 
-use crate::reg::PReg;
+use crate::reg::{PReg, RegClass};
+
+/// Tag metadata used by [`sequentialize_with_fanout`] to choose cheaper
+/// cycle-break victims.
+pub(crate) trait MoveTag: Copy + std::fmt::Debug + Eq {
+    /// Whether saving a value with this tag to [`Loc::Scratch`] requires a
+    /// wide (16-byte) stack scratch slot.
+    fn is_wide(self) -> bool {
+        false
+    }
+}
+
+impl MoveTag for RegClass {
+    #[inline]
+    fn is_wide(self) -> bool {
+        self == RegClass::Vector
+    }
+}
 
 /// A value location after register allocation.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -68,17 +85,17 @@ pub fn sequentialize<T: Copy + std::fmt::Debug>(
     work: &mut Vec<(Loc, Loc, T)>,
     out: &mut Vec<(Loc, Loc, T)>,
 ) {
-    sequence(moves, work, out, |_, _| false);
+    sequence(moves, work, out, |_, _| false, |_| false);
 }
 
 /// As in [`sequentialize`], with permission to reuse a completed register
 /// copy when its tag describes the same value width as the pending read.
-pub(crate) fn sequentialize_with_fanout<T: Copy + std::fmt::Debug + Eq>(
+pub(crate) fn sequentialize_with_fanout<T: MoveTag>(
     moves: &[(Loc, Loc, T)],
     work: &mut Vec<(Loc, Loc, T)>,
     out: &mut Vec<(Loc, Loc, T)>,
 ) {
-    sequence(moves, work, out, |a, b| a == b);
+    sequence(moves, work, out, |a, b| a == b, T::is_wide);
 }
 
 fn sequence<T: Copy + std::fmt::Debug>(
@@ -86,6 +103,7 @@ fn sequence<T: Copy + std::fmt::Debug>(
     work: &mut Vec<(Loc, Loc, T)>,
     out: &mut Vec<(Loc, Loc, T)>,
     can_reuse: impl Fn(T, T) -> bool,
+    is_wide: impl Fn(T) -> bool,
 ) {
     let start = out.len();
     work.clear();
@@ -135,8 +153,31 @@ fn sequence<T: Copy + std::fmt::Debug>(
         // Only cycles remain: save one destination in the scratch location
         // (with the tag of the value it holds, i.e. of a move reading it)
         // and redirect its readers.
-        let d = work[0].1;
-        let tag = work.iter().find(|m| m.0.reads(d)).map_or(work[0].2, |m| m.2);
+        // Choose the victim prioritizing:
+        //   (a) a destination whose readers are not wide (`tag != Vector`),
+        //       avoiding a 16B stack scratch slot on mixed Float/Vector cycles;
+        //   (b) a `Loc::Stack(s)` that is the source of a `Stack -> Stack`
+        //       move, eliminating a mem-to-mem copy.
+        let mut d = work[0].1;
+        let mut best_score = (false, false);
+        for &(_, cand, _) in work.iter() {
+            let not_wide = !work.iter().any(|m| m.0.reads(cand) && is_wide(m.2));
+            let breaks_stack_to_stack = matches!(cand, Loc::Stack(_))
+                && work.iter().any(|m| m.0 == cand && matches!(m.1, Loc::Stack(_)));
+            let score = (not_wide, breaks_stack_to_stack);
+            if score > best_score {
+                best_score = score;
+                d = cand;
+                if score == (true, true) {
+                    break;
+                }
+            }
+        }
+        let tag = work
+            .iter()
+            .find(|m| m.0.reads(d) && is_wide(m.2))
+            .or_else(|| work.iter().find(|m| m.0.reads(d)))
+            .map_or(work[0].2, |m| m.2);
         out.push((d, Loc::Scratch, tag));
         for m in work.iter_mut() {
             if m.0 == d {
@@ -153,6 +194,13 @@ fn sequence<T: Copy + std::fmt::Debug>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl MoveTag for () {}
+    impl MoveTag for bool {
+        fn is_wide(self) -> bool {
+            self
+        }
+    }
 
     fn run(moves: &[(Loc, Loc)]) -> Vec<(Loc, Loc, ())> {
         let mut out = Vec::new();
@@ -281,5 +329,93 @@ mod tests {
         );
         // Mixed cycle: r1 <- r2 + 8, r2 <- r1.
         sim(&[(Loc::RematBase(0, Some(PReg(2))), r(1), ()), (r(1), r(2), ())], &[8]);
+    }
+
+    fn sim_regclass(moves: &[(Loc, Loc, RegClass)]) -> Vec<(Loc, Loc, RegClass)> {
+        let mut work = Vec::new();
+        let mut out = Vec::new();
+        sequentialize_with_fanout(moves, &mut work, &mut out);
+        let key = |l: Loc| match l {
+            Loc::Reg(p) => p.0 as usize,
+            Loc::Stack(s) => 100 + s as usize,
+            Loc::Scratch => 999,
+            Loc::Remat(v) => 500 + v as usize,
+            Loc::RematBase(_, _) => unreachable!(),
+        };
+        // Track (lo, hi) 128-bit state so Float (64-bit) vs Vector (128-bit)
+        // width preservation is verified as well as permutation equivalence.
+        let mut st: Vec<(u64, u64)> = (0..1000).map(|i| (i as u64, (i as u64) + 10_000)).collect();
+        let init = st.clone();
+        for &(s, d, cls) in &out {
+            let v = st[key(s)];
+            st[key(d)] = match cls {
+                RegClass::Vector => v,
+                RegClass::Int | RegClass::Float => (v.0, 0),
+            };
+        }
+        for &(s, d, cls) in moves {
+            let want = init[key(s)];
+            match cls {
+                RegClass::Vector => assert_eq!(st[key(d)], want, "{moves:?} -> {out:?}"),
+                RegClass::Int | RegClass::Float => assert_eq!(st[key(d)].0, want.0, "{moves:?} -> {out:?}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cycle_break_avoids_vector_scratch_on_mixed_float_vector_cycles() {
+        let r = |n| Loc::Reg(PReg(n));
+        // Put the Vector-read destination first (`r(0)` is read by `r(0) -> r(1)`
+        // with RegClass::Vector, whereas `r(1)` is read with RegClass::Float).
+        let moves2 = [(r(1), r(0), RegClass::Float), (r(0), r(1), RegClass::Vector)];
+        let out2 = sim_regclass(&moves2);
+        assert!(
+            out2.iter().all(|&(s, d, cls)| !(cls == RegClass::Vector && (s == Loc::Scratch || d == Loc::Scratch))),
+            "2-cycle must not spill Vector to Scratch: {out2:?}"
+        );
+
+        // 3-cycle with two Vector edges and one Float edge last in input order.
+        let moves3 = [
+            (r(2), r(0), RegClass::Float),
+            (r(0), r(1), RegClass::Vector),
+            (r(1), r(2), RegClass::Vector),
+        ];
+        let out3 = sim_regclass(&moves3);
+        assert!(
+            out3.iter().all(|&(s, d, cls)| !(cls == RegClass::Vector && (s == Loc::Scratch || d == Loc::Scratch))),
+            "3-cycle must pick Float-read victim r(2) to avoid Vector scratch: {out3:?}"
+        );
+    }
+
+    #[test]
+    fn cycle_break_prefers_stack_source_of_stack_to_stack_move() {
+        let r = |n| Loc::Reg(PReg(n));
+        // Cycle: Reg(0) -> Stack(0) -> Stack(1) -> Reg(0).
+        // Put Stack(1) -> Reg(0) first so naive work[0].1 would pick Reg(0)
+        // and leave the mem-to-mem move Stack(0) -> Stack(1) intact.
+        let moves = [
+            (Loc::Stack(1), r(0), RegClass::Int),
+            (r(0), Loc::Stack(0), RegClass::Int),
+            (Loc::Stack(0), Loc::Stack(1), RegClass::Int),
+        ];
+        let out = sim_regclass(&moves);
+        assert!(
+            !out.iter().any(|&(s, d, _)| matches!((s, d), (Loc::Stack(_), Loc::Stack(_)))),
+            "picking Stack(0) as victim must eliminate all Stack->Stack copies: {out:?}"
+        );
+
+        // Priority check: avoiding Vector scratch outranks breaking a Vector
+        // Stack->Stack edge when a non-Vector victim exists in the same cycle.
+        let mixed = [
+            (Loc::Stack(0), Loc::Stack(1), RegClass::Vector),
+            (Loc::Stack(1), r(0), RegClass::Float),
+            (r(0), Loc::Stack(0), RegClass::Vector),
+        ];
+        let out_mixed = sim_regclass(&mixed);
+        assert!(
+            out_mixed.iter().all(|&(s, d, cls)| !(cls == RegClass::Vector && (s == Loc::Scratch || d == Loc::Scratch))),
+            "avoiding Vector scratch must outrank breaking a Vector Stack->Stack move: {out_mixed:?}"
+        );
     }
 }

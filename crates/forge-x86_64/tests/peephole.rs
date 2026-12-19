@@ -31,10 +31,16 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
-/// `mov qword ptr [..], imm32` through a register without REX.B (the
-/// functions here address through `rdi`, `rsp` and `rbp`).
+/// Scalar 64-bit constant stores: `mov qword ptr [..], imm32` (`48 c7`) or
+/// cached-zero `mov qword ptr [..], r11` (`4c 89` with ModRM reg=3, mod!=3).
 fn imm_q_stores(f: &CompiledFunction) -> usize {
-    count(&f.code, &[0x48, 0xc7])
+    let imm = count(&f.code, &[0x48, 0xc7]);
+    let r11 = f
+        .code
+        .windows(3)
+        .filter(|w| w[0] == 0x4c && w[1] == 0x89 && (w[2] & 0xc0) != 0xc0 && ((w[2] >> 3) & 7) == 3)
+        .count();
+    imm + r11
 }
 /// `movups [..], xmm` (also the tail of `movss` / `movsd` stores).
 fn sse_stores(f: &CompiledFunction) -> usize {
@@ -2980,4 +2986,277 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     let (_, f) = m.defined_funcs().next().unwrap();
     let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
     assert_eq!(cf_oz.align, 1, "-Oz function must stay 1-byte aligned");
+}
+
+#[test]
+fn test_mem_imm_byte_lane_high_dword_and_reg_bit7() {
+    // 1. Single byte lane k in 1..7 on i64: `testb [rdi + 5], 0x12` (`f6 47 05 12`).
+    let lane5 = r#"
+func @lane5(i64) -> i8 export {
+block0(p: i64):
+  v = load.i64 p
+  m = iconst.i64 19791209299968
+  a = band v, m
+  z = iconst.i64 0
+  r = icmp ne a, z
+  return r
+}
+"#; // 0x12 << 40 == 19_791_209_299_968
+    let cf = compile(lane5);
+    assert!(
+        cf.code.windows(4).any(|w| w == [0xf6, 0x47, 0x05, 0x12]),
+        "expected `test byte ptr [rdi + 5], 0x12`: {:02x?}",
+        cf.code
+    );
+
+    // 2. Single byte lane k = 1 on i16: `testb [rdi + 1], 0x04` (`f6 47 01 04`).
+    let lane1_16 = r#"
+func @lane1_16(i64) -> i8 export {
+block0(p: i64):
+  v = load.i16 p
+  m = iconst.i16 1024
+  a = band v, m
+  z = iconst.i16 0
+  r = icmp ne a, z
+  return r
+}
+"#;
+    let cf = compile(lane1_16);
+    assert!(
+        cf.code.windows(4).any(|w| w == [0xf6, 0x47, 0x01, 0x04]),
+        "expected `test byte ptr [rdi + 1], 0x04`: {:02x?}",
+        cf.code
+    );
+
+    // 3. High dword on i64 (`0x0102_0000_0000`): `testl [rdi + 4], 0x0102` (`f7 47 04 02 01 00 00`).
+    let hi32 = r#"
+func @hi32(i64) -> i8 export {
+block0(p: i64):
+  v = load.i64 p
+  m = iconst.i64 1108101562368
+  a = band v, m
+  z = iconst.i64 0
+  r = icmp ne a, z
+  return r
+}
+"#; // 0x0102 << 32 == 1_108_101_562_368
+    let cf = compile(hi32);
+    assert!(
+        cf.code.windows(7).any(|w| w == [0xf7, 0x47, 0x04, 0x02, 0x01, 0x00, 0x00]),
+        "expected `test dword ptr [rdi + 4], 0x0102`: {:02x?}",
+        cf.code
+    );
+
+    // 4. Volatile load must NOT fold into narrowed `TestMemImm`.
+    let vol = r#"
+func @vol(i64) -> i8 export {
+block0(p: i64):
+  v = load.i64 volatile p
+  m = iconst.i64 19791209299968
+  a = band v, m
+  z = iconst.i64 0
+  r = icmp ne a, z
+  return r
+}
+"#;
+    let cf = compile(vol);
+    assert!(
+        !cf.code.windows(4).any(|w| w == [0xf6, 0x47, 0x05, 0x12]),
+        "volatile load must not fold into byte-lane TestMemImm: {:02x?}",
+        cf.code
+    );
+
+    // 5. Register bit == 7 (`0x80`): `test dil, dil; sets al` (`40 84 ff 0f 98 c0`) across widths.
+    for ty in ["i8", "i16", "i32", "i64"] {
+        let reg7 = format!(
+            "func @bit7_{ty}({ty}) -> i8 export {{\nblock0(x: {ty}):\n  m = iconst.{ty} 128\n  a = band x, m\n  z = iconst.{ty} 0\n  r = icmp ne a, z\n  return r\n}}\n"
+        );
+        let cf = compile(&reg7);
+        assert!(
+            cf.code.windows(3).any(|w| w == [0x40, 0x84, 0xff]),
+            "{ty}: expected `test dil, dil` (`40 84 ff`): {:02x?}",
+            cf.code
+        );
+        assert!(
+            cf.code.windows(2).any(|w| w == [0x0f, 0x98]),
+            "{ty}: expected `sets` (`0f 98`): {:02x?}",
+            cf.code
+        );
+    }
+}
+
+#[test]
+fn branchless_select_sar_sbb_adc_and_fcmov_reuse_commutes() {
+    // 1. `select(x <s 0, -1, 0)` -> single `sar rax, 63` (no `cmov`).
+    let sar64 = r#"
+func @sign_mask64(i64) -> i64 export {
+block0(x: i64):
+  z = iconst.i64 0
+  m1 = iconst.i64 -1
+  c = icmp slt x, z
+  r = select c, m1, z
+  return r
+}
+"#;
+    let cf = compile(sar64);
+    assert!(
+        cf.code.windows(4).any(|w| w == [0x48, 0xc1, 0xf8, 63]),
+        "expected `sar rax, 63`: {:02x?}",
+        cf.code
+    );
+    assert!(!cf.code.windows(2).any(|w| w[0] == 0x0f && (0x40..=0x4f).contains(&w[1])), "no cmov expected: {:02x?}", cf.code);
+
+    // 2. `select(a <u b, -1, 0)` -> `cmp rdi, rsi; sbb rax, rax`.
+    let ult_mask = r#"
+func @ult_mask(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  z = iconst.i64 0
+  m1 = iconst.i64 -1
+  c = icmp ult a, b
+  r = select c, m1, z
+  return r
+}
+"#;
+    let cf = compile(ult_mask);
+    assert!(
+        cf.code.windows(3).any(|w| w == [0x48, 0x19, 0xc0]),
+        "expected `sbb rax, rax` (`48 19 c0`): {:02x?}",
+        cf.code
+    );
+
+    // 3. `select(x == 0, -1, 0)` (narrow i8 -> i64) -> `cmp dil, 1; sbb rax, rax`.
+    let eq0_mask = r#"
+func @eq0_mask(i8) -> i64 export {
+block0(x: i8):
+  zb = iconst.i8 0
+  z = iconst.i64 0
+  m1 = iconst.i64 -1
+  c = icmp eq x, zb
+  r = select c, m1, z
+  return r
+}
+"#;
+    let cf = compile(eq0_mask);
+    assert!(
+        cf.code.windows(3).any(|w| w == [0x48, 0x19, 0xc0]),
+        "expected `sbb rax, rax`: {:02x?}",
+        cf.code
+    );
+
+    // 4. `select(x != 0, -1, 0)` -> `neg; sbb rax, rax` (NegFlags preserved through machine_dce!).
+    let ne0_mask = r#"
+func @ne0_mask(i64) -> i64 export {
+block0(x: i64):
+  z = iconst.i64 0
+  m1 = iconst.i64 -1
+  c = icmp ne x, z
+  r = select c, m1, z
+  return r
+}
+"#;
+    let cf = compile(ne0_mask);
+    assert!(
+        cf.code.windows(3).any(|w| w[0] == 0x48 && w[1] == 0xf7 && (w[2] & 0xf8) == 0xd8),
+        "expected `neg r64` (`48 f7 /3`): {:02x?}",
+        cf.code
+    );
+    assert!(
+        cf.code.windows(3).any(|w| w == [0x48, 0x19, 0xc0]),
+        "expected `sbb rax, rax`: {:02x?}",
+        cf.code
+    );
+
+    // 5. Constant unit-step `select(a <u b, 10, 9)` -> `adc rax, 0` (`48 83 d0 00`).
+    let step_const = r#"
+func @step_const(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k0 = iconst.i64 9
+  k1 = iconst.i64 10
+  c = icmp ult a, b
+  r = select c, k1, k0
+  return r
+}
+"#;
+    let cf = compile(step_const);
+    assert!(
+        cf.code.windows(4).any(|w| w == [0x48, 0x83, 0xd0, 0x00]),
+        "expected `adc rax, 0` (`48 83 d0 00`): {:02x?}",
+        cf.code
+    );
+
+    // 6. Non-constant unit-step `select(a <u b, x + 1, x)` -> `adc rax, 0` and `x - 1` -> `sbb rax, 0`.
+    let step_inc = r#"
+func @step_inc(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, x: i64):
+  one = iconst.i64 1
+  x1 = iadd x, one
+  c = icmp ult a, b
+  r = select c, x1, x
+  return r
+}
+"#;
+    let cf = compile(step_inc);
+    assert!(
+        cf.code.windows(4).any(|w| w == [0x48, 0x83, 0xd0, 0x00]),
+        "expected `adc rax, 0`: {:02x?}",
+        cf.code
+    );
+
+    let step_dec = r#"
+func @step_dec(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, x: i64):
+  one = iconst.i64 1
+  x1 = isub x, one
+  c = icmp ult a, b
+  r = select c, x1, x
+  return r
+}
+"#;
+    let cf = compile(step_dec);
+    assert!(
+        cf.code.windows(4).any(|w| w == [0x48, 0x83, 0xd8, 0x00]),
+        "expected `sbb rax, 0`: {:02x?}",
+        cf.code
+    );
+
+    // 7. Narrow i8 result select must NOT use 32-bit `adc` (`cex_narrow_i8_adc_upper_bits`).
+    let narrow_i8 = r#"
+func @narrow_i8(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k0 = iconst.i8 255
+  k1 = iconst.i8 0
+  c = icmp ult a, b
+  r = select c, k1, k0
+  return r
+}
+"#;
+    let cf = compile(narrow_i8);
+    assert!(
+        !cf.code.windows(3).any(|w| w == [0x83, 0xd0, 0x00] || w == [0x83, 0xd8, 0x00]),
+        "narrow i8 select must not emit 32-bit adc/sbb: {:02x?}",
+        cf.code
+    );
+
+    // 8. `FCmov::reuse_commutes()` is true for every `Cc` (including `FEq`/`FNe`) and
+    // skips the initial copy when `rd` reuses `rm` (e.g. `select(cond, y, x)` returning `xmm0`).
+    use forge_codegen::Reg;
+    use forge_x86_64::inst::{Cc, MInst};
+    use forge_x86_64::regs::xmm;
+    for cc in [Cc::E, Cc::Ne, Cc::A, Cc::Ae, Cc::B, Cc::Be, Cc::FEq, Cc::FNe] {
+        let fcmov = MInst::FCmov { cc, rd: Reg::preg(xmm(0)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(0)) };
+        assert!(fcmov.reuse_commutes(), "{cc:?}");
+    }
+    let fcmov_ir = r#"
+func @fselect_reuse_rm(i64, f64, f64) -> f64 export {
+block0(c: i64, x: f64, y: f64):
+  z = iconst.i64 0
+  p = icmp ne c, z
+  r = select p, y, x
+  return r
+}
+"#;
+    let cf = compile(fcmov_ir);
+    // `x` is already in `xmm0` (`rm`); `rd` reuses `xmm0`, so only ONE `movaps` (`0f 28`) is emitted!
+    let movaps_count = cf.code.windows(2).filter(|w| *w == [0x0f, 0x28]).count();
+    assert_eq!(movaps_count, 1, "expected 1 movaps when FCmov reuses rm (xmm0): {:02x?}", cf.code);
 }

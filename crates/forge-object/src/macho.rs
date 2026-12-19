@@ -9,7 +9,7 @@ use object::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::fold::{ANON_DATA_PREFIX, content_keys, fold_identical_tagged};
+use crate::fold::{ANON_DATA_PREFIX, content_keys, data_rep_align, fold_identical_tagged, func_rep_props};
 use crate::{ObjectError, ObjectOptions};
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
@@ -151,8 +151,9 @@ fn build<'a>(
         }
         defined[id.index()] = true;
     }
-    let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[], &[]);
+    let (rep_func_align, rep_cold) = func_rep_props(funcs, &fcanon);
+    let rep_data_align = data_rep_align(decls, &dcanon);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // A folded local function has no symbol of its own: references go to
     // its representative. Other folded functions are aliases of it.
@@ -282,7 +283,7 @@ fn build<'a>(
     // copy of those of all the objects it links, and the `l` prefix
     // (linker-private) keeps the name out of the linked symbol table.
     let keys = if opts.fold_identical && std::env::var_os("FORGE_NO_CONST_KEYS").is_none() {
-        content_keys(decls, &dcanon)
+        content_keys(decls, &dcanon, &rep_data_align)
     } else {
         vec![None; decls.datas.len()]
     };
@@ -388,8 +389,8 @@ fn build<'a>(
     let mut has_cold = false;
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] == k as u32 {
-            let align = cf.align.max(min_align as u32) as usize;
-            let (cap, max_align) = if cf.cold {
+            let align = rep_func_align[k].max(min_align as u32) as usize;
+            let (cap, max_align) = if rep_cold[k] {
                 has_cold = true;
                 (&mut cold_cap, &mut cold_align)
             } else {
@@ -423,13 +424,13 @@ fn build<'a>(
             func_loc.push((sec, off, len));
             continue;
         }
-        let (sec, buf) = if cf.cold {
+        let (sec, buf) = if rep_cold[k] {
             (text_cold.unwrap(), &mut cold_data)
         } else {
             (text, &mut text_data)
         };
         let pad_byte = if x86 { 0xCC } else { 0 };
-        let align = cf.align.max(min_align as u32) as usize;
+        let align = rep_func_align[k].max(min_align as u32) as usize;
         let rem = buf.len() % align;
         if rem != 0 {
             buf.resize(buf.len() + (align - rem), pad_byte);
@@ -460,7 +461,7 @@ fn build<'a>(
     let mut order: Vec<usize> = (0..decls.datas.len()).collect();
     order.sort_by_key(|&i| {
         let d = &decls.datas[i];
-        std::cmp::Reverse(if d.kind == DataKind::ReadOnly && d.relocs.is_empty() { d.align.max(1) } else { u32::MAX })
+        std::cmp::Reverse(if d.kind == DataKind::ReadOnly && d.relocs.is_empty() { rep_data_align[i].max(1) } else { u32::MAX })
     });
     // Each alignment has a `__TEXT,__const` section of its own (the
     // linker concatenates the sections of that name, in this order). The
@@ -511,7 +512,7 @@ fn build<'a>(
         if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
             continue;
         }
-        let align = d.align.max(1) as u64;
+        let align = rep_data_align[i].max(1) as u64;
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
         if let Some(spec) = &d.section {
             if d.kind == DataKind::ThreadLocal || d.kind.is_macho_initializer() {
@@ -2276,5 +2277,52 @@ block0:
         assert_eq!(&text[0..2], &[0x90, 0xC3]);
         assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in __text, got {:02x?}", &text[2..16]);
         assert_eq!(text[16], 0xC3);
+    }
+
+    #[test]
+    fn icf_unifies_hot_cold_and_alignment_preserving_content_key_align() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+        let ir = r#"
+data @__forge_alloc.0 local rodata align 1 = "\01\02\03\04\05\06\07\08"
+data @__forge_alloc.1 local rodata align 16 = "\01\02\03\04\05\06\07\08"
+func @cold_fn() export {
+block0:
+  return
+}
+func @hot_fn() export {
+block0:
+  return
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let body = vec![0x90, 0xC3];
+        let funcs = [
+            (m.decls.func_by_name("cold_fn").unwrap(), CompiledFunction { code: body.clone(), align: 4, cold: true, ..Default::default() }),
+            (m.decls.func_by_name("hot_fn").unwrap(), CompiledFunction { code: body, align: 16, cold: false, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
+        let opts = ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() };
+        let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // Cold function folded into identical hot function -> placed in `__text` (no `__text_cold`), aligned to max(4, 16) = 16.
+        assert!(obj.section_by_name("__text_cold").is_none());
+        let text = obj.section_by_name("__text").unwrap();
+        assert_eq!(text.align(), 16);
+        let cold_sym = obj.symbol_by_name("_cold_fn").unwrap();
+        let hot_sym = obj.symbol_by_name("_hot_fn").unwrap();
+        assert_eq!(cold_sym.section_index(), Some(text.index()));
+        assert_eq!(hot_sym.section_index(), Some(text.index()));
+        assert_eq!(cold_sym.address(), hot_sym.address());
+        // Folded anonymous constants get align 16 in `__const`, and their weak key matches an align-16 constant.
+        let consts: Vec<_> = obj.sections().filter(|s| s.name() == Ok("__const")).collect();
+        assert_eq!(consts.len(), 1);
+        assert_eq!(consts[0].align(), 16);
+        assert_eq!(consts[0].size(), 8);
+        let key_sym = obj.symbols().find(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c."))).unwrap();
+        let standalone16 = forge_ir::parse::parse_module(r#"data @__forge_alloc.0 local rodata align 16 = "\01\02\03\04\05\06\07\08""#).unwrap();
+        let bytes16 = write(&triple, &standalone16.decls, &[], &opts).unwrap();
+        let obj16 = object::File::parse(&*bytes16).unwrap();
+        let key16 = obj16.symbols().find(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c."))).unwrap();
+        assert_eq!(key_sym.name().unwrap(), key16.name().unwrap());
     }
 }

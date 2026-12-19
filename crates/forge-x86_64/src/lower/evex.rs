@@ -394,12 +394,81 @@ impl<'a> Lower<'a> {
                 && r2 != self.f.resolve(ins[1])
                 && let Some(mem) = self.mem_operand(ins[2], inst, ty)
             {
-                self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0x96 });
+                self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: 0x96 });
                 return true;
             }
             let rc = self.reg(ins[2]);
             self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, rc, imm: 0x96 });
             return true;
+        }
+        false
+    }
+
+    /// Tries to fold a single-use `Splat(Load(scalar32/64))` operand of a
+    /// vector binary op into a single EVEX `{1toN}` embedded-broadcast
+    /// instruction (`MInst::EvexMem { bcst: true, .. }`).
+    pub(super) fn try_fuse_evex_bcst_binary(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> bool {
+        let bits = shape.bits();
+        let lane_bits = shape.lane_bits();
+        if !matches!(lane_bits, 32 | 64) || crate::no_v512() {
+            return false;
+        }
+        let ll = vec_len(bits);
+        let is32 = lane_bits == 32;
+        let is_float = shape.is_float();
+        let (ev_op, commutes): (&'static EvexOp, bool) = match (op, is_float, is32) {
+            (BinaryOp::Iadd, false, true) => (&evex::VPADDD, true),
+            (BinaryOp::Iadd, false, false) => (&evex::VPADDQ, true),
+            (BinaryOp::Isub, false, true) => (&evex::VPSUBD, false),
+            (BinaryOp::Isub, false, false) => (&evex::VPSUBQ, false),
+            (BinaryOp::Imul, false, true) => (&evex::VPMULLD, true),
+            (BinaryOp::Imul, false, false) => (&evex::VPMULLQ, true),
+            (BinaryOp::Band, _, true) => (&evex::VPANDD, true),
+            (BinaryOp::Band, _, false) => (&evex::VPANDQ, true),
+            (BinaryOp::Bor, _, true) => (&evex::VPORD, true),
+            (BinaryOp::Bor, _, false) => (&evex::VPORQ, true),
+            (BinaryOp::Bxor, _, true) => (&evex::VPXORD, true),
+            (BinaryOp::Bxor, _, false) => (&evex::VPXORQ, true),
+            (BinaryOp::Smin, false, true) => (&evex::VPMINSD, true),
+            (BinaryOp::Smin, false, false) => (&evex::VPMINSQ, true),
+            (BinaryOp::Smax, false, true) => (&evex::VPMAXSD, true),
+            (BinaryOp::Smax, false, false) => (&evex::VPMAXSQ, true),
+            (BinaryOp::Umin, false, true) => (&evex::VPMINUD, true),
+            (BinaryOp::Umin, false, false) => (&evex::VPMINUQ, true),
+            (BinaryOp::Umax, false, true) => (&evex::VPMAXUD, true),
+            (BinaryOp::Umax, false, false) => (&evex::VPMAXUQ, true),
+            (BinaryOp::Fadd, true, true) => (&evex::VADDPS, self.decls.commute_float_nans),
+            (BinaryOp::Fadd, true, false) => (&evex::VADDPD, self.decls.commute_float_nans),
+            (BinaryOp::Fsub, true, true) => (&evex::VSUBPS, false),
+            (BinaryOp::Fsub, true, false) => (&evex::VSUBPD, false),
+            (BinaryOp::Fmul, true, true) => (&evex::VMULPS, self.decls.commute_float_nans),
+            (BinaryOp::Fmul, true, false) => (&evex::VMULPD, self.decls.commute_float_nans),
+            (BinaryOp::Fdiv, true, true) => (&evex::VDIVPS, false),
+            (BinaryOp::Fdiv, true, false) => (&evex::VDIVPD, false),
+            _ => return false,
+        };
+        if !ev_op.enabled(ll, &self.c.features) || !ev_op.bcst {
+            return false;
+        }
+        // Try `args[1]` first (works for both commutative and non-commutative ops),
+        // then `args[0]` only when commutative and distinct.
+        let order: &[(usize, usize)] = if commutes { &[(0, 1), (1, 0)] } else { &[(0, 1)] };
+        for &(reg_i, mem_i) in order {
+            if self.f.resolve(args[reg_i]) == self.f.resolve(args[mem_i]) {
+                continue;
+            }
+            if let Some(mem) = self.fuse_evex_bcst_mem(args[mem_i], inst, lane_bits) {
+                let rn = self.reg(args[reg_i]);
+                self.emit(MInst::EvexMem { op: ev_op, ll, rd, rn, mem, bcst: true, imm: 0 });
+                return true;
+            }
         }
         false
     }
@@ -432,7 +501,7 @@ impl<'a> Lower<'a> {
             {
                 let ra = me.reg(a_val);
                 let rb = me.reg(m_val);
-                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0xb8 });
+                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: 0xb8 });
                 return;
             }
             // Otherwise try folding `m` as the memory operand (`imm = 0xd8`: A=a, B=b, C=m).
@@ -443,7 +512,7 @@ impl<'a> Lower<'a> {
             {
                 let ra = me.reg(a_val);
                 let rb = me.reg(b_val);
-                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0xd8 });
+                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: 0xd8 });
                 return;
             }
             let ra = me.reg(a_val);
@@ -558,6 +627,318 @@ impl<'a> Lower<'a> {
             }
         }
         false
+    }
+
+    /// If `v` is a single-use `Splat` of a fusable non-volatile scalar load of
+    /// `lane_bits` (32 or 64), fuses both the `Splat` and the `Load` and returns
+    /// the memory operand for an EVEX `{1toN}` embedded broadcast.
+    pub(super) fn fuse_evex_bcst_mem(&mut self, v: Value, user: Inst, lane_bits: u32) -> Option<AMode> {
+        debug_assert!(matches!(lane_bits, 32 | 64));
+        let d_splat = self.fusable(v, user)?;
+        let InstData::Splat { shape, arg } = *self.f.inst(d_splat) else { return None };
+        if shape.lane_bits() != lane_bits {
+            return None;
+        }
+        // Check load fusability against `user` (not `d_splat`) so any store
+        // between `d_splat` and `user` prevents unsafe hoisting/sinking.
+        let mem = self.mem_operand(arg, user, shape.lane_ty())?;
+        self.fuse(d_splat);
+        Some(mem)
+    }
+
+    /// Generalized `vpternlog` 3-input bitwise DAG fusion (AVX-512F for 512-bit,
+    /// AVX-512VL for 128/256-bit).
+    ///
+    /// By the `vpternlog` homomorphism theorem (`agent_05_x86_simd.lean` §2A),
+    /// any bitwise DAG over `{Band, Bor, Bxor, Bnot, VSelect}` with `<= 3`
+    /// distinct leaf values compiles to a single `vpternlog` whose immediate is
+    /// computed inductively from leaf tables `0xF0`, `0xCC`, `0xAA` (and
+    /// `0x00`/`0xFF` for all-zero/all-ones constant vectors).
+    pub(super) fn fuse_ternlog_dag(&mut self, inst: Inst, bits: u32, rd: Reg) -> bool {
+        let f = &self.c.features;
+        if !f.avx512f || (bits != 512 && !f.avx512vl) || crate::no_v512() {
+            return false;
+        }
+        let ty = vec_type(bits);
+        let ll = vec_len(bits);
+
+        fn const_tt(me: &Lower<'_>, v: Value, depth: u8) -> Option<u8> {
+            if depth == 0 {
+                return None;
+            }
+            match me.f.value_inst_data(me.f.resolve(v)) {
+                Some(&InstData::Splat { shape: s, arg }) => {
+                    let c = me.iconst(arg)?;
+                    if c == 0 {
+                        Some(0x00)
+                    } else if (c & s.lane_ty().mask()) == s.lane_ty().mask() {
+                        Some(0xFF)
+                    } else {
+                        None
+                    }
+                }
+                Some(&InstData::Vconst { bits }) => {
+                    if bits == [0, 0] {
+                        Some(0x00)
+                    } else if bits == [!0u64, !0u64] {
+                        Some(0xFF)
+                    } else {
+                        None
+                    }
+                }
+                Some(&InstData::VConcat { args: [lo, hi], .. }) => {
+                    let a = const_tt(me, lo, depth - 1)?;
+                    let b = const_tt(me, hi, depth - 1)?;
+                    (a == b).then_some(a)
+                }
+                _ => None,
+            }
+        }
+
+        const LEAF_TT: [u8; 3] = [0xF0, 0xCC, 0xAA];
+
+        struct Dag {
+            leaves: smallvec::SmallVec<[Value; 3]>,
+            leaf_refs: smallvec::SmallVec<[(usize, Value); 12]>,
+            const_refs: smallvec::SmallVec<[Value; 4]>,
+            internal: smallvec::SmallVec<[Inst; 8]>,
+        }
+
+        fn add_leaf(me: &Lower<'_>, dag: &mut Dag, v: Value) -> Option<u8> {
+            let rv = me.f.resolve(v);
+            if let Some(idx) = dag.leaves.iter().position(|&l| l == rv) {
+                dag.leaf_refs.push((idx, v));
+                return Some(LEAF_TT[idx]);
+            }
+            if dag.leaves.len() >= 3 {
+                return None;
+            }
+            let idx = dag.leaves.len();
+            dag.leaves.push(rv);
+            dag.leaf_refs.push((idx, v));
+            Some(LEAF_TT[idx])
+        }
+
+        fn eval_inst(me: &Lower<'_>, dag: &mut Dag, inst: Inst, bits: u32, depth: u8) -> Option<u8> {
+            match *me.f.inst(inst) {
+                InstData::VBinary { op: op @ (BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor), shape, args: [a, b] }
+                    if shape.bits() == bits =>
+                {
+                    let ta = eval_val(me, dag, a, inst, bits, depth)?;
+                    let tb = eval_val(me, dag, b, inst, bits, depth)?;
+                    Some(match op {
+                        BinaryOp::Band => ta & tb,
+                        BinaryOp::Bor => ta | tb,
+                        BinaryOp::Bxor => ta ^ tb,
+                        _ => unreachable!(),
+                    })
+                }
+                InstData::VUnary { op: UnaryOp::Bnot, shape, arg } if shape.bits() == bits => {
+                    let t = eval_val(me, dag, arg, inst, bits, depth)?;
+                    Some(!t)
+                }
+                InstData::VSelect { args: [m, a, b] } if me.ty(m).bits() == bits => {
+                    let tm = eval_val(me, dag, m, inst, bits, depth)?;
+                    let ta = eval_val(me, dag, a, inst, bits, depth)?;
+                    let tb = eval_val(me, dag, b, inst, bits, depth)?;
+                    Some((tm & ta) | (!tm & tb))
+                }
+                _ => None,
+            }
+        }
+
+        fn eval_val(me: &Lower<'_>, dag: &mut Dag, v: Value, user: Inst, bits: u32, depth: u8) -> Option<u8> {
+            if let Some(ctt) = const_tt(me, v, 4) {
+                dag.const_refs.push(v);
+                return Some(ctt);
+            }
+            if depth > 0
+                && dag.internal.len() < 8
+                && let Some(d) = me.fusable(v, user)
+                && matches!(
+                    *me.f.inst(d),
+                    InstData::VBinary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, shape, .. } if shape.bits() == bits
+                ) | matches!(
+                    *me.f.inst(d),
+                    InstData::VUnary { op: UnaryOp::Bnot, shape, .. } if shape.bits() == bits
+                ) | matches!(
+                    *me.f.inst(d),
+                    InstData::VSelect { args } if me.ty(args[0]).bits() == bits
+                )
+            {
+                let snap = (dag.leaves.len(), dag.leaf_refs.len(), dag.const_refs.len(), dag.internal.len());
+                dag.internal.push(d);
+                if let Some(tt) = eval_inst(me, dag, d, bits, depth - 1) {
+                    return Some(tt);
+                }
+                // Expanding `d` exceeded 3 leaves: roll back and treat `v` as a leaf.
+                dag.leaves.truncate(snap.0);
+                dag.leaf_refs.truncate(snap.1);
+                dag.const_refs.truncate(snap.2);
+                dag.internal.truncate(snap.3);
+            }
+            add_leaf(me, dag, v)
+        }
+
+        let mut dag = Dag {
+            leaves: smallvec::SmallVec::new(),
+            leaf_refs: smallvec::SmallVec::new(),
+            const_refs: smallvec::SmallVec::new(),
+            internal: smallvec::SmallVec::new(),
+        };
+        let Some(imm) = eval_inst(self, &mut dag, inst, bits, 5) else {
+            return false;
+        };
+        // Only commit when we actually fused >= 1 internal instruction (2+ ops -> 1).
+        if dag.internal.is_empty() {
+            return false;
+        }
+        // Keep 2-input `~a & b` (`0x0C`) and `a & ~b` (`0x30`) on non-destructive `vpandn`/`vpandnq`.
+        if dag.leaves.len() == 2 && dag.internal.len() == 1 && matches!(imm, 0x0C | 0x30) {
+            return false;
+        }
+
+        // Commit: fuse all internal instructions and consume absorbed constants.
+        for d in dag.internal {
+            self.fuse(d);
+        }
+        for c in dag.const_refs {
+            self.consume(c);
+        }
+
+        // Count references per leaf and pick one representative raw Value per leaf.
+        let mut counts = [0u32; 3];
+        let mut first_val = [Value(0); 3];
+        for &(idx, v) in &dag.leaf_refs {
+            if counts[idx] == 0 {
+                first_val[idx] = v;
+            }
+            counts[idx] += 1;
+        }
+        let consume_extra = |me: &mut Self, leaf_idx: usize| {
+            let mut skipped_first = false;
+            for &(idx, v) in &dag.leaf_refs {
+                if idx == leaf_idx {
+                    if !skipped_first {
+                        skipped_first = true;
+                    } else {
+                        me.consume(v);
+                    }
+                }
+            }
+        };
+
+        // Constant truth tables (`0x00` or `0xFF`).
+        if imm == 0x00 || imm == 0xFF {
+            for &(_, v) in &dag.leaf_refs {
+                self.consume(v);
+            }
+            let word = if imm == 0x00 { 0u64 } else { u64::MAX };
+            match bits {
+                128 => self.emit(MInst::VConst { rd, bits: [word; 2] }),
+                256 => self.emit(MInst::VConst256 { rd, bits: [word; 4] }),
+                _ => {
+                    let idx = self.const512_idx([word; 8]);
+                    self.emit(MInst::VConst512 { rd, idx });
+                }
+            }
+            return true;
+        }
+
+        match dag.leaves.len() {
+            1 => {
+                let ra = self.reg(first_val[0]);
+                consume_extra(self, 0);
+                if imm == 0xF0 {
+                    self.emit(MInst::VMov { rd, rn: ra });
+                } else {
+                    // `0x0F` = `~A`: non-destructive `vpternlogq rd, ra, ra, $0x33` (`~B`).
+                    debug_assert_eq!(imm, 0x0F);
+                    self.emit(MInst::Evex { op: &evex::VPTERNLOGQ, ll, rd, rn: ra, rm: ra, imm: 0x33 });
+                }
+            }
+            2 => {
+                // Try folding a single-use load or broadcast load into C (`[0, 2, 1]` puts leaf 1 in C).
+                let mut folded = false;
+                for (mem_idx, reg_idx, order) in [(1usize, 0usize, [0, 2, 1]), (0usize, 1usize, [1, 2, 0])] {
+                    if counts[mem_idx] == 1 {
+                        let mv = first_val[mem_idx];
+                        if let Some(mem) = self.mem_operand(mv, inst, ty) {
+                            let ra = self.reg(first_val[reg_idx]);
+                            consume_extra(self, reg_idx);
+                            let pimm = crate::inst::tern_permute(imm, order);
+                            self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb: ra, mem, bcst: false, imm: pimm });
+                            folded = true;
+                            break;
+                        }
+                        if let Some((op, mem)) = self
+                            .fuse_evex_bcst_mem(mv, inst, 64)
+                            .map(|m| (&evex::VPTERNLOGQ, m))
+                            .or_else(|| self.fuse_evex_bcst_mem(mv, inst, 32).map(|m| (&evex::VPTERNLOGD, m)))
+                        {
+                            let ra = self.reg(first_val[reg_idx]);
+                            consume_extra(self, reg_idx);
+                            let pimm = crate::inst::tern_permute(imm, order);
+                            self.emit(MInst::EvexTernMem { op, ll, rd, ra, rb: ra, mem, bcst: true, imm: pimm });
+                            folded = true;
+                            break;
+                        }
+                    }
+                }
+                if !folded {
+                    let ra = self.reg(first_val[0]);
+                    let rb = self.reg(first_val[1]);
+                    consume_extra(self, 0);
+                    consume_extra(self, 1);
+                    self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, rc: rb, imm });
+                }
+            }
+            3 => {
+                // Try folding any single-use load or scalar broadcast load into slot C.
+                let orders = [(2usize, 0usize, 1usize, [0, 1, 2]), (1, 0, 2, [0, 2, 1]), (0, 1, 2, [1, 2, 0])];
+                let mut folded = false;
+                for (c_idx, a_idx, b_idx, order) in orders {
+                    if counts[c_idx] == 1 {
+                        let cv = first_val[c_idx];
+                        if let Some(mem) = self.mem_operand(cv, inst, ty) {
+                            let ra = self.reg(first_val[a_idx]);
+                            let rb = self.reg(first_val[b_idx]);
+                            consume_extra(self, a_idx);
+                            consume_extra(self, b_idx);
+                            let pimm = crate::inst::tern_permute(imm, order);
+                            self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: pimm });
+                            folded = true;
+                            break;
+                        }
+                        if let Some((op, mem)) = self
+                            .fuse_evex_bcst_mem(cv, inst, 64)
+                            .map(|m| (&evex::VPTERNLOGQ, m))
+                            .or_else(|| self.fuse_evex_bcst_mem(cv, inst, 32).map(|m| (&evex::VPTERNLOGD, m)))
+                        {
+                            let ra = self.reg(first_val[a_idx]);
+                            let rb = self.reg(first_val[b_idx]);
+                            consume_extra(self, a_idx);
+                            consume_extra(self, b_idx);
+                            let pimm = crate::inst::tern_permute(imm, order);
+                            self.emit(MInst::EvexTernMem { op, ll, rd, ra, rb, mem, bcst: true, imm: pimm });
+                            folded = true;
+                            break;
+                        }
+                    }
+                }
+                if !folded {
+                    let ra = self.reg(first_val[0]);
+                    let rb = self.reg(first_val[1]);
+                    let rc = self.reg(first_val[2]);
+                    consume_extra(self, 0);
+                    consume_extra(self, 1);
+                    consume_extra(self, 2);
+                    self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, rc, imm });
+                }
+            }
+            _ => unreachable!(),
+        }
+        true
     }
 
     /// Lowers an `Evex*` pseudo-op.
@@ -789,6 +1170,7 @@ mod tests {
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
             avx512vbmi: req.avx512vbmi(),
+            ..Default::default()
         }
     }
 

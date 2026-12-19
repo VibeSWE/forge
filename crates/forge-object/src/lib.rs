@@ -135,7 +135,8 @@ fn write_wasm(
 ) -> Result<Vec<u8>, ObjectError> {
     let (fcanon, dcanon) = if opts.fold_identical {
         let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;
-        fold::fold_identical_tagged(decls, funcs, true, &tags)
+        let data_aligns: Vec<u32> = decls.datas.iter().map(|d| d.align).collect();
+        fold::fold_identical_tagged(decls, funcs, true, &tags, &data_aligns)
     } else {
         (Vec::new(), Vec::new())
     };

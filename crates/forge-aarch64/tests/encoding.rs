@@ -59,6 +59,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("bic x1, x2, x3", enc_alu_rrr(Bic, Size::X, 1, 2, 3));
     c("orn w1, wzr, w3", enc_alu_rrr(Orn, Size::W, 1, 31, 3));
     c("eon x1, x2, x3", enc_alu_rrr(Eon, Size::X, 1, 2, 3));
+    c("bics x1, x2, x3", enc_alu_rrr(Bics, Size::X, 1, 2, 3));
+    c("bics w1, w2, w3", enc_alu_rrr(Bics, Size::W, 1, 2, 3));
     c("udiv x1, x2, x3", enc_alu_rrr(Udiv, Size::X, 1, 2, 3));
     c("sdiv w1, w2, w3", enc_alu_rrr(Sdiv, Size::W, 1, 2, 3));
     c("lsl x1, x2, x3", enc_alu_rrr(Lslv, Size::X, 1, 2, 3));
@@ -77,6 +79,10 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("subs xzr, x2, x3, asr #63", enc_alu_rrr_shift(Subs, Size::X, 31, 2, 3, ShiftOp::Asr, 63));
     c("orr x1, x2, x3, ror #7", enc_alu_rrr_shift(Orr, Size::X, 1, 2, 3, ShiftOp::Ror, 7));
     c("bic w1, w2, w3, lsl #2", enc_alu_rrr_shift(Bic, Size::W, 1, 2, 3, ShiftOp::Lsl, 2));
+    c("bics xzr, x2, x3, lsl #4", enc_alu_rrr_shift(Bics, Size::X, 31, 2, 3, ShiftOp::Lsl, 4));
+    c("bics wzr, w2, w3, lsr #7", enc_alu_rrr_shift(Bics, Size::W, 31, 2, 3, ShiftOp::Lsr, 7));
+    c("bics x1, x2, x3, asr #63", enc_alu_rrr_shift(Bics, Size::X, 1, 2, 3, ShiftOp::Asr, 63));
+    c("bics w1, w2, w3, ror #13", enc_alu_rrr_shift(Bics, Size::W, 1, 2, 3, ShiftOp::Ror, 13));
     // extended
     c("add x1, x2, w3, sxtw", enc_alu_rrr_ext(Add, Size::X, 1, 2, 3, ExtOp::Sxtw, 0));
     c("add x1, x2, w3, uxtw #2", enc_alu_rrr_ext(Add, Size::X, 1, 2, 3, ExtOp::Uxtw, 2));
@@ -139,6 +145,15 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("csetm x1, hi", enc_csel(CselOp::Csinv, Size::X, Cond::Ls, 1, 31, 31));
     c("csneg w1, w2, w3, ge", enc_csel(CselOp::Csneg, Size::W, Cond::Ge, 1, 2, 3));
     c("ccmp x1, x2, #4, ne", enc_ccmp(Size::X, 1, 2, 4, Cond::Ne));
+    c("ccmp x1, #5, #4, eq", enc_ccmp_imm(Size::X, 1, 5, 4, Cond::Eq));
+    c("ccmp w1, #31, #8, lt", enc_ccmp_imm(Size::W, 1, 31, 8, Cond::Lt));
+    c("ccmn x1, #1, #4, ne", enc_ccmn_imm(Size::X, 1, 1, 4, Cond::Ne));
+    c("ccmn w2, #31, #2, hs", enc_ccmn_imm(Size::W, 2, 31, 2, Cond::Hs));
+    c("ccmn x3, #17, #8, gt", enc_ccmn_imm(Size::X, 3, 17, 8, Cond::Gt));
+    c("fccmp s1, s2, #4, eq", enc_fccmp(FSize::S, 1, 2, 4, Cond::Eq));
+    c("fccmp d3, d4, #8, mi", enc_fccmp(FSize::D, 3, 4, 8, Cond::Mi));
+    c("fccmp d0, d1, #0, ne", enc_fccmp(FSize::D, 0, 1, 0, Cond::Ne));
+    c("fccmp s5, s6, #1, vc", enc_fccmp(FSize::S, 5, 6, 1, Cond::Vc));
     // loads / stores
     c("ldr x1, [x2, #8]", enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 2, 1));
     c("ldr w1, [sp, #4092]", enc_ldst_uimm(ldst_base_load(LoadOp::U32), 1, 31, 1023));
@@ -3488,4 +3503,567 @@ block0(acc: v128, a: v128, b: v128):
     assert!(cf_mmla.relocs.is_empty());
     let w_mmla = code_words(&cf_mmla.code);
     assert_eq!(w_mmla, [enc_vec_dot_mmla(DotMmlaOp::Smmla, 0, 1, 2), 0xD65F_03C0], "{w_mmla:08x?}");
+}
+
+#[test]
+fn wave2c_bics_and_shifted_tst_lowering() {
+    let check = |src: &str, name: &str, asm: &str| {
+        for triple in AARCH64_TARGETS {
+            let w = code_words(&compile_one(triple, src, name).code);
+            if let Some(expected) = assemble_for(triple, asm) {
+                assert_eq!(w, expected, "{name} ({triple}): got {w:08x?}, want {expected:08x?}");
+            }
+        }
+    };
+
+    // `(a & ~b) == 0` -> `bics xzr, x0, x1; cset w0, eq; ret`
+    check(
+        "func @bics64(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  nb = bnot.i64 b
+  m = band a, nb
+  z = iconst.i64 0
+  r = icmp eq m, z
+  return r
+}",
+        "bics64",
+        "bics xzr, x0, x1\ncset w0, eq\nret",
+    );
+
+    // `(a & ~(b >> 3)) != 0` -> `bics xzr, x0, x1, lsr #3; cset w0, ne; ret`
+    check(
+        "func @bics_lsr(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 3
+  s = ushr b, k
+  nb = bnot.i64 s
+  m = band a, nb
+  z = iconst.i64 0
+  r = icmp ne m, z
+  return r
+}",
+        "bics_lsr",
+        "bics xzr, x0, x1, lsr #3\ncset w0, ne\nret",
+    );
+
+    // `(a & ~(rotr(b, 7))) <s 0` -> `bics xzr, x0, x1, ror #7; cset w0, lt; ret`
+    check(
+        "func @bics_ror_slt(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 7
+  s = rotr b, k
+  nb = bnot.i64 s
+  m = band a, nb
+  z = iconst.i64 0
+  r = icmp slt m, z
+  return r
+}",
+        "bics_ror_slt",
+        "bics xzr, x0, x1, ror #7\ncset w0, lt\nret",
+    );
+
+    // `(a & (b >> 5)) == 0` -> `tst x0, x1, lsr #5; cset w0, eq; ret`
+    check(
+        "func @tst_lsr(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 5
+  s = ushr b, k
+  m = band a, s
+  z = iconst.i64 0
+  r = icmp eq m, z
+  return r
+}",
+        "tst_lsr",
+        "tst x0, x1, lsr #5\ncset w0, eq\nret",
+    );
+
+    // `(a & rotr(b, 11)) != 0` -> `tst x0, x1, ror #11; cset w0, ne; ret`
+    check(
+        "func @tst_ror(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 11
+  s = rotr b, k
+  m = band a, s
+  z = iconst.i64 0
+  r = icmp ne m, z
+  return r
+}",
+        "tst_ror",
+        "tst x0, x1, ror #11\ncset w0, ne\nret",
+    );
+
+    // Live `a & ~b` with signed `> 0` fuses `bic` + `cmp #0` into `bics` (10-cond V=0 fusion).
+    check(
+        "func @bics_live_sgt(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  nb = bnot.i64 b
+  m = band a, nb
+  z = iconst.i64 0
+  gt = icmp sgt m, z
+  r = select gt, m, c
+  return r
+}",
+        "bics_live_sgt",
+        "bics x9, x0, x1\ncsel x0, x9, x2, gt\nret",
+    );
+
+    // Narrow BICS safety guard: dirty LHS `a` with zext RHS `b` (load.i8) MUST NOT emit raw `bics wzr, w0, w...`.
+    let dirty_lhs = "func @bics_narrow_dirty_lhs(i8, i64) -> i8 export {
+block0(a: i8, p: i64):
+  b = load.i8 p
+  nb = bnot.i8 b
+  m = band a, nb
+  z = iconst.i8 0
+  r = icmp eq m, z
+  return r
+}";
+    let w_dirty = code_words(&compile_one("aarch64-apple-darwin", dirty_lhs, "bics_narrow_dirty_lhs").code);
+    // Must not fuse into `bics wzr, ...` directly on unextended `a`: `tst w, #0xff` must mask low 8 bits.
+    assert!(
+        !w_dirty.iter().any(|&w| w & 0x7fe0_001f == 0x6a20_001f),
+        "unsafe narrow bics with dirty lhs: {w_dirty:08x?}"
+    );
+
+    // Narrow BICS positive: zext LHS `a` (load.i8) with dirty RHS `b` IS sound and emits `bics wzr`.
+    let clean_lhs = "func @bics_narrow_clean_lhs(i64, i8) -> i8 export {
+block0(p: i64, b: i8):
+  a = load.i8 p
+  nb = bnot.i8 b
+  m = band a, nb
+  z = iconst.i8 0
+  r = icmp eq m, z
+  return r
+}";
+    let w_clean = code_words(&compile_one("aarch64-apple-darwin", clean_lhs, "bics_narrow_clean_lhs").code);
+    assert!(
+        w_clean.iter().any(|&w| w & 0x7fe0_001f == 0x6a20_001f),
+        "expected narrow bics with clean lhs: {w_clean:08x?}"
+    );
+}
+
+#[test]
+fn wave2c_shifted_bic_orn_eon_mvn_neg() {
+    let check = |src: &str, name: &str, asm: &str| {
+        for triple in AARCH64_TARGETS {
+            let w = code_words(&compile_one(triple, src, name).code);
+            if let Some(expected) = assemble_for(triple, asm) {
+                assert_eq!(w, expected, "{name} ({triple}): got {w:08x?}, want {expected:08x?}");
+            }
+        }
+    };
+
+    check(
+        "func @bic_lsr(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 4
+  s = ushr b, k
+  nb = bnot.i64 s
+  r = band a, nb
+  return r
+}",
+        "bic_lsr",
+        "bic x0, x0, x1, lsr #4\nret",
+    );
+
+    check(
+        "func @orn_asr(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 5
+  s = sshr b, k
+  nb = bnot.i64 s
+  r = bor a, nb
+  return r
+}",
+        "orn_asr",
+        "orn x0, x0, x1, asr #5\nret",
+    );
+
+    check(
+        "func @eon_ror(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  k = iconst.i32 9
+  s = rotr b, k
+  nb = bnot.i32 s
+  r = bxor a, nb
+  return r
+}",
+        "eon_ror",
+        "eon w0, w0, w1, ror #9\nret",
+    );
+
+    check(
+        "func @mvn_lsr(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 3
+  s = ushr x, k
+  r = bnot.i64 s
+  return r
+}",
+        "mvn_lsr",
+        "mvn x0, x0, lsr #3\nret",
+    );
+
+    check(
+        "func @mvn_ror(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 7
+  s = rotr x, k
+  r = bnot.i64 s
+  return r
+}",
+        "mvn_ror",
+        "mvn x0, x0, ror #7\nret",
+    );
+
+    check(
+        "func @neg_asr(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 6
+  s = sshr x, k
+  r = ineg.i64 s
+  return r
+}",
+        "neg_asr",
+        "neg x0, x0, asr #6\nret",
+    );
+
+    // Narrow i8 safety guard: `~(x >> 1)` MUST NOT fold `lsr #1` into `mvn w0, w0, lsr #1`.
+    let narrow_mvn = "func @mvn_lsr_i8(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 1
+  s = ushr x, k
+  r = bnot.i8 s
+  return r
+}";
+    let w_narrow = code_words(&compile_one("aarch64-apple-darwin", narrow_mvn, "mvn_lsr_i8").code);
+    assert!(
+        !w_narrow.iter().any(|&w| w == enc_alu_rrr_shift(AluOp::Orn, Size::W, 0, 31, 0, ShiftOp::Lsr, 1)),
+        "unsafe narrow lsr folded into mvn: {w_narrow:08x?}"
+    );
+}
+
+#[test]
+fn wave2c_csetm_sbc_adc_from_cmp() {
+    let check = |src: &str, name: &str, asm: &str| {
+        for triple in AARCH64_TARGETS {
+            let w = code_words(&compile_one(triple, src, name).code);
+            if let Some(expected) = assemble_for(triple, asm) {
+                assert_eq!(w, expected, "{name} ({triple}): got {w:08x?}, want {expected:08x?}");
+            }
+        }
+    };
+
+    // CSETM from `-(uext(icmp))`, `0 - uext(icmp)`, and `-(uext(fcmp))`.
+    check(
+        "func @csetm_ineg(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp slt a, b
+  e = uext.i64 c
+  r = ineg.i64 e
+  return r
+}",
+        "csetm_ineg",
+        "cmp x0, x1\ncsetm x0, lt\nret",
+    );
+
+    check(
+        "func @csetm_sub0(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  c = icmp eq a, b
+  e = uext.i32 c
+  z = iconst.i32 0
+  r = isub z, e
+  return r
+}",
+        "csetm_sub0",
+        "cmp w0, w1\ncsetm w0, eq\nret",
+    );
+
+    check(
+        "func @csetm_fcmp(f64, f64) -> i64 export {
+block0(a: f64, b: f64):
+  c = fcmp lt a, b
+  e = uext.i64 c
+  r = ineg.i64 e
+  return r
+}",
+        "csetm_fcmp",
+        "fcmp d0, d1\ncsetm x0, mi\nret",
+    );
+
+    // SBC from `Icmp`: `x - uext(a <u b)`, `(p - q) - uext(a <u b)`, `(p - q) - uext(a >u b)`, `x - uext(a != 0)`, `x - uext(a == 0)`.
+    check(
+        "func @sbc_ult_single(i64, i64, i64) -> i64 export {
+block0(x: i64, a: i64, b: i64):
+  c = icmp ult a, b
+  e = uext.i64 c
+  r = isub x, e
+  return r
+}",
+        "sbc_ult_single",
+        "cmp x1, x2\nsbc x0, x0, xzr\nret",
+    );
+
+    check(
+        "func @sbc_ult_pair(i64, i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, a: i64, b: i64):
+  d = isub p, q
+  c = icmp ult a, b
+  e = uext.i64 c
+  r = isub d, e
+  return r
+}",
+        "sbc_ult_pair",
+        "cmp x2, x3\nsbc x0, x0, x1\nret",
+    );
+
+    check(
+        "func @sbc_ugt_pair(i64, i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, a: i64, b: i64):
+  d = isub p, q
+  c = icmp ugt a, b
+  e = uext.i64 c
+  r = isub d, e
+  return r
+}",
+        "sbc_ugt_pair",
+        "cmp x3, x2\nsbc x0, x0, x1\nret",
+    );
+
+    check(
+        "func @sbc_ne0(i64, i64) -> i64 export {
+block0(x: i64, a: i64):
+  z = iconst.i64 0
+  c = icmp ne a, z
+  e = uext.i64 c
+  r = isub x, e
+  return r
+}",
+        "sbc_ne0",
+        "cmp xzr, x1\nsbc x0, x0, xzr\nret",
+    );
+
+    check(
+        "func @sbc_eq0(i64, i64) -> i64 export {
+block0(x: i64, a: i64):
+  z = iconst.i64 0
+  c = icmp eq a, z
+  e = uext.i64 c
+  r = isub x, e
+  return r
+}",
+        "sbc_eq0",
+        "cmp x1, #1\nsbc x0, x0, xzr\nret",
+    );
+
+    // ADC from `Icmp`: `(p + q) + uext(a >=u b)`, `(p + q) + uext(a <=u b)`, `(p + q) + uext(a != 0)`, `(p + q) + uext(a == 0)`.
+    check(
+        "func @adc_uge_pair(i64, i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, a: i64, b: i64):
+  s = iadd p, q
+  c = icmp uge a, b
+  e = uext.i64 c
+  r = iadd s, e
+  return r
+}",
+        "adc_uge_pair",
+        "cmp x2, x3\nadc x0, x0, x1\nret",
+    );
+
+    check(
+        "func @adc_ule_pair(i64, i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, a: i64, b: i64):
+  s = iadd p, q
+  c = icmp ule a, b
+  e = uext.i64 c
+  r = iadd s, e
+  return r
+}",
+        "adc_ule_pair",
+        "cmp x3, x2\nadc x0, x0, x1\nret",
+    );
+
+    check(
+        "func @adc_ne0_pair(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, a: i64):
+  s = iadd p, q
+  z = iconst.i64 0
+  c = icmp ne a, z
+  e = uext.i64 c
+  r = iadd s, e
+  return r
+}",
+        "adc_ne0_pair",
+        "cmp x2, #1\nadc x0, x0, x1\nret",
+    );
+
+    check(
+        "func @adc_eq0_pair(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, a: i64):
+  s = iadd p, q
+  z = iconst.i64 0
+  c = icmp eq a, z
+  e = uext.i64 c
+  r = iadd s, e
+  return r
+}",
+        "adc_eq0_pair",
+        "cmp xzr, x2\nadc x0, x0, x1\nret",
+    );
+}
+
+#[test]
+fn wave2c_ccmn_fccmp_and_csel_pair_swap() {
+    let check = |src: &str, name: &str, asm: &str| {
+        for triple in AARCH64_TARGETS {
+            let w = code_words(&compile_one(triple, src, name).code);
+            if let Some(expected) = assemble_for(triple, asm) {
+                assert_eq!(w, expected, "{name} ({triple}): got {w:08x?}, want {expected:08x?}");
+            }
+        }
+    };
+
+    // CCMN #1 (64-bit) and CCMN #31 (32-bit).
+    check(
+        "func @ccmn64(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k1 = iconst.i64 3
+  k2 = iconst.i64 -1
+  c1 = icmp slt a, k1
+  c2 = icmp eq b, k2
+  r = band c1, c2
+  return r
+}",
+        "ccmn64",
+        "cmp x0, #3\nccmn x1, #1, #0, lt\ncset w0, eq\nret",
+    );
+
+    check(
+        "func @ccmn32_or(i32, i32) -> i8 export {
+block0(a: i32, b: i32):
+  k1 = iconst.i32 3
+  k2 = iconst.i32 -31
+  c1 = icmp slt a, k1
+  c2 = icmp eq b, k2
+  r = bor c1, c2
+  return r
+}",
+        "ccmn32_or",
+        "cmp w0, #3\nccmn w1, #31, #4, ge\ncset w0, eq\nret",
+    );
+
+    // Narrow signed i8 CCMN #5 is sound (operands are sign-extended to 32-bit).
+    let narrow_signed_ccmn = "func @ccmn_i8_signed(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  k1 = iconst.i8 3
+  k2 = iconst.i8 -5
+  c1 = icmp slt a, k1
+  c2 = icmp slt b, k2
+  r = band c1, c2
+  return r
+}";
+    let w_i8s = code_words(&compile_one("aarch64-apple-darwin", narrow_signed_ccmn, "ccmn_i8_signed").code);
+    assert!(
+        w_i8s.iter().any(|&w| w & 0xffe0_0c10 == 0x3a40_0800 && ((w >> 16) & 31) == 5),
+        "expected w-form ccmn #5 for signed i8: {w_i8s:08x?}"
+    );
+
+    // Safety guard: narrow UNSIGNED i8 `b == 255` MUST NEVER emit `ccmn #1`!
+    let narrow_unsigned = "func @no_ccmn_i8_unsigned(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  k1 = iconst.i8 3
+  k2 = iconst.i8 255
+  c1 = icmp ult a, k1
+  c2 = icmp eq b, k2
+  r = band c1, c2
+  return r
+}";
+    let w_i8u = code_words(&compile_one("aarch64-apple-darwin", narrow_unsigned, "no_ccmn_i8_unsigned").code);
+    assert!(
+        !w_i8u.iter().any(|&w| w & 0x7fe0_0c10 == 0x3a40_0800),
+        "unsafe ccmn emitted for narrow unsigned i8 == 255: {w_i8u:08x?}"
+    );
+
+    // Safety guard: `-32` is out of imm5 range -> MUST NOT emit `ccmn`.
+    let out_of_range = "func @no_ccmn_m32(i64, i64) -> i8 export {
+block0(a: i64, b: i64):
+  k1 = iconst.i64 3
+  k2 = iconst.i64 -32
+  c1 = icmp slt a, k1
+  c2 = icmp eq b, k2
+  r = band c1, c2
+  return r
+}";
+    let w_m32 = code_words(&compile_one("aarch64-apple-darwin", out_of_range, "no_ccmn_m32").code);
+    assert!(
+        !w_m32.iter().any(|&w| w & 0x7fe0_0c10 == 0x3a40_0800),
+        "unexpected ccmn for -32: {w_m32:08x?}"
+    );
+
+    // FCCMP: `fcmp && fcmp`, `fcmp || fcmp`, and `icmp (#1000) && fcmp`.
+    check(
+        "func @fccmp_and(f64, f64, f64, f64) -> i8 export {
+block0(a: f64, b: f64, c: f64, d: f64):
+  c1 = fcmp lt a, b
+  c2 = fcmp lt c, d
+  r = band c1, c2
+  return r
+}",
+        "fccmp_and",
+        "fcmp d0, d1\nfccmp d2, d3, #0, mi\ncset w0, mi\nret",
+    );
+
+    check(
+        "func @fccmp_or(f32, f32, f32, f32) -> i8 export {
+block0(a: f32, b: f32, c: f32, d: f32):
+  c1 = fcmp eq a, b
+  c2 = fcmp gt c, d
+  r = bor c1, c2
+  return r
+}",
+        "fccmp_or",
+        "fcmp s0, s1\nfccmp s2, s3, #0, ne\ncset w0, gt\nret",
+    );
+
+    check(
+        "func @icmp_fccmp(i64, f64, f64) -> i8 export {
+block0(a: i64, x: f64, y: f64):
+  k = iconst.i64 1000
+  c1 = icmp slt a, k
+  c2 = fcmp lt x, y
+  r = band c1, c2
+  return r
+}",
+        "icmp_fccmp",
+        "cmp x0, #1000\nfccmp d0, d1, #0, lt\ncset w0, mi\nret",
+    );
+
+    // `csel_pair` cheaper-constant swap:
+    // -0x3_0000 costs 2 insns, +0x3_0000 costs 1 insn (`movz x, #3, lsl #16`).
+    check(
+        "func @csel_swap_neg(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp eq a, b
+  lo = iconst.i64 -196608
+  hi = iconst.i64 196608
+  r = select c, lo, hi
+  return r
+}",
+        "csel_swap_neg",
+        "mov x9, #196608\ncmp x0, x1\ncsneg x0, x9, x9, ne\nret",
+    );
+
+    // 0xffff_ffff_0000_1234 costs 2 insns, its bitwise NOT 0x0000_0000_ffff_edcb costs 1 (`movn w, #0x1234`).
+    check(
+        "func @csel_swap_inv(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp eq a, b
+  x = iconst.i64 -4294962636
+  y = iconst.i64 4294962635
+  r = select c, x, y
+  return r
+}",
+        "csel_swap_inv",
+        "mov w9, #-4661\ncmp x0, x1\ncsinv x0, x9, x9, ne\nret",
+    );
 }

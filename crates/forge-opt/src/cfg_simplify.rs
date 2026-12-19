@@ -349,12 +349,14 @@ fn fold_div_ceil(f: &mut Function, b: Block, cond: Value, inc: BlockCall, join: 
     Some(f.block_call(join.block, &[result]))
 }
 
-/// Test a small set of case labels with one comparison. A consecutive
-/// range needs at most a subtraction. Two labels differing in one bit
-/// (for example 'A' and 'a') compare equal after clearing that bit.
+/// Test a set of case labels that all share one target with a single
+/// comparison: a single key, an arbitrary contiguous range `[lo..=hi]`,
+/// a `2^k`-element affine bitmask subspace `(x & !diff) == and_all`, or
+/// a 1-bit-flipped dual contiguous range `[lo..=hi] ∪ [lo|bit ..= hi|bit]`
+/// (`((x & !bit) - lo) <=u (hi - lo)`, e.g. ASCII `b'A'..=b'Z' | b'a'..=b'z'`).
 fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
     let sw = &f.switches[table.index()];
-    if sw.cases.is_empty() || sw.cases.len() > 3 {
+    if sw.cases.is_empty() {
         return false;
     }
     let hit = sw.cases[0].1;
@@ -363,39 +365,76 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     }
     let default = sw.default;
     let ty = f.value_type(arg);
-    let mut keys: SmallVec<[u64; 3]> = sw.cases.iter().map(|&(v, _)| v).collect();
+    let ty_mask = ty.mask();
+    let mut keys: SmallVec<[u64; 8]> = sw.cases.iter().map(|&(v, _)| v).collect();
     keys.sort_unstable();
+    keys.dedup();
     let lo = keys[0];
     let hi = *keys.last().unwrap();
-    let (adjust, cc, limit) = if keys.len() == 1 {
-        (None, IntCC::Eq, lo)
-    } else if keys.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) {
+
+    // Up to two pre-comparison ops: optional bit-clear mask, optional base subtraction.
+    let (mask_imm, sub_imm, cc, limit) = if keys.len() == 1 {
+        (None, None, IntCC::Eq, lo)
+    } else if (hi - lo) == (keys.len() as u64 - 1) {
+        // (a) Arbitrary contiguous range `[lo..=hi]`.
         if lo == 0 {
-            (None, IntCC::Ule, hi)
-        } else if hi == ty.mask() {
-            (None, IntCC::Uge, lo)
+            (None, None, IntCC::Ule, hi)
+        } else if hi == ty_mask {
+            (None, None, IntCC::Uge, lo)
         } else {
-            (Some((BinaryOp::Isub, lo)), IntCC::Ule, hi - lo)
+            (None, Some(lo), IntCC::Ule, hi - lo)
         }
-    } else if keys.len() == 2 && (lo ^ hi).is_power_of_two() {
-        (Some((BinaryOp::Band, !(lo ^ hi))), IntCC::Eq, lo)
     } else {
-        return false;
+        let or_all = keys.iter().fold(0u64, |acc, &k| acc | k);
+        let and_all = keys.iter().fold(u64::MAX, |acc, &k| acc & k);
+        let diff = or_all ^ and_all;
+        if diff.count_ones() < 64 && (keys.len() as u64) == (1u64 << diff.count_ones()) {
+            // (b) `2^k`-element affine bitmask subspace: `(x & !diff) == and_all`.
+            (Some((!diff) & ty_mask), None, IntCC::Eq, and_all)
+        } else if keys.len() >= 4 && keys.len().is_multiple_of(2) {
+            // (c) 1-bit-flipped dual contiguous range `[lo..=hi] ∪ [lo|bit ..= hi|bit]`.
+            let m = keys.len() / 2;
+            let (lo1, hi1) = (keys[0], keys[m - 1]);
+            let (lo2, hi2) = (keys[m], keys[2 * m - 1]);
+            let bit = lo1 ^ lo2;
+            if (hi1 - lo1) == (m as u64 - 1)
+                && (hi2 - lo2) == (m as u64 - 1)
+                && bit.is_power_of_two()
+                && (lo1 & bit) == 0
+                && (hi1 & bit) == 0
+                && lo2 == (lo1 | bit)
+                && hi2 == (hi1 | bit)
+                && (hi1 - lo1) < bit
+            {
+                (Some((!bit) & ty_mask), (lo1 != 0).then_some(lo1), IntCC::Ule, hi1 - lo1)
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
     };
+
     // Switch selectors are at most 64 bits, so every immediate fits.
-    let at = f.block_insts(b).len() - 1;
-    let x = if let Some((op, imm)) = adjust {
-        let (ki, k) = make_const(f, ty, imm as u128).unwrap();
-        let (i, x) = make1(f, InstData::Binary { op, args: [arg, k] }, ty);
-        f.blocks[b.index()].insts.splice(at..at, [ki, i]);
-        x
-    } else {
-        arg
-    };
+    let mut x = arg;
+    let mut new_insts: SmallVec<[Inst; 6]> = SmallVec::new();
+    if let Some(m) = mask_imm {
+        let (ki, k) = make_const(f, ty, m as u128).unwrap();
+        let (i, nx) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, k] }, ty);
+        new_insts.extend([ki, i]);
+        x = nx;
+    }
+    if let Some(s) = sub_imm {
+        let (ki, k) = make_const(f, ty, s as u128).unwrap();
+        let (i, nx) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, k] }, ty);
+        new_insts.extend([ki, i]);
+        x = nx;
+    }
     let (ki, k) = make_const(f, ty, limit as u128).unwrap();
     let (cmp, cond) = make1(f, InstData::Icmp { cc, args: [x, k] }, Type::I8);
+    new_insts.extend([ki, cmp]);
     let at = f.block_insts(b).len() - 1;
-    f.blocks[b.index()].insts.splice(at..at, [ki, cmp]);
+    f.blocks[b.index()].insts.splice(at..at, new_insts);
     f.insts[t.index()] = InstData::Brif { cond, then_dest: hit, else_dest: default };
     true
 }
@@ -1904,7 +1943,8 @@ block1(result: i64):
             ("254: block1(yes), 255: block1(yes)", "icmp uge"),
             ("97: block1(yes), 65: block1(yes)", "band "),
             ("0: block1(yes), 9: block1(yes)", "switch "),
-            ("1: block1(yes), 3: block1(yes), 3: block1(yes)", "switch "),
+            ("1: block1(yes), 3: block1(yes), 3: block1(yes)", "band "),
+            ("1: block1(yes), 4: block1(yes), 4: block1(yes)", "switch "),
             ("1: block1(no), 1: block1(yes), 2: block1(yes), 3: block1(yes)", "icmp ule"),
         ] {
             check_switch(Type::I8, cases, expected, 0..=255);
@@ -2093,6 +2133,55 @@ block4:
         assert!(sw.cases.len() >= 20, "range 32..=42 should be absorbed into switch cases, got {}", sw.cases.len());
         for x in 0u8..=255 {
             check_refines(&run_outcome(&orig, id, &[Val::i8(x as i8)], 100), &run_outcome(&m, id, &[Val::i8(x as i8)], 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn small_switch_collapses_ranges_subspaces_and_dual_ranges() {
+        let make_fn = |name: &str, keys: &[u8]| -> String {
+            let mut cases = String::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    cases.push_str(", ");
+                }
+                cases.push_str(&format!("{k}: block1"));
+            }
+            format!(
+                "func @{name}(i8) -> i8 export {{\nblock0(x: i8):\n  switch x, block2 [{cases}]\nblock1:\n  t = iconst.i8 1\n  return t\nblock2:\n  f = iconst.i8 0\n  return f\n}}\n"
+            )
+        };
+
+        // (a) Arbitrary contiguous range `[10..=25]` (16 keys > 3).
+        let range_keys: Vec<u8> = (10u8..=25).collect();
+        // (b) 2^3 = 8-element affine bitmask subspace `{0x40 | b0 | b2 | b4}`.
+        let sub_keys: Vec<u8> = vec![0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55];
+        // (c) 1-bit-flipped dual contiguous range: ASCII `b'A'..=b'Z' | b'a'..=b'z'` (52 keys -> 1 branch!).
+        let alpha_keys: Vec<u8> = (b'A'..=b'Z').chain(b'a'..=b'z').collect();
+        // (c') Dual contiguous range starting at 0: `0..=5 | 32..=37`.
+        let zero_dual_keys: Vec<u8> = (0u8..=5).chain(32u8..=37).collect();
+
+        for (name, keys, expect_collapse) in [
+            ("range16", range_keys.as_slice(), true),
+            ("subspace8", sub_keys.as_slice(), true),
+            ("ascii_alpha", alpha_keys.as_slice(), true),
+            ("zero_dual", zero_dual_keys.as_slice(), true),
+            // Negative test: span crosses `bit` (`0x1F..=0x21` and `0x3F..=0x41` with bit 0x20 fails `hi1 & bit == 0`).
+            ("bad_dual", &[0x1fu8, 0x20, 0x3f, 0x40], false),
+        ] {
+            let src = make_fn(name, keys);
+            let orig = parse_module(&src).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            simplify(f);
+            let text = forge_ir::print::function_to_string(f, None);
+            verify_module(&m).unwrap();
+            assert_eq!(!text.contains("switch"), expect_collapse, "{name}:\n{text}");
+            for x in 0u8..=255 {
+                let a = run_outcome(&orig, id, &[Val::i8(x as i8)], 100);
+                let b = run_outcome(&m, id, &[Val::i8(x as i8)], 100);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("{name} x={x}: {e}\n{text}"));
+            }
         }
     }
 }

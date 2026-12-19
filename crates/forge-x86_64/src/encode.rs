@@ -31,6 +31,23 @@ impl Mem {
     pub fn uses(&self, r: u8) -> bool {
         self.base == r || self.index == r
     }
+    /// Canonicalize `[rbp/r13 + idx]` (with `shift == 0`, `disp == 0`, and
+    /// `idx` not `rbp`/`r13`/`rsp`) to `[idx + rbp/r13]`: omits the mandatory
+    /// `disp8 = 0` byte on `rbp`/`r13` base and keeps `LEA` 1-cycle fast.
+    #[inline]
+    pub fn canonicalize(mut self) -> Mem {
+        if self.base != NONE
+            && self.index != NONE
+            && self.shift == 0
+            && self.disp == 0
+            && (self.base & 7) == 5
+            && (self.index & 7) != 5
+            && self.index != 4
+        {
+            std::mem::swap(&mut self.base, &mut self.index);
+        }
+        self
+    }
 }
 
 #[inline]
@@ -65,6 +82,7 @@ pub fn rr(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, rm: u8, byte:
 /// of the 32-bit displacement for RIP-relative operands (to be patched or
 /// relocated), 0 otherwise. `byte`: `reg` is a byte register.
 pub fn rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte: bool) -> usize {
+    let m = m.canonicalize();
     if pfx != 0 {
         code.push(pfx);
     }
@@ -223,6 +241,7 @@ pub fn vex_rr(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: 
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn vex_rm(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, mem: Mem) -> usize {
+    let mem = mem.canonicalize();
     let base = if mem.base == NONE { 0 } else { mem.base };
     let index = if mem.index == NONE { 0 } else { mem.index };
     vex_prefix(code, map, pp, w, l, reg, vvvv, base, index, op);
@@ -436,6 +455,7 @@ pub fn evex_rm(
     mask: Mask,
     bcst: bool,
 ) -> usize {
+    let mem = mem.canonicalize();
     let base = if mem.base == NONE { 0 } else { mem.base };
     let index = if mem.index == NONE { 0 } else { mem.index };
     evex_prefix(code, map, pp, w, ll, reg, vvvv, EvexRm::Mem { base, index }, mask, bcst, op);

@@ -1006,19 +1006,21 @@ pub fn color_stack_slots(
         let s = active_slots[ai];
         let sz = slot_size[s];
         let al = slot_align[s].max(1);
-        // Prefer exact (size, align) match, then a group that already satisfies
-        // size & align, then a group with size >= sz whose alignment can be
-        // bumped cleanly without introducing new over-alignment (>16).
+        // Prefer exact (size, align) match, then the tightest-fitting
+        // (Best-Fit via `rposition` over descending-size `color_groups`) group
+        // that already satisfies size & align, then the tightest-fitting group
+        // with size >= sz whose alignment can be bumped cleanly without
+        // introducing new over-alignment (>16).
         let picked = color_groups
             .iter()
             .position(|g| g.size == sz && g.align == al && !conflicts(ai, &g.members))
             .or_else(|| {
                 color_groups
                     .iter()
-                    .position(|g| g.size >= sz && g.align >= al && align_compat(g.align, al) && !conflicts(ai, &g.members))
+                    .rposition(|g| g.size >= sz && g.align >= al && align_compat(g.align, al) && !conflicts(ai, &g.members))
             })
             .or_else(|| {
-                color_groups.iter().position(|g| {
+                color_groups.iter().rposition(|g| {
                     g.size >= sz && al <= 16 && align_compat(g.align, al) && !conflicts(ai, &g.members)
                 })
             });
@@ -2251,5 +2253,62 @@ mod tests {
         assert_ne!(c.group_of[1], c.group_of[2], "8B and 16B volatile slots must not share");
         assert_ne!(c.group_of[0], c.group_of[3], "volatile slot must not share with non-volatile slot");
         assert_eq!(c.group_of[3], c.group_of[4], "non-overlapping non-volatile slots must still share");
+    }
+
+    #[test]
+    fn best_fit_coloring_packs_witness_into_two_groups_and_disp8_frame() {
+        // 4-slot witness: S0(1024, 8), S1(32, 8), S2(16, 8), S3(12, 8)
+        // with interference path S0 <-> S1 <-> S3 <-> S2:
+        //   - Worst-Fit (`position`) places S2 into S0's 1024B group, forcing
+        //     S3 into a 3rd group (3 groups, 1068B frame, S2 in a >128B group).
+        //   - Best-Fit (`rposition`) places S2 into S1's 32B group and S3 into
+        //     S0's 1024B group (2 groups, 1056B frame, S2 in a <=128B group).
+        let mut f = Function::new("best_fit_witness", Signature::new(&[], &[Type::I64]));
+        let s0 = f.create_stack_slot(1024, 8);
+        let s1 = f.create_stack_slot(32, 8);
+        let s2 = f.create_stack_slot(16, 8);
+        let s3 = f.create_stack_slot(12, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+
+        let p0 = b.stack_addr(s0, 0);
+        let p1 = b.stack_addr(s1, 0);
+        let p2 = b.stack_addr(s2, 0);
+        let p3 = b.stack_addr(s3, 0);
+        let c0 = b.iconst(Type::I64, 1);
+        let c1 = b.iconst(Type::I64, 2);
+        let c2 = b.iconst(Type::I64, 3);
+        let c3 = b.iconst(Type::I64, 4);
+
+        // Live intervals realizing exact interference S0-S1, S1-S3, S3-S2:
+        b.store(MemFlags::trusted(), c0, p0, 0); // S0 live
+        b.store(MemFlags::trusted(), c1, p1, 0); // S1 live (interferes with S0)
+        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0); // S0 dead
+        b.store(MemFlags::trusted(), c3, p3, 0); // S3 live (interferes with S1)
+        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0); // S1 dead
+        b.store(MemFlags::trusted(), c2, p2, 0); // S2 live (interferes with S3)
+        let v3 = b.load(Type::I64, MemFlags::trusted(), p3, 0); // S3 dead
+        let v2 = b.load(Type::I64, MemFlags::trusted(), p2, 0); // S2 dead
+
+        let t0 = b.iadd(v0, v1);
+        let t1 = b.iadd(v2, v3);
+        let sum = b.iadd(t0, t1);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[1024, 32, 16, 12], &[8, 8, 8, 8]);
+        assert_eq!(c.groups.len(), 2, "Best-Fit must color into 2 groups, got {:?}", c.groups);
+        let total_bytes: u32 = c.groups.iter().map(|g| g.0).sum();
+        assert_eq!(total_bytes, 1024 + 32, "Best-Fit frame must be 1056 bytes");
+        assert_eq!(c.group_of[1], c.group_of[2], "S2(16B) must pack into S1's 32B group");
+        assert_eq!(c.group_of[0], c.group_of[3], "S3(12B) must pack into S0's 1024B group");
+        assert_ne!(c.group_of[0], c.group_of[1]);
+        assert_ne!(c.group_of[1], c.group_of[3]);
+        assert_ne!(c.group_of[2], c.group_of[3]);
+        assert!(
+            c.groups[c.group_of[2] as usize].0 <= 128,
+            "hot 16B slot S2 must stay in a <=128B group for disp8 eligibility"
+        );
     }
 }

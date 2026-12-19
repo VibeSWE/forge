@@ -733,14 +733,23 @@ impl<'a> Lower<'a> {
                     }
                     let rn = self.reg(src);
                     self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: lsb, imms: lsb });
+                } else if self.csetm_from_cond(inst, sz, rd, arg) {
+                } else if let Some((rm, shift, amt)) = self.shifted_operand(arg, inst, ty) {
+                    self.emit(MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn: zr(), rm, shift, amt });
                 } else {
                     let rn = self.reg(arg);
                     self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
                 }
             }
             UnaryOp::Bnot => {
-                let rn = self.reg(arg);
-                self.emit(MInst::AluRRR { op: AluOp::Orn, sz, rd, rn: zr(), rm: rn });
+                if let Some((rm, shift, amt)) = self.shifted_operand(arg, inst, ty) {
+                    self.emit(MInst::AluRRRShift { op: AluOp::Orn, sz, rd, rn: zr(), rm, shift, amt });
+                } else if let Some((rm, amt)) = self.rotated_operand(arg, inst, ty) {
+                    self.emit(MInst::AluRRRShift { op: AluOp::Orn, sz, rd, rn: zr(), rm, shift: ShiftOp::Ror, amt });
+                } else {
+                    let rn = self.reg(arg);
+                    self.emit(MInst::AluRRR { op: AluOp::Orn, sz, rd, rn: zr(), rm: rn });
+                }
             }
             UnaryOp::Clz => {
                 if bits >= 32 {
@@ -1343,6 +1352,188 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// `-(uext/sext(cmp))` or `-(cmp)` -> `csetm rd, cond` (`csinv rd, zr, zr, cond.invert()`).
+    fn csetm_from_cond(&mut self, inst: Inst, sz: Size, rd: Reg, v: Value) -> bool {
+        if let Some(d) = self.fusable(v, inst)
+            && let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+        {
+            if let Some(o) = self.overflow_flag_at(arg, inst) {
+                self.fuse(d);
+                let c = self.overflow_flags(o);
+                self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: c.invert(), rd, rn: zr(), rm: zr() });
+                return true;
+            }
+            if let Some(dc) = self.fusable(arg, d)
+                && let Some(c) = self.boolean_compare_flags(dc)
+            {
+                self.fuse(d);
+                self.fuse(dc);
+                self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: c.invert(), rd, rn: zr(), rm: zr() });
+                return true;
+            }
+            let folds = self.fusable(arg, d).is_some_and(|c| matches!(*self.f.inst(c), InstData::Icmp { .. } | InstData::Fcmp { .. }));
+            if folds || self.recomparable(arg, d) {
+                self.fuse(d);
+                let c = self.cond_flags(arg, d);
+                self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: c.invert(), rd, rn: zr(), rm: zr() });
+                return true;
+            }
+        }
+        if let Some(o) = self.overflow_flag_at(v, inst) {
+            let c = self.overflow_flags(o);
+            self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: c.invert(), rd, rn: zr(), rm: zr() });
+            return true;
+        }
+        if let Some(dc) = self.fusable(v, inst)
+            && let Some(c) = self.boolean_compare_flags(dc)
+        {
+            self.fuse(dc);
+            self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: c.invert(), rd, rn: zr(), rm: zr() });
+            return true;
+        }
+        let folds = self.fusable(v, inst).is_some_and(|c| matches!(*self.f.inst(c), InstData::Icmp { .. } | InstData::Fcmp { .. }));
+        if folds || self.recomparable(v, inst) {
+            let c = self.cond_flags(v, inst);
+            self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: c.invert(), rd, rn: zr(), rm: zr() });
+            return true;
+        }
+        false
+    }
+
+    /// Lower `(p + q) + uext(icmp)` -> `cmp; adc p, q` and
+    /// `(p - q) - uext(icmp)` / `x - uext(icmp)` -> `cmp; sbc p, q` / `sbc x, zr`
+    /// when the compare maps directly to the AArch64 carry flag `C` (or `!C`).
+    fn lower_icmp_carry(&mut self, inst: Inst, is_add: bool, sz: Size, rd: Reg, a: Value, b: Value) -> bool {
+        enum CarryCmp {
+            Sub(Value, Value),
+            ZeroSub(Value, Value),
+            SubOne(Value, Value),
+        }
+        let f = self.f;
+        let bit = |v: Value| {
+            f.value_inst(f.resolve(v)).is_some_and(|e| match *f.inst(e) {
+                InstData::Unary { op: UnaryOp::Uext, arg, .. } => match f.value_def(f.resolve(arg)) {
+                    ValueDef::Result(c, 1) => matches!(f.inst(c), InstData::Overflow { .. }),
+                    ValueDef::Result(c, 0) => matches!(f.inst(c), InstData::Icmp { .. } | InstData::Fcmp { .. }),
+                    _ => false,
+                },
+                _ => false,
+            })
+        };
+        let plain = |v: Value| self.iconst(v).is_none() && !bit(v);
+        let fold_op = if is_add { BinaryOp::Iadd } else { BinaryOp::Isub };
+        let ways: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
+        for &(x, y) in ways {
+            // For addition, only fold when `x` is itself a fusable `p + q`
+            // (a single `x + uext(cmp)` already lowers to 2-insn `cmp; cinc`).
+            let pair = self.fusable(x, inst).and_then(|t| match *self.f.inst(t) {
+                InstData::Binary { op, args: [p, q] } if op == fold_op && plain(p) && plain(q) => Some((t, p, q)),
+                _ => None,
+            });
+            if is_add && pair.is_none() {
+                continue;
+            }
+            let (uext_inst, cmp_inst) = if let Some(d) = self.fusable(y, inst) {
+                match *self.f.inst(d) {
+                    InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } => {
+                        let Some(c) = self.fusable(arg, d) else { continue };
+                        (Some(d), c)
+                    }
+                    InstData::Icmp { .. } => (None, d),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let InstData::Icmp { cc, args: [ca, cb] } = *self.f.inst(cmp_inst) else { continue };
+            let cbits = self.ty(ca).bits();
+            if !matches!(cbits, 32 | 64) {
+                continue;
+            }
+            let carry = if is_add {
+                match (cc, self.iconst(ca), self.iconst(cb)) {
+                    (IntCC::Uge, _, _) => Some(CarryCmp::Sub(ca, cb)),
+                    (IntCC::Ule, _, _) => Some(CarryCmp::Sub(cb, ca)),
+                    (IntCC::Ne, _, Some(0)) => Some(CarryCmp::SubOne(ca, cb)),
+                    (IntCC::Ne, Some(0), _) => Some(CarryCmp::SubOne(cb, ca)),
+                    (IntCC::Eq, _, Some(0)) => Some(CarryCmp::ZeroSub(ca, cb)),
+                    (IntCC::Eq, Some(0), _) => Some(CarryCmp::ZeroSub(cb, ca)),
+                    _ => None,
+                }
+            } else {
+                match (cc, self.iconst(ca), self.iconst(cb)) {
+                    (IntCC::Ult, _, _) => Some(CarryCmp::Sub(ca, cb)),
+                    (IntCC::Ugt, _, _) => Some(CarryCmp::Sub(cb, ca)),
+                    (IntCC::Ne, _, Some(0)) => Some(CarryCmp::ZeroSub(ca, cb)),
+                    (IntCC::Ne, Some(0), _) => Some(CarryCmp::ZeroSub(cb, ca)),
+                    (IntCC::Eq, _, Some(0)) => Some(CarryCmp::SubOne(ca, cb)),
+                    (IntCC::Eq, Some(0), _) => Some(CarryCmp::SubOne(cb, ca)),
+                    _ => None,
+                }
+            };
+            let Some(carry) = carry else { continue };
+            if let Some(du) = uext_inst {
+                self.fuse(du);
+            }
+            self.fuse(cmp_inst);
+            // Materialize all operands before setting NZCV.
+            let (rn, rm) = match pair {
+                Some((t, p, q)) => {
+                    self.fuse(t);
+                    (self.reg(p), self.reg(q))
+                }
+                None => (self.reg(x), zr()),
+            };
+            let csz = Size::from_bits(cbits);
+            let cmp_mi = match carry {
+                CarryCmp::ZeroSub(val, zero) => {
+                    self.consume(zero);
+                    let crm = self.reg(val);
+                    MInst::AluRRR { op: AluOp::Subs, sz: csz, rd: zr(), rn: zr(), rm: crm }
+                }
+                CarryCmp::SubOne(val, zero) => {
+                    self.consume(zero);
+                    let crn = self.reg(val);
+                    MInst::AluRRImm12 { op: AluOp::Subs, sz: csz, rd: zr(), rn: crn, imm: 1, lsl12: false }
+                }
+                CarryCmp::Sub(lhs, rhs) => {
+                    if let Some(c) = self.iconst(rhs) {
+                        let cv = if cbits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
+                        if let Some((imm, lsl12)) = imm12(c) {
+                            self.consume(rhs);
+                            let crn = self.reg(lhs);
+                            MInst::AluRRImm12 { op: AluOp::Subs, sz: csz, rd: zr(), rn: crn, imm, lsl12 }
+                        } else if cv < 0
+                            && cv != i64::MIN
+                            && let Some((imm, lsl12)) = imm12(cv.wrapping_neg() as u64)
+                        {
+                            self.consume(rhs);
+                            let crn = self.reg(lhs);
+                            MInst::AluRRImm12 { op: AluOp::Adds, sz: csz, rd: zr(), rn: crn, imm, lsl12 }
+                        } else {
+                            let crn = self.reg(lhs);
+                            let crm = self.reg(rhs);
+                            MInst::AluRRR { op: AluOp::Subs, sz: csz, rd: zr(), rn: crn, rm: crm }
+                        }
+                    } else if self.iconst(lhs) == Some(0) {
+                        self.consume(lhs);
+                        let crm = self.reg(rhs);
+                        MInst::AluRRR { op: AluOp::Subs, sz: csz, rd: zr(), rn: zr(), rm: crm }
+                    } else {
+                        let crn = self.reg(lhs);
+                        let crm = self.reg(rhs);
+                        MInst::AluRRR { op: AluOp::Subs, sz: csz, rd: zr(), rn: crn, rm: crm }
+                    }
+                }
+            };
+            self.emit(cmp_mi);
+            let op = if is_add { AluOp::Adc } else { AluOp::Sbc };
+            self.emit(MInst::AluRRR { op, sz, rd, rn, rm });
+            return true;
+        }
+        false
+    }
+
     /// `x + uext(c)` (either way round) or `x - uext(c)` at `inst`, where
     /// `c` is the carry of a 32- or 64-bit unsigned add (the borrow of an
     /// unsigned subtract, for `x - uext(c)`) that can move to `inst`
@@ -1554,6 +1745,44 @@ impl<'a> Lower<'a> {
                 return;
             }
         }
+        // Three-way comparison, `(x > y) - (x < y)`: one compare, `cset gt`,
+        // and -1 where less (`csinv`). Checked before `lower_icmp_carry` so
+        // two-way unsigned compares keep sharing a single `cmp`.
+        if !is_add && let Some((x, y, cc)) = self.three_way(a, b, inst) {
+            // `exact`: the `<` below is read off the same flags.
+            let gt = self.emit_icmp_flags(cc, x, y, None, true);
+            // The condition of `x < y` on the same flags.
+            let lt = match gt {
+                Cond::Gt => Cond::Lt,
+                Cond::Lt => Cond::Gt,
+                Cond::Hi => Cond::Lo,
+                Cond::Lo => Cond::Hi,
+                c => unreachable!("three-way compare on {c:?}"),
+            };
+            let t = self.new_int();
+            self.cset(t, gt);
+            self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: lt.invert(), rd, rn: t, rm: zr() });
+            return;
+        }
+        // Negation: 0 - x (including `0 - uext(cmp)` -> `csetm`).
+        if !is_add && self.iconst(a) == Some(0) {
+            self.consume(a);
+            if self.csetm_from_cond(inst, sz, rd, b) {
+                return;
+            }
+            if let Some((rm, shift, amt)) = self.shifted_operand(b, inst, ty) {
+                self.emit(MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn: zr(), rm, shift, amt });
+            } else {
+                let rm = self.reg(b);
+                self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm });
+            }
+            return;
+        }
+        // `(p + q) + uext(icmp)` -> `cmp; adc p, q`, and
+        // `(p - q) - uext(icmp)` / `x - uext(icmp)` -> `cmp; sbc p, q` / `sbc x, zr`.
+        if self.lower_icmp_carry(inst, is_add, sz, rd, a, b) {
+            return;
+        }
         // Conditional increment: x + uext(c) is cinc. A compare folds in, or
         // is made again here when all its uses set the flags themselves
         // (`n += c as usize` next to `if c { a } else { b }`: one compare
@@ -1579,35 +1808,6 @@ impl<'a> Lower<'a> {
                     return;
                 }
             }
-        }
-        // Three-way comparison, `(x > y) - (x < y)`: one compare, `cset gt`,
-        // and -1 where less (`csinv`).
-        if !is_add && let Some((x, y, cc)) = self.three_way(a, b, inst) {
-            // `exact`: the `<` below is read off the same flags.
-            let gt = self.emit_icmp_flags(cc, x, y, None, true);
-            // The condition of `x < y` on the same flags.
-            let lt = match gt {
-                Cond::Gt => Cond::Lt,
-                Cond::Lt => Cond::Gt,
-                Cond::Hi => Cond::Lo,
-                Cond::Lo => Cond::Hi,
-                c => unreachable!("three-way compare on {c:?}"),
-            };
-            let t = self.new_int();
-            self.cset(t, gt);
-            self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: lt.invert(), rd, rn: t, rm: zr() });
-            return;
-        }
-        // Negation: 0 - x.
-        if !is_add && self.iconst(a) == Some(0) {
-            self.consume(a);
-            if let Some((rm, shift, amt)) = self.shifted_operand(b, inst, ty) {
-                self.emit(MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn: zr(), rm, shift, amt });
-            } else {
-                let rm = self.reg(b);
-                self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm });
-            }
-            return;
         }
         // Multiply-add / multiply-subtract (including widening 32x32 -> 64).
         let cands: &[(Value, Value)] = if is_add { &[(b, a), (a, b)] } else { &[(b, a)] };
@@ -2285,8 +2485,14 @@ impl<'a> Lower<'a> {
             {
                 self.fuse(d);
                 let rn = self.logic_operand(op, x, ty);
-                let rm = self.reg(arg);
-                self.emit(MInst::AluRRR { op: nop, sz, rd, rn, rm });
+                if let Some((rm, shift, amt)) = self.shifted_operand(arg, d, ty) {
+                    self.emit(MInst::AluRRRShift { op: nop, sz, rd, rn, rm, shift, amt });
+                } else if let Some((rm, amt)) = self.rotated_operand(arg, d, ty) {
+                    self.emit(MInst::AluRRRShift { op: nop, sz, rd, rn, rm, shift: ShiftOp::Ror, amt });
+                } else {
+                    let rm = self.reg(arg);
+                    self.emit(MInst::AluRRR { op: nop, sz, rd, rn, rm });
+                }
                 return;
             }
         }
@@ -2315,7 +2521,7 @@ impl<'a> Lower<'a> {
     /// constant can leave upper bits set in its register, which would
     /// survive the `and`. Materialize the masked value for every form of
     /// the `and` (plain, `bic`, shifted).
-    fn logic_operand(&mut self, op: BinaryOp, v: Value, ty: Type) -> Reg {
+    pub(super) fn logic_operand(&mut self, op: BinaryOp, v: Value, ty: Type) -> Reg {
         if op == BinaryOp::Band
             && ty.bits() < 32
             && let Some(c) = self.iconst(v)
@@ -2613,14 +2819,15 @@ impl<'a> Lower<'a> {
     /// them in a register: the operation, and whether that one is `y` (the
     /// condition is then inverted).
     fn csel_pair(x: u64, y: u64, mask: u64, bits: u32) -> Option<(CselOp, bool)> {
+        let sz = Size::from_bits(bits);
         if x != mask && y == x + 1 {
             Some((CselOp::Csinc, false))
         } else if y != mask && x == y + 1 {
             Some((CselOp::Csinc, true))
         } else if bits >= 32 && y == !x & mask {
-            Some((CselOp::Csinv, false))
+            Some((CselOp::Csinv, const_cost(y, sz) < const_cost(x, sz)))
         } else if bits >= 32 && y == x.wrapping_neg() & mask {
-            Some((CselOp::Csneg, false))
+            Some((CselOp::Csneg, const_cost(y, sz) < const_cost(x, sz)))
         } else {
             None
         }

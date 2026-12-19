@@ -93,7 +93,7 @@ impl Lower<'_> {
         self.c.asm_regs = self.c.asm_regs.union(clobbers).union(uses).union(scratch_regs);
         self.c.has_calls |= d.stack;
         self.c.asm_stack |= d.stack;
-        let info = self.add_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
+        let info = self.add_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true, keeps_ymm: false, returns_ymm: false, got: false });
         let idx = self.c.asm.len() as u32;
         self.c.asm.push(AsmBlob { code: d.code, align: d.align, relocs, r11_in, r11_out, xmm15_in, xmm15_out });
         self.emit(MInst::Asm { idx, info });

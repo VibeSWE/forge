@@ -184,7 +184,15 @@ fn has_head(files: u32, head: u64) -> bool {
 /// `base` bytes into the sequence. `head` is the function's own location
 /// (its row is at offset 0; no line: none). A location in none of the
 /// unit's `files` is no location.
-fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64, rows: impl Iterator<Item = (u32, u64)>) {
+fn line_rows(
+    line: &mut Vec<u8>,
+    seq: &mut Seq,
+    files: u32,
+    base: u64,
+    head: u64,
+    rows: impl Iterator<Item = (u32, u64)>,
+    min_inst_len: u64,
+) {
     // Rows written: the first one of the code (the one after the
     // function's own) ends the prologue.
     let mut written = 0u32;
@@ -224,14 +232,21 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
             step = -i64::from(LINE_BASE);
         }
         let step = step as u32;
-        let mut pc = (base + u64::from(off)).saturating_sub(seq.at);
-        seq.at += pc;
+        let pc_bytes = (base + u64::from(off)).saturating_sub(seq.at);
+        seq.at += pc_bytes;
+        let mut pc = pc_bytes / min_inst_len;
         // The furthest a special opcode advances the address with `step`.
         let reach = u64::from((255 - OPCODE_BASE - step) / LINE_RANGE);
         if pc > reach {
             if (u64::from(CONST_ADD_PC)..=u64::from(CONST_ADD_PC) + reach).contains(&pc) {
                 line.push(8); // DW_LNS_const_add_pc
                 pc -= u64::from(CONST_ADD_PC);
+            } else if pc >= 16384 && pc_bytes <= u64::from(u16::MAX) {
+                // `DW_LNS_fixed_advance_pc` takes an unscaled `u16` byte delta
+                // (3 bytes total vs 4 bytes for `DW_LNS_advance_pc` + 3-byte ULEB128).
+                line.push(9); // DW_LNS_fixed_advance_pc
+                line.extend_from_slice(&(pc_bytes as u16).to_le_bytes());
+                pc = 0;
             } else {
                 line.push(2); // DW_LNS_advance_pc
                 uleb(line, pc);
@@ -243,9 +258,20 @@ fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64
 }
 
 /// The end of the sequence, `end` bytes from its start.
-fn line_end(line: &mut Vec<u8>, seq: &Seq, end: u64) {
-    line.push(2);
-    uleb(line, end.saturating_sub(seq.at));
+fn line_end(line: &mut Vec<u8>, seq: &Seq, end: u64, min_inst_len: u64) {
+    let delta_bytes = end.saturating_sub(seq.at);
+    let delta = delta_bytes / min_inst_len;
+    if delta == 0 {
+        // Address is already at `end`: omit redundant `DW_LNS_advance_pc(0)`.
+    } else if delta == u64::from(CONST_ADD_PC) {
+        line.push(8); // DW_LNS_const_add_pc
+    } else if delta >= 16384 && delta_bytes <= u64::from(u16::MAX) {
+        line.push(9); // DW_LNS_fixed_advance_pc (unscaled u16 bytes)
+        line.extend_from_slice(&(delta_bytes as u16).to_le_bytes());
+    } else {
+        line.push(2); // DW_LNS_advance_pc
+        uleb(line, delta);
+    }
     line.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
 }
 
@@ -253,20 +279,40 @@ fn line_end(line: &mut Vec<u8>, seq: &Seq, end: u64) {
 /// `DW_LNE_set_address`.
 #[cfg(test)]
 fn line_sequence(line: &mut Vec<u8>, files: u32, head: u64, rows: impl Iterator<Item = (u32, u64)>, size: u64) {
+    line_sequence_with_min_inst(line, files, head, rows, size, 1);
+}
+
+#[cfg(test)]
+fn line_sequence_with_min_inst(
+    line: &mut Vec<u8>,
+    files: u32,
+    head: u64,
+    rows: impl Iterator<Item = (u32, u64)>,
+    size: u64,
+    min_inst_len: u64,
+) {
     let mut seq = Seq::new();
-    line_rows(line, &mut seq, files, 0, head, rows);
-    line_end(line, &seq, size);
+    line_rows(line, &mut seq, files, 0, head, rows, min_inst_len);
+    line_end(line, &seq, size, min_inst_len);
 }
 
 /// The sequences of `fns`, and where each `DW_LNE_set_address` takes the
 /// address of `(symbol, addend)`. `shared`: the functions are at offsets
-/// of one symbol, and those that follow each other share a sequence. (A
-/// function without a line of its own starts a sequence: its first bytes
-/// are then no line, not the last line of the function before it.)
-fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, files: u32, fns: &[DebugRange], shared: bool) {
+/// of shared text sections, and those that follow each other in the same
+/// section share a sequence. (A function without a line of its own starts
+/// a sequence: its first bytes are then no line, not the last line of the
+/// function before it.)
+fn line_program(
+    line: &mut Vec<u8>,
+    relocs: &mut Vec<(u64, SymbolId, i64)>,
+    files: u32,
+    fns: &[DebugRange],
+    shared: bool,
+    min_inst_len: u64,
+) {
     let mut order: Vec<usize> = (0..fns.len()).collect();
     if shared {
-        order.sort_by_key(|&k| fns[k].addend);
+        order.sort_by_key(|&k| (fns[k].sym, fns[k].addend));
     }
     // The open sequence: its symbol and start, its state, and where its
     // last function ends.
@@ -279,7 +325,7 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
             && open.as_ref().is_some_and(|&(sym, _, _, end)| sym == r.sym && r.addend >= end);
         if !joins {
             if let Some((_, start, seq, end)) = open.take() {
-                line_end(line, &seq, (end - start) as u64);
+                line_end(line, &seq, (end - start) as u64, min_inst_len);
             }
             line.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
             relocs.push((line.len() as u64, r.sym, r.addend));
@@ -287,11 +333,11 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
             open = Some((r.sym, r.addend, Seq::new(), r.addend));
         }
         let (_, start, seq, end) = open.as_mut().unwrap();
-        line_rows(line, seq, files, (r.addend - *start) as u64, head, r.rows.iter().copied());
+        line_rows(line, seq, files, (r.addend - *start) as u64, head, r.rows.iter().copied(), min_inst_len);
         *end = r.addend + r.size as i64;
     }
     if let Some((_, start, seq, end)) = open {
-        line_end(line, &seq, (end - start) as u64);
+        line_end(line, &seq, (end - start) as u64, min_inst_len);
     }
 }
 
@@ -332,8 +378,9 @@ pub(crate) fn emit<'a>(
         // which ELF linkers require to merge strings across objects.
         obj.add_section(Vec::new(), b".debug_str".to_vec(), SectionKind::OtherString)
     };
-    // The functions of one text section share line sequences.
-    let shared = cu_ranges.iter().filter(|&&(_, _, size)| size > 0).count() == 1;
+    // Functions in shared text sections (Mach-O, or ELF without
+    // `-Zfunction-sections`) share line sequences per section.
+    let shared = !cu_ranges.is_empty();
     // No ranges given (ELF, a section per function): the unit covers its
     // functions. Without them a reader can't find the unit of an address
     // (`llvm-symbolizer` then names another unit's file).
@@ -441,6 +488,17 @@ pub(crate) fn emit<'a>(
     obj.append_section_data(abbrev_sec, &abbrev, 1);
 
     // ---- .debug_line
+    let min_inst_len: u64 = if obj.architecture() == Architecture::Aarch64
+        && fns.iter().all(|r| {
+            r.addend.rem_euclid(4) == 0
+                && r.size.is_multiple_of(4)
+                && r.rows.iter().all(|&(off, _)| off.is_multiple_of(4))
+        })
+    {
+        4
+    } else {
+        1
+    };
     let line_cap = 64
         + dbg.files.iter().map(|f| f.len() + 4).sum::<usize>()
         + fns.iter().map(|r| 24 + r.rows.len() * 4).sum::<usize>();
@@ -448,7 +506,7 @@ pub(crate) fn emit<'a>(
     line.extend_from_slice(&[0; 4]); // unit_length
     line.extend_from_slice(&4u16.to_le_bytes());
     line.extend_from_slice(&[0; 4]); // header_length
-    line.extend_from_slice(&[1, 1, 1, LINE_BASE as u8, LINE_RANGE as u8, OPCODE_BASE as u8]);
+    line.extend_from_slice(&[min_inst_len as u8, 1, 1, LINE_BASE as u8, LINE_RANGE as u8, OPCODE_BASE as u8]);
     line.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
     line.push(0); // no include directories: names are relative to comp_dir
     for f in &dbg.files {
@@ -459,7 +517,7 @@ pub(crate) fn emit<'a>(
     let header_len = (line.len() - 10) as u32;
     line[6..10].copy_from_slice(&header_len.to_le_bytes());
     let mut line_relocs = Vec::with_capacity(fns.len());
-    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, shared);
+    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, shared, min_inst_len);
     let len = (line.len() - 4) as u32;
     line[0..4].copy_from_slice(&len.to_le_bytes());
     obj.append_section_data(line_sec, &line, 1);
@@ -679,7 +737,11 @@ mod tests {
     /// The state machine of DWARF 4, 6.2: the rows, and the address of the
     /// end of the sequence.
     fn decode(p: &[u8]) -> (Vec<Row>, i64) {
-        let (rows, end, len) = decode_one(p);
+        decode_with_min_inst(p, 1)
+    }
+
+    fn decode_with_min_inst(p: &[u8], min_inst_len: i64) -> (Vec<Row>, i64) {
+        let (rows, end, len) = decode_one_with_min_inst(p, min_inst_len);
         assert_eq!(len, p.len(), "only the end of the sequence");
         (rows, end)
     }
@@ -687,6 +749,10 @@ mod tests {
     /// The rows and end of the sequence at the start of `p`, and its
     /// length.
     fn decode_one(p: &[u8]) -> (Vec<Row>, i64, usize) {
+        decode_one_with_min_inst(p, 1)
+    }
+
+    fn decode_one_with_min_inst(p: &[u8], min_inst_len: i64) -> (Vec<Row>, i64, usize) {
         let (mut pc, mut file, mut line, mut col, mut rows, mut i) = (0i64, 1, 1, 0, Vec::new(), 0);
         let mut prologue_end = false;
         loop {
@@ -697,15 +763,20 @@ mod tests {
                     assert_eq!(p[i..i + 2], [1, 1], "DW_LNE_end_sequence");
                     return (rows, pc, i + 2);
                 }
-                2 => pc += read(p, &mut i, false),
+                2 => pc += read(p, &mut i, false) * min_inst_len,
                 3 => line += read(p, &mut i, true),
                 4 => file = read(p, &mut i, false),
                 5 => col = read(p, &mut i, false),
-                8 => pc += (255 - 13) / 14,
+                8 => pc += ((255 - 13) / 14) * min_inst_len,
+                9 => {
+                    let adv = u16::from_le_bytes([p[i], p[i + 1]]);
+                    i += 2;
+                    pc += i64::from(adv); // unscaled bytes
+                }
                 10 => prologue_end = true,
                 13.. => {
                     let op = i64::from(op) - 13;
-                    pc += op / 14;
+                    pc += (op / 14) * min_inst_len;
                     line += op % 14 - 5;
                     rows.push((pc, file, line, col, prologue_end));
                     prologue_end = false;
@@ -766,7 +837,7 @@ mod tests {
             2, 35, 17, // +35 bytes, then -1 line
             8, 13 + 13 + 4 * 14, // +17 bytes, then +4 bytes and +8 lines
             3, 0x70, 2, 0xac, 7, 18, // -16 lines, +940 bytes
-            2, 0, 0, 1, 1,
+            0, 1, 1,
         ]);
     }
 
@@ -897,9 +968,9 @@ mod tests {
             (rows, ends)
         };
         let (mut shared, mut shared_relocs) = (Vec::new(), Vec::new());
-        line_program(&mut shared, &mut shared_relocs, FILES, &fns, true);
+        line_program(&mut shared, &mut shared_relocs, FILES, &fns, true, 1);
         let (mut apart, mut apart_relocs) = (Vec::new(), Vec::new());
-        line_program(&mut apart, &mut apart_relocs, FILES, &fns, false);
+        line_program(&mut apart, &mut apart_relocs, FILES, &fns, false, 1);
         // A and B share one; C starts another (its first bytes are no
         // line), which D joins.
         assert_eq!(shared_relocs.iter().map(|r| r.2).collect::<Vec<_>>(), [0, 26]);
@@ -1295,5 +1366,114 @@ mod tests {
         let elapsed = t0.elapsed();
         // O(F * V) would take many seconds; O(F + V) finishes in tens of ms.
         assert!(elapsed.as_secs_f64() < 5.0, "dwarf::emit took {elapsed:?} for {NF} funcs x {NV} vars");
+    }
+
+    #[test]
+    fn line_end_compact_encodings_and_min_inst_len_4() {
+        let row = |off, line| (off, pack_loc(0, line, 0));
+        // 1. delta == 0 omits DW_LNS_advance_pc(0) -> ends directly with [0, 1, 1].
+        let p = check(&[row(0, 1), row(16, 2)], 16);
+        assert_eq!(&p[p.len() - 3..], &[0, 1, 1]);
+        assert!(!p.ends_with(&[2, 0, 0, 1, 1]));
+
+        // 2. delta == 17 (CONST_ADD_PC) with min_inst_len == 1 uses 1-byte DW_LNS_const_add_pc ([8]).
+        let p = check(&[row(0, 1)], 17);
+        assert_eq!(&p[p.len() - 4..], &[8, 0, 1, 1]);
+
+        // 3. delta in 16384..=65535 with min_inst_len == 1 uses 3-byte DW_LNS_fixed_advance_pc ([9, lo, hi]).
+        for delta in [16384u64, 30000, 65535] {
+            let p = check(&[row(0, 1)], delta);
+            let le = (delta as u16).to_le_bytes();
+            assert_eq!(&p[p.len() - 6..], &[9, le[0], le[1], 0, 1, 1], "delta={delta}");
+        }
+        // Above 65535 falls back to DW_LNS_advance_pc.
+        let p = check(&[row(0, 1)], 65536);
+        assert_eq!(decode(&p), expected(FILES, 0, &[row(0, 1)], 65536));
+
+        // 4. min_inst_len == 4 (AArch64): delta_bytes == 68 -> delta == 17 -> [8];
+        //    all 4-byte aligned offsets round-trip identically and encode smaller.
+        for &(delta_bytes, expect_const_add) in &[
+            (0u64, false),
+            (4, false),
+            (68, true),
+            (132, false),
+            (508, false),
+            (16384, false),
+            (65532, false),
+            (100_000, false),
+        ] {
+            let rows = [row(0, 10), row(12, 11), row(76, 12)];
+            let size = 76 + delta_bytes;
+            let mut p4 = Vec::new();
+            line_sequence_with_min_inst(&mut p4, FILES, 0, rows.iter().copied(), size, 4);
+            assert_eq!(decode_with_min_inst(&p4, 4), expected(FILES, 0, &rows, size), "delta_bytes={delta_bytes}");
+            if expect_const_add {
+                assert_eq!(&p4[p4.len() - 4..], &[8, 0, 1, 1]);
+            }
+            let mut p1 = Vec::new();
+            line_sequence_with_min_inst(&mut p1, FILES, 0, rows.iter().copied(), size, 1);
+            assert!(p4.len() <= p1.len(), "min_inst=4 ({}) should not be larger than min_inst=1 ({})", p4.len(), p1.len());
+        }
+    }
+
+    #[test]
+    fn aarch64_min_inst_len_4_and_fallback() {
+        use object::{Object as _, ObjectSection as _};
+
+        let emit_line = |arch: Architecture, size: u64, row_off: u32| -> (Vec<u8>, Vec<u8>) {
+            let mut obj = Object::new(BinaryFormat::Elf, arch, object::Endianness::Little);
+            let sec = obj.add_section(Vec::new(), b".text.f".to_vec(), SectionKind::Text);
+            obj.append_section_data(sec, &vec![0; size as usize], 4);
+            let sym = obj.section_symbol(sec);
+            let func = DebugFunc { func: FuncId::new(0), name: "f".into(), linkage_name: "f".into(), file: 0, line: 1 };
+            let dbg = DebugInfo {
+                producer: "forge".into(),
+                name: "u.rs".into(),
+                comp_dir: "/src".into(),
+                files: vec!["u.rs".into()],
+                funcs: vec![func],
+                vars: Vec::new(),
+                level: DebugLevel::LineTablesOnly,
+            };
+            let rows = [(0, pack_loc(0, 2, 1)), (row_off, pack_loc(0, 3, 1)), (row_off + 68, pack_loc(0, 4, 1))];
+            let range = DebugRange {
+                sym,
+                addend: 0,
+                size,
+                func: &dbg.funcs[0],
+                rows: &rows,
+                frame_base: DebugFrameBase::Cfa,
+                slots: &[],
+            };
+            emit(&mut obj, &dbg, &[range], &[]).unwrap();
+            let bytes = obj.write().unwrap();
+            let parsed = object::File::parse(&*bytes).unwrap();
+            let line = parsed.section_by_name(".debug_line").unwrap().data().unwrap().to_vec();
+            (bytes, line)
+        };
+
+        // 4-byte aligned AArch64 rows & size -> minimum_instruction_length == 4, smaller than x86-64.
+        let (arm_bytes, arm_line) = emit_line(Architecture::Aarch64, 256, 36);
+        let (_, x86_line) = emit_line(Architecture::X86_64, 256, 36);
+        assert_eq!(arm_line[10], 4, "AArch64 aligned .debug_line must set minimum_instruction_length = 4");
+        assert_eq!(x86_line[10], 1, "x86-64 .debug_line must keep minimum_instruction_length = 1");
+        assert!(arm_line.len() < x86_line.len(), "arm={} x86={}", arm_line.len(), x86_line.len());
+
+        // Non-multiple-of-4 size or row offset falls back safely to minimum_instruction_length == 1.
+        let (_, bad_size_line) = emit_line(Architecture::Aarch64, 258, 36);
+        assert_eq!(bad_size_line[10], 1);
+        let (_, bad_off_line) = emit_line(Architecture::Aarch64, 256, 37);
+        assert_eq!(bad_off_line[10], 1);
+
+        // Verify with llvm-dwarfdump when available.
+        if let Ok(out) = std::process::Command::new("llvm-dwarfdump").arg("--version").output()
+            && out.status.success()
+        {
+            let p = std::env::temp_dir().join(format!("forge_arm64_min_inst4_{}.o", std::process::id()));
+            std::fs::write(&p, &arm_bytes).unwrap();
+            let out = std::process::Command::new("llvm-dwarfdump").args(["--verify"]).arg(&p).output().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(out.status.success(), "llvm-dwarfdump --verify failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }

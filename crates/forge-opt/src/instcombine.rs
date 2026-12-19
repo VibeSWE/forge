@@ -627,7 +627,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (false, false, false, false, false);
         scan_uses(f, &mut sc, resolved, false, &mut d0, &mut d1, &mut d2, &mut has_rem, &mut d3, &mut d4);
     }
-    if has_rem && simplify_remainder_tests(f) {
+    if has_rem && simplify_remainder_tests(f, &sc.uses) {
         changed = true;
         let (mut d0, mut d1, mut d2, mut d3, mut d4, mut d5) = (false, false, false, false, false, false);
         scan_uses(f, &mut sc, false, false, &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
@@ -1486,8 +1486,10 @@ fn apply_ord_param(f: &mut Function, found: OrdParam, edges: &[(Inst, u32)]) {
 /// expands it into a quotient, multiply and subtract.
 /// Leave direct truth tests alone: folding them before if-conversion changed
 /// loop schedules and regressed cycles despite reducing instruction counts.
-fn simplify_remainder_tests(f: &mut Function) -> bool {
+fn simplify_remainder_tests(f: &mut Function, uses: &[u32]) -> bool {
+    type SiblingDivs = SmallVec<[(bool, Value, Type, u128); 4]>;
     let mut changed = false;
+    let mut sibling_divs: Option<SiblingDivs> = None;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let mut idx = 0;
@@ -1518,18 +1520,24 @@ fn simplify_remainder_tests(f: &mut Function) -> bool {
                 continue;
             }
             // Signed and unsigned power-of-two divisors divide the input
-            // exactly when its low bits are zero.
+            // exactly when its low bits are zero; non-power-of-two divisors
+            // use Granlund-Montgomery exact divisibility when the remainder
+            // has a single use and no sibling `udiv`/`sdiv` shares the quotient.
+            let tested_r = f.resolve(tested);
             if bound == 0
                 && matches!(cc, IntCC::Eq | IntCC::Ne)
-                && let Some(&InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Urem), args: [x, d] }) = f.value_inst_data(tested)
+                && let Some(&InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Urem), args: [x, d] }) = f.value_inst_data(tested_r)
                 && let Some((ty, k)) = iconst_of(f, d)
                 && ty.bits() <= 64
             {
+                let x = f.resolve(x);
                 let divisor = if op == BinaryOp::Srem { sext(ty, k).unsigned_abs() } else { k };
                 if divisor.is_power_of_two()
                     && let Some((ki, kv)) = make_const(f, ty, divisor - 1)
                 {
                     let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
+                    f.copy_loc(i, ki);
+                    f.copy_loc(i, mi);
                     f.blocks[b.index()].insts.splice(idx..idx, [ki, mi]);
                     match &mut f.insts[i.index()] {
                         InstData::Icmp { args, .. } => {
@@ -1540,6 +1548,76 @@ fn simplify_remainder_tests(f: &mut Function) -> bool {
                     changed = true;
                     idx += 3;
                     continue;
+                }
+                if uses.get(tested_r.index()).copied() == Some(1) {
+                    let is_signed = op == BinaryOp::Srem;
+                    let divs = sibling_divs.get_or_insert_with(|| {
+                        let mut out = SmallVec::new();
+                        for &blk in &f.layout {
+                            for &inst in f.block_insts(blk) {
+                                if let InstData::Binary { op: dop @ (BinaryOp::Udiv | BinaryOp::Sdiv), args: [dx, dd] } = *f.inst(inst)
+                                    && let Some((dty, dk)) = iconst_of(f, dd)
+                                {
+                                    out.push((dop == BinaryOp::Sdiv, f.resolve(dx), dty, dk));
+                                }
+                            }
+                        }
+                        out
+                    });
+                    let has_sibling = divs.iter().any(|&(s, dx, dty, dk)| s == is_signed && dx == x && dty == ty && dk == k);
+                    if !has_sibling {
+                        let new_cc = if cc == IntCC::Eq { IntCC::Ule } else { IntCC::Ugt };
+                        let mut new_insts: SmallVec<[Inst; 8]> = SmallVec::new();
+                        let built = if is_signed {
+                            magic::signed_divisible(sext(ty, k), ty.bits()).and_then(|p| {
+                                let (invi, invv) = make_const(f, ty, p.inv)?;
+                                let (mi, prod) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [x, invv] }, ty);
+                                // CRITICAL: add `a << k` BEFORE `rotr` (rotating first is unsound for even divisors).
+                                let (addi, addv) = make_const(f, ty, p.addend)?;
+                                let (si, sum) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [prod, addv] }, ty);
+                                new_insts.extend([invi, mi, addi, si]);
+                                let lhs = if p.shift > 0 {
+                                    let (shi, shv) = make_const(f, ty, p.shift as u128)?;
+                                    let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Rotr, args: [sum, shv] }, ty);
+                                    new_insts.extend([shi, ri]);
+                                    rv
+                                } else {
+                                    sum
+                                };
+                                let (bi, bv) = make_const(f, ty, p.bound)?;
+                                new_insts.push(bi);
+                                Some((lhs, bv))
+                            })
+                        } else {
+                            magic::unsigned_divisible(k, ty.bits()).and_then(|p| {
+                                let (invi, invv) = make_const(f, ty, p.inv)?;
+                                let (mi, prod) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [x, invv] }, ty);
+                                new_insts.extend([invi, mi]);
+                                let lhs = if p.shift > 0 {
+                                    let (shi, shv) = make_const(f, ty, p.shift as u128)?;
+                                    let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Rotr, args: [prod, shv] }, ty);
+                                    new_insts.extend([shi, ri]);
+                                    rv
+                                } else {
+                                    prod
+                                };
+                                let (bi, bv) = make_const(f, ty, p.qmax)?;
+                                new_insts.push(bi);
+                                Some((lhs, bv))
+                            })
+                        };
+                        if let Some((lhs, bound_v)) = built {
+                            for &ni in &new_insts {
+                                f.copy_loc(i, ni);
+                            }
+                            let added = new_insts.len();
+                            f.blocks[b.index()].insts.splice(idx..idx, new_insts);
+                            f.insts[i.index()] = InstData::Icmp { cc: new_cc, args: [lhs, bound_v] };
+                            changed = true;
+                            idx += added + 1;
+                            continue;
+                        }
+                    }
                 }
             }
             idx += 1;
@@ -2173,6 +2251,7 @@ fn umax_bounded(
                     }
                 }
             }
+            BinaryOp::Umax => umax_of(f, a, depth + 1).max(umax_of(f, b, depth + 1)),
             BinaryOp::Smax => {
                 let smax = fold::signed_max_bits(ty);
                 let ma = umax_of(f, a, depth + 1);
@@ -3509,6 +3588,30 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
             }
         }
     }
+    // Lattice absorption & idempotence for integer min/max:
+    // `umin(x, umax(x, y)) -> x`, `umin(x, umin(x, y)) -> umin(x, y)`, and duals.
+    if matches!(op, Umin | Umax | Smin | Smax) {
+        let dual = match op {
+            Umin => Umax,
+            Umax => Umin,
+            Smin => Smax,
+            Smax => Smin,
+            _ => unreachable!(),
+        };
+        for (x, other, dother) in [(a, b, db), (b, a, da)] {
+            if let Some(InstData::Binary { op: inner_op, args: [p, q] }) = dother {
+                let (xr, pr, qr) = (c.f.resolve(x), c.f.resolve(p), c.f.resolve(q));
+                if pr == xr || qr == xr {
+                    if inner_op == dual {
+                        return Act::Replace(x);
+                    }
+                    if inner_op == op {
+                        return Act::Replace(other);
+                    }
+                }
+            }
+        }
+    }
     let Some(k) = cb else { return Act::Keep };
     let sk = sext(ty, k);
     match op {
@@ -3959,6 +4062,20 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
             if k == all || c.umax(a) <= k {
                 return Act::Replace(a);
             }
+            if let Some(InstData::Binary { op: Umin, args: [x, y] }) = da
+                && let Some(k1) = c.ic(y)
+            {
+                if k1 <= k {
+                    return Act::Replace(a);
+                }
+                return Act::Rewrite(InstData::Binary { op: Umin, args: [x, b] });
+            }
+            if let Some(InstData::Binary { op: Umax, args: [_, y] }) = da
+                && let Some(k1) = c.ic(y)
+                && k <= k1
+            {
+                return Act::Replace(b);
+            }
             Act::Keep
         }
         Umax => {
@@ -3966,6 +4083,20 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                 return Act::Replace(a);
             }
             if k == all || c.umax(a) <= k {
+                return Act::Replace(b);
+            }
+            if let Some(InstData::Binary { op: Umax, args: [x, y] }) = da
+                && let Some(k1) = c.ic(y)
+            {
+                if k1 >= k {
+                    return Act::Replace(a);
+                }
+                return Act::Rewrite(InstData::Binary { op: Umax, args: [x, b] });
+            }
+            if let Some(InstData::Binary { op: Umin, args: [_, y] }) = da
+                && let Some(k1) = c.ic(y)
+                && k1 <= k
+            {
                 return Act::Replace(b);
             }
             Act::Keep
@@ -3977,6 +4108,20 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
             if k == fold::signed_max_bits(ty) {
                 return Act::Replace(a);
             }
+            if let Some(InstData::Binary { op: Smin, args: [x, y] }) = da
+                && let Some(k1) = c.ic(y)
+            {
+                if sext(ty, k1) <= sk {
+                    return Act::Replace(a);
+                }
+                return Act::Rewrite(InstData::Binary { op: Smin, args: [x, b] });
+            }
+            if let Some(InstData::Binary { op: Smax, args: [_, y] }) = da
+                && let Some(k1) = c.ic(y)
+                && sk <= sext(ty, k1)
+            {
+                return Act::Replace(b);
+            }
             Act::Keep
         }
         Smax => {
@@ -3985,6 +4130,20 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
             }
             if k == fold::signed_min_bits(ty) {
                 return Act::Replace(a);
+            }
+            if let Some(InstData::Binary { op: Smax, args: [x, y] }) = da
+                && let Some(k1) = c.ic(y)
+            {
+                if sext(ty, k1) >= sk {
+                    return Act::Replace(a);
+                }
+                return Act::Rewrite(InstData::Binary { op: Smax, args: [x, b] });
+            }
+            if let Some(InstData::Binary { op: Smin, args: [_, y] }) = da
+                && let Some(k1) = c.ic(y)
+                && sext(ty, k1) <= sk
+            {
+                return Act::Replace(b);
             }
             Act::Keep
         }
@@ -4744,6 +4903,364 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         }
         _ => {}
     }
+    // `Popcnt` / `Clz` / `Ctz` comparison elimination (peeling `uext`/`trunc`
+    // when the source width <= 64, since counts in `[0, 64]` fit non-negatively
+    // in every integer type `I8..=I128`).
+    if ty.is_int() {
+        let bitop = match c.def(a) {
+            Some(InstData::Unary { op: op @ (UnaryOp::Popcnt | UnaryOp::Clz | UnaryOp::Ctz), arg: x, .. }) => {
+                Some((op, c.f.resolve(x)))
+            }
+            Some(InstData::Unary { op: UnaryOp::Uext | UnaryOp::Trunc, arg: inner, .. }) => match c.def(inner) {
+                Some(InstData::Unary { op: op @ (UnaryOp::Popcnt | UnaryOp::Clz | UnaryOp::Ctz), arg: x, .. })
+                    if c.ty(x).bits() <= 64 =>
+                {
+                    Some((op, c.f.resolve(x)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((bop, x)) = bitop {
+            let xty = c.ty(x);
+            let xw = u128::from(xty.bits());
+            let xall = mask(xty, u128::MAX);
+            // Counts are always in `[0, xw] <= smax`; non-negative signed compares
+            // match their unsigned counterparts (negative `k` already folded above).
+            let ucc = if cc.is_signed() {
+                if sext(ty, k) < 0 {
+                    // Folded above unless hidden behind trunc; handle cleanly.
+                    let is_lt_zero = matches!(cc, IntCC::Slt | IntCC::Sle);
+                    return res(c, !is_lt_zero);
+                }
+                match cc {
+                    IntCC::Slt => IntCC::Ult,
+                    IntCC::Sle => IntCC::Ule,
+                    IntCC::Sgt => IntCC::Ugt,
+                    IntCC::Sge => IntCC::Uge,
+                    _ => cc,
+                }
+            } else {
+                cc
+            };
+            if let Some(t) = icmp_unsigned_limit(ucc, xw, k) {
+                return res(c, t);
+            }
+            match bop {
+                UnaryOp::Popcnt => {
+                    match (ucc, k) {
+                        (IntCC::Eq | IntCC::Ne, 0) => {
+                            if let Some(z) = c.konst(xty, 0) {
+                                return Act::Rewrite(InstData::Icmp { cc: ucc, args: [x, z] });
+                            }
+                        }
+                        (IntCC::Eq | IntCC::Uge, v) if v == xw => {
+                            if let Some(all_v) = c.konst(xty, xall) {
+                                return Act::Rewrite(InstData::Icmp { cc: IntCC::Eq, args: [x, all_v] });
+                            }
+                        }
+                        (IntCC::Ugt, v) if v + 1 == xw => {
+                            if let Some(all_v) = c.konst(xty, xall) {
+                                return Act::Rewrite(InstData::Icmp { cc: IntCC::Eq, args: [x, all_v] });
+                            }
+                        }
+                        (IntCC::Ne | IntCC::Ult, v) if v == xw => {
+                            if let Some(all_v) = c.konst(xty, xall) {
+                                return Act::Rewrite(InstData::Icmp { cc: IntCC::Ne, args: [x, all_v] });
+                            }
+                        }
+                        (IntCC::Ule, v) if v + 1 == xw => {
+                            if let Some(all_v) = c.konst(xty, xall) {
+                                return Act::Rewrite(InstData::Icmp { cc: IntCC::Ne, args: [x, all_v] });
+                            }
+                        }
+                        (IntCC::Ule, 1) | (IntCC::Ult, 2) => {
+                            if let (Some(one), Some(z)) = (c.konst(xty, 1), c.konst(xty, 0)) {
+                                let xm1 = c.bin(BinaryOp::Isub, x, one);
+                                let cleared = c.bin(BinaryOp::Band, x, xm1);
+                                return Act::Rewrite(InstData::Icmp { cc: IntCC::Eq, args: [cleared, z] });
+                            }
+                        }
+                        (IntCC::Ugt, 1) | (IntCC::Uge, 2) => {
+                            if let (Some(one), Some(z)) = (c.konst(xty, 1), c.konst(xty, 0)) {
+                                let xm1 = c.bin(BinaryOp::Isub, x, one);
+                                let cleared = c.bin(BinaryOp::Band, x, xm1);
+                                return Act::Rewrite(InstData::Icmp { cc: IntCC::Ne, args: [cleared, z] });
+                            }
+                        }
+                        (IntCC::Eq | IntCC::Ne, 1) => {
+                            if known_nonzero(c.f, c.decls, x) {
+                                if let (Some(one), Some(z)) = (c.konst(xty, 1), c.konst(xty, 0)) {
+                                    let xm1 = c.bin(BinaryOp::Isub, x, one);
+                                    let cleared = c.bin(BinaryOp::Band, x, xm1);
+                                    return Act::Rewrite(InstData::Icmp { cc: ucc, args: [cleared, z] });
+                                }
+                            } else if let Some(one) = c.konst(xty, 1) {
+                                let xm1 = c.bin(BinaryOp::Isub, x, one);
+                                let xr = c.bin(BinaryOp::Bxor, x, xm1);
+                                let new_cc = if ucc == IntCC::Eq { IntCC::Ult } else { IntCC::Uge };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [xm1, xr] });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                UnaryOp::Clz => {
+                    // Threshold `clz(x) >=u t` (with `eq_ge` = true) or `clz(x) <u t` (`eq_ge` = false).
+                    let thresh = match ucc {
+                        IntCC::Uge => Some((k, true)),
+                        IntCC::Ult => Some((k, false)),
+                        IntCC::Ugt if k < xw => Some((k + 1, true)),
+                        IntCC::Ule if k < xw => Some((k + 1, false)),
+                        IntCC::Eq if k == xw => Some((xw, true)),
+                        IntCC::Ne if k == xw => Some((xw, false)),
+                        _ => None,
+                    };
+                    if let Some((t, is_ge)) = thresh {
+                        if t == xw {
+                            if let Some(z) = c.konst(xty, 0) {
+                                let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
+                            }
+                        } else if t >= 1
+                            && t < xw
+                            && xty.bits() <= 64
+                            && let Some(bound) = c.konst(xty, 1u128 << (xw - t))
+                        {
+                            let new_cc = if is_ge { IntCC::Ult } else { IntCC::Uge };
+                            return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, bound] });
+                        }
+                    } else if matches!(ucc, IntCC::Eq | IntCC::Ne)
+                        && k == 0
+                        && let Some(z) = c.konst(xty, 0)
+                    {
+                        let new_cc = if ucc == IntCC::Eq { IntCC::Slt } else { IntCC::Sge };
+                        return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
+                    }
+                }
+                UnaryOp::Ctz => {
+                    let thresh = match ucc {
+                        IntCC::Uge => Some((k, true)),
+                        IntCC::Ult => Some((k, false)),
+                        IntCC::Ugt if k < xw => Some((k + 1, true)),
+                        IntCC::Ule if k < xw => Some((k + 1, false)),
+                        IntCC::Eq if k == xw => Some((xw, true)),
+                        IntCC::Ne if k == xw => Some((xw, false)),
+                        _ => None,
+                    };
+                    if let Some((t, is_ge)) = thresh {
+                        if t == xw {
+                            if let Some(z) = c.konst(xty, 0) {
+                                let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
+                            }
+                        } else if t >= 1
+                            && t < xw
+                            && xty.bits() <= 64
+                            && let (Some(m), Some(z)) = (c.konst(xty, (1u128 << t) - 1), c.konst(xty, 0))
+                        {
+                            let masked = c.bin(BinaryOp::Band, x, m);
+                            let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
+                            return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [masked, z] });
+                        }
+                    } else if matches!(ucc, IntCC::Eq | IntCC::Ne)
+                        && k == 0
+                        && let (Some(one), Some(z)) = (c.konst(xty, 1), c.konst(xty, 0))
+                    {
+                        let masked = c.bin(BinaryOp::Band, x, one);
+                        let new_cc = if ucc == IntCC::Eq { IntCC::Ne } else { IntCC::Eq };
+                        return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [masked, z] });
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    // Shift-compare elimination: `(x >>u sh) cc C` and `(x >>s sh) cc C`.
+    if ty.is_int() && ty.bits() <= 64 {
+        let w = ty.bits();
+        match c.def(a) {
+            Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, sh_v] })
+                if let Some(sh_raw) = c.ic(sh_v) =>
+            {
+                let sh = (sh_raw % u128::from(w)) as u32;
+                if sh > 0 && sh < w {
+                    let max_shifted = all >> sh;
+                    let lo_ones = (1u128 << sh) - 1;
+                    // `x >>u sh` with `sh >= 1` is non-negative (`<= smax`), so
+                    // non-negative signed compares match unsigned compares.
+                    let ucc = if cc.is_signed() {
+                        match cc {
+                            IntCC::Slt => IntCC::Ult,
+                            IntCC::Sle => IntCC::Ule,
+                            IntCC::Sgt => IntCC::Ugt,
+                            IntCC::Sge => IntCC::Uge,
+                            _ => cc,
+                        }
+                    } else {
+                        cc
+                    };
+                    match ucc {
+                        IntCC::Eq | IntCC::Ne if k == 0 => {
+                            if let Some(lim) = c.konst(ty, 1u128 << sh) {
+                                let new_cc = if ucc == IntCC::Eq { IntCC::Ult } else { IntCC::Uge };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, lim] });
+                            }
+                        }
+                        IntCC::Eq | IntCC::Ne if k == max_shifted => {
+                            if let Some(lim) = c.konst(ty, mask(ty, all << sh)) {
+                                let new_cc = if ucc == IntCC::Eq { IntCC::Uge } else { IntCC::Ult };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, lim] });
+                            }
+                        }
+                        IntCC::Ult | IntCC::Uge if k > 0 && k <= max_shifted => {
+                            if let Some(lim) = c.konst(ty, k << sh) {
+                                return Act::Rewrite(InstData::Icmp { cc: ucc, args: [x, lim] });
+                            }
+                        }
+                        IntCC::Ule | IntCC::Ugt if k <= max_shifted => {
+                            if let Some(lim) = c.konst(ty, (k << sh) | lo_ones) {
+                                return Act::Rewrite(InstData::Icmp { cc: ucc, args: [x, lim] });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(InstData::Binary { op: BinaryOp::Sshr, args: [x, sh_v] })
+                if let Some(sh_raw) = c.ic(sh_v) =>
+            {
+                let sh = (sh_raw % u128::from(w)) as u32;
+                if sh > 0 && sh < w {
+                    let lo_ones = (1u128 << sh) - 1;
+                    let sk = sext(ty, k);
+                    let min_r = -(1i128 << (w - 1 - sh));
+                    let max_r = (1i128 << (w - 1 - sh)) - 1;
+                    match cc {
+                        IntCC::Eq | IntCC::Ne if k == 0 => {
+                            if let Some(lim) = c.konst(ty, 1u128 << sh) {
+                                let new_cc = if cc == IntCC::Eq { IntCC::Ult } else { IntCC::Uge };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, lim] });
+                            }
+                        }
+                        IntCC::Eq | IntCC::Ne if k == all => {
+                            if let Some(lim) = c.konst(ty, mask(ty, all << sh)) {
+                                let new_cc = if cc == IntCC::Eq { IntCC::Uge } else { IntCC::Ult };
+                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, lim] });
+                            }
+                        }
+                        IntCC::Eq | IntCC::Ne if sk < min_r || sk > max_r => {
+                            return res(c, cc == IntCC::Ne);
+                        }
+                        IntCC::Slt | IntCC::Sge if k == 0 => {
+                            return Act::Rewrite(InstData::Icmp { cc, args: [x, b] });
+                        }
+                        IntCC::Slt | IntCC::Sge => {
+                            let shifted = mask(ty, k << sh);
+                            if fold::binary(BinaryOp::Sshr, ty, shifted, u128::from(sh)) == Some(k) {
+                                if let Some(lim) = c.konst(ty, shifted) {
+                                    return Act::Rewrite(InstData::Icmp { cc, args: [x, lim] });
+                                }
+                            } else if sk < min_r {
+                                return res(c, cc == IntCC::Sge);
+                            } else if sk > max_r {
+                                return res(c, cc == IntCC::Slt);
+                            }
+                        }
+                        IntCC::Sle | IntCC::Sgt => {
+                            let shifted = mask(ty, k << sh);
+                            if fold::binary(BinaryOp::Sshr, ty, shifted, u128::from(sh)) == Some(k) {
+                                if let Some(lim) = c.konst(ty, shifted | lo_ones) {
+                                    return Act::Rewrite(InstData::Icmp { cc, args: [x, lim] });
+                                }
+                            } else if sk < min_r {
+                                return res(c, cc == IntCC::Sgt);
+                            } else if sk > max_r {
+                                return res(c, cc == IntCC::Sle);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Min/Max threshold stripping & bound folding:
+    // `umin(x, k1) <u k2 -> x <u k2` (when `k2 <=u k1`), `umax(x, k1) >=u k2 -> true`
+    // (when `k2 <=u k1`), and signed/equality duals.
+    if ty.is_int()
+        && let Some(InstData::Binary { op: mm @ (BinaryOp::Umin | BinaryOp::Umax | BinaryOp::Smin | BinaryOp::Smax), args: [x, y] }) = c.def(a)
+        && let Some(k1) = c.ic(y)
+    {
+        match mm {
+            BinaryOp::Umin if !cc.is_signed() => {
+                if k < k1 {
+                    return Act::Rewrite(InstData::Icmp { cc, args: [x, b] });
+                } else if k == k1 {
+                    match cc {
+                        IntCC::Ult | IntCC::Uge => return Act::Rewrite(InstData::Icmp { cc, args: [x, b] }),
+                        IntCC::Eq => return Act::Rewrite(InstData::Icmp { cc: IntCC::Uge, args: [x, b] }),
+                        IntCC::Ne => return Act::Rewrite(InstData::Icmp { cc: IntCC::Ult, args: [x, b] }),
+                        IntCC::Ule => return res(c, true),
+                        IntCC::Ugt => return res(c, false),
+                        _ => {}
+                    }
+                }
+            }
+            BinaryOp::Umax if !cc.is_signed() => {
+                if k < k1 {
+                    return res(c, matches!(cc, IntCC::Uge | IntCC::Ugt | IntCC::Ne));
+                } else if k == k1 {
+                    match cc {
+                        IntCC::Uge => return res(c, true),
+                        IntCC::Ult => return res(c, false),
+                        IntCC::Ugt | IntCC::Ule => return Act::Rewrite(InstData::Icmp { cc, args: [x, b] }),
+                        IntCC::Eq => return Act::Rewrite(InstData::Icmp { cc: IntCC::Ule, args: [x, b] }),
+                        IntCC::Ne => return Act::Rewrite(InstData::Icmp { cc: IntCC::Ugt, args: [x, b] }),
+                        _ => {}
+                    }
+                } else {
+                    return Act::Rewrite(InstData::Icmp { cc, args: [x, b] });
+                }
+            }
+            BinaryOp::Smin if cc.is_signed() || matches!(cc, IntCC::Eq | IntCC::Ne) => {
+                let (sk1, sk2) = (sext(ty, k1), sext(ty, k));
+                if sk2 > sk1 {
+                    return res(c, matches!(cc, IntCC::Slt | IntCC::Sle | IntCC::Ne));
+                } else if sk2 == sk1 {
+                    match cc {
+                        IntCC::Sle => return res(c, true),
+                        IntCC::Sgt => return res(c, false),
+                        IntCC::Slt | IntCC::Sge => return Act::Rewrite(InstData::Icmp { cc, args: [x, b] }),
+                        IntCC::Eq => return Act::Rewrite(InstData::Icmp { cc: IntCC::Sge, args: [x, b] }),
+                        IntCC::Ne => return Act::Rewrite(InstData::Icmp { cc: IntCC::Slt, args: [x, b] }),
+                        _ => {}
+                    }
+                } else {
+                    return Act::Rewrite(InstData::Icmp { cc, args: [x, b] });
+                }
+            }
+            BinaryOp::Smax if cc.is_signed() || matches!(cc, IntCC::Eq | IntCC::Ne) => {
+                let (sk1, sk2) = (sext(ty, k1), sext(ty, k));
+                if sk2 < sk1 {
+                    return res(c, matches!(cc, IntCC::Sge | IntCC::Sgt | IntCC::Ne));
+                } else if sk2 == sk1 {
+                    match cc {
+                        IntCC::Sge => return res(c, true),
+                        IntCC::Slt => return res(c, false),
+                        IntCC::Sgt | IntCC::Sle => return Act::Rewrite(InstData::Icmp { cc, args: [x, b] }),
+                        IntCC::Eq => return Act::Rewrite(InstData::Icmp { cc: IntCC::Sle, args: [x, b] }),
+                        IntCC::Ne => return Act::Rewrite(InstData::Icmp { cc: IntCC::Sgt, args: [x, b] }),
+                        _ => {}
+                    }
+                } else {
+                    return Act::Rewrite(InstData::Icmp { cc, args: [x, b] });
+                }
+            }
+            _ => {}
+        }
+    }
     if matches!(cc, IntCC::Eq | IntCC::Ne) && ty.is_int() {
         let maybe = possible_bits(c.f, a, 0);
         // A bit of `k` that `a` cannot have: never equal (`x & 0xf0 == 1`).
@@ -4807,6 +5324,34 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                 }
                 if k == 0 {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
+                }
+            }
+            Some(InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) if ty.bits() <= 64 => {
+                if let Some(cv) = c.ic(y)
+                    && cv != 0
+                {
+                    if cv & 1 == 1 {
+                        // Invertible odd multiply: `(x * C) ==/!= K` <=> `x ==/!= (K * C^-1)`.
+                        let inv = magic::mod_inv(cv, ty.bits());
+                        if let Some(kv) = c.konst(ty, mask(ty, k.wrapping_mul(inv))) {
+                            return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                        }
+                    } else {
+                        // Even multiply `C = C_odd << s`: misaligned `K` is impossible;
+                        // `K == 0` tests the low `W - s` bits of `x`.
+                        let s = cv.trailing_zeros();
+                        if s < ty.bits() {
+                            if k & ((1u128 << s) - 1) != 0 {
+                                return res(c, cc == IntCC::Ne);
+                            }
+                            if k == 0
+                                && let Some(m) = c.konst(ty, all >> s)
+                            {
+                                let masked = c.bin(BinaryOp::Band, x, m);
+                                return Act::Rewrite(InstData::Icmp { cc, args: [masked, b] });
+                            }
+                        }
+                    }
                 }
             }
             // Niche-decoded discriminants: (c ? x : k2) == k with k2 != k
@@ -6323,7 +6868,8 @@ block0(x: i8):
 }
 "#).unwrap();
         let f = m.bodies[0].as_mut().unwrap();
-        assert!(!simplify_remainder_tests(f));
+        let uses = f.use_counts();
+        assert!(!simplify_remainder_tests(f, &uses));
         assert!(f.to_string().contains("icmp ult"));
     }
 
@@ -9347,6 +9893,457 @@ block2:
                 let args = [Val::u64(u), Val::i64(s)];
                 forge_interp::check_refines(&run_outcome(&orig, pow2_id, &args, 100), &run_outcome(&m, pow2_id, &args, 100))
                     .unwrap_or_else(|e| panic!("pow2_ops u={u} s={s}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn granlund_montgomery_exact_divisibility_folds_even_under_minsize() {
+        let src = r#"
+func @u_div3(i64) -> i8 export {
+block0(x: i64):
+  k = iconst.i64 3
+  r = urem x, k
+  z = iconst.i64 0
+  c = icmp eq r, z
+  return c
+}
+func @u_div10_ne(i64) -> i8 export {
+block0(x: i64):
+  k = iconst.i64 10
+  r = urem x, k
+  z = iconst.i64 0
+  c = icmp ne r, z
+  return c
+}
+func @s_div6_i8(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 6
+  r = srem x, k
+  z = iconst.i8 0
+  c = icmp eq r, z
+  return c
+}
+func @s_div_neg10_i64(i64) -> i8 export {
+block0(x: i64):
+  k = iconst.i64 -10
+  r = srem x, k
+  z = iconst.i64 0
+  c = icmp eq r, z
+  return c
+}
+func @s_div400_i32(i32) -> i8 export {
+block0(x: i32):
+  k = iconst.i32 400
+  r = srem x, k
+  z = iconst.i32 0
+  c = icmp ne r, z
+  return c
+}
+func @with_sibling_div(i64) -> i64, i8 export {
+block0(x: i64):
+  k = iconst.i64 10
+  q = udiv x, k
+  r = urem x, k
+  z = iconst.i64 0
+  c = icmp eq r, z
+  return q, c
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        for opt_size in [OptSize::None, OptSize::MinSize] {
+            let mut m = orig.clone();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            for f in m.bodies.iter_mut().flatten() {
+                f.opt_size = opt_size;
+                crate::run_passes(&["instcombine", "dce"], f, &cx);
+            }
+            verify_module(&m).unwrap();
+            for name in ["u_div3", "u_div10_ne", "s_div6_i8", "s_div_neg10_i64", "s_div400_i32"] {
+                let id = m.decls.func_by_name(name).unwrap();
+                let f = m.body(id).unwrap();
+                let ir = forge_ir::print::function_to_string(f, None);
+                assert!(
+                    !ir.contains("urem") && !ir.contains("srem") && !ir.contains("umulhi") && !ir.contains("smulhi"),
+                    "{name} at {opt_size:?} must fold to GM multiply(+rotr)+ule/ugt:\n{ir}"
+                );
+                assert!(ir.contains("imul"), "{name} at {opt_size:?}:\n{ir}");
+            }
+            // Sibling `udiv` at MinSize must skip GM so `udiv`/`urem` stay paired.
+            if opt_size == OptSize::MinSize {
+                let id = m.decls.func_by_name("with_sibling_div").unwrap();
+                let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+                assert!(ir.contains("urem") && !ir.contains("imul"), "sibling div must skip GM:\n{ir}");
+            }
+            // Exhaustive i8 check for signed even divisor 6 (catches rotr-before-add bug at x = -3!).
+            let id8 = m.decls.func_by_name("s_div6_i8").unwrap();
+            for x in i8::MIN..=i8::MAX {
+                let args = [Val::i8(x)];
+                forge_interp::check_refines(&run_outcome(&orig, id8, &args, 100), &run_outcome(&m, id8, &args, 100))
+                    .unwrap_or_else(|e| panic!("s_div6_i8 x={x}: {e}"));
+            }
+            // 64-bit & 32-bit boundary checks including INT_MIN, negatives, and multiples.
+            for name in ["u_div3", "u_div10_ne", "s_div_neg10_i64", "with_sibling_div"] {
+                let id = m.decls.func_by_name(name).unwrap();
+                for x in [i64::MIN, i64::MIN + 1, -400, -10, -6, -3, -1, 0, 1, 3, 6, 10, 30, i64::MAX - 1, i64::MAX] {
+                    let args = [Val::i64(x)];
+                    forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                        .unwrap_or_else(|e| panic!("{name} x={x}: {e}"));
+                }
+            }
+            let id32 = m.decls.func_by_name("s_div400_i32").unwrap();
+            for x in [i32::MIN, -800, -400, -200, -1, 0, 1, 200, 400, 800, i32::MAX] {
+                let args = [Val::i32(x)];
+                forge_interp::check_refines(&run_outcome(&orig, id32, &args, 100), &run_outcome(&m, id32, &args, 100))
+                    .unwrap_or_else(|e| panic!("s_div400_i32 x={x}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn popcnt_clz_ctz_comparisons_eliminate_bitcount_ops() {
+        let src = r#"
+func @pop_eq0(i8) -> i8 export {
+block0(x: i8):
+  p = popcnt.i8 x
+  z = iconst.i8 0
+  c = icmp eq p, z
+  return c
+}
+func @pop_eqw(i8) -> i8 export {
+block0(x: i8):
+  p = popcnt.i8 x
+  w = iconst.i8 8
+  c = icmp eq p, w
+  return c
+}
+func @pop_le1(i8) -> i8 export {
+block0(x: i8):
+  p = popcnt.i8 x
+  o = iconst.i8 1
+  c = icmp ule p, o
+  return c
+}
+func @pop_eq1(i8) -> i8 export {
+block0(x: i8):
+  p = popcnt.i8 x
+  o = iconst.i8 1
+  c = icmp eq p, o
+  return c
+}
+func @pop_eq1_trunc(i64) -> i8 export {
+block0(x: i64):
+  p = popcnt.i64 x
+  t = trunc.i32 p
+  o = iconst.i32 1
+  c = icmp eq t, o
+  return c
+}
+func @pop_eq1_nonzero(i8) -> i8 export {
+block0(x: i8):
+  o = iconst.i8 1
+  nz = bor x, o
+  p = popcnt.i8 nz
+  c = icmp eq p, o
+  return c
+}
+func @clz_eqw(i8) -> i8 export {
+block0(x: i8):
+  l = clz.i8 x
+  w = iconst.i8 8
+  c = icmp eq l, w
+  return c
+}
+func @clz_ge3(i8) -> i8 export {
+block0(x: i8):
+  l = clz.i8 x
+  k = iconst.i8 3
+  c = icmp uge l, k
+  return c
+}
+func @ctz_eqw(i8) -> i8 export {
+block0(x: i8):
+  t = ctz.i8 x
+  w = iconst.i8 8
+  c = icmp eq t, w
+  return c
+}
+func @ctz_ge3(i8) -> i8 export {
+block0(x: i8):
+  t = ctz.i8 x
+  k = iconst.i8 3
+  c = icmp uge t, k
+  return c
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        for name in [
+            "pop_eq0", "pop_eqw", "pop_le1", "pop_eq1", "pop_eq1_trunc",
+            "pop_eq1_nonzero", "clz_eqw", "clz_ge3", "ctz_eqw", "ctz_ge3",
+        ] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let has_bitcount = f.layout_insts().any(|(_, i)| {
+                matches!(f.inst(i), InstData::Unary { op: UnaryOp::Popcnt | UnaryOp::Clz | UnaryOp::Ctz, .. })
+            });
+            assert!(
+                !has_bitcount,
+                "{name} must eliminate bitcount op:\n{}",
+                forge_ir::print::function_to_string(f, None)
+            );
+            if name == "pop_eq1_trunc" {
+                for x in [0u64, 1, 2, 3, 4, 1 << 63, (1 << 63) | 1, u64::MAX] {
+                    let args = [Val::u64(x)];
+                    forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                        .unwrap_or_else(|e| panic!("{name} x={x}: {e}"));
+                }
+            } else {
+                for x in 0u8..=255 {
+                    let args = [Val::i8(x as i8)];
+                    forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                        .unwrap_or_else(|e| panic!("{name} x={x}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_and_invertible_mul_comparisons_fold_exhaustively() {
+        let src = r#"
+func @ushr_eq0(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 3
+  s = ushr x, k
+  z = iconst.i8 0
+  c = icmp eq s, z
+  return c
+}
+func @ushr_ult(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 3
+  s = ushr x, k
+  lim = iconst.i8 5
+  c = icmp ult s, lim
+  return c
+}
+func @ushr_ule(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 3
+  s = ushr x, k
+  lim = iconst.i8 5
+  c = icmp ule s, lim
+  return c
+}
+func @sshr_eq0(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 3
+  s = sshr x, k
+  z = iconst.i8 0
+  c = icmp eq s, z
+  return c
+}
+func @sshr_eq_neg1(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 3
+  s = sshr x, k
+  m1 = iconst.i8 -1
+  c = icmp eq s, m1
+  return c
+}
+func @sshr_slt0(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 3
+  s = sshr x, k
+  z = iconst.i8 0
+  c = icmp slt s, z
+  return c
+}
+func @sshr_slt_c(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 2
+  s = sshr x, k
+  lim = iconst.i8 -5
+  c = icmp slt s, lim
+  return c
+}
+func @sshr_sle_c(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 2
+  s = sshr x, k
+  lim = iconst.i8 7
+  c = icmp sle s, lim
+  return c
+}
+func @mul_odd_eq(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 5
+  p = imul x, k
+  t = iconst.i8 35
+  c = icmp eq p, t
+  return c
+}
+func @mul_even_misaligned(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 12
+  p = imul x, k
+  t = iconst.i8 6
+  c = icmp eq p, t
+  return c
+}
+func @mul_even_eq0(i8) -> i8 export {
+block0(x: i8):
+  k = iconst.i8 12
+  p = imul x, k
+  z = iconst.i8 0
+  c = icmp eq p, z
+  return c
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        for name in [
+            "ushr_eq0", "ushr_ult", "ushr_ule", "sshr_eq0", "sshr_eq_neg1",
+            "sshr_slt0", "sshr_slt_c", "sshr_sle_c", "mul_odd_eq",
+            "mul_even_misaligned", "mul_even_eq0",
+        ] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let has_shift_or_mul = f.layout_insts().any(|(_, i)| {
+                matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Imul, .. })
+            });
+            assert!(
+                !has_shift_or_mul,
+                "{name} must eliminate shift/mul:\n{}",
+                forge_ir::print::function_to_string(f, None)
+            );
+            for x in 0u8..=255 {
+                let args = [Val::i8(x as i8)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                    .unwrap_or_else(|e| panic!("{name} x={x}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn minmax_absorption_reassociation_and_threshold_stripping() {
+        let src = r#"
+func @umin_reassoc(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 40
+  k2 = iconst.i8 20
+  a = umin x, k1
+  b = umin a, k2
+  return b
+}
+func @umin_umax_collapse(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 40
+  k2 = iconst.i8 20
+  a = umax x, k1
+  b = umin a, k2
+  return b
+}
+func @smax_smin_collapse(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 -10
+  k2 = iconst.i8 5
+  a = smin x, k1
+  b = smax a, k2
+  return b
+}
+func @lattice_absorb(i8, i8) -> i8 export {
+block0(x: i8, y: i8):
+  a = umax x, y
+  b = umin x, a
+  return b
+}
+func @idemp_absorb(i8, i8) -> i8 export {
+block0(x: i8, y: i8):
+  a = umin x, y
+  b = umin x, a
+  return b
+}
+func @umin_ult_strip(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 50
+  k2 = iconst.i8 30
+  a = umin x, k1
+  c = icmp ult a, k2
+  return c
+}
+func @umax_uge_const(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 50
+  k2 = iconst.i8 30
+  a = umax x, k1
+  c = icmp uge a, k2
+  return c
+}
+func @smin_slt_strip(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 20
+  k2 = iconst.i8 -5
+  a = smin x, k1
+  c = icmp slt a, k2
+  return c
+}
+func @smax_sgt_strip(i8) -> i8 export {
+block0(x: i8):
+  k1 = iconst.i8 -10
+  k2 = iconst.i8 5
+  a = smax x, k1
+  c = icmp sgt a, k2
+  return c
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        for (name, max_mm) in [
+            ("umin_reassoc", 1usize),
+            ("umin_umax_collapse", 0),
+            ("smax_smin_collapse", 0),
+            ("lattice_absorb", 0),
+            ("idemp_absorb", 1),
+            ("umin_ult_strip", 0),
+            ("umax_uge_const", 0),
+            ("smin_slt_strip", 0),
+            ("smax_sgt_strip", 0),
+        ] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let mm_count = f.layout_insts().filter(|(_, i)| {
+                matches!(f.inst(*i), InstData::Binary { op: BinaryOp::Umin | BinaryOp::Umax | BinaryOp::Smin | BinaryOp::Smax, .. })
+            }).count();
+            assert_eq!(mm_count, max_mm, "{name}:\n{}", forge_ir::print::function_to_string(f, None));
+            if matches!(name, "lattice_absorb" | "idemp_absorb") {
+                for x in [0u8, 1, 50, 127, 128, 255] {
+                    for y in [0u8, 1, 50, 127, 128, 255] {
+                        let args = [Val::i8(x as i8), Val::i8(y as i8)];
+                        forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                    }
+                }
+            } else {
+                for x in 0u8..=255 {
+                    let args = [Val::i8(x as i8)];
+                    forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                        .unwrap_or_else(|e| panic!("{name} x={x}: {e}"));
+                }
             }
         }
     }

@@ -63,6 +63,9 @@ pub struct CompileOptions {
     pub tls: TlsOptions,
     /// Which functions keep a frame record (rustc's frame-pointer policy).
     pub frame_pointers: FramePointers,
+    /// Disables the System V x86-64 128-byte red zone (`-C no-redzone` /
+    /// `target.disable_redzone`).
+    pub disable_redzone: bool,
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
     pub static_reloc: bool,
@@ -116,6 +119,7 @@ impl Default for CompileOptions {
             system_alloc: None,
             tls: TlsOptions::default(),
             frame_pointers: FramePointers::default(),
+            disable_redzone: false,
             static_reloc: false,
             no_unique_section_names: false,
             fold_identical: true,
@@ -155,6 +159,16 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
 
 /// [`lookup_isa_with_tls`] with the output's frame-pointer policy.
 pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePointers) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_with_redzone(triple, tls, frame_pointers, false)
+}
+
+/// [`lookup_isa_with`] with the output's red-zone policy (`disable_redzone`).
+pub fn lookup_isa_with_redzone(
+    triple: &str,
+    tls: TlsOptions,
+    frame_pointers: FramePointers,
+    disable_redzone: bool,
+) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
@@ -162,7 +176,7 @@ pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePoint
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_options(t, tls, frame_pointers)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_full_options(t, tls, frame_pointers, disable_redzone)),
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
@@ -286,7 +300,7 @@ fn compile_module_inner<T>(
         &forge_object::ObjectOptions,
     ) -> Result<T, forge_object::ObjectError>,
 ) -> Result<(T, CompileStats), Error> {
-    let isa = lookup_isa_with(&opts.triple, opts.tls, opts.frame_pointers)?;
+    let isa = lookup_isa_with_redzone(&opts.triple, opts.tls, opts.frame_pointers, opts.disable_redzone)?;
     // `FORGE_TIME=1`: the wall time of each phase (see `ir::time`).
     let time = ir::time::enabled();
     let mut clock = std::time::Instant::now();
@@ -1080,6 +1094,7 @@ block7:
                     inline_policy: Default::default(),
                     tls: Default::default(),
                     frame_pointers: Default::default(),
+                    disable_redzone: false,
                     static_reloc: false,
                     no_unique_section_names: false,
                     fold_identical: true,

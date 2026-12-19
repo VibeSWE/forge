@@ -165,6 +165,7 @@ fn rewrite_pre_inst(
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::EvexMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
@@ -607,6 +608,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VexMaskLoad { mem, .. }
             | MInst::VexMaskStore { mem, .. }
             | MInst::EvexTernMem { mem, .. }
+            | MInst::EvexMem { mem, .. }
             | MInst::EvexMaskLoad { mem, .. }
             | MInst::EvexMaskStore { mem, .. }
             | MInst::LockCmpxchg { mem, .. }
@@ -722,6 +724,7 @@ pub(super) fn plan(
                 | MInst::VexMaskLoad { mem, .. }
                 | MInst::VexMaskStore { mem, .. }
                 | MInst::EvexTernMem { mem, .. }
+                | MInst::EvexMem { mem, .. }
                 | MInst::EvexMaskLoad { mem, .. }
                 | MInst::EvexMaskStore { mem, .. }
                 | MInst::LockCmpxchg { mem, .. }
@@ -1342,8 +1345,10 @@ mod tests {
             zmm: false,
             features: crate::X86Features::default(),
             needs_vzeroupper: false,
+            sysv_wide_param: false,
             xscratch: 15,
             needs_frame: true,
+            red_zone: false,
             fp: true,
             fp_bias: 0,
             saved: vec![regs::RBX],

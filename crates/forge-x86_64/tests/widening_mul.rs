@@ -70,22 +70,23 @@ fn mul_epi32_encodes_as_pmuldq_alone() {
 
 #[test]
 fn constant_and_shifted_operands_multiply_without_scalar_code() {
-    // A constant with clear high halves comes from the literal pool.
+    // A constant with clear high halves comes from the 8-byte literal pool via movddup.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x9e3779b1\n  r = vimul.i64x2 x, k"));
     let at = code.iter().position(|&b| b == RET).unwrap();
-    // movups xmm, [rip + pool]; pmuludq xmm0, xmm
-    assert_eq!(code[..3], [0x0f, 0x10, 0x3d], "{code:02x?}");
-    assert_eq!(code[7..at], [0x66, 0x0f, 0xf4, 0xc7], "{code:02x?}");
+    // movddup xmm7, qword ptr [rip + pool]; pmuludq xmm0, xmm7
+    assert_eq!(code[..4], [0xf2, 0x0f, 0x12, 0x3d], "{code:02x?}");
+    assert_eq!(code[8..at], [0x66, 0x0f, 0xf4, 0xc7], "{code:02x?}");
     assert!(code[at..].windows(8).any(|w| w == 0x9e3779b1u64.to_le_bytes()), "{code:02x?}");
     // `x >> 32` is one `psrlq`.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 32, 32\n  x = vushr.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
     // psrlq xmm0, 32; pmuludq xmm0, xmm1
     assert_eq!(body(&code, 9), [0x66, 0x0f, 0x73, 0xd0, 0x20, 0x66, 0x0f, 0xf4, 0xc1]);
     // A mask of fewer bits is needed, the one of `mul_epu32` next to it is not.
+    // `0xffff` in both 64-bit lanes synthesizes via `pcmpeqd xmm7, xmm7; psrlq xmm7, 48` (zero `.rodata`).
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 0xffff, 0xffff\n  x = vband.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
     let at = code.iter().position(|&b| b == RET).unwrap();
-    // movups xmm, [rip + pool]; pand xmm0, xmm; pmuludq xmm0, xmm1
-    assert_eq!(code[7..at], [0x66, 0x0f, 0xdb, 0xc7, 0x66, 0x0f, 0xf4, 0xc1], "{code:02x?}");
+    // pcmpeqd xmm7, xmm7; psrlq xmm7, 48; pand xmm0, xmm7; pmuludq xmm0, xmm1
+    assert_eq!(code[..at], [0x66, 0x0f, 0x76, 0xff, 0x66, 0x0f, 0x73, 0xd7, 0x30, 0x66, 0x0f, 0xdb, 0xc7, 0x66, 0x0f, 0xf4, 0xc1], "{code:02x?}");
 }
 
 #[test]

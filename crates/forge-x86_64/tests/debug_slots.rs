@@ -127,23 +127,29 @@ block0(v0: i64):
         let cf = compile_fn(&m, "leaf", LINUX, fast);
         let (has_fp, pushed, locals) = parse_x64_prologue(&cf.code);
         assert!(!has_fp, "fast={fast}: small ELF leaf should omit frame pointer: {:02x?}", cf.code);
+        assert_eq!(locals, 0, "fast={fast}: small SysV leaf uses 128B red zone without sub rsp: {:02x?}", cf.code);
         assert_eq!(cf.debug_frame_base, DebugFrameBase::Cfa);
         assert_eq!(cf.debug_slots.len(), 2);
-        // CFA = rsp + 8 + pushed + locals, so every slot offset in [0..locals-8]
-        // must map to CFA - (8 + pushed + locals) + slot_off.
-        let cfa_dist = 8 + pushed + locals;
-        for &(slot, off) in &cf.debug_slots {
-            let rsp_off = off + cfa_dist;
-            assert!(
-                (0..locals).contains(&rsp_off),
-                "fast={fast}: slot {slot} cfa_off={off}, cfa_dist={cfa_dist}, rsp_off={rsp_off} outside 0..{locals}"
-            );
-        }
-        assert_ne!(cf.debug_slots[0].1, cf.debug_slots[1].1);
-        // Verify the two 8-byte slots sit at rsp+0 and rsp+8 (or vice versa):
+        // Red-zone leaf: CFA = rsp + 8 + pushed, and slots live in the red zone
+        // at negative offsets below rsp (for two 8B slots with skew=8, locals=24 -> rsp-24, rsp-16).
+        let cfa_dist = 8 + pushed;
         let mut rsp_offs: Vec<i64> = cf.debug_slots.iter().map(|&(_, o)| o + cfa_dist).collect();
         rsp_offs.sort();
-        assert_eq!(rsp_offs, [0, 8], "fast={fast}: locals={locals}, pushed={pushed}");
+        assert_eq!(rsp_offs, [-24, -16], "fast={fast}: pushed={pushed}, debug_slots={:?}", cf.debug_slots);
+        // With red-zone disabled, `sub rsp, 24` puts the two slots at rsp+0 and rsp+8.
+        let fid = m.decls.func_by_name("leaf").unwrap();
+        let f = m.body(fid).unwrap();
+        let isa = X64Isa::new(Triple::parse(LINUX).unwrap()).with_disable_redzone(true);
+        let mut ctx = CodegenContext::default();
+        ctx.fast = fast;
+        let cf_no_rz = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+        let (has_fp2, pushed2, locals2) = parse_x64_prologue(&cf_no_rz.code);
+        assert!(!has_fp2);
+        assert_eq!(locals2, 24);
+        let cfa_dist2 = 8 + pushed2 + locals2;
+        let mut rsp_offs2: Vec<i64> = cf_no_rz.debug_slots.iter().map(|&(_, o)| o + cfa_dist2).collect();
+        rsp_offs2.sort();
+        assert_eq!(rsp_offs2, [0, 8], "fast={fast} no-redzone: locals={locals2}, pushed={pushed2}");
     }
 }
 
@@ -185,17 +191,17 @@ block0(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64):
     let cfa_dist = (if has_fp { 16 } else { 8 }) + pushed + locals;
     let rsp_off = cf.debug_slots[0].1 + cfa_dist;
     assert!(
-        (0..locals).contains(&rsp_off),
+        (-128..0).contains(&rsp_off) || (0..locals).contains(&rsp_off),
         "has_fp={has_fp} pushed={pushed} locals={locals} cfa_off={} rsp_off={rsp_off}",
         cf.debug_slots[0].1
     );
-    // Verify the emitted `mov [rsp + disp], rdi` (48 89 7c 24 <disp8> or 48 89 3c 24)
-    // matches `rsp_off` exactly when !has_fp.
+    // Verify the emitted `mov [rsp + disp8], rdi` (48 89 7c 24 <disp8> or 48 89 3c 24)
+    // matches `rsp_off` exactly when !has_fp (including negative red-zone disp8!).
     if !has_fp {
         let store_at_0 = cf.code.windows(4).any(|w| w == [0x48, 0x89, 0x3c, 0x24]);
-        let store_at_disp = rsp_off > 0
-            && rsp_off < 128
-            && cf.code.windows(5).any(|w| w == [0x48, 0x89, 0x7c, 0x24, rsp_off as u8]);
+        let store_at_disp = (-128..128).contains(&rsp_off)
+            && rsp_off != 0
+            && cf.code.windows(5).any(|w| w == [0x48, 0x89, 0x7c, 0x24, rsp_off as i8 as u8]);
         assert!(
             (rsp_off == 0 && store_at_0) || store_at_disp,
             "emitted store to slot 0 must match rsp_off={rsp_off}: {:02x?}",

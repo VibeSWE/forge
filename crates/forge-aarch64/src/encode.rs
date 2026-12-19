@@ -239,6 +239,7 @@ fn alu_base(op: AluOp) -> (u32, u32) {
         AluOp::Eor => (0b10, 0),
         AluOp::Eon => (0b10, 1),
         AluOp::Ands => (0b11, 0),
+        AluOp::Bics => (0b11, 1),
         _ => unreachable!("{op:?}"),
     }
 }
@@ -355,6 +356,11 @@ pub fn enc_ccmp(sz: Size, rn: u32, rm: u32, nzcv: u8, cond: Cond) -> u32 {
 pub fn enc_ccmp_imm(sz: Size, rn: u32, imm: u8, nzcv: u8, cond: Cond) -> u32 {
     debug_assert!(imm < 32);
     (sz.sf() << 31) | 0x7A40_0800 | ((imm as u32) << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv as u32
+}
+
+pub fn enc_ccmn_imm(sz: Size, rn: u32, imm: u8, nzcv: u8, cond: Cond) -> u32 {
+    debug_assert!(imm < 32);
+    (sz.sf() << 31) | 0x3A40_0800 | ((imm as u32) << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv as u32
 }
 
 /// Load/store opcode bits for the unsigned-offset form (`size:V:opc` at
@@ -530,6 +536,11 @@ pub fn enc_fpu_rrr(op: FpuOp2, sz: FSize, rd: u32, rn: u32, rm: u32) -> u32 {
 
 pub fn enc_fcmp(sz: FSize, rn: u32, rm: u32) -> u32 {
     0x1E20_2000 | (sz.ftype() << 22) | (rm << 16) | (rn << 5)
+}
+
+pub fn enc_fccmp(sz: FSize, rn: u32, rm: u32, nzcv: u8, cond: Cond) -> u32 {
+    debug_assert!(nzcv < 16);
+    0x1E20_0400 | (sz.ftype() << 22) | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv as u32
 }
 
 pub fn enc_fcsel(sz: FSize, cond: Cond, rd: u32, rn: u32, rm: u32) -> u32 {

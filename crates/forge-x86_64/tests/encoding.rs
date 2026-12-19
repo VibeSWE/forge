@@ -271,7 +271,7 @@ fn amodes() -> Vec<(AMode, &'static str)> {
         (mx(rdi, r8, 2, 4), "[rdi + r8*4 + 4]"),
         (mx(r9, r10, 3, -8), "[r9 + r10*8 - 8]"),
         (mx(rbx, rdx, 3, 0x7fff_fff0), "[rbx + rdx*8 + 0x7ffffff0]"),
-        (mx(rbp, rax, 0, 0), "[rbp + rax]"),
+        (mx(rbp, rax, 0, 0), "[rax + rbp]"),
         (mx(r13, r14, 2, 0), "[r13 + r14*4]"),
         (mx(rsp, rbx, 3, 0x100), "[rsp + rbx*8 + 0x100]"),
         (mx(r12, r15, 1, -0x12345), "[r12 + r15*2 - 0x12345]"),
@@ -322,7 +322,8 @@ fn cases() -> Vec<Case> {
     t.c(MInst::MovImm { sz: L, rd: rdi, value: 0xffff_ffff }, "mov edi, 0xffffffff");
     t.c(MInst::MovImm { sz: Q, rd: rdx, value: 0x7fff_ffff }, "mov edx, 0x7fffffff");
     t.c(MInst::MovImm { sz: Q, rd: r15, value: 0xffff_ffff }, "mov r15d, 0xffffffff");
-    t.c(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "mov rbx, -1");
+    t.c(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "xor ebx, ebx; dec rbx");
+    t.live(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "mov rbx, -1");
     t.c(MInst::MovImm { sz: Q, rd: r14, value: -0x8000_0000i64 as u64 }, "mov r14, -0x80000000");
     t.c(MInst::MovImm { sz: Q, rd: rax, value: -2i64 as u64 }, "mov rax, -2");
     t.c(MInst::MovImm { sz: Q, rd: rsi, value: 0x1_0000_0000 }, "movabs rsi, 0x100000000");
@@ -345,7 +346,7 @@ fn cases() -> Vec<Case> {
     t.c(alu(Add, L, false, r9, rsi, r9), "add r9d, esi");
     t.c(alu(Add, Q, false, rax, rcx, rdx), "lea rax, [rcx + rdx]");
     t.c(alu(Add, L, false, r9, r10, rsi), "lea r9d, [r10 + rsi]");
-    t.c(alu(Add, Q, false, rdi, r13, rax), "lea rdi, [r13 + rax]");
+    t.c(alu(Add, Q, false, rdi, r13, rax), "lea rdi, [rax + r13]");
     t.c(alu(Add, Q, false, rdi, r12, rax), "lea rdi, [r12 + rax]");
     t.c(alu(Add, Q, false, rdi, rax, r12), "lea rdi, [rax + r12]");
     t.c(alu(Add, L, false, r14, rbx, r13), "lea r14d, [rbx + r13]");
@@ -400,7 +401,8 @@ fn cases() -> Vec<Case> {
     t.c(alui(Add, Q, false, r13, r13, 1), "inc r13");
     t.c(alui(Sub, Q, false, rax, rax, -1), "inc rax");
     t.c(alui(Add, L, false, rdx, rdx, 127), "add edx, 127");
-    t.c(alui(Add, L, false, rdx, rdx, 128), "add edx, 128");
+    t.c(alui(Add, L, false, rdx, rdx, 128), "sub edx, -128");
+    t.c(alui(Add, L, true, rdx, rdx, 128), "add edx, 128");
     t.c(alui(Add, Q, false, r12, r12, -129), "add r12, -129");
     t.c(alui(Add, Q, false, rax, rcx, 16), "lea rax, [rcx + 16]");
     t.c(alui(Add, L, false, rax, r12, -4), "lea eax, [r12 - 4]");
@@ -417,9 +419,12 @@ fn cases() -> Vec<Case> {
     t.c(alui(Add, B, true, rdi, rsi, -1), "mov edi, esi; add dil, -1");
     t.c(alui(Add, B, true, rsi, rsi, 100), "add sil, 100");
     t.c(alui(Add, B, true, r14, r14, 1), "add r14b, 1");
-    t.c(alui(Sub, Q, false, rbx, rbx, 128), "sub rbx, 128");
+    t.c(alui(Sub, Q, false, rbx, rbx, 128), "add rbx, -128");
+    t.c(alui(Sub, Q, true, rbx, rbx, 128), "sub rbx, 128");
     t.c(alui(Sub, Q, false, rbx, rbx, -128), "sub rbx, -128");
-    t.c(alui(Sub, L, false, r9, rdi, 1), "mov r9d, edi; dec r9d");
+    t.c(alui(Sub, L, false, r9, rdi, 1), "lea r9d, [rdi - 1]");
+    t.c(alui(Sub, Q, false, rax, rcx, 16), "lea rax, [rcx - 16]");
+    t.c(alui(Sub, Q, false, rax, rcx, i32::MIN), "mov rax, rcx; sub rax, -2147483648");
     t.c(alui(Sub, Q, true, rdx, rsi, 0x10000), "mov rdx, rsi; sub rdx, 0x10000");
     t.c(alui(Sub, W, true, rdx, rdx, 300), "sub dx, 300");
     t.c(alui(Sub, B, true, r8, r8, 1), "sub r8b, 1");
@@ -524,7 +529,12 @@ fn cases() -> Vec<Case> {
     t.c(cmpm(W, rcx, mx(rsi, rdi, 1, 0)), "cmp cx, word ptr [rsi + rdi*2]");
     t.c(cmpm(B, rsi, mb(rdi, 0)), "cmp sil, byte ptr [rdi]");
     t.c(cmpm(B, rdx, mb(r9, -1)), "cmp dl, byte ptr [r9 - 1]");
-    t.c(cmpm(B, rdi, mx(r13, rax, 0, 0)), "cmp dil, byte ptr [r13 + rax]");
+    t.c(cmpm(B, rdi, mx(r13, rax, 0, 0)), "cmp dil, byte ptr [rax + r13]");
+    // Sz::W zero-extended imm8 range (0xFF80..=0xFFFF) uses 66 83 /n ib.
+    t.c(MInst::CmpImm { sz: W, rn: rcx, imm: 0xffff }, "cmp cx, -1");
+    t.c(MInst::CmpImm { sz: W, rn: r8, imm: 0xff80 }, "cmp r8w, -128");
+    t.c(cmpmi(W, mb(rdi, 4), 0xffff), "cmp word ptr [rdi + 4], -1");
+    t.c(cmpmi(W, mb(rdi, 4), 0xff80), "cmp word ptr [rdi + 4], -128");
 
     let test = |sz, rn, rm| MInst::Test { sz, rn, rm };
     t.c(test(Q, rax, rcx), "test rax, rcx");
@@ -543,9 +553,11 @@ fn cases() -> Vec<Case> {
     t.c(testmi(Q, mb(r12, -8), -2), "test qword ptr [r12 - 8], -2");
 
     let testi = |sz, rn, imm| MInst::TestImm { sz, rn, imm };
-    t.c(testi(Q, rcx, 0x100), "test rcx, 0x100");
+    t.c(testi(Q, rcx, 0x100), "test ecx, 0x100");
+    t.c(testi(Q, rcx, 0x7f), "test cl, 0x7f");
+    t.c(testi(Q, rcx, 0x80), "test ecx, 0x80");
     t.c(testi(Q, r12, -2), "test r12, -2");
-    t.c(testi(L, rdx, 1), "test edx, 1");
+    t.c(testi(L, rdx, 1), "test dl, 1");
     t.c(testi(L, r8, i32::MIN), "test r8d, 0x80000000");
     t.c(testi(W, rcx, 0x8000), "test cx, 0x8000");
     t.c(testi(W, r10, 1), "test r10w, 1");
@@ -632,6 +644,10 @@ fn cases() -> Vec<Case> {
     t.c(shi(ShOp::Shl, Q, r9, rdi, 3), "lea r9, [rdi*8]");
     t.c(shi(ShOp::Shl, Q, rsi, r13, 3), "lea rsi, [r13*8]");
     t.c(shi(ShOp::Shl, L, rax, r12, 1), "lea eax, [r12+r12]");
+    // When flags are live, `shl 1..=3` cannot use LEA (LEA leaves flags untouched).
+    t.live(shi(ShOp::Shl, Q, rax, rcx, 1), "mov rax, rcx; shl rax, 1");
+    t.live(shi(ShOp::Shl, L, rdx, r8, 2), "mov edx, r8d; shl edx, 2");
+    t.live(shi(ShOp::Shl, Q, r9, rdi, 3), "mov r9, rdi; shl r9, 3");
     t.c(shi(ShOp::Shl, L, r15, rbx, 2), "lea r15d, [rbx*4]");
 
     // ---------------------------------------------------------------- Lea
@@ -760,7 +776,7 @@ fn cases() -> Vec<Case> {
         // rd = cc ? rn : rm
         t.c(
             MInst::Cmov { sz, cc, rd, rn: rn_, rm },
-            format!("mov {}, {}; cmov{s} {}, {}", q(rd), q(rm), rn(rd, sz), rn(rn_, sz)),
+            format!("mov {}, {}; cmov{s} {}, {}", rn(rd, sz), rn(rm, sz), rn(rd, sz), rn(rn_, sz)),
         );
         t.c(MInst::Cmov { sz, cc, rd, rn: rd, rm }, format!("cmov{inv} {}, {}", rn(rd, sz), rn(rm, sz)));
         t.c(MInst::Cmov { sz, cc, rd, rn: rn_, rm: rd }, format!("cmov{s} {}, {}", rn(rd, sz), rn(rn_, sz)));
@@ -770,13 +786,13 @@ fn cases() -> Vec<Case> {
     t.c(cmov(L, Cc::L, rdx, rdx, rdx), "");
     // Narrow selects are done on the 32-bit registers.
     t.c(cmov(B, Cc::A, rsi, rsi, rdi), "cmovbe esi, edi");
-    t.c(cmov(W, Cc::G, rax, rdx, r8), "mov rax, r8; cmovg eax, edx");
+    t.c(cmov(W, Cc::G, rax, rdx, r8), "mov eax, r8d; cmovg eax, edx");
     // FNe = ne || p: rd = (ne || p) ? rn : rm.
     t.c(cmov(Q, Cc::FNe, rax, rcx, rdx), "mov rax, rdx; cmovne rax, rcx; cmovp rax, rcx");
     t.c(cmov(L, Cc::FNe, r8, rsi, r8), "cmovne r8d, esi; cmovp r8d, esi");
     t.c(cmov(Q, Cc::FNe, rbx, rbx, r12), "mov r11, r12; cmovne r11, rbx; cmovp r11, rbx; mov rbx, r11");
     // FEq = !FNe: rd = (ne || p) ? rm : rn.
-    t.c(cmov(L, Cc::FEq, rax, rcx, rdx), "mov rax, rcx; cmovne eax, edx; cmovp eax, edx");
+    t.c(cmov(L, Cc::FEq, rax, rcx, rdx), "mov eax, ecx; cmovne eax, edx; cmovp eax, edx");
     t.c(cmov(Q, Cc::FEq, rdi, rdi, r9), "cmovne rdi, r9; cmovp rdi, r9");
     t.c(cmov(Q, Cc::FEq, r10, rsi, r10), "mov r11, rsi; cmovne r11, r10; cmovp r11, r10; mov r10, r11");
     t.c(cmov(Q, Cc::FEq, r14, r15, r15), "mov r14, r15");
@@ -1692,7 +1708,8 @@ fn cases() -> Vec<Case> {
     t.c(MInst::CmpImm { sz: L, rn: rax, imm: 0x12345 }, "cmp eax, 0x12345");
     t.c(MInst::CmpImm { sz: W, rn: rax, imm: 1000 }, "cmp ax, 1000");
     t.c(MInst::CmpImm { sz: B, rn: rax, imm: 5 }, "cmp al, 5");
-    t.c(MInst::TestImm { sz: Q, rn: rax, imm: 0x100 }, "test rax, 0x100");
+    t.c(MInst::TestImm { sz: Q, rn: rax, imm: 0x100 }, "test eax, 0x100");
+    t.c(MInst::TestImm { sz: Q, rn: rax, imm: 0x7f }, "test al, 0x7f");
     t.c(MInst::TestImm { sz: L, rn: rax, imm: 0xff }, "test eax, 0xff");
     t.c(MInst::TestImm { sz: W, rn: rax, imm: 0x8000 }, "test ax, 0x8000");
     t.c(MInst::TestImm { sz: B, rn: rax, imm: 1 }, "test al, 1");
@@ -1879,7 +1896,8 @@ fn scaled_products_and_bit_tests_reach_compact_encodings() {
     }
     for (cc, setcc) in [("eq", 0x93), ("ne", 0x92)] {
         let ir = format!("func @f(i64) -> i8 export {{\nblock0(x: i64):\n k = iconst.i64 {}\n             m = band x, k\n z = iconst.i64 0\n r = icmp {cc} m, z\n return r\n}}", 1i64 << 53);
-        assert_eq!(compile(&ir, SYSV).code, [0x48, 0x0f, 0xba, 0xe7, 53, 0x0f, setcc, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+        // `setcc_zero_first` hoists `xor eax, eax` before `bt rdi, 53; setae/setb al`.
+        assert_eq!(compile(&ir, SYSV).code, [0x31, 0xc0, 0x48, 0x0f, 0xba, 0xe7, 53, 0x0f, setcc, 0xc0, 0xc3]);
     }
 }
 
@@ -2503,19 +2521,29 @@ fn memory_and_packed_forms_match_the_assembler() {
         (AluOp::Xor, "xor"),
     ] {
         for sz in [Sz::B, Sz::W, Sz::L, Sz::Q] {
-            let imms: &[i32] = if sz == Sz::B { &[0, 1, -1, 127, -128] } else { &[0, 1, -1, 127, 128, -128, -129, i32::MIN, i32::MAX] };
+            let imms: &[i32] = match sz {
+                Sz::B => &[0, 1, -1, 127, -128],
+                Sz::W => &[0, 1, -1, 127, 128, -128, -129, 0xFFFF, 0xFF80, i16::MIN as i32, i16::MAX as i32],
+                Sz::L | Sz::Q => &[0, 1, -1, 127, 128, -128, -129, i32::MIN, i32::MAX],
+            };
             for (k, &imm) in imms.iter().enumerate() {
                 let (mem, mtext) = mems[k % mems.len()];
                 // The prefix groups may come in any order (SDM 2.1.1); the
                 // assembler puts the operand-size prefix first, Forge LOCK.
                 let locks: &[bool] = if sz == Sz::W { &[false] } else { &[false, true] };
+                let simm = match sz {
+                    Sz::B => i32::from(imm as i8),
+                    Sz::W => i32::from(imm as i16),
+                    Sz::L | Sz::Q => imm,
+                };
                 for locked in locks {
                     let lock = if *locked { "lock " } else { "" };
-                    let text = if imm == 1 && matches!(op, AluOp::Add | AluOp::Sub) {
-                        let name = if op == AluOp::Add { "inc" } else { "dec" };
-                        format!("{lock}{name} {} {mtext}", ptr(sz))
-                    } else {
-                        format!("{lock}{name} {} {mtext}, {imm}", ptr(sz))
+                    let text = match (op, simm) {
+                        (AluOp::Add, 1) | (AluOp::Sub, -1) => format!("{lock}inc {} {mtext}", ptr(sz)),
+                        (AluOp::Add, -1) | (AluOp::Sub, 1) => format!("{lock}dec {} {mtext}", ptr(sz)),
+                        (AluOp::Add, 128) if sz != Sz::B => format!("{lock}sub {} {mtext}, -128", ptr(sz)),
+                        (AluOp::Sub, 128) if sz != Sz::B => format!("{lock}add {} {mtext}, -128", ptr(sz)),
+                        _ => format!("{lock}{name} {} {mtext}, {simm}", ptr(sz)),
                     };
                     t.c(MInst::AluMemImm { sz, op, mem, imm, locked: *locked }, &text);
                 }
@@ -3242,4 +3270,129 @@ block0(a: v128, b: v128):
         }
         assert!(!body.contains("pshufb"), "unexpected pshufb in SSE disassembly:\n{body}");
     }
+}
+
+#[test]
+fn bmi_movbe_and_vex2_encodings_match_clang() {
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    let push = |cases: &mut Vec<(Vec<u8>, String)>, mi: MInst, asm: &str| {
+        let got = encode_inst(&mi, false).unwrap();
+        cases.push((got, asm.to_string()));
+    };
+    let push_avx = |cases: &mut Vec<(Vec<u8>, String)>, mi: MInst, avx2: bool, ymm: bool, asm: &str| {
+        let got = encode_inst_avx(&mi, false, avx2, ymm).unwrap();
+        cases.push((got, asm.to_string()));
+    };
+
+    let (rax, rcx, rdx, rsi, rdi, r8, r9, r10, r12, r13) =
+        (g(0), g(1), g(2), g(6), g(7), g(8), g(9), g(10), g(12), g(13));
+
+    // 1. BMI2 shlx / shrx / sarx (32-bit & 64-bit, low & high GPRs).
+    for (op, mnem) in [(BmiOp::Shlx, "shlx"), (BmiOp::Shrx, "shrx"), (BmiOp::Sarx, "sarx")] {
+        push(&mut cases, MInst::Bmi { op, sz: Sz::L, rd: rax, rn: rdi, rm: rsi }, &format!("{mnem} eax, edi, esi"));
+        push(&mut cases, MInst::Bmi { op, sz: Sz::Q, rd: rax, rn: rdi, rm: rsi }, &format!("{mnem} rax, rdi, rsi"));
+        push(&mut cases, MInst::Bmi { op, sz: Sz::L, rd: r8, rn: r9, rm: r10 }, &format!("{mnem} r8d, r9d, r10d"));
+        push(&mut cases, MInst::Bmi { op, sz: Sz::Q, rd: r8, rn: r9, rm: r10 }, &format!("{mnem} r8, r9, r10"));
+    }
+
+    // 2. BMI2 rorx (32-bit & 64-bit, low & high GPRs, plus in-place dead-flags shrink!).
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rdi, amt: 7 }, "rorx eax, edi, 7");
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rdi, amt: 19 }, "rorx rax, rdi, 19");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: r8, rn: r9, amt: 31 }, "rorx r8d, r9d, 31");
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: r12, rn: r13, amt: 63 }, "rorx r12, r13, 63");
+    // In-place `rd == rn` with dead flags shrinks from 6B `rorx` to 2-4B `ror`/`rol`:
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 1 }, "ror rax, 1");
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 63 }, "rol rax, 1");
+    push(&mut cases, MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 19 }, "ror rax, 19");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rax, amt: 1 }, "ror eax, 1");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: rax, rn: rax, amt: 31 }, "rol eax, 1");
+    push(&mut cases, MInst::Rorx { sz: Sz::L, rd: r8, rn: r8, amt: 7 }, "ror r8d, 7");
+    // When `flags_live = true`, in-place `rorx` MUST keep 6B flag-preserving `rorx`!
+    let rorx_live = encode_inst(&MInst::Rorx { sz: Sz::Q, rd: rax, rn: rax, amt: 19 }, true).unwrap();
+    assert_eq!(rorx_live.len(), 6, "live-flags in-place rorx must stay 6B: {rorx_live:02x?}");
+    cases.push((rorx_live, "rorx rax, rax, 19".into()));
+    // In-place BMI2 shifts with `rm == rcx` and dead flags shrink from 5B to 2-3B `shl/shr/sar d, cl`:
+    push(&mut cases, MInst::Bmi { op: BmiOp::Shlx, sz: Sz::Q, rd: rax, rn: rax, rm: rcx }, "shl rax, cl");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Shrx, sz: Sz::L, rd: rax, rn: rax, rm: rcx }, "shr eax, cl");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Sarx, sz: Sz::Q, rd: r8, rn: r8, rm: rcx }, "sar r8, cl");
+    let shlx_live = encode_inst(&MInst::Bmi { op: BmiOp::Shlx, sz: Sz::Q, rd: rax, rn: rax, rm: rcx }, true).unwrap();
+    assert_eq!(shlx_live.len(), 5, "live-flags shlx must stay 5B: {shlx_live:02x?}");
+    cases.push((shlx_live, "shlx rax, rax, rcx".into()));
+
+    // 3. BMI1 andn / blsr / blsi / blsmsk (32-bit & 64-bit, low & high GPRs).
+    push(&mut cases, MInst::Bmi { op: BmiOp::Andn, sz: Sz::L, rd: rax, rn: rdi, rm: rsi }, "andn eax, edi, esi");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Andn, sz: Sz::Q, rd: rax, rn: rdi, rm: rsi }, "andn rax, rdi, rsi");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Andn, sz: Sz::L, rd: r8, rn: r9, rm: r10 }, "andn r8d, r9d, r10d");
+    push(&mut cases, MInst::Bmi { op: BmiOp::Andn, sz: Sz::Q, rd: r8, rn: r9, rm: r10 }, "andn r8, r9, r10");
+    for (op, mnem) in [(BmiUnOp::Blsr, "blsr"), (BmiUnOp::Blsi, "blsi"), (BmiUnOp::Blsmsk, "blsmsk")] {
+        push(&mut cases, MInst::BmiUn { op, sz: Sz::L, rd: rax, rn: rdi }, &format!("{mnem} eax, edi"));
+        push(&mut cases, MInst::BmiUn { op, sz: Sz::Q, rd: rax, rn: rdi }, &format!("{mnem} rax, rdi"));
+        push(&mut cases, MInst::BmiUn { op, sz: Sz::L, rd: r8, rn: r9 }, &format!("{mnem} r8d, r9d"));
+        push(&mut cases, MInst::BmiUn { op, sz: Sz::Q, rd: r12, rn: r13 }, &format!("{mnem} r12, r13"));
+    }
+
+    // 4. MOVBE loads (32/64) and stores (16/32/64, checking 66+REX prefix order!).
+    push(&mut cases, MInst::Load { op: LoadOp::Be32, rd: rax, mem: mb(rdi, 4) }, "movbe eax, dword ptr [rdi + 4]");
+    push(&mut cases, MInst::Load { op: LoadOp::Be64, rd: r8, mem: mb(r9, 8) }, "movbe r8, qword ptr [r9 + 8]");
+    push(&mut cases, MInst::Load { op: LoadOp::Be64, rd: r12, mem: mx(r13, rsi, 3, 16) }, "movbe r12, qword ptr [r13 + 8*rsi + 16]");
+    push(&mut cases, MInst::Store { op: StoreOp::Be16, rs: rax, mem: mb(rdi, 2) }, "movbe word ptr [rdi + 2], ax");
+    push(&mut cases, MInst::Store { op: StoreOp::Be16, rs: r8, mem: mb(r9, 2) }, "movbe word ptr [r9 + 2], r8w");
+    push(&mut cases, MInst::Store { op: StoreOp::Be32, rs: rax, mem: mb(rdi, 4) }, "movbe dword ptr [rdi + 4], eax");
+    push(&mut cases, MInst::Store { op: StoreOp::Be32, rs: r10, mem: mb(r12, 0) }, "movbe dword ptr [r12], r10d");
+    push(&mut cases, MInst::Store { op: StoreOp::Be64, rs: r8, mem: mb(r9, 8) }, "movbe qword ptr [r9 + 8], r8");
+
+    // 5. BMI2 mulx (distinct hi/lo and aliased single-output umulhi).
+    push(&mut cases, MInst::Mulx { sz: Sz::L, hi: rax, lo: Some(rcx), rm: rdi }, "mulx eax, ecx, edi");
+    push(&mut cases, MInst::Mulx { sz: Sz::Q, hi: rax, lo: Some(rcx), rm: rdi }, "mulx rax, rcx, rdi");
+    push(&mut cases, MInst::Mulx { sz: Sz::L, hi: r8, lo: Some(r9), rm: r10 }, "mulx r8d, r9d, r10d");
+    push(&mut cases, MInst::Mulx { sz: Sz::Q, hi: r8, lo: Some(r9), rm: r10 }, "mulx r8, r9, r10");
+    push(&mut cases, MInst::Mulx { sz: Sz::L, hi: r8, lo: None, rm: r10 }, "mulx r8d, r8d, r10d");
+    push(&mut cases, MInst::Mulx { sz: Sz::Q, hi: r8, lo: None, rm: r10 }, "mulx r8, r8, r10");
+    push(&mut cases, MInst::Mulx { sz: Sz::Q, hi: rdx, lo: None, rm: rsi }, "mulx rdx, rdx, rsi");
+
+    // 6. 2-byte `0xC5` VEX store-form `vmovaps` (0x29) & commutative operand swap.
+    let vmov128 = encode_inst_avx(&MInst::VMov { rd: x(0), rn: x(8) }, false, false, false).unwrap();
+    assert_eq!(vmov128.len(), 4, "vmovaps xmm0, xmm8 must use 2-byte 0xC5 VEX: {vmov128:02x?}");
+    assert_eq!(vmov128[0], 0xC5);
+    push_avx(&mut cases, MInst::VMov { rd: x(0), rn: x(8) }, false, false, "vmovaps xmm0, xmm8");
+    let vmov256 = encode_inst_avx(&MInst::VMov { rd: x(3), rn: x(12) }, false, false, true).unwrap();
+    assert_eq!(vmov256.len(), 4, "vmovaps ymm3, ymm12 must use 2-byte 0xC5 VEX: {vmov256:02x?}");
+    assert_eq!(vmov256[0], 0xC5);
+    push_avx(&mut cases, MInst::VMov { rd: x(3), rn: x(12) }, false, true, "vmovaps ymm3, ymm12");
+
+    // Commutative 3-operand VEX on map 0F, W=0 swaps (rn < 8, rm >= 8) to 2-byte 0xC5!
+    let vpadd = encode_inst_avx(&MInst::VexAlu256 { op: sse::PADDD, rd: x(0), rn: x(1), rm: x(8) }, false, true, true).unwrap();
+    assert_eq!(vpadd.len(), 4, "vpaddd ymm0, ymm1, ymm8 should swap to 2-byte 0xC5: {vpadd:02x?}");
+    assert_eq!(vpadd[0], 0xC5);
+    push_avx(&mut cases, MInst::VexAlu256 { op: sse::PADDD, rd: x(0), rn: x(1), rm: x(8) }, true, true, "vpaddd ymm0, ymm8, ymm1");
+    let vpxor128 = encode_inst_avx(&MInst::VAlu { op: sse::PXOR, comm: true, rd: x(2), rn: x(3), rm: x(9) }, false, false, false).unwrap();
+    assert_eq!(vpxor128.len(), 4, "vpxor xmm2, xmm3, xmm9 should swap to 2-byte 0xC5: {vpxor128:02x?}");
+    assert_eq!(vpxor128[0], 0xC5);
+    push_avx(&mut cases, MInst::VAlu { op: sse::PXOR, comm: true, rd: x(2), rn: x(3), rm: x(9) }, false, false, "vpxor xmm2, xmm9, xmm3");
+    // Even `comm: false` bitwise `sse::XORPS` with `rn < 8, rm >= 8` swaps inside `sse3` to 2-byte 0xC5!
+    let vxorps128 = encode_inst_avx(&MInst::VAlu { op: sse::XORPS, comm: false, rd: x(7), rn: x(7), rm: x(15) }, false, false, false).unwrap();
+    assert_eq!(vxorps128.len(), 4, "vxorps xmm7, xmm7, xmm15 should swap to 2-byte 0xC5: {vxorps128:02x?}");
+    assert_eq!(vxorps128[0], 0xC5);
+    push_avx(&mut cases, MInst::VAlu { op: sse::XORPS, comm: false, rd: x(7), rn: x(7), rm: x(15) }, false, false, "vxorps xmm7, xmm15, xmm7");
+
+    // 7. Zero-.rodata synthesized vector constants & sub-width broadcast pool loads.
+    push(&mut cases, MInst::VConst { rd: x(2), bits: [0x8000_0000_8000_0000; 2] }, "pcmpeqd xmm2, xmm2; pslld xmm2, 31");
+    push(&mut cases, MInst::VConst { rd: x(2), bits: [0x7fff_ffff_7fff_ffff; 2] }, "pcmpeqd xmm2, xmm2; psrld xmm2, 1");
+    push(&mut cases, MInst::VConst { rd: x(2), bits: [0x8000_0000_0000_0000; 2] }, "pcmpeqd xmm2, xmm2; psllq xmm2, 63");
+    push(&mut cases, MInst::VConst { rd: x(2), bits: [0x0101_0101_0101_0101; 2] }, "pcmpeqd xmm2, xmm2; pabsb xmm2, xmm2");
+    push(&mut cases, MInst::VConst { rd: x(2), bits: [0x1234_5678_9abc_def0; 2] }, "movddup xmm2, qword ptr [rip]");
+    push_avx(&mut cases, MInst::VConst { rd: x(2), bits: [0x1234_5678_1234_5678; 2] }, false, false, "vbroadcastss xmm2, dword ptr [rip]");
+    push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [0x8000_0000_8000_0000; 4] }, true, true, "vpcmpeqd ymm3, ymm3, ymm3; vpslld ymm3, ymm3, 31");
+    push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [0x0101_0101_0101_0101; 4] }, true, true, "vpcmpeqd ymm3, ymm3, ymm3; vpabsb ymm3, ymm3");
+    push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [0x1234_5678_1234_5678; 4] }, false, true, "vbroadcastss ymm3, dword ptr [rip]");
+    push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [0x1234_5678_9abc_def0; 4] }, false, true, "vbroadcastsd ymm3, qword ptr [rip]");
+    push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [1, 2, 1, 2] }, true, true, "vbroadcasti128 ymm3, xmmword ptr [rip]");
+
+    // 8. Wave 4: `rep movsb`, `rep stosb`, `MemKind::SetZero`, and `-1` `xor+dec`.
+    push(&mut cases, MInst::RepMovsb, "rep movsb");
+    push(&mut cases, MInst::RepStosb, "rep stosb");
+    push_avx(&mut cases, MInst::MemInline { kind: MemKind::SetZero, dst: rdi, src: rdi, len: 32 }, true, true, "vxorps xmm15, xmm15, xmm15; vmovups ymmword ptr [rdi], ymm15");
+    push(&mut cases, MInst::MovImm { sz: Sz::Q, rd: rax, value: u64::MAX }, "xor eax, eax; dec rax");
+
+    check_bytes("bmi-movbe-vex2", &cases);
 }

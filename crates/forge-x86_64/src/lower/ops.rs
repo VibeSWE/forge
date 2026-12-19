@@ -115,6 +115,32 @@ impl<'a> Lower<'a> {
                     let mem = self.amode(addr, offset as i64, inst);
                     let op = if ty == Type::I64 { StoreOp::F64 } else { StoreOp::F32 };
                     self.emit(MInst::Store { op, rs, mem });
+                } else if self.c.features.movbe
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && matches!(ty, Type::I16 | Type::I32 | Type::I64)
+                    && let Some(d_bswap) = self.fusable(value, inst)
+                    && let Some((src, extra_const)) = match *self.f.inst(d_bswap) {
+                        InstData::Unary { op: UnaryOp::Bswap, ty: bty, arg } if bty == ty => Some((arg, None)),
+                        InstData::Binary { op: BinaryOp::Rotl | BinaryOp::Rotr, args: [arg, k] }
+                            if ty == Type::I16 && self.iconst(k).is_some_and(|v| v % 16 == 8) =>
+                        {
+                            Some((arg, Some(k)))
+                        }
+                        _ => None,
+                    }
+                {
+                    self.fuse(d_bswap);
+                    if let Some(k) = extra_const {
+                        self.consume(k);
+                    }
+                    let rs = self.reg(src);
+                    let mem = self.amode(addr, offset as i64, inst);
+                    let op = match ty {
+                        Type::I16 => StoreOp::Be16,
+                        Type::I32 => StoreOp::Be32,
+                        _ => StoreOp::Be64,
+                    };
+                    self.emit(MInst::Store { op, rs, mem });
                 } else {
                     let rs = self.reg(value);
                     let mem = self.amode(addr, offset as i64, inst);
@@ -1217,13 +1243,20 @@ impl<'a> Lower<'a> {
     /// A single-use load of type `ty` that can be folded into `user` as a
     /// memory operand.
     pub(super) fn mem_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<AMode> {
+        self.mem_operand_at(v, user, ty, 0)
+    }
+
+    /// Like [`Self::mem_operand`], adding `extra_off` bytes to the load's
+    /// displacement (checked against `i32` overflow before fusing the load).
+    pub(super) fn mem_operand_at(&mut self, v: Value, user: Inst, ty: Type, extra_off: i32) -> Option<AMode> {
         let d = self.fusable(v, user)?;
         let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(d) else { return None };
         if lty != ty {
             return None;
         }
+        let disp = offset.checked_add(extra_off)?;
         self.fuse(d);
-        Some(self.amode(addr, offset as i64, d))
+        Some(self.amode(addr, disp as i64, d))
     }
 
     /// `uext(lo) | (uext(hi) << 32)` of two i32 loads of adjacent words
@@ -1364,6 +1397,16 @@ impl<'a> Lower<'a> {
                 if half {
                     self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
                 }
+            }
+            // Big-endian 32/64-bit load fusion (`movbe r32/r64, m32/m64`).
+            // Never fuse 16-bit loads: 16-bit `movbe r16, m16` preserves upper 48 bits!
+            UnaryOp::Bswap
+                if self.c.features.movbe
+                    && matches!(ty, Type::I32 | Type::I64)
+                    && let Some(mem) = self.mem_operand(arg, inst, ty) =>
+            {
+                let op = if ty == Type::I64 { LoadOp::Be64 } else { LoadOp::Be32 };
+                self.emit(MInst::Load { op, rd, mem });
             }
             _ => {
                 let rn = self.reg(arg);
@@ -1695,6 +1738,9 @@ impl<'a> Lower<'a> {
                 if op == BinaryOp::Bor && bits >= 32 && self.double_shift(inst, rd, a, b) {
                     return Ok(());
                 }
+                if matches!(op, BinaryOp::Band | BinaryOp::Bxor) && self.lower_bmi1_bit_idiom(inst, op, ty, a, b, rd) {
+                    return Ok(());
+                }
                 let (mut a, mut b) = (a, b);
                 if aop.commutes() && self.iconst(a).is_some() && self.iconst(b).is_none() {
                     std::mem::swap(&mut a, &mut b);
@@ -1799,9 +1845,9 @@ impl<'a> Lower<'a> {
                             self.fuse(dc);
                             let rn = self.reg(x);
                             // Do not let emit_icmp fold a load by swapping the
-                            // operands: ADC/SBB needs the carry from p - q,
-                            // not an equivalent condition on different flags.
-                            let got = self.emit_icmp(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, None, inst);
+                            // operands or narrow/rewrite the comparison: ADC/SBB
+                            // needs the carry from p - q directly.
+                            let got = self.emit_icmp_ex(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, None, inst, true);
                             debug_assert!(got == if lt { Cc::B } else { Cc::Ae });
                             let (aop, imm) = if lt { (AluOp::Adc, 0) } else { (AluOp::Sbb, -1) };
                             self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn, imm });
@@ -2181,9 +2227,121 @@ impl<'a> Lower<'a> {
         false
     }
 
-    /// Both words of a product from one `mul`/`imul`: this multiply and one
-    /// of the same two operands just before it in the block, one the low
-    /// word (`imul`) and the other the high word (`umulhi`/`smulhi`), as
+    /// BMI1 bit-manipulation idioms (32/64-bit, gated on `features.bmi1`):
+    /// * `x & (x - 1)` / `x & (x + -1)` -> `blsr rd, x`
+    /// * `x & -x` / `x & (0 - x)` -> `blsi rd, x`
+    /// * `x ^ (x - 1)` / `x ^ (x + -1)` -> `blsmsk rd, x`
+    /// * `~a & b` / `b & ~a` / `(a ^ -1) & b` -> `andn rd, a, b`
+    fn lower_bmi1_bit_idiom(&mut self, inst: Inst, op: BinaryOp, ty: Type, a: Value, b: Value, rd: Reg) -> bool {
+        if !self.c.features.bmi1 || ty.bits() < 32 {
+            return false;
+        }
+        let sz = op_sz(ty);
+        let f = self.f;
+        let mask = ty.mask();
+        let is_minus_one = |c: u64| (c & mask) == mask;
+
+        // `blsr` (`x & (x - 1)`) and `blsmsk` (`x ^ (x - 1)`), including `x + (-1)` form.
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(d) = self.fusable(y, inst) {
+                let matched = match *f.inst(d) {
+                    InstData::Binary { op: BinaryOp::Isub, args: [p, q] }
+                        if f.resolve(p) == f.resolve(x) && self.iconst(q) == Some(1) =>
+                    {
+                        Some((p, q))
+                    }
+                    InstData::Binary { op: BinaryOp::Iadd, args: [u0, u1] } => {
+                        if f.resolve(u0) == f.resolve(x) && self.iconst(u1).is_some_and(is_minus_one) {
+                            Some((u0, u1))
+                        } else if f.resolve(u1) == f.resolve(x) && self.iconst(u0).is_some_and(is_minus_one) {
+                            Some((u1, u0))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((p, q)) = matched {
+                    self.fuse(d);
+                    self.consume(p);
+                    self.consume(q);
+                    let rn = self.reg(x);
+                    let bop = if op == BinaryOp::Band { BmiUnOp::Blsr } else { BmiUnOp::Blsmsk };
+                    self.emit(MInst::BmiUn { op: bop, sz, rd, rn });
+                    return true;
+                }
+            }
+        }
+
+        if op != BinaryOp::Band {
+            return false;
+        }
+
+        // `blsi`: `x & -x` or `x & (0 - x)`.
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(d) = self.fusable(y, inst) {
+                match *f.inst(d) {
+                    InstData::Unary { op: UnaryOp::Ineg, arg: p, .. } if f.resolve(p) == f.resolve(x) => {
+                        self.fuse(d);
+                        self.consume(p);
+                        let rn = self.reg(x);
+                        self.emit(MInst::BmiUn { op: BmiUnOp::Blsi, sz, rd, rn });
+                        return true;
+                    }
+                    InstData::Binary { op: BinaryOp::Isub, args: [z, p] }
+                        if self.iconst(z) == Some(0) && f.resolve(p) == f.resolve(x) =>
+                    {
+                        self.fuse(d);
+                        self.consume(z);
+                        self.consume(p);
+                        let rn = self.reg(x);
+                        self.emit(MInst::BmiUn { op: BmiUnOp::Blsi, sz, rd, rn });
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // `andn`: `~x & other`, `other & ~x`, or `(x ^ -1) & other`.
+        for (inv_val, other) in [(a, b), (b, a)] {
+            if let Some(d) = self.fusable(inv_val, inst) {
+                match *f.inst(d) {
+                    InstData::Unary { op: UnaryOp::Bnot, arg: x, .. } => {
+                        self.fuse(d);
+                        let rn = self.reg(x);
+                        let rm = self.reg(other);
+                        self.emit(MInst::Bmi { op: BmiOp::Andn, sz, rd, rn, rm });
+                        return true;
+                    }
+                    InstData::Binary { op: BinaryOp::Bxor, args: [u0, u1] } => {
+                        let pair = if self.iconst(u1).is_some_and(is_minus_one) {
+                            Some((u0, u1))
+                        } else if self.iconst(u0).is_some_and(is_minus_one) {
+                            Some((u1, u0))
+                        } else {
+                            None
+                        };
+                        if let Some((x, m)) = pair {
+                            self.fuse(d);
+                            self.consume(m);
+                            let rn = self.reg(x);
+                            let rm = self.reg(other);
+                            self.emit(MInst::Bmi { op: BmiOp::Andn, sz, rd, rn, rm });
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Both words of a product from one `mul`/`imul` (or BMI2 `mulx` for unsigned):
+    /// this multiply and one of the same two operands just before it in the block,
+    /// one the low word (`imul`) and the other the high word (`umulhi`/`smulhi`), as
     /// i128 legalization leaves them. The one-operand form writes the low
     /// word to RAX and the high word to RDX, and the low word is the same
     /// signed or unsigned.
@@ -2199,10 +2357,15 @@ impl<'a> Lower<'a> {
         let (lo, hi) = if low { (rd, prd) } else { (prd, rd) };
         let rn = self.reg(a);
         let rm = self.reg(b);
-        self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
-        self.emit(MInst::Mul1 { signed: high_op == BinaryOp::Smulhi, sz: op_sz(self.ty(a)), rm });
-        self.emit(MInst::Mov { rd: lo, rm: rr(RAX) });
-        self.emit(MInst::Mov { rd: hi, rm: rr(RDX) });
+        if high_op == BinaryOp::Umulhi && self.c.features.bmi2 {
+            self.emit(MInst::Mov { rd: rr(RDX), rm: rn });
+            self.emit(MInst::Mulx { sz: op_sz(self.ty(a)), hi, lo: Some(lo), rm });
+        } else {
+            self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
+            self.emit(MInst::Mul1 { signed: high_op == BinaryOp::Smulhi, sz: op_sz(self.ty(a)), rm });
+            self.emit(MInst::Mov { rd: lo, rm: rr(RAX) });
+            self.emit(MInst::Mov { rd: hi, rm: rr(RDX) });
+        }
         true
     }
 
@@ -2396,8 +2559,17 @@ impl<'a> Lower<'a> {
                 }
             }
             _ => {
-                let sop = if op == BinaryOp::Rotl { ShOp::Rol } else { ShOp::Ror };
-                self.emit(MInst::ShiftImm { op: sop, sz: nat_sz(ty), rd, rn, amt: k });
+                if self.c.features.bmi2 && bits >= 32 {
+                    let amt = if op == BinaryOp::Rotl {
+                        (bits as u8).wrapping_sub(k) & (bits as u8 - 1)
+                    } else {
+                        k
+                    };
+                    self.emit(MInst::Rorx { sz, rd, rn, amt });
+                } else {
+                    let sop = if op == BinaryOp::Rotl { ShOp::Rol } else { ShOp::Ror };
+                    self.emit(MInst::ShiftImm { op: sop, sz: nat_sz(ty), rd, rn, amt: k });
+                }
             }
         }
     }
@@ -2431,9 +2603,14 @@ impl<'a> Lower<'a> {
             BinaryOp::Smulhi | BinaryOp::Umulhi => {
                 let signed = op == BinaryOp::Smulhi;
                 if bits >= 32 {
-                    self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
-                    self.emit(MInst::Mul1 { signed, sz, rm });
-                    self.emit(MInst::Mov { rd, rm: rr(RDX) });
+                    if !signed && self.c.features.bmi2 {
+                        self.emit(MInst::Mov { rd: rr(RDX), rm: rn });
+                        self.emit(MInst::Mulx { sz, hi: rd, lo: None, rm });
+                    } else {
+                        self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
+                        self.emit(MInst::Mul1 { signed, sz, rm });
+                        self.emit(MInst::Mov { rd, rm: rr(RDX) });
+                    }
                 } else {
                     let (x, y) = (ext(self, rn, signed), ext(self, rm, signed));
                     let t = self.new_int();
@@ -2474,8 +2651,17 @@ impl<'a> Lower<'a> {
                     rm
                 };
                 let x = if matches!(op, BinaryOp::Ushr | BinaryOp::Sshr) { ext(self, rn, signed) } else { rn };
-                self.emit(MInst::Mov { rd: rr(RCX), rm: cnt });
-                self.emit(MInst::Shift { op: sop, sz: if rot { nsz } else { sz }, rd, rn: x });
+                if self.c.features.bmi2 && !rot {
+                    let bop = match op {
+                        BinaryOp::Ishl => BmiOp::Shlx,
+                        BinaryOp::Ushr => BmiOp::Shrx,
+                        _ => BmiOp::Sarx,
+                    };
+                    self.emit(MInst::Bmi { op: bop, sz, rd, rn: x, rm: cnt });
+                } else {
+                    self.emit(MInst::Mov { rd: rr(RCX), rm: cnt });
+                    self.emit(MInst::Shift { op: sop, sz: if rot { nsz } else { sz }, rd, rn: x });
+                }
             }
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
                 let cc = match op {
@@ -2694,6 +2880,7 @@ impl<'a> Lower<'a> {
                 let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Setcc { cc: if one_first { cc } else { cc.invert() }, rd });
             }
+            _ if self.lower_select_branchless(inst, ty, rd, cond, a, b) => {}
             _ => {
                 let (rn, rm) = match self.zero_arm_source(cond, a, b, ty) {
                     // The zero arm is the tested value itself, which is zero
@@ -2713,6 +2900,253 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Branchless `sar`/`sbb`/`adc` idioms for 32/64-bit integer `select`:
+    /// - Sign masks: `select(x <s 0, -1, 0)` -> `sar rd, x, W-1` (`>=s 0` -> `sar + not`).
+    /// - Carry masks: `select(cond_cf, -1, 0)` -> `cmp/neg; sbb rd, rd`.
+    /// - Unit-step selects: `select(cond_cf, k+1, k)` and `select(cond_cf, x±1, x)`
+    ///   via `cmp; adc/sbb` (`bits >= 32` so 32-bit `adc`/`sbb` cannot leak upper bits).
+    fn lower_select_branchless(&mut self, inst: Inst, ty: Type, rd: Reg, cond: Value, a: Value, b: Value) -> bool {
+        let bits = ty.bits();
+        if bits < 32 {
+            return false;
+        }
+        let sz = op_sz(ty);
+        let mask = ty.mask();
+        let (ca, cb) = (self.iconst(a), self.iconst(b));
+
+        // Helper: inspect whether `cond` can set `CF` via a single non-destructive `cmp`.
+        // Returns `Some((plan, cf_is_cond))`.
+        enum CfPlan {
+            /// `cmp p, q` (`p <u q` -> CF=1), fusing `icmp` instruction `d`.
+            Ult { d: Inst, p: Value, q: Value },
+            /// `cmp x, 1` (`x == 0` -> CF=1), optionally fusing `icmp` instruction `d` and zero `z`.
+            Cmp1 { d: Option<Inst>, x: Value, z: Option<Value> },
+        }
+        let plan_cf = |me: &Self| -> Option<(CfPlan, bool)> {
+            if let Some(d) = me.fusable(cond, inst) {
+                let InstData::Icmp { cc, args: [p, q] } = *me.f.inst(d) else { return None };
+                if me.ty(p).bits() > 64 {
+                    return None;
+                }
+                match cc {
+                    IntCC::Ult if me.iconst(p).is_none() => return Some((CfPlan::Ult { d, p, q }, true)),
+                    IntCC::Uge if me.iconst(p).is_none() => return Some((CfPlan::Ult { d, p, q }, false)),
+                    IntCC::Ugt if me.iconst(q).is_none() => return Some((CfPlan::Ult { d, p: q, q: p }, true)),
+                    IntCC::Ule if me.iconst(q).is_none() => return Some((CfPlan::Ult { d, p: q, q: p }, false)),
+                    IntCC::Eq | IntCC::Ne => {
+                        let (x, z) = if me.iconst(q) == Some(0) {
+                            (p, q)
+                        } else if me.iconst(p) == Some(0) {
+                            (q, p)
+                        } else {
+                            return None;
+                        };
+                        let keep_test = me.fusable(x, d).is_some_and(|xd| {
+                            matches!(
+                                me.f.inst(xd),
+                                InstData::Binary { op: BinaryOp::Band | BinaryOp::Bxor | BinaryOp::Isub, .. }
+                                    | InstData::VReduce { .. }
+                            )
+                        });
+                        if keep_test {
+                            return None;
+                        }
+                        return Some((CfPlan::Cmp1 { d: Some(d), x, z: Some(z) }, cc == IntCC::Eq));
+                    }
+                    _ => return None,
+                }
+            }
+            let cv = me.f.resolve(cond);
+            if !me.ty(cv).is_int() || me.ty(cv).bits() > 64 {
+                return None;
+            }
+            let same_blk_special = me.f.value_inst(cv).is_some_and(|d| {
+                me.c.inst_block[d.index()] == me.cur_block
+                    && matches!(
+                        me.f.inst(d),
+                        InstData::Icmp { .. }
+                            | InstData::Fcmp { .. }
+                            | InstData::Overflow { .. }
+                            | InstData::Binary { op: BinaryOp::Band | BinaryOp::Bxor | BinaryOp::Isub, .. }
+                            | InstData::VReduce { .. }
+                    )
+            });
+            if same_blk_special {
+                return None;
+            }
+            // Raw integer `cond` (`cond != 0`): `cmp cond, 1` sets `CF = (cond == 0) = !cond`.
+            Some((CfPlan::Cmp1 { d: None, x: cond, z: None }, false))
+        };
+        let emit_cf = |me: &mut Self, plan: CfPlan| {
+            match plan {
+                CfPlan::Ult { d, p, q } => {
+                    me.fuse(d);
+                    let got = me.emit_icmp_ex(IntCC::Ult, p, q, None, inst, true);
+                    debug_assert_eq!(got, Cc::B);
+                }
+                CfPlan::Cmp1 { d, x, z } => {
+                    if let Some(d) = d {
+                        me.fuse(d);
+                    }
+                    if let Some(z) = z {
+                        me.consume(z);
+                    }
+                    let rx = me.reg(x);
+                    me.emit(MInst::CmpImm { sz: nat_sz(me.ty(x)), rn: rx, imm: 1 });
+                }
+            }
+        };
+
+        // 1. All-ones / zero mask selects: `select(cond, -1, 0)` or `select(cond, 0, -1)`.
+        if (ca == Some(mask) && cb == Some(0)) || (ca == Some(0) && cb == Some(mask)) {
+            let ones_if_true = ca == Some(mask);
+            // 1a. Sign-mask extraction: `select(x <s 0, -1, 0)` -> `sar rd, x, W-1`
+            // (and `>=s 0` -> `sar + not`) when `x` has the same width as `ty`.
+            if let Some(d) = self.fusable(cond, inst)
+                && let InstData::Icmp { cc, args: [p, q] } = *self.f.inst(d)
+                && self.ty(p) == ty
+            {
+                let norm = if let Some(k) = self.iconst(q) {
+                    self.iconst(p).is_none().then_some((p, q, k, cc))
+                } else {
+                    self.iconst(p).map(|k| (q, p, k, cc.swap()))
+                };
+                if let Some((x, k_val, k, norm_cc)) = norm {
+                    let eff_cc = if ones_if_true { norm_cc } else { norm_cc.inverse() };
+                    if (eff_cc == IntCC::Slt && k == 0) || (eff_cc == IntCC::Sle && k == mask) {
+                        self.fuse(d);
+                        self.consume(a);
+                        self.consume(b);
+                        self.consume(k_val);
+                        let rn = self.reg(x);
+                        self.emit(MInst::ShiftImm { op: ShOp::Sar, sz, rd, rn, amt: bits as u8 - 1 });
+                        return true;
+                    }
+                    if (eff_cc == IntCC::Sge && k == 0) || (eff_cc == IntCC::Sgt && k == mask) {
+                        self.fuse(d);
+                        self.consume(a);
+                        self.consume(b);
+                        self.consume(k_val);
+                        let rn = self.reg(x);
+                        let tmp = self.new_int();
+                        self.emit(MInst::ShiftImm { op: ShOp::Sar, sz, rd: tmp, rn, amt: bits as u8 - 1 });
+                        self.emit(MInst::Un { op: UnOp::Not, sz, rd, rn: tmp });
+                        return true;
+                    }
+                }
+            }
+            // 1b. Carry-flag mask: `sbb rd, rd` yields `CF ? -1 : 0`.
+            if let Some((plan, cf_is_cond)) = plan_cf(self) {
+                if cf_is_cond == ones_if_true {
+                    self.consume(a);
+                    self.consume(b);
+                    emit_cf(self, plan);
+                    self.emit(MInst::SbbMask { sz, rd });
+                    return true;
+                }
+                if let CfPlan::Cmp1 { d, x, z } = plan {
+                    // Want `CF = (x != 0)` -> `neg tmp, x; sbb rd, rd`.
+                    self.consume(a);
+                    self.consume(b);
+                    if let Some(d) = d {
+                        self.fuse(d);
+                    }
+                    if let Some(z) = z {
+                        self.consume(z);
+                    }
+                    let rx = self.reg(x);
+                    let tmp = self.new_int();
+                    self.emit(MInst::Un { op: UnOp::NegFlags, sz: nat_sz(self.ty(x)), rd: tmp, rn: rx });
+                    self.emit(MInst::SbbMask { sz, rd });
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 2. Constant unit-step select: `select(cond_cf, k+1, k)` or `select(cond_cf, k, k+1)`.
+        if let (Some(va), Some(vb)) = (ca, cb) {
+            let step = if va == (vb.wrapping_add(1) & mask) {
+                Some((vb, va, true))
+            } else if vb == (va.wrapping_add(1) & mask) {
+                Some((va, vb, false))
+            } else {
+                None
+            };
+            if let Some((k, k_plus_1, add_if_true)) = step
+                && let Some((plan, cf_is_cond)) = plan_cf(self)
+            {
+                self.consume(a);
+                self.consume(b);
+                if cf_is_cond == add_if_true {
+                    let rn = self.load_const(sz, k);
+                    emit_cf(self, plan);
+                    self.emit(MInst::AluImm { op: AluOp::Adc, sz, flags: false, rd, rn, imm: 0 });
+                } else {
+                    let rn = self.load_const(sz, k_plus_1);
+                    emit_cf(self, plan);
+                    self.emit(MInst::AluImm { op: AluOp::Sbb, sz, flags: false, rd, rn, imm: 0 });
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 3. Non-constant unit-step select: `select(cond_cf, x ± 1, x)` / `select(cond_cf, x, x ± 1)`.
+        let match_step = |step_arm: Value, base_arm: Value| -> Option<(Inst, Value, Value, i8)> {
+            let d = self.fusable(step_arm, inst)?;
+            let base = self.f.resolve(base_arm);
+            match *self.f.inst(d) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    for (var, k_val) in [(x, y), (y, x)] {
+                        if self.f.resolve(var) == base {
+                            if self.iconst(k_val) == Some(1) {
+                                return Some((d, var, k_val, 1));
+                            }
+                            if self.iconst(k_val) == Some(mask) {
+                                return Some((d, var, k_val, -1));
+                            }
+                        }
+                    }
+                    None
+                }
+                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if self.f.resolve(x) == base => {
+                    if self.iconst(y) == Some(1) {
+                        Some((d, x, y, -1))
+                    } else if self.iconst(y) == Some(mask) {
+                        Some((d, x, y, 1))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let found = match_step(a, b)
+            .map(|r| (r, b, true))
+            .or_else(|| match_step(b, a).map(|r| (r, a, false)));
+        if let Some(((d_step, x, k_val, delta), base_arm, step_on_true)) = found
+            && let Some((plan, cf_is_cond)) = plan_cf(self)
+        {
+            self.fuse(d_step);
+            self.consume(k_val);
+            self.consume(base_arm);
+            let rn = self.reg(x);
+            emit_cf(self, plan);
+            let step_when_cf = cf_is_cond == step_on_true;
+            let (aop, imm) = match (delta, step_when_cf) {
+                (1, true) => (AluOp::Adc, 0),
+                (1, false) => (AluOp::Sbb, -1),
+                (-1, true) => (AluOp::Sbb, 0),
+                (-1, false) => (AluOp::Adc, -1),
+                _ => unreachable!(),
+            };
+            self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn, imm });
+            return true;
+        }
+        false
     }
 
     /// `rd = x min y` (`max`: `x max y`) with SSE semantics, from a select
@@ -2985,6 +3419,7 @@ impl<'a> Lower<'a> {
         }
         let keeps_ymm =
             !win64 && locs.iter().any(|&(loc, a, _)| matches!(loc, ArgLoc::Reg(_)) && matches!(self.ty(a), Type::V256 | Type::V512));
+        let returns_ymm = sig.returns.iter().any(|r| matches!(r.ty, Type::V256 | Type::V512));
         if sig.returns.iter().any(|r| r.ty == Type::V256) {
             self.c.has_v256_call_ret = true;
         }
@@ -2993,7 +3428,7 @@ impl<'a> Lower<'a> {
         }
         let got = target.is_ok_and(|t| self.call_via_got(t));
         if tail {
-            let info = self.add_info(CallInfo { uses, keeps_ymm, got, ..Default::default() });
+            let info = self.add_info(CallInfo { uses, keeps_ymm, returns_ymm, got, ..Default::default() });
             match (target, callee, callee_mem) {
                 (Ok(t), ..) => self.emit(MInst::TailCall { target: t, info }),
                 (Err(_), _, Some(mem)) => self.emit(MInst::TailCallIndMem { mem, info }),
@@ -3015,6 +3450,7 @@ impl<'a> Lower<'a> {
             vararg_xmm,
             nounwind,
             keeps_ymm,
+            returns_ymm,
             got,
         });
         match (target, callee) {
@@ -4338,7 +4774,7 @@ impl<'a> Lower<'a> {
         // `mov` tails for 24, 40, and 56-byte copies instead of overlapping
         // 16-byte `movups`, which cause STLF stalls on Zen 4).
         if let Some(n) = self.iconst(len)
-            && super::memop_uses_amode(kind, n, chunk)
+            && super::memop_uses_amode(kind, n, chunk, self.c.min_size)
         {
             self.consume(len);
             let n = n as i32;
@@ -4422,11 +4858,51 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // Under `-Oz` (`min_size`), emit compact 2-byte `rep movsb` / `rep stosb`
+        // for medium constant-size non-overlapping `Copy` / `Set` (33..=512 bytes)
+        // instead of 6..16 unrolled `vmovups` instructions (~45-110B -> ~13-15B).
+        // `MemOpKind::Move` (`memmove`) is strictly excluded (`wave4_memops_and_opts.lean` §1.2).
+        if self.c.min_size
+            && let Some(n) = self.iconst(len)
+            && (33..=512).contains(&n)
+            && matches!(kind, MemOpKind::Copy | MemOpKind::Set)
+        {
+            self.consume(len);
+            let d = self.reg(dst);
+            match kind {
+                MemOpKind::Copy => {
+                    let s = self.reg(src);
+                    self.emit(MInst::Mov { rd: rr(RDI), rm: d });
+                    self.emit(MInst::Mov { rd: rr(RSI), rm: s });
+                    self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RCX), value: n });
+                    self.emit(MInst::RepMovsb);
+                }
+                MemOpKind::Set => {
+                    let byte_val = self.iconst(src);
+                    let s_reg = if byte_val.is_some() {
+                        self.consume(src);
+                        None
+                    } else {
+                        Some(self.reg(src))
+                    };
+                    self.emit(MInst::Mov { rd: rr(RDI), rm: d });
+                    if let Some(byte) = byte_val {
+                        self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RAX), value: byte & 0xff });
+                    } else {
+                        self.emit(MInst::Mov { rd: rr(RAX), rm: s_reg.unwrap() });
+                    }
+                    self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RCX), value: n });
+                    self.emit(MInst::RepStosb);
+                }
+                MemOpKind::Move => unreachable!(),
+            }
+            return Ok(());
+        }
         // Remaining inline cases: 0-byte copies, <=15-byte memmove, and memset.
         let inline = match (kind, self.iconst(len)) {
             (MemOpKind::Move, Some(n)) => n <= 16 && n != 3,
-            (MemOpKind::Copy, Some(n)) => n <= 8 * chunk,
-            (_, Some(n)) => n <= 128,
+            (MemOpKind::Copy, Some(n)) => n <= if self.c.min_size { 32 } else { 8 * chunk },
+            (MemOpKind::Set, Some(n)) => n <= if self.c.min_size { 32 } else { 128 },
             _ => false,
         };
         if inline {
@@ -4442,17 +4918,22 @@ impl<'a> Lower<'a> {
                 MemOpKind::Copy => (MemKind::Copy, self.reg(src)),
                 MemOpKind::Move => (MemKind::Move, self.reg(src)),
                 MemOpKind::Set => {
-                    let s = if let Some(byte) = self.iconst(src) {
+                    if self.iconst(src) == Some(0) && n >= 16 {
                         self.consume(src);
-                        self.load_const(Sz::Q, (byte & 0xff).wrapping_mul(0x0101_0101_0101_0101))
+                        (MemKind::SetZero, rr(RAX))
                     } else {
-                        let b = self.ext32(src, false);
-                        let k = self.load_const(Sz::Q, 0x0101_0101_0101_0101);
-                        let t = self.new_int();
-                        self.emit(MInst::Alu { op: AluOp::Imul, sz: Sz::Q, flags: false, rd: t, rn: b, rm: k });
-                        t
-                    };
-                    (MemKind::Set, s)
+                        let s = if let Some(byte) = self.iconst(src) {
+                            self.consume(src);
+                            self.load_const(Sz::Q, (byte & 0xff).wrapping_mul(0x0101_0101_0101_0101))
+                        } else {
+                            let b = self.ext32(src, false);
+                            let k = self.load_const(Sz::Q, 0x0101_0101_0101_0101);
+                            let t = self.new_int();
+                            self.emit(MInst::Alu { op: AluOp::Imul, sz: Sz::Q, flags: false, rd: t, rn: b, rm: k });
+                            t
+                        };
+                        (MemKind::Set, s)
+                    }
                 }
             };
             self.emit(MInst::MemInline { kind: mk, dst: d, src: s, len: n as u32 });
@@ -6969,6 +7450,133 @@ block0(dst: i64, init: i64):
             last_ss0_load < first_ss1_store,
             "slot-to-slot copy must load all ss0 chunks before storing to ss1: {:?}",
             ch.insts
+        );
+    }
+
+    #[test]
+    fn emit_icmp_boundary_normalizations_and_add_with_carry_cf_guard() {
+        let lower = |ir: &str| -> Vec<MInst> {
+            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let f = m.bodies[0].as_ref().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c.insts
+        };
+
+        // 1. Regression for latent -Os/-Oz CF bug in `add_with_carry`:
+        // `x + (p <u 128)` and `x + (p <u 1)` MUST keep exact `cmp p, 128` / `cmp p, 1`
+        // for `adc` (never rewrite `128 -> 127` or `1 -> test`).
+        for (opt, k, cc_name) in [
+            ("opt_size z", 128, "ult"),
+            ("opt_size s", 128, "uge"),
+            ("opt_size z", 1, "ult"),
+            ("", 128, "ult"),
+            ("", 1, "uge"),
+        ] {
+            let ir = format!(
+                "func @adc_cf(i64, i64) -> i64 export {{\n  {opt}\nblock0(x: i64, p: i64):\n  k = iconst.i64 {k}\n  c = icmp {cc_name} p, k\n  e = uext.i64 c\n  r = iadd x, e\n  return r\n}}\n"
+            );
+            let insts = lower(&ir);
+            assert!(
+                insts.iter().any(|mi| matches!(mi, MInst::CmpImm { sz: Sz::Q, imm, .. } if *imm == k)),
+                "expected exact CmpImm {k} for add_with_carry ({opt} {cc_name}): {insts:?}"
+            );
+            assert!(
+                insts.iter().any(|mi| matches!(mi, MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. })),
+                "expected Adc/Sbb for add_with_carry ({opt} {cc_name}): {insts:?}"
+            );
+        }
+
+        // 2. Register-path `emit_icmp` normalizations to `Test` across 8/16/32/64-bit.
+        for (ty, sz, neg1) in [
+            ("i8", Sz::B, "255"),
+            ("i16", Sz::W, "65535"),
+            ("i32", Sz::L, "-1"),
+            ("i64", Sz::Q, "-1"),
+        ] {
+            for (cmp, k, want_cc) in [
+                ("ult", "1", Cc::E),
+                ("uge", "1", Cc::Ne),
+                ("ule", "0", Cc::E),
+                ("ugt", "0", Cc::Ne),
+                ("sle", neg1, Cc::S),
+                ("sgt", neg1, Cc::Ns),
+                ("slt", "1", Cc::Le),
+                ("sge", "1", Cc::G),
+            ] {
+                let ir = format!(
+                    "func @norm({ty}) -> i8 export {{\nblock0(x: {ty}):\n  k = iconst.{ty} {k}\n  c = icmp {cmp} x, k\n  return c\n}}\n"
+                );
+                let insts = lower(&ir);
+                assert!(
+                    insts.iter().any(|mi| matches!(mi, MInst::Test { sz: s, rn, rm } if *s == sz && rn == rm)),
+                    "expected Test for {ty} {cmp} {k}: {insts:?}"
+                );
+                assert!(
+                    insts.iter().any(|mi| matches!(mi, MInst::Setcc { cc, .. } if *cc == want_cc)),
+                    "expected Setcc {want_cc:?} for {ty} {cmp} {k}: {insts:?}"
+                );
+            }
+        }
+
+        // 3. Unconditional `128 -> 127` (non-Cmov) and `-129 -> -128` (including `i16` `-129` = 65407).
+        for (ty, sz, imm_in, cmp, want_imm, want_cc) in [
+            ("i16", Sz::W, "128", "ult", 127, Cc::Be),
+            ("i32", Sz::L, "128", "sge", 127, Cc::G),
+            ("i64", Sz::Q, "128", "ult", 127, Cc::Be),
+            ("i16", Sz::W, "65407", "ule", -128, Cc::B),
+            ("i16", Sz::W, "65407", "sle", -128, Cc::L),
+            ("i32", Sz::L, "-129", "ugt", -128, Cc::Ae),
+            ("i64", Sz::Q, "-129", "sgt", -128, Cc::Ge),
+        ] {
+            let ir = format!(
+                "func @narrow({ty}) -> i8 export {{\nblock0(x: {ty}):\n  k = iconst.{ty} {imm_in}\n  c = icmp {cmp} x, k\n  return c\n}}\n"
+            );
+            let insts = lower(&ir);
+            assert!(
+                insts.iter().any(|mi| matches!(mi, MInst::CmpImm { sz: s, imm, .. } if *s == sz && *imm == want_imm)),
+                "expected CmpImm {want_imm} for {ty} {cmp} {imm_in}: {insts:?}"
+            );
+            assert!(
+                insts.iter().any(|mi| matches!(mi, MInst::Setcc { cc, .. } if *cc == want_cc)),
+                "expected Setcc {want_cc:?} for {ty} {cmp} {imm_in}: {insts:?}"
+            );
+        }
+
+        // 4. `switch_test`: `Below(128)` -> `CmpImm 127; Cc::Be` via non-point pivot `[128..=129]`.
+        let sw128_ir = r#"
+func @sw128(i32) -> i32 export {
+block0(x: i32):
+  switch x, block5 [0: block1, 10: block3, 128: block2, 129: block2, 300: block4]
+block1:
+  r1 = iconst.i32 1
+  return r1
+block2:
+  r2 = iconst.i32 2
+  return r2
+block3:
+  r3 = iconst.i32 3
+  return r3
+block4:
+  r4 = iconst.i32 4
+  return r4
+block5:
+  r5 = iconst.i32 5
+  return r5
+}
+"#;
+        let sw128_insts = lower(sw128_ir);
+        assert!(
+            sw128_insts.windows(2).any(|w| matches!(
+                w,
+                [MInst::CmpImm { sz: Sz::L, imm: 127, .. }, MInst::CondBr { cc: Cc::Be, .. }]
+            )),
+            "switch_test should narrow Below(128) -> CmpImm 127; Cc::Be: {sw128_insts:?}"
+        );
+        assert!(
+            !sw128_insts.iter().any(|mi| matches!(mi, MInst::CmpImm { imm: 128, .. })),
+            "switch_test must not emit CmpImm 128 for Below(128): {sw128_insts:?}"
         );
     }
 }
