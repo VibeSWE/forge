@@ -155,6 +155,82 @@ pub fn signed(d: i64, n: u32) -> (u128, u32) {
     (m, p - n)
 }
 
+/// Multiplicative inverse of odd `d` modulo `2^bits` (`1 <= bits <= 128`).
+pub fn mod_inv(d: u128, bits: u32) -> u128 {
+    debug_assert!(d & 1 == 1 && (1..=128).contains(&bits));
+    let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let d = d & mask;
+    // `d * ((d * 3) ^ 2) == 1 (mod 16)` for every odd `d`; 6 Newton steps reach 128+ bits.
+    let mut inv = d.wrapping_mul(3) ^ 2;
+    let mut i = 0;
+    while i < 6 {
+        inv = inv.wrapping_mul(2u128.wrapping_sub(d.wrapping_mul(inv)));
+        i += 1;
+    }
+    inv & mask
+}
+
+/// Parameters for Granlund-Montgomery unsigned exact divisibility:
+/// `x % c == 0  <=>  rotr(x * inv, shift) <=u qmax`
+/// (omit `rotr` when `shift == 0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UDivisible {
+    pub inv: u128,
+    pub shift: u32,
+    pub qmax: u128,
+}
+
+/// Compute Granlund-Montgomery exact-divisibility parameters for unsigned
+/// `x % c == 0` on `bits`-wide integers (`c` non-zero, non-one, non-pow2).
+pub fn unsigned_divisible(c: u128, bits: u32) -> Option<UDivisible> {
+    if !(2..=128).contains(&bits) {
+        return None;
+    }
+    let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let c = c & mask;
+    if c <= 1 || c.is_power_of_two() {
+        return None;
+    }
+    let shift = c.trailing_zeros();
+    let c_odd = c >> shift;
+    let inv = mod_inv(c_odd, bits);
+    let qmax = mask / c;
+    Some(UDivisible { inv, shift, qmax })
+}
+
+/// Parameters for Granlund-Montgomery signed exact divisibility:
+/// `x.srem(c) == 0  <=>  rotr(x * inv + addend, shift) <=u bound`
+/// where `addend = (a << shift) & mask`, `bound = 2 * a`, `a = SMAX / |c|`
+/// (omit `rotr` when `shift == 0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SDivisible {
+    pub inv: u128,
+    pub addend: u128,
+    pub shift: u32,
+    pub bound: u128,
+}
+
+/// Compute Granlund-Montgomery exact-divisibility parameters for signed
+/// `x % c == 0` on `bits`-wide integers (`c ∉ {0, ±1, INT_MIN}`, `|c|` non-pow2).
+pub fn signed_divisible(c: i128, bits: u32) -> Option<SDivisible> {
+    if !(2..=128).contains(&bits) {
+        return None;
+    }
+    let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let smax = mask >> 1;
+    let d = c.unsigned_abs();
+    if d <= 1 || d > smax || d.is_power_of_two() {
+        return None;
+    }
+    let shift = d.trailing_zeros();
+    let d_odd = d >> shift;
+    let inv = mod_inv(d_odd, bits);
+    let a = smax / d;
+    let addend = (a << shift) & mask;
+    let bound = a + a;
+    Some(SDivisible { inv, addend, shift, bound })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +448,60 @@ block0(byte: i8):
                         continue;
                     }
                     assert_eq!(eval_s(m, s, d, x, n), x / d as i128, "n={n} d={d} x={x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn granlund_montgomery_exact_divisibility_exhaustive_8_and_samples() {
+        let rotr = |v: u128, k: u32, bits: u32| -> u128 {
+            let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+            let v = v & mask;
+            if k == 0 { v } else { ((v >> k) | (v << (bits - k))) & mask }
+        };
+        for c in 0u128..256 {
+            let Some(p) = unsigned_divisible(c, 8) else {
+                assert!(c <= 1 || c.is_power_of_two(), "c={c}");
+                continue;
+            };
+            for x in 0u128..256 {
+                let lhs = rotr(x.wrapping_mul(p.inv), p.shift, 8);
+                assert_eq!(lhs <= p.qmax, x % c == 0, "u8 c={c} x={x} {p:?}");
+            }
+        }
+        for c in -128i128..128 {
+            let Some(p) = signed_divisible(c, 8) else {
+                let d = c.unsigned_abs();
+                assert!(d <= 1 || d == 128 || d.is_power_of_two(), "c={c}");
+                continue;
+            };
+            for x in -128i128..128 {
+                let xu = (x as u128) & 0xff;
+                let lhs = rotr(xu.wrapping_mul(p.inv).wrapping_add(p.addend), p.shift, 8);
+                assert_eq!(lhs <= p.bound, x % c == 0, "i8 c={c} x={x} {p:?}");
+            }
+        }
+        for bits in [32u32, 64] {
+            let mask = (1u128 << bits) - 1;
+            let smin = -(1i128 << (bits - 1));
+            let smax = (1i128 << (bits - 1)) - 1;
+            for &c in &[3u128, 5, 6, 7, 10, 12, 24, 100, 400, 1000, mask, mask - 1] {
+                let p = unsigned_divisible(c, bits).unwrap();
+                for x in [0u128, 1, c - 1, c, c.wrapping_add(1) & mask, (mask / c) * c, mask, mask - 1] {
+                    let lhs = rotr(x.wrapping_mul(p.inv), p.shift, bits);
+                    assert_eq!(lhs <= p.qmax, x % c == 0, "u{bits} c={c} x={x}");
+                }
+            }
+            for &c in &[3i128, -3, 6, -6, 10, -10, 12, -12, 100, -100, 400, -400, smax, -smax] {
+                let p = signed_divisible(c, bits).unwrap();
+                for x in [smin, smin + 1, -c * 2, -c, -3, -1, 0, 1, 3, c - 1, c, c + 1, smax - 1, smax] {
+                    if x < smin || x > smax {
+                        continue;
+                    }
+                    let xu = (x as u128) & mask;
+                    let lhs = rotr(xu.wrapping_mul(p.inv).wrapping_add(p.addend), p.shift, bits);
+                    assert_eq!(lhs <= p.bound, x % c == 0, "i{bits} c={c} x={x}");
                 }
             }
         }

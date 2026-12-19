@@ -298,9 +298,17 @@ enum ColPlan {
     Const(ConstVal),
     /// Linear integer function of `idx = arg - min`: `base + step * idx`
     /// (in `res_ty`, wrapping).
-    Linear { res_ty: Type, base: u64, step: i64 },
-    /// Compact read-only integer table (`store_ty` widened via `signed` to `res_ty`).
-    IntTable { res_ty: Type, store_ty: Type, signed: bool },
+    Linear { res_ty: Type, base: u64, step: u64 },
+    /// 1-bit register-packed 2-value LUT (`span <= 64`, outputs in `{v0, v1}`):
+    /// bit `i` of `mask` is `1` when entry `i` equals `v1`, `0` when `v0`.
+    Bitmask { res_ty: Type, v0: u64, v1: u64, mask: u64 },
+    /// Narrow register-packed biased LUT (`width ∈ {2, 4, 8}`, `span * width <= 64`):
+    /// `res = base + ((packed >> (idx << log2(width))) & ((1 << width) - 1))`
+    /// (wrapping in `res_ty`).
+    PackedBits { res_ty: Type, base: u64, width: u8, packed: u64 },
+    /// Compact read-only integer table (`store_ty` widened via `signed` to `res_ty`,
+    /// optionally biased by `base` when `base != 0`, in which case `signed == false`).
+    IntTable { res_ty: Type, store_ty: Type, signed: bool, base: u64 },
     /// 64-bit read-only pointer table (`SymbolAddr`).
     SymTable,
     /// Relocation-free `u16`/`u32` offset table indexing into a single
@@ -585,7 +593,32 @@ fn plan_pool_layout(
     })
 }
 
-fn plan_column(vals: &[ConstVal], ptr_ty: Type, cases_len: usize) -> Option<ColPlan> {
+/// Minimal modular span `(base, spread)` over `Z / 2^W Z` such that every
+/// element `x` satisfies `((x - base) & mask) <= spread`.
+fn min_modular_span(vals: &[ConstVal], mask: u64) -> (u64, u64) {
+    let mut uniq: SmallVec<[u64; 32]> = vals
+        .iter()
+        .map(|&v| match v {
+            ConstVal::Int(_, x) => x & mask,
+            _ => unreachable!(),
+        })
+        .collect();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut best_base = uniq[0];
+    let mut best_spread = uniq[uniq.len() - 1] - uniq[0];
+    for i in 1..uniq.len() {
+        let base = uniq[i];
+        let spread = uniq[i - 1].wrapping_sub(base) & mask;
+        if spread < best_spread {
+            best_spread = spread;
+            best_base = base;
+        }
+    }
+    (best_base, best_spread)
+}
+
+fn plan_column(vals: &[ConstVal], ptr_ty: Type, cases_len: usize, default_val: Option<ConstVal>) -> Option<ColPlan> {
     let first = vals[0];
     if vals.iter().all(|&v| v == first) {
         return Some(ColPlan::Const(first));
@@ -596,22 +629,53 @@ fn plan_column(vals: &[ConstVal], ptr_ty: Type, cases_len: usize) -> Option<ColP
                 return None;
             }
             let mask = res_ty.mask();
-            // Check linear formula: `v[i] == (b0 + step * i) & mask` for small steps.
+            // Check general affine formula: `v[i] == (b0 + step * i) & mask` for any modular stride.
             if vals.len() >= 2 {
                 let ConstVal::Int(_, b1) = vals[1] else { unreachable!() };
-                for step in [1i64, -1, 2, -2, 4, 8] {
-                    if b0.wrapping_add(step as u64) & mask == b1 {
-                        let ok = vals.iter().enumerate().all(|(i, &v)| {
-                            let ConstVal::Int(_, x) = v else { return false };
-                            b0.wrapping_add((step as u64).wrapping_mul(i as u64)) & mask == x
-                        });
-                        if ok {
-                            return Some(ColPlan::Linear { res_ty, base: b0, step });
+                let step = b1.wrapping_sub(b0) & mask;
+                if step != 0
+                    && vals.iter().enumerate().all(|(i, &v)| {
+                        let ConstVal::Int(_, x) = v else { return false };
+                        b0.wrapping_add(step.wrapping_mul(i as u64)) & mask == x
+                    })
+                {
+                    return Some(ColPlan::Linear { res_ty, base: b0, step });
+                }
+            }
+            // Check 1-bit register-packed 2-value LUT (`span <= 64`, 2 distinct values).
+            if vals.len() <= 64 {
+                let mut distinct: SmallVec<[u64; 3]> = SmallVec::new();
+                for &v in vals {
+                    let ConstVal::Int(_, x) = v else { unreachable!() };
+                    if !distinct.contains(&x) {
+                        distinct.push(x);
+                        if distinct.len() > 2 {
+                            break;
                         }
                     }
                 }
+                if distinct.len() == 2 {
+                    let (a, b) = (distinct[0], distinct[1]);
+                    // Prefer `v0 == default_val` so branchless lowering uses 0 or 1 select;
+                    // otherwise prefer `v0 == 0` when one of the two values is zero.
+                    let (v0, v1) = match default_val {
+                        Some(ConstVal::Int(dt, d)) if dt == res_ty && d == a => (a, b),
+                        Some(ConstVal::Int(dt, d)) if dt == res_ty && d == b => (b, a),
+                        _ if a == 0 => (a, b),
+                        _ if b == 0 => (b, a),
+                        _ => (a, b),
+                    };
+                    let mut bitmask = 0u64;
+                    for (i, &v) in vals.iter().enumerate() {
+                        let ConstVal::Int(_, x) = v else { unreachable!() };
+                        if x == v1 {
+                            bitmask |= 1u64 << i;
+                        }
+                    }
+                    return Some(ColPlan::Bitmask { res_ty, v0, v1, mask: bitmask });
+                }
             }
-            // Pick narrowest integer storage type (unsigned first, then signed).
+            // Compute unsigned/signed ranges and minimal modular spread.
             let mut max_u = 0u64;
             let mut min_s = i64::MAX;
             let mut max_s = i64::MIN;
@@ -623,22 +687,44 @@ fn plan_column(vals: &[ConstVal], ptr_ty: Type, cases_len: usize) -> Option<ColP
                 min_s = min_s.min(sx);
                 max_s = max_s.max(sx);
             }
-            let (store_ty, signed) = if res_ty == Type::I8 || max_u <= u8::MAX as u64 {
-                (Type::I8, false)
+            let (best_base, best_spread) = min_modular_span(vals, mask);
+            // Check 2/4/8-bit register-packed biased `u64` LUT (`span * width <= 64`).
+            for width in [2u8, 4, 8] {
+                let limit = 1u64 << width;
+                if vals.len() * (width as usize) <= 64 && best_spread < limit {
+                    let base = if max_u < limit { 0 } else { best_base };
+                    let mut packed = 0u64;
+                    for (i, &v) in vals.iter().enumerate() {
+                        let ConstVal::Int(_, x) = v else { unreachable!() };
+                        let d = x.wrapping_sub(base) & mask;
+                        debug_assert!(d < limit);
+                        packed |= d << (i * (width as usize));
+                    }
+                    return Some(ColPlan::PackedBits { res_ty, base, width, packed });
+                }
+            }
+            // Pick narrowest integer storage type (unbiased u8/i8 -> biased u8 ->
+            // unbiased u16/i16 -> biased u16 -> unbiased u32/i32 -> u64).
+            let (store_ty, signed, base) = if res_ty == Type::I8 || max_u <= u8::MAX as u64 {
+                (Type::I8, false, 0)
             } else if min_s >= i8::MIN as i64 && max_s <= i8::MAX as i64 {
-                (Type::I8, true)
+                (Type::I8, true, 0)
+            } else if best_spread <= u8::MAX as u64 {
+                (Type::I8, false, best_base)
             } else if res_ty == Type::I16 || max_u <= u16::MAX as u64 {
-                (Type::I16, false)
+                (Type::I16, false, 0)
             } else if min_s >= i16::MIN as i64 && max_s <= i16::MAX as i64 {
-                (Type::I16, true)
+                (Type::I16, true, 0)
+            } else if best_spread <= u16::MAX as u64 {
+                (Type::I16, false, best_base)
             } else if res_ty == Type::I32 || max_u <= u32::MAX as u64 {
-                (Type::I32, false)
+                (Type::I32, false, 0)
             } else if min_s >= i32::MIN as i64 && max_s <= i32::MAX as i64 {
-                (Type::I32, true)
+                (Type::I32, true, 0)
             } else {
-                (Type::I64, false)
+                (Type::I64, false, 0)
             };
-            Some(ColPlan::IntTable { res_ty, store_ty, signed })
+            Some(ColPlan::IntTable { res_ty, store_ty, signed, base })
         }
         ConstVal::Sym(_, _) => {
             if ptr_ty != Type::I64
@@ -703,17 +789,22 @@ fn build_lut_data(
     data_refs: Option<&mut DataRefInfo>,
 ) -> ColData {
     match plan {
-        ColPlan::Const(_) | ColPlan::Linear { .. } => ColData::None,
-        ColPlan::IntTable { store_ty, .. } => {
+        ColPlan::Const(_)
+        | ColPlan::Linear { .. }
+        | ColPlan::Bitmask { .. }
+        | ColPlan::PackedBits { .. } => ColData::None,
+        ColPlan::IntTable { res_ty, store_ty, base, .. } => {
+            let mask = res_ty.mask();
             let stride = store_ty.bytes() as usize;
             let mut bytes = Vec::with_capacity(col_vals.len() * stride);
             for &v in col_vals {
                 let ConstVal::Int(_, x) = v else { unreachable!() };
+                let stored = if base == 0 { x } else { x.wrapping_sub(base) & mask };
                 match store_ty {
-                    Type::I8 => bytes.push(x as u8),
-                    Type::I16 => bytes.extend_from_slice(&(x as u16).to_le_bytes()),
-                    Type::I32 => bytes.extend_from_slice(&(x as u32).to_le_bytes()),
-                    Type::I64 => bytes.extend_from_slice(&x.to_le_bytes()),
+                    Type::I8 => bytes.push(stored as u8),
+                    Type::I16 => bytes.extend_from_slice(&(stored as u16).to_le_bytes()),
+                    Type::I32 => bytes.extend_from_slice(&(stored as u32).to_le_bytes()),
+                    Type::I64 => bytes.extend_from_slice(&stored.to_le_bytes()),
                     _ => unreachable!(),
                 }
             }
@@ -869,7 +960,8 @@ fn try_lower_switch_like(
 
     let mut plans: SmallVec<[ColPlan; MAX_COLS]> = SmallVec::new();
     for c in 0..arity {
-        let Some(p) = plan_column(&cols[c], ptr_ty, cases.len())
+        let def_c = default_arm.as_ref().map(|(_, dv)| dv[c]);
+        let Some(p) = plan_column(&cols[c], ptr_ty, cases.len(), def_c)
             .or_else(|| plan_column_nullable_sym(&cols[c], ptr_ty, cases.len()))
         else {
             return false;
@@ -878,11 +970,15 @@ fn try_lower_switch_like(
     }
 
     // Check if the entire switch can be lowered branchlessly with `select`s
-    // (when every column is Const or Linear and `default_arm` is known, and
-    // either contiguous or `default_arm` already matches the holes).
-    let all_cheap = plans
-        .iter()
-        .all(|p| matches!(p, ColPlan::Const(_) | ColPlan::Linear { .. }));
+    // (when every column is register-computed — Const, Linear, Bitmask, or
+    // PackedBits — and `default_arm` is known, and either contiguous or
+    // `default_arm` already matches the holes).
+    let all_cheap = plans.iter().all(|p| {
+        matches!(
+            p,
+            ColPlan::Const(_) | ColPlan::Linear { .. } | ColPlan::Bitmask { .. } | ColPlan::PackedBits { .. }
+        )
+    });
     let branchless_default = default_trap || (all_cheap && default_arm.is_some());
 
     // Verify SSA dominance on the exact post-rewrite CFG: compute every block
@@ -1068,17 +1164,46 @@ fn try_lower_switch_like(
         tables.push(build_lut_data(decls, plans[c], &cols[c], pool_layouts[c].take(), data_refs.as_mut()));
     }
 
+    let emit_idx64 = |f: &mut Function,
+                      seq: &mut Vec<Inst>,
+                      idx_val: Value,
+                      idx_ptr: &mut Option<Value>,
+                      idx64_cache: &mut Option<Value>|
+     -> Value {
+        if ptr_ty == Type::I64
+            && let Some(p) = *idx_ptr
+        {
+            *idx64_cache = Some(p);
+            return p;
+        }
+        let v = *idx64_cache.get_or_insert_with(|| {
+            if ty == Type::I64 {
+                idx_val
+            } else {
+                let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: idx_val }, Type::I64);
+                seq.push(i);
+                v
+            }
+        });
+        if ptr_ty == Type::I64 && idx_ptr.is_none() {
+            *idx_ptr = Some(v);
+        }
+        v
+    };
+
     let emit_col_load = |f: &mut Function,
                          seq: &mut Vec<Inst>,
                          idx_val: Value,
                          idx_ptr: &mut Option<Value>,
+                         idx64_cache: &mut Option<Value>,
                          plan: ColPlan,
                          col_data: ColData|
      -> Value {
         match plan {
             ColPlan::Const(cv) => emit_const(f, seq, cv, ptr_ty),
             ColPlan::Linear { res_ty, base, step } => {
-                if step == 1 && base == min && ty == res_ty {
+                let res_mask = res_ty.mask();
+                if step == 1 && base == (min & res_mask) && ty == res_ty {
                     return arg;
                 }
                 let idx_res = if ty == res_ty {
@@ -1092,22 +1217,29 @@ fn try_lower_switch_like(
                     seq.push(i);
                     v
                 };
-                let scaled = match step {
-                    1 => idx_res,
-                    -1 => {
-                        let (zi, zv) = make_const(f, res_ty, 0).unwrap();
-                        seq.push(zi);
-                        let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [zv, idx_res] }, res_ty);
-                        seq.push(si);
-                        sv
-                    }
-                    s => {
-                        let (ki, kv) = make_const(f, res_ty, (s as u64 & res_ty.mask()) as u128).unwrap();
-                        seq.push(ki);
-                        let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [idx_res, kv] }, res_ty);
-                        seq.push(mi);
-                        mv
-                    }
+                if step == res_mask {
+                    // `step == -1` (mod 2^W): emit `base - idx_res`.
+                    let (bi, bv) = make_const(f, res_ty, base as u128).unwrap();
+                    seq.push(bi);
+                    let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [bv, idx_res] }, res_ty);
+                    seq.push(si);
+                    return sv;
+                }
+                let scaled = if step == 1 {
+                    idx_res
+                } else if step.is_power_of_two() {
+                    let sh = step.trailing_zeros() as u128;
+                    let (ki, kv) = make_const(f, res_ty, sh).unwrap();
+                    seq.push(ki);
+                    let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [idx_res, kv] }, res_ty);
+                    seq.push(si);
+                    sv
+                } else {
+                    let (ki, kv) = make_const(f, res_ty, step as u128).unwrap();
+                    seq.push(ki);
+                    let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [idx_res, kv] }, res_ty);
+                    seq.push(mi);
+                    mv
                 };
                 if base == 0 {
                     scaled
@@ -1119,20 +1251,96 @@ fn try_lower_switch_like(
                     av
                 }
             }
-            ColPlan::IntTable { res_ty, store_ty, signed } => {
+            ColPlan::Bitmask { res_ty, v0, v1, mask } => {
+                let idx64 = emit_idx64(f, seq, idx_val, idx_ptr, idx64_cache);
+                let (mi, mv) = make_const(f, Type::I64, mask as u128).unwrap();
+                seq.push(mi);
+                let (si, shifted) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [mv, idx64] }, Type::I64);
+                seq.push(si);
+                let (oi, one) = make_const(f, Type::I64, 1).unwrap();
+                seq.push(oi);
+                let (bi, bit64) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [shifted, one] }, Type::I64);
+                seq.push(bi);
+                if v0 == 0 && v1 == 1 {
+                    if res_ty == Type::I64 {
+                        bit64
+                    } else {
+                        let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: res_ty, arg: bit64 }, res_ty);
+                        seq.push(ti);
+                        tv
+                    }
+                } else {
+                    let (i1, c1) = make_const(f, res_ty, v1 as u128).unwrap();
+                    seq.push(i1);
+                    let (i0, c0) = make_const(f, res_ty, v0 as u128).unwrap();
+                    seq.push(i0);
+                    let (sel_i, sel_v) = make1(f, InstData::Select { cond: bit64, args: [c1, c0] }, res_ty);
+                    seq.push(sel_i);
+                    sel_v
+                }
+            }
+            ColPlan::PackedBits { res_ty, base, width, packed } => {
+                let idx64 = emit_idx64(f, seq, idx_val, idx_ptr, idx64_cache);
+                let shift_log2 = width.trailing_zeros() as u128;
+                let (ki, kv) = make_const(f, Type::I64, shift_log2).unwrap();
+                seq.push(ki);
+                let (li, sh) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [idx64, kv] }, Type::I64);
+                seq.push(li);
+                let (pi, pv) = make_const(f, Type::I64, packed as u128).unwrap();
+                seq.push(pi);
+                let (ri, shifted) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [pv, sh] }, Type::I64);
+                seq.push(ri);
+                let delta = if width == 8 && res_ty == Type::I8 {
+                    let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8, arg: shifted }, Type::I8);
+                    seq.push(ti);
+                    tv
+                } else {
+                    let lane_mask = ((1u64 << width) - 1) as u128;
+                    let (mi, mv) = make_const(f, Type::I64, lane_mask).unwrap();
+                    seq.push(mi);
+                    let (bi, d64) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [shifted, mv] }, Type::I64);
+                    seq.push(bi);
+                    if res_ty == Type::I64 {
+                        d64
+                    } else {
+                        let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: res_ty, arg: d64 }, res_ty);
+                        seq.push(ti);
+                        tv
+                    }
+                };
+                if base == 0 {
+                    delta
+                } else {
+                    let (bi, bv) = make_const(f, res_ty, base as u128).unwrap();
+                    seq.push(bi);
+                    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [delta, bv] }, res_ty);
+                    seq.push(ai);
+                    av
+                }
+            }
+            ColPlan::IntTable { res_ty, store_ty, signed, base } => {
                 let ColData::Table(table) = col_data else { unreachable!() };
                 let ip = *idx_ptr.get_or_insert_with(|| widen_to_ptr(f, seq, idx_val, ty, ptr_ty));
                 let addr = emit_table_addr(f, seq, table, ip, store_ty.bytes(), ptr_ty);
                 let flags = MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::READONLY.0);
                 let (li, lv) = make1(f, InstData::Load { ty: store_ty, addr, offset: 0, flags }, store_ty);
                 seq.push(li);
-                if store_ty == res_ty {
+                let widened = if store_ty == res_ty {
                     lv
                 } else {
                     let op = if signed { UnaryOp::Sext } else { UnaryOp::Uext };
                     let (wi, wv) = make1(f, InstData::Unary { op, ty: res_ty, arg: lv }, res_ty);
                     seq.push(wi);
                     wv
+                };
+                if base == 0 {
+                    widened
+                } else {
+                    let (bi, bv) = make_const(f, res_ty, base as u128).unwrap();
+                    seq.push(bi);
+                    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [widened, bv] }, res_ty);
+                    seq.push(ai);
+                    av
                 }
             }
             ColPlan::SymTable => {
@@ -1193,22 +1401,114 @@ fn try_lower_switch_like(
 
     if branchless_default {
         let mut idx_ptr = None;
+        let mut idx64_cache = None;
         let mut results: SmallVec<[Value; MAX_COLS]> = SmallVec::new();
-        for c in 0..arity {
-            results.push(emit_col_load(f, &mut head_seq, idx_val, &mut idx_ptr, plans[c], tables[c]));
-        }
         if let Some((_, ref dv)) = default_arm {
-            // Range check `idx <= max - min` and select between computed value and default.
+            // Range check `idx <= max - min` once (mandatory guard for mod-64 `ushr`
+            // and out-of-range defaults).
             let (li, lv) = make_const(f, ty, (max - min) as u128).unwrap();
             head_seq.push(li);
             let (ci, in_range) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [idx_val, lv] }, Type::I8);
             head_seq.push(ci);
             for c in 0..arity {
-                let def_v = emit_const(f, &mut head_seq, dv[c], ptr_ty);
-                let rty = dv[c].ty(ptr_ty);
-                let (si, sv) = make1(f, InstData::Select { cond: in_range, args: [results[c], def_v] }, rty);
-                head_seq.push(si);
-                results[c] = sv;
+                if let ColPlan::Bitmask { res_ty, v0, v1, mask } = plans[c] {
+                    let idx64 = emit_idx64(f, &mut head_seq, idx_val, &mut idx_ptr, &mut idx64_cache);
+                    let (mi, mv) = make_const(f, Type::I64, mask as u128).unwrap();
+                    head_seq.push(mi);
+                    let (si, shifted) =
+                        make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [mv, idx64] }, Type::I64);
+                    head_seq.push(si);
+                    let val = if v0 == 0 && v1 == 1 && dv[c] == ConstVal::Int(res_ty, 0) {
+                        // Branchless, zero-select `{0, 1}` bitmask with `default == 0`:
+                        // `in_range & ((mask >> zext64(idx)) & 1)` (since `in_range ∈ {0, 1}`,
+                        // ANDing with `in_range` simultaneously masks bit 0 and guards range).
+                        let in_range_res = if res_ty == Type::I8 {
+                            in_range
+                        } else {
+                            let (ui, uv) =
+                                make1(f, InstData::Unary { op: UnaryOp::Uext, ty: res_ty, arg: in_range }, res_ty);
+                            head_seq.push(ui);
+                            uv
+                        };
+                        let shifted_res = if res_ty == Type::I64 {
+                            shifted
+                        } else {
+                            let (ti, tv) =
+                                make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: res_ty, arg: shifted }, res_ty);
+                            head_seq.push(ti);
+                            tv
+                        };
+                        let (ai, av) = make1(
+                            f,
+                            InstData::Binary { op: BinaryOp::Band, args: [in_range_res, shifted_res] },
+                            res_ty,
+                        );
+                        head_seq.push(ai);
+                        av
+                    } else if dv[c] == ConstVal::Int(res_ty, v0) {
+                        // Single `select`: `select(in_range & (mask >> idx), v1, v0)`.
+                        let (ti, shifted_i8) =
+                            make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8, arg: shifted }, Type::I8);
+                        head_seq.push(ti);
+                        let (ai, take_v1) = make1(
+                            f,
+                            InstData::Binary { op: BinaryOp::Band, args: [in_range, shifted_i8] },
+                            Type::I8,
+                        );
+                        head_seq.push(ai);
+                        let (i1, c1) = make_const(f, res_ty, v1 as u128).unwrap();
+                        head_seq.push(i1);
+                        let (i0, c0) = make_const(f, res_ty, v0 as u128).unwrap();
+                        head_seq.push(i0);
+                        let (seli, selv) = make1(f, InstData::Select { cond: take_v1, args: [c1, c0] }, res_ty);
+                        head_seq.push(seli);
+                        selv
+                    } else {
+                        // Nested `select`: `select(in_range, select(bit, v1, v0), def)`.
+                        let (oi, one) = make_const(f, Type::I64, 1).unwrap();
+                        head_seq.push(oi);
+                        let (bi, bit64) =
+                            make1(f, InstData::Binary { op: BinaryOp::Band, args: [shifted, one] }, Type::I64);
+                        head_seq.push(bi);
+                        let (i1, c1) = make_const(f, res_ty, v1 as u128).unwrap();
+                        head_seq.push(i1);
+                        let (i0, c0) = make_const(f, res_ty, v0 as u128).unwrap();
+                        head_seq.push(i0);
+                        let (seli, in_val) = make1(f, InstData::Select { cond: bit64, args: [c1, c0] }, res_ty);
+                        head_seq.push(seli);
+                        let def_v = emit_const(f, &mut head_seq, dv[c], ptr_ty);
+                        let (seli2, selv2) =
+                            make1(f, InstData::Select { cond: in_range, args: [in_val, def_v] }, res_ty);
+                        head_seq.push(seli2);
+                        selv2
+                    };
+                    results.push(val);
+                } else {
+                    let computed =
+                        emit_col_load(f, &mut head_seq, idx_val, &mut idx_ptr, &mut idx64_cache, plans[c], tables[c]);
+                    if matches!(plans[c], ColPlan::Const(cv) if cv == dv[c]) {
+                        results.push(computed);
+                    } else {
+                        let def_v = emit_const(f, &mut head_seq, dv[c], ptr_ty);
+                        let rty = dv[c].ty(ptr_ty);
+                        let (si, sv) =
+                            make1(f, InstData::Select { cond: in_range, args: [computed, def_v] }, rty);
+                        head_seq.push(si);
+                        results.push(sv);
+                    }
+                }
+            }
+        } else {
+            for c in 0..arity {
+                results.push(emit_col_load(
+                    f,
+                    &mut head_seq,
+                    idx_val,
+                    &mut idx_ptr,
+                    &mut idx64_cache,
+                    plans[c],
+                    tables[c],
+                ));
             }
         }
         finish_dest(f, &mut head_seq, &results);
@@ -1246,9 +1546,18 @@ fn try_lower_switch_like(
 
         let mut lut_seq: Vec<Inst> = Vec::new();
         let mut idx_ptr = None;
+        let mut idx64_cache = None;
         let mut results: SmallVec<[Value; MAX_COLS]> = SmallVec::new();
         for c in 0..arity {
-            results.push(emit_col_load(f, &mut lut_seq, idx_val, &mut idx_ptr, plans[c], tables[c]));
+            results.push(emit_col_load(
+                f,
+                &mut lut_seq,
+                idx_val,
+                &mut idx_ptr,
+                &mut idx64_cache,
+                plans[c],
+                tables[c],
+            ));
         }
         finish_dest(f, &mut lut_seq, &results);
         if let Some(dr) = data_refs.as_mut() {
@@ -1560,10 +1869,12 @@ mod tests {
 
     #[test]
     fn lowers_dense_int_switch_to_compact_u8_table() {
+        // 9 cases (span 9 > 8) with 8-bit spread so PackedBits (max 8x8=64) does
+        // not apply and the pass emits a compact 9-byte u8 `.rodata` table.
         let src = r#"
 func @score(i32) -> i64 export {
 block0(x: i32):
-  switch x, block_def [10: block1, 11: block2, 12: block3, 13: block4, 14: block5]
+  switch x, block_def [10: block1, 11: block2, 12: block3, 13: block4, 14: block5, 15: block6, 16: block7, 17: block8, 18: block9]
 block1:
   v1 = iconst.i64 42
   return v1
@@ -1579,6 +1890,18 @@ block4:
 block5:
   v5 = iconst.i64 88
   return v5
+block6:
+  v6 = iconst.i64 12
+  return v6
+block7:
+  v7 = iconst.i64 240
+  return v7
+block8:
+  v8 = iconst.i64 1
+  return v8
+block9:
+  v9 = iconst.i64 55
+  return v9
 block_def:
   vd = iconst.i64 999
   return vd
@@ -1588,12 +1911,12 @@ block_def:
         let mut opt = orig.clone();
         assert!(run(&mut opt));
         forge_ir::verify::verify_module(&opt).unwrap();
-        // Table must use compact u8 storage (5 bytes) since all in-range outputs <= 255.
+        // Table must use compact u8 storage (9 bytes) since all in-range outputs <= 255.
         assert_eq!(opt.decls.datas.len(), 1);
-        assert_eq!(opt.decls.datas[0].bytes, vec![42, 7, 199, 3, 88]);
+        assert_eq!(opt.decls.datas[0].bytes, vec![42, 7, 199, 3, 88, 12, 240, 1, 55]);
         let mut orig_interp = Interpreter::new(&orig);
         let mut opt_interp = Interpreter::new(&opt);
-        for x in [0u32, 9, 10, 11, 12, 13, 14, 15, u32::MAX] {
+        for x in [0u32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, u32::MAX] {
             let r0 = orig_interp.call("score", &[Val::i32(x as i32)]).unwrap();
             let r1 = opt_interp.call("score", &[Val::i32(x as i32)]).unwrap();
             assert_eq!(r0, r1, "x={x}");
@@ -1612,18 +1935,28 @@ block_def:
             src += &format!("block{}:\n  p{k} = symbol_addr @s{k}\n  l{k} = iconst.i64 {len}\n  return p{k}, l{k}\n", k + 1);
         }
         src += "block_def:\n  trap 1\n}\n";
-        let mut opt = forge_ir::parse::parse_module(&src).unwrap();
-        opt.decls.unreachable_traps = true;
+        let mut orig = forge_ir::parse::parse_module(&src).unwrap();
+        orig.decls.unreachable_traps = true;
+        let mut opt = orig.clone();
         assert!(run(&mut opt));
         forge_ir::verify::verify_module(&opt).unwrap();
         let f = opt.body(opt.decls.func_by_name("name").unwrap()).unwrap();
         assert_eq!(f.layout.len(), 1, "unreachable default switch should be a single block:\n{opt}");
-        // Should create 1 pointer table (48 bytes, 6 relocs) + 1 u8 len table (6 bytes).
+        // Should create 1 pointer table (48 bytes, 6 relocs); lengths [6,7,8,6,7,8]
+        // pack into a 2-bit register immediate with zero `.rodata` length table.
         let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_datas.len(), 2);
+        assert_eq!(lut_datas.len(), 1);
         assert_eq!(lut_datas[0].bytes.len(), 48);
         assert_eq!(lut_datas[0].relocs.len(), 6);
-        assert_eq!(lut_datas[1].bytes, vec![6, 7, 8, 6, 7, 8]);
+        let mut orig_interp = Interpreter::new(&orig);
+        let mut opt_interp = Interpreter::new(&opt);
+        for k in 0..6i8 {
+            assert_eq!(
+                orig_interp.call("name", &[Val::i8(k)]).unwrap(),
+                opt_interp.call("name", &[Val::i8(k)]).unwrap(),
+                "k={k}"
+            );
+        }
     }
 
     #[test]
@@ -1703,7 +2036,9 @@ block7(res: i32):
     fn bails_out_when_default_block_uses_value_from_bypassed_intermediate() {
         // Case 2 and the final default both jump to `block7`, while `block7`
         // directly uses `k2` defined inside intermediate block `block4`.
-        // Bypassing `block4` would violate SSA dominance, so `switch_lut` must bail.
+        // Values have spread > 255 (requiring an `IntTable` with surviving
+        // `block7`); bypassing `block4` would violate SSA dominance, so
+        // `switch_lut` must bail.
         let src = r#"
 func @dom_leak(i32) -> i32 export {
 block0(x: i32):
@@ -1711,14 +2046,14 @@ block0(x: i32):
   c0 = icmp eq x, k0
   brif c0, block1, block2
 block1:
-  r0 = iconst.i32 10
+  r0 = iconst.i32 1000
   return r0
 block2:
   k1 = iconst.i32 1
   c1 = icmp eq x, k1
   brif c1, block3, block4
 block3:
-  r1 = iconst.i32 20
+  r1 = iconst.i32 2000
   return r1
 block4:
   k2 = iconst.i32 2
@@ -1729,7 +2064,7 @@ block5:
   c3 = icmp eq x, k3
   brif c3, block6, block7
 block6:
-  r3 = iconst.i32 30
+  r3 = iconst.i32 3000
   return r3
 block7:
   return k2
@@ -2091,7 +2426,7 @@ block_def:
             assert!(opt.decls.data_by_name(&format!("__forge_alloc.{i}")).is_none(), "expected __forge_alloc.{i} to be pruned");
         }
         let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_datas.len(), 3, "expected u16 offset table + pool + u8 len table:\n{opt}");
+        assert_eq!(lut_datas.len(), 2, "expected u16 offset table + pool (len column packed in register):\n{opt}");
         // Offset table: 9 entries * 2 bytes (u16), align 2, 0 relocs.
         assert_eq!(lut_datas[0].bytes.len(), 18);
         assert_eq!(lut_datas[0].align, 2);
@@ -2101,8 +2436,6 @@ block_def:
         assert_eq!(lut_datas[1].bytes.len(), 28);
         assert_eq!(lut_datas[1].align, 1);
         assert!(lut_datas[1].relocs.is_empty());
-        // Length table: 9 u8 entries.
-        assert_eq!(lut_datas[2].bytes, vec![4, 5, 5, 4, 4, 4, 2, 3, 4]);
 
         // Verify runtime byte contents via IR interpreter for all cases and out-of-range inputs.
         let mut orig_interp = Interpreter::new(&orig);
@@ -2468,6 +2801,269 @@ block_def:
                 opt_interp.mem.slice(r1[1].as_u64(), 6).unwrap(),
                 "col1 x={x}"
             );
+        }
+    }
+
+    #[test]
+    fn lowers_bitmask_two_value_switches_with_range_guard() {
+        // 1. Boolean `{0, 1}` with `default == 0`: zero selects, zero `.rodata`, single block.
+        let src_bool = r#"
+func @is_special(i64) -> i8 export {
+block0(x: i64):
+  switch x, block_def [10: block_t, 11: block_f, 12: block_t, 13: block_f, 14: block_t, 15: block_t]
+block_t:
+  t = iconst.i8 1
+  return t
+block_f:
+  f = iconst.i8 0
+  return f
+block_def:
+  d = iconst.i8 0
+  return d
+}
+"#;
+        // 2. Arbitrary two values `{77, 99}` with `default == 77`: single select, zero `.rodata`.
+        let src_def_v0 = r#"
+func @pick_two(i32) -> i64 export {
+block0(x: i32):
+  switch x, block_def [10: block_a, 11: block_b, 12: block_a, 13: block_b, 14: block_b]
+block_a:
+  a = iconst.i64 77
+  return a
+block_b:
+  b = iconst.i64 99
+  return b
+block_def:
+  d = iconst.i64 77
+  return d
+}
+"#;
+        // 3. Arbitrary two values `{77, 99}` with third `default == 55`: nested select, zero `.rodata`.
+        let src_def_third = r#"
+func @pick_third(i32) -> i64 export {
+block0(x: i32):
+  switch x, block_def [10: block_a, 11: block_b, 12: block_a, 13: block_b, 14: block_b]
+block_a:
+  a = iconst.i64 77
+  return a
+block_b:
+  b = iconst.i64 99
+  return b
+block_def:
+  d = iconst.i64 55
+  return d
+}
+"#;
+        for (name, src, max_selects, is_i64) in [
+            ("is_special", src_bool, 0usize, true),
+            ("pick_two", src_def_v0, 1, false),
+            ("pick_third", src_def_third, 2, false),
+        ] {
+            let orig = forge_ir::parse::parse_module(src).unwrap();
+            let mut opt = orig.clone();
+            assert!(run(&mut opt), "{name}");
+            forge_ir::verify::verify_module(&opt).unwrap();
+            assert!(opt.decls.datas.is_empty(), "{name}: expected zero rodata:\n{opt}");
+            let f = opt.body(opt.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!(f.layout.len(), 1, "{name}: expected single branchless block:\n{opt}");
+            let selects = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::Select { .. })).count();
+            assert_eq!(selects, max_selects, "{name}: unexpected select count:\n{opt}");
+            let mut orig_interp = Interpreter::new(&orig);
+            let mut opt_interp = Interpreter::new(&opt);
+            // Critically include `min + 64` (74) and `min + 128` (138) to verify the
+            // `in_range` guard prevents mod-64 wrapping `ushr` misfires!
+            for x in [-1i64, 0, 9, 10, 11, 12, 13, 14, 15, 16, 74, 75, 138, i64::MAX, i64::MIN] {
+                let arg = if is_i64 { Val::i64(x) } else { Val::i32(x as i32) };
+                assert_eq!(
+                    orig_interp.call(name, &[arg]).unwrap(),
+                    opt_interp.call(name, &[arg]).unwrap(),
+                    "{name} x={x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lowers_packed_bits_2_4_8_and_signed_ordering_branchlessly() {
+        // 2-bit signed Ordering `{-1, 0, 1}` with modular bias `base = -1`.
+        let src_ord = r#"
+func @ord_lut(i32) -> i64 export {
+block0(x: i32):
+  switch x, block_d [5: block1, 6: block2, 7: block3, 8: block4, 9: block5, 10: block6]
+block1:
+  v0 = iconst.i64 -1
+  return v0
+block2:
+  v1 = iconst.i64 0
+  return v1
+block3:
+  v2 = iconst.i64 1
+  return v2
+block4:
+  v3 = iconst.i64 -1
+  return v3
+block5:
+  v4 = iconst.i64 1
+  return v4
+block6:
+  v5 = iconst.i64 0
+  return v5
+block_d:
+  vd = iconst.i64 99
+  return vd
+}
+"#;
+        // 4-bit nibble table (10 entries, spread 12, base 1000).
+        let mut src_nib = String::from("func @nib_lut(i32) -> i32 export {\nblock0(x: i32):\n  switch x, block_d [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8, 8: block9, 9: block10]\n");
+        let nib_vals = [1000, 1005, 1012, 1001, 1009, 1000, 1011, 1003, 1007, 1002];
+        for (i, v) in nib_vals.iter().enumerate() {
+            src_nib += &format!("block{}:\n  v{i} = iconst.i32 {v}\n  return v{i}\n", i + 1);
+        }
+        src_nib += "block_d:\n  vd = iconst.i32 -1\n  return vd\n}\n";
+
+        // 8-bit packed table (6 entries, spread 200, base 5000).
+        let mut src_byte = String::from("func @byte_lut(i8) -> i64 export {\nblock0(x: i8):\n  switch x, block_d [2: block1, 3: block2, 4: block3, 5: block4, 6: block5, 7: block6]\n");
+        let byte_vals = [5000, 5199, 5042, 5120, 5003, 5200];
+        for (i, v) in byte_vals.iter().enumerate() {
+            src_byte += &format!("block{}:\n  v{i} = iconst.i64 {v}\n  return v{i}\n", i + 1);
+        }
+        src_byte += "block_d:\n  vd = iconst.i64 0\n  return vd\n}\n";
+
+        for (name, src, ty) in [
+            ("ord_lut", src_ord, Type::I32),
+            ("nib_lut", src_nib.as_str(), Type::I32),
+            ("byte_lut", src_byte.as_str(), Type::I8),
+        ] {
+            let orig = forge_ir::parse::parse_module(src).unwrap();
+            let mut opt = orig.clone();
+            assert!(run(&mut opt), "{name}");
+            forge_ir::verify::verify_module(&opt).unwrap();
+            assert!(opt.decls.datas.is_empty(), "{name}: expected zero rodata:\n{opt}");
+            let f = opt.body(opt.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!(f.layout.len(), 1, "{name}: expected branchless single block:\n{opt}");
+            let mut orig_interp = Interpreter::new(&orig);
+            let mut opt_interp = Interpreter::new(&opt);
+            for x in [-1i64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 37, 69, 100] {
+                let arg = Val::new(ty, (x as u64 as u128) & ty.mask() as u128);
+                assert_eq!(
+                    orig_interp.call(name, &[arg]).unwrap(),
+                    opt_interp.call(name, &[arg]).unwrap(),
+                    "{name} x={x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lowers_biased_u8_and_u16_int_tables() {
+        // 10 cases with values in `[10000..=10200]` (spread 200 < 256, span 10 > 8) -> biased u8 table (10 bytes!).
+        let mut src8 = String::from("func @biased8(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_d [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8, 8: block9, 9: block10]\n");
+        let vals8 = [10010u64, 10200, 10000, 10150, 10075, 10199, 10001, 10088, 10123, 10042];
+        for (i, v) in vals8.iter().enumerate() {
+            src8 += &format!("block{}:\n  v{i} = iconst.i64 {v}\n  return v{i}\n", i + 1);
+        }
+        src8 += "block_d:\n  vd = iconst.i64 0\n  return vd\n}\n";
+        let orig8 = forge_ir::parse::parse_module(&src8).unwrap();
+        let mut opt8 = orig8.clone();
+        assert!(run(&mut opt8));
+        forge_ir::verify::verify_module(&opt8).unwrap();
+        assert_eq!(opt8.decls.datas.len(), 1);
+        assert_eq!(opt8.decls.datas[0].bytes.len(), 10, "expected 1 byte/entry biased u8 table:\n{opt8}");
+        let mut o8 = Interpreter::new(&orig8);
+        let mut n8 = Interpreter::new(&opt8);
+        for x in [-1i32, 0, 1, 2, 5, 9, 10, 99] {
+            assert_eq!(o8.call("biased8", &[Val::i32(x)]).unwrap(), n8.call("biased8", &[Val::i32(x)]).unwrap());
+        }
+
+        // 10 cases with values in `[1_000_000..=1_050_000]` (spread 50000 < 65536) -> biased u16 table (20 bytes!).
+        let mut src16 = String::from("func @biased16(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_d [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8, 8: block9, 9: block10]\n");
+        let vals16 = [1_000_000u64, 1_050_000, 1_012_345, 1_000_500, 1_049_999, 1_020_000, 1_001_000, 1_033_333, 1_009_000, 1_040_000];
+        for (i, v) in vals16.iter().enumerate() {
+            src16 += &format!("block{}:\n  v{i} = iconst.i64 {v}\n  return v{i}\n", i + 1);
+        }
+        src16 += "block_d:\n  vd = iconst.i64 0\n  return vd\n}\n";
+        let orig16 = forge_ir::parse::parse_module(&src16).unwrap();
+        let mut opt16 = orig16.clone();
+        assert!(run(&mut opt16));
+        forge_ir::verify::verify_module(&opt16).unwrap();
+        assert_eq!(opt16.decls.datas.len(), 1);
+        assert_eq!(opt16.decls.datas[0].bytes.len(), 20, "expected 2 bytes/entry biased u16 table:\n{opt16}");
+        let mut o16 = Interpreter::new(&orig16);
+        let mut n16 = Interpreter::new(&opt16);
+        for x in [-1i32, 0, 1, 4, 9, 10, 99] {
+            assert_eq!(o16.call("biased16", &[Val::i32(x)]).unwrap(), n16.call("biased16", &[Val::i32(x)]).unwrap());
+        }
+    }
+
+    #[test]
+    fn lowers_general_affine_linear_and_pow2_shift() {
+        // Non-pow2 arbitrary stride 13: `100 + 13 * (x - 5)` -> branchless `imul`, zero rodata.
+        let src_mul = r#"
+func @affine_mul(i32) -> i64 export {
+block0(x: i32):
+  switch x, block_d [5: block1, 6: block2, 7: block3, 8: block4, 9: block5]
+block1:
+  v0 = iconst.i64 100
+  return v0
+block2:
+  v1 = iconst.i64 113
+  return v1
+block3:
+  v2 = iconst.i64 126
+  return v2
+block4:
+  v3 = iconst.i64 139
+  return v3
+block5:
+  v4 = iconst.i64 152
+  return v4
+block_d:
+  vd = iconst.i64 0
+  return vd
+}
+"#;
+        // Pow2 stride 16: `3 + ((x - 2) << 4)` -> emits `ishl`, no `imul`, zero rodata.
+        let src_shl = r#"
+func @affine_shl(i32) -> i64 export {
+block0(x: i32):
+  switch x, block_d [2: block1, 3: block2, 4: block3, 5: block4, 6: block5]
+block1:
+  v0 = iconst.i64 3
+  return v0
+block2:
+  v1 = iconst.i64 19
+  return v1
+block3:
+  v2 = iconst.i64 35
+  return v2
+block4:
+  v3 = iconst.i64 51
+  return v3
+block5:
+  v4 = iconst.i64 67
+  return v4
+block_d:
+  vd = iconst.i64 0
+  return vd
+}
+"#;
+        for (name, src, expect_shl) in [("affine_mul", src_mul, false), ("affine_shl", src_shl, true)] {
+            let orig = forge_ir::parse::parse_module(src).unwrap();
+            let mut opt = orig.clone();
+            assert!(run(&mut opt), "{name}");
+            forge_ir::verify::verify_module(&opt).unwrap();
+            assert!(opt.decls.datas.is_empty(), "{name}: expected zero rodata:\n{opt}");
+            let f = opt.body(opt.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!(f.layout.len(), 1, "{name}: expected branchless single block:\n{opt}");
+            let has_shl = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. }));
+            let has_mul = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. }));
+            assert_eq!(has_shl, expect_shl, "{name}:\n{opt}");
+            assert_eq!(has_mul, !expect_shl, "{name}:\n{opt}");
+            let mut o = Interpreter::new(&orig);
+            let mut n = Interpreter::new(&opt);
+            for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100] {
+                assert_eq!(o.call(name, &[Val::i32(x)]).unwrap(), n.call(name, &[Val::i32(x)]).unwrap(), "{name} x={x}");
+            }
         }
     }
 }
