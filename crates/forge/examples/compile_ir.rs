@@ -40,6 +40,7 @@ fn main() {
         fast_o0: false,
         relocatable_jump_tables: false,
         unwind_info: true,
+        disable_redzone: false,
     };
     let (mut wall, mut cpu) = (f64::MAX, f64::MAX);
     let mut object = Vec::new();

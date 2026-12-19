@@ -270,6 +270,7 @@ const SHORT_MAX: i64 = 16;
 ///   each prefix is read as two big-endian words of 4 or 8 bytes, the second
 ///   one ending at `len` (overlapping the first: the shared bytes are equal
 ///   when it decides).
+///
 /// Longer prefixes still call `memcmp`. Returns the block that joins both
 /// paths and its parameter, which stands for `memcmp`'s result (only its sign
 /// is meaningful).

@@ -150,6 +150,7 @@ fn walk_dom_branches(
 }
 
 /// Proves `start <=u end` at `at` (zero-`cmov` unsigned trip count `end - start`).
+#[allow(clippy::too_many_arguments)]
 fn proves_ule(
     f: &Function,
     dt: &forge_ir::analysis::DomTree,
@@ -276,6 +277,7 @@ fn proves_ule(
 }
 
 /// Proves `0 <=s v` at `at` (zero-`cmov` signed zero-start trip count `end`).
+#[allow(clippy::too_many_arguments)]
 fn proves_nonneg_signed(
     f: &Function,
     dt: &forge_ir::analysis::DomTree,
@@ -340,6 +342,7 @@ fn proves_nonneg_signed(
 }
 
 /// Proves `start <=s end` at `at` (zero-`cmov` signed trip count `end - start`).
+#[allow(clippy::too_many_arguments)]
 fn proves_sle(
     f: &Function,
     dt: &forge_ir::analysis::DomTree,

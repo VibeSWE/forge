@@ -1487,8 +1487,9 @@ fn apply_ord_param(f: &mut Function, found: OrdParam, edges: &[(Inst, u32)]) {
 /// Leave direct truth tests alone: folding them before if-conversion changed
 /// loop schedules and regressed cycles despite reducing instruction counts.
 fn simplify_remainder_tests(f: &mut Function, uses: &[u32]) -> bool {
+    type SiblingDivs = SmallVec<[(bool, Value, Type, u128); 4]>;
     let mut changed = false;
-    let mut sibling_divs: Option<SmallVec<[(bool, Value, Type, u128); 4]>> = None;
+    let mut sibling_divs: Option<SiblingDivs> = None;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let mut idx = 0;
@@ -5021,17 +5022,20 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                                 let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
                                 return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
                             }
-                        } else if t >= 1 && t < xw && xty.bits() <= 64 {
-                            if let Some(bound) = c.konst(xty, 1u128 << (xw - t)) {
-                                let new_cc = if is_ge { IntCC::Ult } else { IntCC::Uge };
-                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, bound] });
-                            }
+                        } else if t >= 1
+                            && t < xw
+                            && xty.bits() <= 64
+                            && let Some(bound) = c.konst(xty, 1u128 << (xw - t))
+                        {
+                            let new_cc = if is_ge { IntCC::Ult } else { IntCC::Uge };
+                            return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, bound] });
                         }
-                    } else if matches!(ucc, IntCC::Eq | IntCC::Ne) && k == 0 {
-                        if let Some(z) = c.konst(xty, 0) {
-                            let new_cc = if ucc == IntCC::Eq { IntCC::Slt } else { IntCC::Sge };
-                            return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
-                        }
+                    } else if matches!(ucc, IntCC::Eq | IntCC::Ne)
+                        && k == 0
+                        && let Some(z) = c.konst(xty, 0)
+                    {
+                        let new_cc = if ucc == IntCC::Eq { IntCC::Slt } else { IntCC::Sge };
+                        return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
                     }
                 }
                 UnaryOp::Ctz => {
@@ -5050,19 +5054,22 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                                 let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
                                 return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [x, z] });
                             }
-                        } else if t >= 1 && t < xw && xty.bits() <= 64 {
-                            if let (Some(m), Some(z)) = (c.konst(xty, (1u128 << t) - 1), c.konst(xty, 0)) {
-                                let masked = c.bin(BinaryOp::Band, x, m);
-                                let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
-                                return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [masked, z] });
-                            }
-                        }
-                    } else if matches!(ucc, IntCC::Eq | IntCC::Ne) && k == 0 {
-                        if let (Some(one), Some(z)) = (c.konst(xty, 1), c.konst(xty, 0)) {
-                            let masked = c.bin(BinaryOp::Band, x, one);
-                            let new_cc = if ucc == IntCC::Eq { IntCC::Ne } else { IntCC::Eq };
+                        } else if t >= 1
+                            && t < xw
+                            && xty.bits() <= 64
+                            && let (Some(m), Some(z)) = (c.konst(xty, (1u128 << t) - 1), c.konst(xty, 0))
+                        {
+                            let masked = c.bin(BinaryOp::Band, x, m);
+                            let new_cc = if is_ge { IntCC::Eq } else { IntCC::Ne };
                             return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [masked, z] });
                         }
+                    } else if matches!(ucc, IntCC::Eq | IntCC::Ne)
+                        && k == 0
+                        && let (Some(one), Some(z)) = (c.konst(xty, 1), c.konst(xty, 0))
+                    {
+                        let masked = c.bin(BinaryOp::Band, x, one);
+                        let new_cc = if ucc == IntCC::Eq { IntCC::Ne } else { IntCC::Eq };
+                        return Act::Rewrite(InstData::Icmp { cc: new_cc, args: [masked, z] });
                     }
                 }
                 _ => unreachable!(),
