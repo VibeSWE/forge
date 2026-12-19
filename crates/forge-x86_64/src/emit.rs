@@ -623,6 +623,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             forward_dead_copies(lc, &mut ec.ra_out.edits, env.callee_saved);
             forward_dead_edit_copies(lc, &mut ec.ra_out.edits, &mut ec.remat_def, env.callee_saved);
             backward_fold_copies(lc, &mut ec.ra_out.edits);
+            elide_redundant_spill_stores(lc, &mut ec.ra_out.edits);
         }
     }
     let frame = layout_frame(lc, ec, env, f, decls, darwin)?;
@@ -1602,6 +1603,138 @@ fn forward_dead_edit_copies(
         }
     }
     if any_edit_removed {
+        edits.retain(|e| e.from != e.to);
+    }
+}
+
+/// Wave 21.4: Elide redundant same-slot integer spill stores
+/// (`Edit(Stack(s) -> Reg(p)) ... Edit(Reg(p) -> Stack(s))`) within a basic
+/// block whenever neither `p` nor spill slot `s` is modified in between.
+/// Verified in `wave21_fsched_promote_uext_spill.lean` §4 (T20–T24).
+fn elide_redundant_spill_stores(lc: &LowerCtx, edits: &mut Vec<forge_codegen::Edit>) {
+    if edits.len() < 2 {
+        return;
+    }
+    let mut any_removed = false;
+    for mb in &lc.mblocks {
+        if mb.start == mb.end {
+            continue;
+        }
+        let mut reg_from_spill: [Option<u32>; 16] = [None; 16];
+        let mut ek = edits.partition_point(|e| e.gap < mb.start);
+        for i in mb.start..mb.end {
+            while ek < edits.len() && edits[ek].gap == i {
+                let e = edits[ek];
+                if e.from != e.to {
+                    if e.class == RegClass::Int {
+                        match (e.from, e.to) {
+                            (Loc::Stack(s), Loc::Reg(p)) if (p.0 as usize) < 16 => {
+                                reg_from_spill[p.0 as usize] = Some(s);
+                            }
+                            (Loc::Reg(p), Loc::Stack(s)) if (p.0 as usize) < 16 => {
+                                if reg_from_spill[p.0 as usize] == Some(s) {
+                                    edits[ek].from = edits[ek].to;
+                                    any_removed = true;
+                                } else {
+                                    for slot in &mut reg_from_spill {
+                                        if *slot == Some(s) {
+                                            *slot = None;
+                                        }
+                                    }
+                                }
+                            }
+                            (Loc::Reg(src), Loc::Reg(dst))
+                                if (src.0 as usize) < 16 && (dst.0 as usize) < 16 =>
+                            {
+                                reg_from_spill[dst.0 as usize] = reg_from_spill[src.0 as usize];
+                            }
+                            _ => {
+                                if let Loc::Reg(p) = e.to
+                                    && (p.0 as usize) < 16
+                                {
+                                    reg_from_spill[p.0 as usize] = None;
+                                }
+                                if let Loc::Stack(s) = e.to {
+                                    for slot in &mut reg_from_spill {
+                                        if *slot == Some(s) {
+                                            *slot = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if let Loc::Reg(p) = e.to
+                            && (p.0 as usize) < 16
+                        {
+                            reg_from_spill[p.0 as usize] = None;
+                        }
+                        if let Loc::Stack(s) = e.to {
+                            // Conservatively clear up to 4 contiguous 8B units (YMM vector spill).
+                            for slot in &mut reg_from_spill {
+                                if let Some(sv) = *slot
+                                    && sv >= s
+                                    && sv < s.saturating_add(4)
+                                {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                ek += 1;
+            }
+            let mi = lc.insts[i as usize];
+            if matches!(mi, MInst::Asm { .. }) {
+                reg_from_spill = [None; 16];
+                continue;
+            }
+            if let Some(clob) = mi.clobbers(&lc.call_infos) {
+                for p in clob.iter() {
+                    if (p.0 as usize) < 16 {
+                        reg_from_spill[p.0 as usize] = None;
+                    }
+                }
+            }
+            if let MInst::Mov { rd, rm } = mi
+                && let (Some(dp), Some(sp)) = (rd.as_preg(), rm.as_preg())
+                && (dp.0 as usize) < 16
+                && (sp.0 as usize) < 16
+            {
+                reg_from_spill[dp.0 as usize] = reg_from_spill[sp.0 as usize];
+            } else {
+                let mut mi_copy = mi;
+                mi_copy.visit_operands(&lc.call_infos, &mut |r, k| {
+                    if k != OperandKind::Use
+                        && let Some(p) = r.as_preg()
+                        && (p.0 as usize) < 16
+                    {
+                        reg_from_spill[p.0 as usize] = None;
+                    }
+                });
+            }
+            match mi {
+                MInst::Store { mem: AMode::Spill(s), .. }
+                | MInst::StoreImm { mem: AMode::Spill(s), .. }
+                | MInst::AluMem { mem: AMode::Spill(s), .. }
+                | MInst::AluMemImm { mem: AMode::Spill(s), .. }
+                | MInst::VHalfHiStore { mem: AMode::Spill(s), .. }
+                | MInst::VexMaskStore { mem: AMode::Spill(s), .. }
+                | MInst::EvexMaskStore { mem: AMode::Spill(s), .. } => {
+                    for slot in &mut reg_from_spill {
+                        if let Some(sv) = *slot
+                            && sv >= s
+                            && sv < s.saturating_add(4)
+                        {
+                            *slot = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if any_removed {
         edits.retain(|e| e.from != e.to);
     }
 }
@@ -19147,6 +19280,41 @@ block0:
         assert_eq!(fold_dead_load_into_ext(LoadOp::U16, rr(R10), mem, ext_s16l, false), None);
         // Negative: `Load(U8) + Ext(signed, W -> L)` MUST NOT widen memory access to S16L (T24).
         assert_eq!(fold_dead_load_into_ext(LoadOp::U8, rr(R10), mem, ext_s16l, true), None);
+    }
+
+    #[test]
+    fn wave21_elide_redundant_same_slot_spill_stores() {
+        let rr = Reg::preg;
+        let mut lc = LowerCtx::default();
+        lc.insts.push(MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rr(RAX), rn: rr(RAX), imm: 1 });
+        lc.insts.push(MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rr(RCX), rn: rr(RCX), imm: 2 });
+        lc.insts.push(MInst::Mov { rd: rr(RDX), rm: rr(RDX) });
+        lc.mblocks.push(MBlock { end: 3, ..MBlock::default() });
+
+        // Positive (T20/T21): reload RDI <- Stack(5), unrelated inst on RAX, store Stack(5) <- RDI => elided!
+        let mut edits = vec![
+            forge_codegen::Edit { gap: 0, from: Loc::Stack(5), to: Loc::Reg(RDI), class: RegClass::Int },
+            forge_codegen::Edit { gap: 1, from: Loc::Reg(RDI), to: Loc::Stack(5), class: RegClass::Int },
+        ];
+        elide_redundant_spill_stores(&lc, &mut edits);
+        assert_eq!(edits.len(), 1, "redundant same-slot spill store should be elided: {edits:?}");
+        assert_eq!(edits[0].from, Loc::Stack(5));
+
+        // Negative (T23): RAX is modified by inst 0 before store back to Stack(5) => MUST NOT elide!
+        let mut edits_mod = vec![
+            forge_codegen::Edit { gap: 0, from: Loc::Stack(5), to: Loc::Reg(RAX), class: RegClass::Int },
+            forge_codegen::Edit { gap: 1, from: Loc::Reg(RAX), to: Loc::Stack(5), class: RegClass::Int },
+        ];
+        elide_redundant_spill_stores(&lc, &mut edits_mod);
+        assert_eq!(edits_mod.len(), 2, "modified reg spill must NOT be elided: {edits_mod:?}");
+
+        // Negative (T24): reload from Stack(5), store to DIFFERENT Stack(6) => MUST NOT elide!
+        let mut edits_diff = vec![
+            forge_codegen::Edit { gap: 0, from: Loc::Stack(5), to: Loc::Reg(RDI), class: RegClass::Int },
+            forge_codegen::Edit { gap: 1, from: Loc::Reg(RDI), to: Loc::Stack(6), class: RegClass::Int },
+        ];
+        elide_redundant_spill_stores(&lc, &mut edits_diff);
+        assert_eq!(edits_diff.len(), 2, "different-slot spill copy must NOT be elided: {edits_diff:?}");
     }
 
 }

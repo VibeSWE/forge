@@ -4672,3 +4672,66 @@ block0(val: i64, _y: i64):
         .collect();
     run("wave20-load-ext", &[(&cf, Run::Values(cases))]);
 }
+
+/// Wave 21.3: Same-block multi-width `Uext` aliasing (`uext.i64 x` + `uext.i32 x`)
+/// emits a single `movzbl` (`0f b6`) and preserves exact zero-extension semantics
+/// on all byte values (while never aliasing `sext` across widths).
+#[test]
+fn wave21_multi_width_uext_dedup_hardware_exact() {
+    let ir_uext = r#"
+func @uext_dedup(i64, i64) -> i64 export {
+block0(bits: i64, cnt: i64):
+  b = trunc.i8 cnt
+  k1 = iconst.i8 1
+  b1 = isub b, k1
+  u64 = uext.i64 b1
+  u32 = uext.i32 b1
+  sh = ushr bits, u64
+  c32 = iconst.i32 100
+  rem = isub c32, u32
+  rem64 = uext.i64 rem
+  out = iadd sh, rem64
+  return out
+}
+"#;
+    let cf_uext = compile(ir_uext);
+    // Only ONE `movzbl` (`0f b6`) should be emitted for `b1`, not two.
+    assert_eq!(
+        count(&cf_uext.code, &[0x0f, 0xb6]),
+        1,
+        "expected exactly 1 movzbl for uext.i64 + uext.i32 of same i8: {:02x?}",
+        cf_uext.code
+    );
+
+    // Negative: `sext.i32` and `sext.i64` of the same i8 MUST NOT alias (T18).
+    let ir_sext = r#"
+func @sext_no_alias(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  b = trunc.i8 x
+  s32 = sext.i32 b
+  s64 = sext.i64 b
+  s32z = uext.i64 s32
+  out = bxor s32z, s64
+  return out
+}
+"#;
+    let cf_sext = compile(ir_sext);
+
+    let mut u_cases = Vec::new();
+    let mut s_cases = Vec::new();
+    for v in [0u64, 1, 2, 7, 13, 63, 127, 128, 255, 0xdead_beef_0000_0005] {
+        let b1 = (v as u8).wrapping_sub(1);
+        let bits = 0xfedc_ba98_7654_3210u64;
+        let expected_u = (bits >> ((b1 as u64) & 63))
+            .wrapping_add(u64::from(100u32.wrapping_sub(u32::from(b1))));
+        u_cases.push((bits, v, expected_u));
+
+        let sb = v as i8;
+        let expected_s = u64::from((sb as i32) as u32) ^ (sb as i64 as u64);
+        s_cases.push((v, 0u64, expected_s));
+    }
+    run(
+        "wave21-uext-dedup",
+        &[(&cf_uext, Run::Values(u_cases)), (&cf_sext, Run::Values(s_cases))],
+    );
+}

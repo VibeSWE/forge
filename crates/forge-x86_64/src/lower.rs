@@ -1127,17 +1127,54 @@ impl<'a> Lower<'a> {
         // Multi-use narrow integer loads already zero-extend to 64 bits via
         // `movzbl`/`movzwl`/`movl` and cannot fuse into a single `uext`.
         // Alias their `uext` directly to the load's vreg to avoid a copy.
+        //
+        // Wave 21.3: On x86-64, every `UnaryOp::Uext` of a narrow integer
+        // (`i8`/`i16`/`i32` -> `i16`/`i32`/`i64`) writes a 32-bit GPR and
+        // architecturally zero-extends all 64 bits (`movzbl`/`movzwl`/`movl`).
+        // Deduplicate same-block multi-width `Uext`s of the same source value
+        // (e.g., `uext.i64 x` followed by `uext.i32 x` in `inflate`) by aliasing
+        // the later `Uext` to the first and transferring its use counts so the
+        // first `Uext` is never fused away. Verified in
+        // `wave21_fsched_promote_uext_spill.lean` §3 (T13–T19).
+        let mut seen_uext: smallvec::SmallVec<[(Value, Value); 8]> = smallvec::SmallVec::new();
         for &b in &f.layout {
+            seen_uext.clear();
             for &inst in f.block_insts(b) {
                 if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(inst) {
                     let ra = f.resolve(arg);
+                    let r = f.first_result(inst);
                     if c.uses[ra.index()] > 1
                         && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32)
                     {
-                        let r = f.first_result(inst);
                         if c.alias[r.index()] == NONE {
                             c.alias[r.index()] = ra.0;
                         }
+                        continue;
+                    }
+                    let src_ty = f.value_type(ra);
+                    let dst_ty = f.value_type(r);
+                    if c.uses[r.index()] == 0
+                        || !src_ty.is_int()
+                        || src_ty.bits() > 32
+                        || !dst_ty.is_int()
+                        || dst_ty.bits() > 64
+                        || root_of(&c.const_root, ra).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(&(_, first_r)) = seen_uext.iter().find(|&&(k, _)| k == ra) {
+                        if c.alias[r.index()] == NONE && first_r != r {
+                            c.alias[r.index()] = first_r.0;
+                            c.uses[first_r.index()] = c.uses[first_r.index()].saturating_add(c.uses[r.index()]);
+                            c.non_cond_uses[first_r.index()] =
+                                c.non_cond_uses[first_r.index()].saturating_add(c.non_cond_uses[r.index()]);
+                            c.non_mask_uses[first_r.index()] =
+                                c.non_mask_uses[first_r.index()].saturating_add(c.non_mask_uses[r.index()]);
+                            c.non_scale_uses[first_r.index()] =
+                                c.non_scale_uses[first_r.index()].saturating_add(c.non_scale_uses[r.index()]);
+                        }
+                    } else {
+                        seen_uext.push((ra, r));
                     }
                 }
             }
