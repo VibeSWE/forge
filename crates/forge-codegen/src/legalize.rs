@@ -242,13 +242,25 @@ impl Legalizer<'_> {
     fn bin(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
         use BinaryOp::*;
         let ty = self.new.value_type(x);
-        if ty == Type::I8 && matches!(op, Bor | Band) {
+        if ty == Type::I8 && matches!(op, Bor | Band | Bxor) {
             // Overflow flags are i8. A word known not to carry contributes
             // a constant zero to the combined overflow predicate.
             let (p, q) = (self.new.iconst_value(x), self.new.iconst_value(y));
-            if x == y { return x; }
-            if p == Some(0) { return if op == Bor { y } else { x }; }
-            if q == Some(0) { return if op == Bor { x } else { y }; }
+            if let (Some(p), Some(q)) = (p, q) {
+                let (pu, qu) = (p as u8, q as u8);
+                let r = match op {
+                    Bor => pu | qu,
+                    Band => pu & qu,
+                    Bxor => pu ^ qu,
+                    _ => unreachable!(),
+                };
+                return self.iconst(b, Type::I8, i64::from(r));
+            }
+            if x == y {
+                return if op == Bxor { self.iconst(b, Type::I8, 0) } else { x };
+            }
+            if p == Some(0) { return if op == Band { x } else { y }; }
+            if q == Some(0) { return if op == Band { y } else { x }; }
         }
         if ty == Type::I64 {
             if x == y {
@@ -266,6 +278,7 @@ impl Legalizer<'_> {
                     Isub => Some(pu.wrapping_sub(qu)),
                     Imul => Some(pu.wrapping_mul(qu)),
                     Umulhi => Some(((pu as u128 * qu as u128) >> 64) as u64),
+                    Smulhi => Some(((i128::from(p) * i128::from(q)) >> 64) as u64),
                     Band => Some(pu & qu),
                     Bor => Some(pu | qu),
                     Bxor => Some(pu ^ qu),
@@ -281,8 +294,8 @@ impl Legalizer<'_> {
             match (op, cx, cy) {
                 (Iadd | Bor | Bxor, Some(0), _) => return y,
                 (Iadd | Isub | Bor | Bxor | Ishl | Ushr | Sshr, _, Some(0)) => return x,
-                (Imul | Umulhi | Band, Some(0), _) | (Ishl | Ushr, Some(0), _) => return x,
-                (Imul | Umulhi | Band, _, Some(0)) => return y,
+                (Imul | Umulhi | Smulhi | Band, Some(0), _) | (Ishl | Ushr, Some(0), _) => return x,
+                (Imul | Umulhi | Smulhi | Band, _, Some(0)) => return y,
                 (Band, Some(-1), _) | (Imul, Some(1), _) => return y,
                 (Band, _, Some(-1)) | (Imul, _, Some(1)) => return x,
                 (Bor, Some(-1), _) => return x,
@@ -380,16 +393,32 @@ impl Legalizer<'_> {
         self.add1(b, InstData::Select { cond: c, args: [x, y] }, ty)
     }
     fn ovf(&mut self, b: Block, op: OverflowOp, x: Value, y: Value) -> (Value, Value) {
-        if matches!(op, OverflowOp::Uadd | OverflowOp::Usub) && self.new.value_type(x) == Type::I64 {
+        if self.new.value_type(x) == Type::I64 {
             let (cx, cy) = (self.k(x), self.k(y));
-            let add = op == OverflowOp::Uadd;
-            let folded = match (cx, cy) {
-                (Some(p), Some(q)) => {
-                    let (r, o) = if add { (p as u64).overflowing_add(q as u64) } else { (p as u64).overflowing_sub(q as u64) };
-                    Some((self.iconst(b, Type::I64, r as i64), o))
+            let folded = match op {
+                OverflowOp::Uadd | OverflowOp::Usub => {
+                    let add = op == OverflowOp::Uadd;
+                    match (cx, cy) {
+                        (Some(p), Some(q)) => {
+                            let (r, o) = if add { (p as u64).overflowing_add(q as u64) } else { (p as u64).overflowing_sub(q as u64) };
+                            Some((self.iconst(b, Type::I64, r as i64), o))
+                        }
+                        (_, Some(0)) => Some((x, false)),
+                        (Some(0), _) if add => Some((y, false)),
+                        _ => None,
+                    }
                 }
-                (_, Some(0)) => Some((x, false)),
-                (Some(0), _) if add => Some((y, false)),
+                OverflowOp::Umul => match (cx, cy) {
+                    (Some(p), Some(q)) => {
+                        let (r, o) = (p as u64).overflowing_mul(q as u64);
+                        Some((self.iconst(b, Type::I64, r as i64), o))
+                    }
+                    (Some(0), _) => Some((x, false)),
+                    (_, Some(0)) => Some((y, false)),
+                    (Some(1), _) => Some((y, false)),
+                    (_, Some(1)) => Some((x, false)),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some((r, o)) = folded {
@@ -508,8 +537,40 @@ impl Legalizer<'_> {
         (lo, hi)
     }
 
+    /// Branchless conditional negation of `(lo, hi)` controlled by all-bits sign
+    /// mask `mask` (`0` = identity, `-1` = two's-complement negation).
+    fn cond_neg128(&mut self, b: Block, lo: Value, hi: Value, mask: Value) -> (Value, Value) {
+        let xlo = self.bin(b, BinaryOp::Bxor, lo, mask);
+        let xhi = self.bin(b, BinaryOp::Bxor, hi, mask);
+        self.sub128(b, xlo, xhi, mask, mask)
+    }
+
+    /// 4-mul unsigned `i128` checked multiplication: returns `(lo, hi, ovf)`.
+    /// Avoids computing `a1 * b1` and the upper 128-bit carry chain.
+    fn umul_ovf128(&mut self, b: Block, (a0, a1): (Value, Value), (b0, b1): (Value, Value)) -> (Value, Value, Value) {
+        use BinaryOp::*;
+        let lo = self.bin(b, Imul, a0, b0);
+        let hi00 = self.bin(b, Umulhi, a0, b0);
+        let (lo01, ov01) = self.ovf(b, OverflowOp::Umul, a0, b1);
+        let (lo10, ov10) = self.ovf(b, OverflowOp::Umul, a1, b0);
+        let (t, ca) = self.ovf(b, OverflowOp::Uadd, hi00, lo01);
+        let (hi, cb) = self.ovf(b, OverflowOp::Uadd, t, lo10);
+        let z = self.iconst(b, Type::I64, 0);
+        let a1_nz = self.icmp(b, IntCC::Ne, a1, z);
+        let b1_nz = self.icmp(b, IntCC::Ne, b1, z);
+        let both_hi = self.bin(b, Band, a1_nz, b1_nz);
+        let ov_cross = self.bin(b, Bor, ov01, ov10);
+        let ov_carry = self.bin(b, Bor, ca, cb);
+        let ov_hi = self.bin(b, Bor, both_hi, ov_cross);
+        let flag = self.bin(b, Bor, ov_hi, ov_carry);
+        (lo, hi, flag)
+    }
+
     /// Words 1, 2 and 3 of the 256-bit product, least significant first.
-    /// Checked multiplication also needs word 1 of the very same carry chain.
+    /// Carries from the middle column are folded directly into `hi01` and
+    /// `hi10` (safe because `umulhi(x, y) <= 2^64 - 2`), and each
+    /// `(uadd_overflow, uext, iadd)` triple is emitted adjacently so backends
+    /// fuse all 4 carry propagations into `add; adc` / `adds; adc`.
     fn wide_product(&mut self, b: Block, (a0, a1): (Value, Value), (b0, b1): (Value, Value), signed: bool) -> (Value, Value, Value) {
         use BinaryOp::*;
         let hi00 = self.bin(b, Umulhi, a0, b0);
@@ -519,24 +580,22 @@ impl Legalizer<'_> {
         let hi10 = self.bin(b, Umulhi, a1, b0);
         let lo11 = self.bin(b, Imul, a1, b1);
         let hi11 = self.bin(b, Umulhi, a1, b1);
-        // carry out of the middle column: hi00 + lo01 + lo10
+        // Middle column (hi00 + lo01 + lo10): fold ca into hi01 and cb into hi10.
         let (t, ca) = self.ovf(b, OverflowOp::Uadd, hi00, lo01);
-        let (middle, cb) = self.ovf(b, OverflowOp::Uadd, t, lo10);
         let cax = self.un(b, UnaryOp::Uext, Type::I64, ca);
+        let hi01_c = self.bin(b, Iadd, hi01, cax);
+        let (middle, cb) = self.ovf(b, OverflowOp::Uadd, t, lo10);
         let cbx = self.un(b, UnaryOp::Uext, Type::I64, cb);
-        let cmid = self.bin(b, Iadd, cax, cbx);
-        // low word of the result: lo11 + hi01 + hi10 + cmid
-        let (r0, cc) = self.ovf(b, OverflowOp::Uadd, lo11, hi01);
-        let (r1, cd) = self.ovf(b, OverflowOp::Uadd, r0, hi10);
-        let (r2, ce) = self.ovf(b, OverflowOp::Uadd, r1, cmid);
+        let hi10_c = self.bin(b, Iadd, hi10, cbx);
+        // Upper words: lo11 + hi01_c + hi10_c with carries into hi11.
+        let (r0, cc) = self.ovf(b, OverflowOp::Uadd, lo11, hi01_c);
         let ccx = self.un(b, UnaryOp::Uext, Type::I64, cc);
+        let h0 = self.bin(b, Iadd, hi11, ccx);
+        let (r1, cd) = self.ovf(b, OverflowOp::Uadd, r0, hi10_c);
         let cdx = self.un(b, UnaryOp::Uext, Type::I64, cd);
-        let cex = self.un(b, UnaryOp::Uext, Type::I64, ce);
-        let h = self.bin(b, Iadd, hi11, ccx);
-        let h = self.bin(b, Iadd, h, cdx);
-        let h = self.bin(b, Iadd, h, cex);
+        let h = self.bin(b, Iadd, h0, cdx);
         if !signed {
-            return (middle, r2, h);
+            return (middle, r1, h);
         }
         // mulhs(a,b) = mulhu(a,b) - (a < 0 ? b : 0) - (b < 0 ? a : 0).
         let c63 = self.iconst(b, Type::I64, 63);
@@ -544,7 +603,7 @@ impl Legalizer<'_> {
         let sb = self.bin(b, Sshr, b1, c63);
         let (xlo, xhi) = (self.bin(b, Band, sa, b0), self.bin(b, Band, sa, b1));
         let (ylo, yhi) = (self.bin(b, Band, sb, a0), self.bin(b, Band, sb, a1));
-        let (l, h) = self.sub128(b, r2, h, xlo, xhi);
+        let (l, h) = self.sub128(b, r1, h, xlo, xhi);
         let (l, h) = self.sub128(b, l, h, ylo, yhi);
         (middle, l, h)
     }
@@ -685,23 +744,36 @@ impl Legalizer<'_> {
                         let f = self.icmp(b, IntCC::Slt, a, z);
                         (lo, hi, f)
                     }
-                    OverflowOp::Umul | OverflowOp::Smul => {
-                        // low 128 bits of the product
-                        let lo = self.bin(b, BinaryOp::Imul, alo, blo);
-                        let (hi, plo, phi) = self.wide_product(b, (alo, ahi), (blo, bhi), op == OverflowOp::Smul);
-                        // overflow iff the high half is not the extension of the low half
-                        let ext = if op == OverflowOp::Umul {
-                            self.iconst(b, Type::I64, 0)
+                    OverflowOp::Umul => self.umul_ovf128(b, (alo, ahi), (blo, bhi)),
+                    OverflowOp::Smul => {
+                        if self.is_sign_of(ahi, alo) && self.is_sign_of(bhi, blo) {
+                            // Widening i64 * i64 -> i128 never overflows i128:
+                            // |x * y| <= 2^126 < 2^127.
+                            let lo = self.bin(b, BinaryOp::Imul, alo, blo);
+                            let hi = self.bin(b, BinaryOp::Smulhi, alo, blo);
+                            let f = self.iconst(b, Type::I8, 0);
+                            (lo, hi, f)
                         } else {
                             let c63 = self.iconst(b, Type::I64, 63);
-                            self.bin(b, BinaryOp::Sshr, hi, c63)
-                        };
-                        let x0 = self.bin(b, BinaryOp::Bxor, plo, ext);
-                        let x1 = self.bin(b, BinaryOp::Bxor, phi, ext);
-                        let o = self.bin(b, BinaryOp::Bor, x0, x1);
-                        let z = self.iconst(b, Type::I64, 0);
-                        let f = self.icmp(b, IntCC::Ne, o, z);
-                        (lo, hi, f)
+                            let sa = self.bin(b, BinaryOp::Sshr, ahi, c63);
+                            let sb = self.bin(b, BinaryOp::Sshr, bhi, c63);
+                            let sres = self.bin(b, BinaryOp::Bxor, sa, sb);
+                            let (ua0, ua1) = self.cond_neg128(b, alo, ahi, sa);
+                            let (ub0, ub1) = self.cond_neg128(b, blo, bhi, sb);
+                            let (ulo, uhi, u_ovf) = self.umul_ovf128(b, (ua0, ua1), (ub0, ub1));
+                            let (lo, hi) = self.cond_neg128(b, ulo, uhi, sres);
+                            let z = self.iconst(b, Type::I64, 0);
+                            let uhi_neg = self.icmp(b, IntCC::Slt, uhi, z);
+                            let not_neg = self.icmp(b, IntCC::Eq, sres, z);
+                            let min64 = self.iconst(b, Type::I64, i64::MIN);
+                            let uhi_xor_min = self.bin(b, BinaryOp::Bxor, uhi, min64);
+                            let not_min_bits = self.bin(b, BinaryOp::Bor, uhi_xor_min, ulo);
+                            let not_min128 = self.icmp(b, IntCC::Ne, not_min_bits, z);
+                            let mag_cond = self.bin(b, BinaryOp::Bor, not_neg, not_min128);
+                            let mag_ovf = self.bin(b, BinaryOp::Band, uhi_neg, mag_cond);
+                            let flag = self.bin(b, BinaryOp::Bor, u_ovf, mag_ovf);
+                            (lo, hi, flag)
+                        }
                     }
                 };
                 self.set2(res[0], lo, hi);
@@ -1293,8 +1365,14 @@ block0(x: i128):
     fn checked_multiplication_reuses_the_middle_column() {
         for op in ["umul_overflow", "smul_overflow"] {
             let f = legalized(&format!("func @f(i128, i128) -> i128, i8 export {{\nblock0(a: i128, b: i128):\n p, o = {op} a, b\n return p, o\n}}"));
-            let multiplies = f.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. }));
-            assert_eq!(multiplies.count(), 8);
+            let multiplies = f.insts.iter().filter(|i| {
+                matches!(
+                    i,
+                    InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi | BinaryOp::Smulhi, .. }
+                        | InstData::Overflow { op: OverflowOp::Umul | OverflowOp::Smul, .. }
+                )
+            });
+            assert!(multiplies.count() <= 4, "{op} should use at most 4 multiplies");
         }
         let old = Function::default();
         let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
@@ -1315,6 +1393,204 @@ block0(x: i128):
                 }
             }
         }
+    }
+
+    fn interp_legalized_module(ir: &str) -> Module {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let (id, f) = m.defined_funcs().next().unwrap();
+        let mut g = legalize_i128(f, &m.decls, &mut LegalizeScratch::default()).unwrap().unwrap();
+        let flat_params: Vec<Type> = g.block_params(g.layout[0]).iter().map(|&v| g.value_type(v)).collect();
+        let flat_rets: Vec<Type> = returned(&g).iter().map(|&v| g.value_type(v)).collect();
+        g.sig = Signature::new(&flat_params, &flat_rets);
+        let mut out = m;
+        out.decls.funcs[id.index()].sig = g.sig.clone();
+        out.bodies[id.index()] = Some(g);
+        forge_ir::verify::verify_module(&out).unwrap();
+        out
+    }
+
+    #[test]
+    fn wide_product_carry_folded_and_fusable() {
+        for op in ["umulhi", "smulhi"] {
+            let f = legalized(&format!("func @f(i128, i128) -> i128 export {{\nblock0(a: i128, b: i128):\n r = {op} a, b\n return r\n}}"));
+            let insts: Vec<Inst> = f.block_insts(f.layout[0]).to_vec();
+            let uadd_positions: Vec<usize> = insts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &i)| matches!(*f.inst(i), InstData::Overflow { op: OverflowOp::Uadd, .. }).then_some(idx))
+                .collect();
+            assert_eq!(uadd_positions.len(), 4, "{op} should use 4 Uadd carries, not 5");
+            for pos in uadd_positions {
+                let carry_flag = f.result(insts[pos], 1);
+                let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(insts[pos + 1]) else {
+                    panic!("{op}: expected Uext immediately after Uadd at {pos}");
+                };
+                assert_eq!(arg, carry_flag);
+                let uext_val = f.first_result(insts[pos + 1]);
+                let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(insts[pos + 2]) else {
+                    panic!("{op}: expected Iadd immediately after Uext at {pos}");
+                };
+                assert!(args.contains(&uext_val), "{op}: adjacent Iadd must consume Uext carry");
+            }
+        }
+
+        let m_u = interp_legalized_module("func @f(i128, i128) -> i128 export {\nblock0(a: i128, b: i128):\n r = umulhi a, b\n return r\n}");
+        let m_s = interp_legalized_module("func @f(i128, i128) -> i128 export {\nblock0(a: i128, b: i128):\n r = smulhi a, b\n return r\n}");
+        let mut iu = forge_interp::Interpreter::new(&m_u);
+        let mut is = forge_interp::Interpreter::new(&m_s);
+        let vals: &[u128] = &[
+            0,
+            1,
+            2,
+            u64::MAX as u128,
+            (u64::MAX as u128) + 1,
+            (1u128 << 127) - 1,
+            1u128 << 127,
+            u128::MAX - 1,
+            u128::MAX,
+            0xfeed_face_cafe_babe_dead_beef_0123_4567,
+        ];
+        let orig_m_u = forge_ir::parse::parse_module("func @f(i128, i128) -> i128 export {\nblock0(a: i128, b: i128):\n r = umulhi a, b\n return r\n}").unwrap();
+        let orig_m_s = forge_ir::parse::parse_module("func @f(i128, i128) -> i128 export {\nblock0(a: i128, b: i128):\n r = smulhi a, b\n return r\n}").unwrap();
+        let mut orig_u = forge_interp::Interpreter::new(&orig_m_u);
+        let mut orig_s = forge_interp::Interpreter::new(&orig_m_s);
+        for &x in vals {
+            for &y in vals {
+                let args = [
+                    forge_interp::Val::u64(x as u64),
+                    forge_interp::Val::u64((x >> 64) as u64),
+                    forge_interp::Val::u64(y as u64),
+                    forge_interp::Val::u64((y >> 64) as u64),
+                ];
+                let ru = iu.call("f", &args).unwrap();
+                let got_u = u128::from(ru[0].as_u64()) | (u128::from(ru[1].as_u64()) << 64);
+                let want_u = orig_u.call("f", &[forge_interp::Val::new(Type::I128, x), forge_interp::Val::new(Type::I128, y)]).unwrap()[0].bits;
+                assert_eq!(got_u, want_u, "umulhi({x:#x}, {y:#x})");
+
+                let rs = is.call("f", &args).unwrap();
+                let got_s = u128::from(rs[0].as_u64()) | (u128::from(rs[1].as_u64()) << 64);
+                let want_s = orig_s.call("f", &[forge_interp::Val::new(Type::I128, x), forge_interp::Val::new(Type::I128, y)]).unwrap()[0].bits;
+                assert_eq!(got_s, want_s, "smulhi({x:#x}, {y:#x})");
+            }
+        }
+    }
+
+    #[test]
+    fn checked_mul_i128_exhaustive_edges_via_interp() {
+        let m_u = interp_legalized_module(
+            "func @f(i128, i128) -> i128, i8 export {\nblock0(a: i128, b: i128):\n p, o = umul_overflow a, b\n return p, o\n}",
+        );
+        let m_s = interp_legalized_module(
+            "func @f(i128, i128) -> i128, i8 export {\nblock0(a: i128, b: i128):\n p, o = smul_overflow a, b\n return p, o\n}",
+        );
+        let mut iu = forge_interp::Interpreter::new(&m_u);
+        let mut is = forge_interp::Interpreter::new(&m_s);
+
+        let edges: &[u128] = &[
+            0,
+            1,
+            2,
+            3,
+            (-1i128) as u128,
+            (-2i128) as u128,
+            (-3i128) as u128,
+            i64::MAX as u128,
+            (i64::MIN as i128) as u128,
+            u64::MAX as u128,
+            1u128 << 63,
+            (-(1i128 << 63)) as u128,
+            1u128 << 64,
+            (-(1i128 << 64)) as u128,
+            (1u128 << 64) + 1,
+            (-(1i128 << 64) - 1) as u128,
+            (1u128 << 64) - 1,
+            i128::MAX as u128,
+            i128::MIN as u128,
+            (i128::MIN + 1) as u128,
+            u128::MAX - 2,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+
+        for &x in edges {
+            for &y in edges {
+                let args = [
+                    forge_interp::Val::u64(x as u64),
+                    forge_interp::Val::u64((x >> 64) as u64),
+                    forge_interp::Val::u64(y as u64),
+                    forge_interp::Val::u64((y >> 64) as u64),
+                ];
+                let ru = iu.call("f", &args).unwrap();
+                let got_u = u128::from(ru[0].as_u64()) | (u128::from(ru[1].as_u64()) << 64);
+                let got_uo = ru[2].bits != 0;
+                let (want_u, want_uo) = x.overflowing_mul(y);
+                assert_eq!((got_u, got_uo), (want_u, want_uo), "umul_overflow({x:#x}, {y:#x})");
+
+                let rs = is.call("f", &args).unwrap();
+                let got_s = (u128::from(rs[0].as_u64()) | (u128::from(rs[1].as_u64()) << 64)) as i128;
+                let got_so = rs[2].bits != 0;
+                let (want_s, want_so) = (x as i128).overflowing_mul(y as i128);
+                assert_eq!((got_s, got_so), (want_s, want_so), "smul_overflow({}, {})", x as i128, y as i128);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_mul_widening_fast_paths_and_ovf_umul_folding() {
+        // Signed widening: sext(i64) * sext(i64) never overflows i128.
+        let fs = legalized(
+            "func @f(i64, i64) -> i128, i8 export {\nblock0(a: i64, b: i64):\n x = sext.i128 a\n y = sext.i128 b\n p, o = smul_overflow x, y\n return p, o\n}",
+        );
+        assert_eq!(fs.iconst_value(returned(&fs)[2]), Some(0), "sext*sext smul_overflow must fold flag to 0");
+        assert_eq!(fs.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Imul, .. })).count(), 1);
+        assert_eq!(fs.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Smulhi, .. })).count(), 1);
+        assert!(!fs.insts.iter().any(|i| matches!(i, InstData::Overflow { .. })));
+
+        let ms = interp_legalized_module(
+            "func @f(i64, i64) -> i128, i8 export {\nblock0(a: i64, b: i64):\n x = sext.i128 a\n y = sext.i128 b\n p, o = smul_overflow x, y\n return p, o\n}",
+        );
+        let mut interp = forge_interp::Interpreter::new(&ms);
+        for a in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
+            for b in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
+                let r = interp.call("f", &[forge_interp::Val::i64(a), forge_interp::Val::i64(b)]).unwrap();
+                let got = (u128::from(r[0].as_u64()) | (u128::from(r[1].as_u64()) << 64)) as i128;
+                assert_eq!(got, i128::from(a) * i128::from(b));
+                assert_eq!(r[2].bits, 0);
+            }
+        }
+
+        // Unsigned widening: uext(i64) * uext(i64) folds via ovf(Umul, _, 0).
+        let fu = legalized(
+            "func @f(i64, i64) -> i128, i8 export {\nblock0(a: i64, b: i64):\n x = uext.i128 a\n y = uext.i128 b\n p, o = umul_overflow x, y\n return p, o\n}",
+        );
+        assert_eq!(fu.iconst_value(returned(&fu)[2]), Some(0), "uext*uext umul_overflow must fold flag to 0");
+        assert!(!fu.insts.iter().any(|i| matches!(i, InstData::Overflow { .. })));
+
+        // Direct ovf(Umul, ...) constant folding checks: 0, 1, const * const.
+        let old = Function::default();
+        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let b = l.new.append_block();
+        let sym = l.new.append_block_param(b, Type::I64);
+        let zero = l.iconst(b, Type::I64, 0);
+        let one = l.iconst(b, Type::I64, 1);
+        let max = l.iconst(b, Type::I64, -1);
+        let two = l.iconst(b, Type::I64, 2);
+
+        let (z_prod, z_ov) = l.ovf(b, OverflowOp::Umul, zero, sym);
+        assert_eq!(z_prod, zero);
+        assert_eq!(l.new.iconst_value(z_ov), Some(0));
+        let (z_prod2, z_ov2) = l.ovf(b, OverflowOp::Umul, sym, zero);
+        assert_eq!(z_prod2, zero);
+        assert_eq!(l.new.iconst_value(z_ov2), Some(0));
+        let (o_prod, o_ov) = l.ovf(b, OverflowOp::Umul, one, sym);
+        assert_eq!(o_prod, sym);
+        assert_eq!(l.new.iconst_value(o_ov), Some(0));
+        let (o_prod2, o_ov2) = l.ovf(b, OverflowOp::Umul, sym, one);
+        assert_eq!(o_prod2, sym);
+        assert_eq!(l.new.iconst_value(o_ov2), Some(0));
+        let (prod, ov) = l.ovf(b, OverflowOp::Umul, max, two);
+        assert_eq!(l.k(prod), Some(u64::MAX.wrapping_mul(2) as i64));
+        assert_eq!(l.new.iconst_value(ov), Some(1));
     }
 
     #[test]
