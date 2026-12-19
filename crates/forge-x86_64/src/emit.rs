@@ -4063,9 +4063,8 @@ fn fold_test_neg_pow2(lc: &mut LowerCtx, dead: &[bool]) -> bool {
             if pow2 < 2 || !pow2.is_power_of_two() {
                 continue;
             }
-            let mut readers = 0usize;
+            let mut reader_idxs = smallvec::SmallVec::<[usize; 4]>::new();
             let mut ok = true;
-            let mut stop = end;
             for k in (i + 1)..end {
                 if dead[k] {
                     continue;
@@ -4077,7 +4076,7 @@ fn fold_test_neg_pow2(lc: &mut LowerCtx, dead: &[bool]) -> bool {
                         | MInst::Setcc { cc: Cc::E | Cc::Ne, .. }
                         | MInst::Cmov { cc: Cc::E | Cc::Ne, .. }
                         | MInst::FCmov { cc: Cc::E | Cc::Ne, .. } => {
-                            readers += 1;
+                            reader_idxs.push(k);
                         }
                         _ => {
                             ok = false;
@@ -4086,18 +4085,14 @@ fn fold_test_neg_pow2(lc: &mut LowerCtx, dead: &[bool]) -> bool {
                     }
                 }
                 if !mi.keeps_flags() {
-                    stop = k;
                     break;
                 }
             }
-            if !ok || readers == 0 {
+            if !ok || reader_idxs.is_empty() {
                 continue;
             }
             lc.insts[i] = MInst::CmpImm { sz, rn, imm: (pow2 - 1) as i32 };
-            for k in (i + 1)..stop {
-                if dead[k] {
-                    continue;
-                }
+            for &k in &reader_idxs {
                 let remap = |cc: &mut Cc| match *cc {
                     Cc::E => *cc = Cc::Be,
                     Cc::Ne => *cc = Cc::A,

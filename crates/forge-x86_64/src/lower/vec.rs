@@ -2725,6 +2725,33 @@ block2:
         let mut insts = [add, dep_store, read(p), jump];
         sink_vector_updates(&mut insts, &mut []);
         assert!(matches!(insts[0], MInst::AluImm { .. }), "{insts:#?}");
+
+        // AVX2 shift/shuffle/blend/psadbw ops (e.g. `xxh3_64_long_default`'s
+        // `vpsrlq` + `vpshufd`) and `AluOp::Sub` must not block sinking past a
+        // `VexAluMem256` using the loop index.
+        let sh = MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 2, rd: d, rn: d, amt: 32 };
+        let shuf = MInst::VexUnImm256 { op: sse::PSHUFD, rd: d, rn: d, imm: 0x4e };
+        let psad = MInst::VPsadbwZero { wide256: true, rd: d, rn: d };
+        let xor_mem = MInst::VexAluMem256 {
+            op: sse::PXOR,
+            rd: d,
+            rn: d,
+            mem: AMode::Index { base: other, index: p, shift: 3, disp: 32 },
+        };
+        let mut insts = [add, sh, shuf, psad, xor_mem, jump];
+        sink_vector_updates(&mut insts, &mut []);
+        assert!(matches!(insts[4], MInst::AluImm { op: AluOp::Add, .. }), "{insts:#?}");
+
+        let sub = MInst::AluImm { op: AluOp::Sub, sz: Sz::Q, flags: false, rd: q, rn: p, imm: 1 };
+        let mut insts = [sub, sh, shuf, xor_mem, jump];
+        sink_vector_updates(&mut insts, &mut []);
+        assert!(matches!(insts[3], MInst::AluImm { op: AluOp::Sub, .. }), "{insts:#?}");
+
+        // Flag-writing add (`flags: true`) must never be sunk.
+        let add_flags = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: true, rd: q, rn: p, imm: 1 };
+        let mut insts = [add_flags, sh, xor_mem, jump];
+        sink_vector_updates(&mut insts, &mut []);
+        assert!(matches!(insts[0], MInst::AluImm { flags: true, .. }), "{insts:#?}");
     }
 
     fn count(insts: &[MInst], op: SseOp) -> usize {

@@ -4371,3 +4371,55 @@ block2(res: f64):
     }
     run("wave17-avx-u64tof", &[(&cf, Run::Values(cases))]);
 }
+
+/// Wave 18 bugfix (caught by Forge self-hosting `rustc_codegen_forge`):
+/// `fold_test_neg_pow2` (`test $-2^k, r -> cmp $(2^k - 1), r`) MUST remap
+/// `CondBr` (`Cc::E -> Cc::Be`, `Cc::Ne -> Cc::A`) even though `CondBr` has
+/// `!keeps_flags()`. Previously `stop = k` excluded `CondBr`, leaving `cmp $1, r; je`
+/// which miscompiled `x == 0` in `unroll::apply_with_origins`!
+#[test]
+fn wave18_fold_test_neg_pow2_remaps_condbr_cc() {
+    let mk_ir = |mask: i64, cc: &str| {
+        format!(
+            r#"
+func @f(i64, i64) -> i64 export {{
+block0(x: i64, _y: i64):
+  m = iconst.i64 {mask}
+  z = iconst.i64 0
+  t = band x, m
+  c = icmp {cc} t, z
+  brif c, block1, block2
+block1:
+  r1 = iconst.i64 111
+  return r1
+block2:
+  r2 = iconst.i64 222
+  return r2
+}}
+"#
+        )
+    };
+    let cf_eq2 = compile(&mk_ir(-2, "eq"));
+    let cf_ne2 = compile(&mk_ir(-2, "ne"));
+    let cf_eq8 = compile(&mk_ir(-8, "eq"));
+    let cf_ne128 = compile(&mk_ir(-128, "ne"));
+
+    let xs = [0u64, 1, 2, 3, 4, 7, 8, 9, 127, 128, 129, 255, 256, 1u64 << 63, u64::MAX];
+    let expect = |mask: i64, is_eq: bool| {
+        xs.iter()
+            .map(|&x| {
+                let hit = ((x & (mask as u64)) == 0) == is_eq;
+                (x, 0u64, if hit { 111u64 } else { 222u64 })
+            })
+            .collect::<Vec<_>>()
+    };
+    run(
+        "wave18-fold-test-neg-pow2-condbr",
+        &[
+            (&cf_eq2, Run::Values(expect(-2, true))),
+            (&cf_ne2, Run::Values(expect(-2, false))),
+            (&cf_eq8, Run::Values(expect(-8, true))),
+            (&cf_ne128, Run::Values(expect(-128, false))),
+        ],
+    );
+}

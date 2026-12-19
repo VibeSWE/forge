@@ -3719,11 +3719,14 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
             | MInst::EvexMem { mem, .. } => {
                 last.get_or_insert((i, mem));
             }
-            MInst::VAlu { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. }
-            | MInst::VexAlu256 { .. } | MInst::VexAluPool256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. }
+            MInst::VAlu { .. } | MInst::VUn { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. } | MInst::VMov { .. }
+            | MInst::VPsadbwZero { .. }
+            | MInst::VexAlu256 { .. } | MInst::VexAluImm256 { .. } | MInst::VexAluPool256 { .. }
+            | MInst::VexUn256 { .. } | MInst::VexUnImm256 { .. } | MInst::VexShiftImm256 { .. } | MInst::VexBlendv256 { .. }
+            | MInst::Evex { .. } | MInst::EvexTern { .. }
             | MInst::EvexPoolBcst { .. } | MInst::EvexTernPoolBcst { .. }
             | MInst::Store { .. } | MInst::StoreImm { .. } => {}
-            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd, rn, .. }
+            MInst::AluImm { op: AluOp::Add | AluOp::Sub, sz: Sz::Q, flags: false, rd, rn, .. }
                 if rd.is_virtual() && rn.is_virtual() => {
                 let Some((j, mem)) = last else { continue };
                 let used = match mem {
