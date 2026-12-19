@@ -452,6 +452,14 @@ struct Emitter<'a> {
     /// currently known to hold a zero-extended `u32` (bits 32..63 == 0;
     /// `wave8_narrow_forward_and_bits.lean` §3).
     u32_regs: u16,
+    /// Intra-block (and unique-predecessor fallthrough) exact 64-bit constant
+    /// currently held by each hardware GPR `0..15` (slot 4 `RSP` always `None`;
+    /// `wave9_bt_hoist_fallthrough_const.lean` §4).
+    reg_const: [Option<u64>; 16],
+    /// Pure register/immediate `Cmp`/`CmpImm`/`Test`/`TestImm` that produced
+    /// the current `RFLAGS` value, preserved across single-predecessor
+    /// fallthroughs (`wave9_bt_hoist_fallthrough_const.lean` §3).
+    last_flags: Option<MInst>,
     /// Intra-block bitmask of hardware XMM/YMM registers (`0..15`) currently
     /// known to hold all-zeros (`wave7_spill_zero_and_bits.lean` §3).
     zero_xmms: u16,
@@ -1455,6 +1463,8 @@ fn emit_once(
         zero_regs: 0,
         u8_regs: 0,
         u32_regs: 0,
+        reg_const: [None; 16],
+        last_flags: None,
         zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
@@ -5450,12 +5460,7 @@ fn emit_body(
             }
             let next = plan.pre_blocks.get(ppos + 1).map_or(plan.prologue_label, |n| n.emit_label);
             let mut pek = 0usize;
-            em.xscratch_mask = None;
-            em.r11_const = None;
-            em.zero_regs = 0;
-            em.u8_regs = 0;
-            em.u32_regs = 0;
-            em.zero_xmms = 0;
+            em.reset_gpr_state();
             for &(orig_i, mi) in &pb.insts {
                 em.scratch_busy = false;
                 em.xscratch_busy = false;
@@ -5494,12 +5499,7 @@ fn emit_body(
         label_off[plan.prologue_label as usize] = pro_at;
         em.bound[plan.prologue_label as usize] = pro_at;
         em.prologue();
-        em.xscratch_mask = None;
-        em.r11_const = None;
-        em.zero_regs = 0;
-        em.u8_regs = 0;
-        em.u32_regs = 0;
-        em.zero_xmms = 0;
+        em.reset_gpr_state();
         for op in &plan.deferred {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -5519,6 +5519,105 @@ fn emit_body(
     }
 
     let post_live: &[usize] = shrink.map_or(live.as_slice(), |p| p.post_blocks.as_slice());
+    #[derive(Clone, Copy)]
+    struct BlockExitState {
+        xscratch_mask: Option<(FSz, bool)>,
+        r11_const: Option<u64>,
+        zero_regs: u16,
+        u8_regs: u16,
+        u32_regs: u16,
+        zero_xmms: u16,
+        reg_const: [Option<u64>; 16],
+        last_flags: Option<MInst>,
+        dirty_upper: bool,
+    }
+    let num_ids = forward.len().max(lc.num_mblock_ids as usize);
+    // Compute incoming edge counts and sole predecessor per block ID for
+    // unique-predecessor state continuity (`wave9_bt_hoist_fallthrough_const.lean` §3).
+    let mut pred_count = vec![0u8; num_ids];
+    let mut sole_pred = vec![NONE; num_ids];
+    let mut out_state: Vec<Option<BlockExitState>> = vec![None; num_ids];
+    let bump = |pc: &mut [u8], sp: &mut [u32], id: u32, from: u32, n: u8| {
+        if let Some(slot) = pc.get_mut(id as usize) {
+            if *slot == 0 && n == 1 {
+                sp[id as usize] = from;
+            } else {
+                sp[id as usize] = NONE;
+            }
+            *slot = slot.saturating_add(n);
+        }
+    };
+    if let Some(&first_li) = post_live.first() {
+        bump(&mut pred_count, &mut sole_pred, lc.mblocks[first_li].id, NONE, 2);
+    }
+    if let Some(plan) = shrink {
+        for pb in &plan.pre_blocks {
+            if let Some(&(_, last)) = pb.insts.last() {
+                match last {
+                    MInst::Jump { target } => bump(&mut pred_count, &mut sole_pred, plan.pre_forward[target as usize], NONE, 2),
+                    MInst::CondBr { taken, not_taken, .. } => {
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[taken as usize], NONE, 2);
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[not_taken as usize], NONE, 2);
+                    }
+                    MInst::CmpBr3 { lt, eq, gt } => {
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[lt as usize], NONE, 2);
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[eq as usize], NONE, 2);
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[gt as usize], NONE, 2);
+                    }
+                    MInst::JumpTable { start, len, .. } => {
+                        for &t in &lc.jt_targets[start as usize..(start + len) as usize] {
+                            bump(&mut pred_count, &mut sole_pred, plan.pre_forward[t as usize], NONE, 2);
+                        }
+                    }
+                    MInst::Invoke { normal, pad, .. } => {
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[normal as usize], NONE, 2);
+                        bump(&mut pred_count, &mut sole_pred, plan.pre_forward[pad as usize], NONE, 2);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (p, &li) in post_live.iter().enumerate() {
+        let mb = &lc.mblocks[li];
+        let last = lc.insts[mb.end as usize - 1];
+        let extra = if em.entry_tests.get(mb.id as usize).copied().unwrap_or(NONE) != NONE { 2u8 } else { 1u8 };
+        match last {
+            MInst::Jump { target } => bump(&mut pred_count, &mut sole_pred, forward[target as usize], mb.id, extra),
+            MInst::CondBr { taken, not_taken, .. } => {
+                let t = forward[taken as usize];
+                let e = forward[not_taken as usize];
+                bump(&mut pred_count, &mut sole_pred, t, mb.id, extra);
+                if e != t {
+                    bump(&mut pred_count, &mut sole_pred, e, mb.id, extra);
+                }
+            }
+            MInst::CmpBr3 { lt, eq, gt } => {
+                bump(&mut pred_count, &mut sole_pred, forward[lt as usize], NONE, 2);
+                bump(&mut pred_count, &mut sole_pred, forward[eq as usize], NONE, 2);
+                bump(&mut pred_count, &mut sole_pred, forward[gt as usize], NONE, 2);
+            }
+            MInst::JumpTable { start, len, .. } => {
+                for &t in &lc.jt_targets[start as usize..(start + len) as usize] {
+                    bump(&mut pred_count, &mut sole_pred, forward[t as usize], NONE, 2);
+                }
+            }
+            MInst::Invoke { normal, pad, .. } => {
+                bump(&mut pred_count, &mut sole_pred, forward[normal as usize], NONE, 2);
+                bump(&mut pred_count, &mut sole_pred, forward[pad as usize], NONE, 2);
+            }
+            MInst::Ret { .. }
+            | MInst::TailCall { .. }
+            | MInst::TailCallInd { .. }
+            | MInst::TailCallIndMem { .. }
+            | MInst::Trap { .. } => {}
+            _ => {
+                if let Some(&nli) = post_live.get(p + 1) {
+                    bump(&mut pred_count, &mut sole_pred, lc.mblocks[nli].id, mb.id, extra);
+                }
+            }
+        }
+    }
     let mut seen_loop = vec![false; lc.loop_parent.len()];
     let mut prev_fallthrough_ir_block = NONE;
     let mut prev_shared_tail = false;
@@ -5590,12 +5689,29 @@ fn emit_body(
             }
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
-        em.xscratch_mask = None;
-        em.r11_const = None;
-        em.zero_regs = 0;
-        em.u8_regs = 0;
-        em.u32_regs = 0;
-        em.zero_xmms = 0;
+        let restored = if pos > 0
+            && peepholes()
+            && pred_count.get(mb.id as usize).copied().unwrap_or(2) == 1
+            && let Some(&sp) = sole_pred.get(mb.id as usize)
+            && sp != NONE
+            && let Some(st) = out_state.get(sp as usize).and_then(|s| *s)
+            && (!track_dirty || st.dirty_upper == em.dirty_upper)
+        {
+            em.xscratch_mask = st.xscratch_mask;
+            em.r11_const = st.r11_const;
+            em.zero_regs = st.zero_regs;
+            em.u8_regs = st.u8_regs;
+            em.u32_regs = st.u32_regs;
+            em.zero_xmms = st.zero_xmms;
+            em.reg_const = st.reg_const;
+            em.last_flags = st.last_flags;
+            true
+        } else {
+            false
+        };
+        if !restored {
+            em.reset_gpr_state();
+        }
         let r11_free = !lc.asm_regs.contains(R11);
         for i in mb.start..mb.end {
             em.scratch_busy = false;
@@ -5639,7 +5755,9 @@ fn emit_body(
             if dead_inst.get(i as usize).copied().unwrap_or(false) {
                 continue;
             }
-            if i + 1 < mb.end
+            let dup_cmp = peepholes() && em.matches_last_flags(&mi);
+            if !dup_cmp
+                && i + 1 < mb.end
                 && edits.get(ek).is_none_or(|e| e.gap != i + 1)
                 && let Some(d) = setcc_zero_first(mi, lc.insts[i as usize + 1], flags_after[i as usize + 1], &lc.call_infos)
                 && (em.u8_regs & (1u16 << d)) == 0
@@ -5647,9 +5765,102 @@ fn emit_body(
                 em.grp1_rr(6, Sz::L, d, d);
                 em.setcc_zeroed = true;
                 em.r11_const = None;
-                em.zero_regs &= !(1u16 << d) & !(1u16 << R11H);
-                em.u8_regs &= !(1u16 << d) & !(1u16 << R11H);
-                em.u32_regs &= !(1u16 << d) & !(1u16 << R11H);
+                em.clear_gpr_known(d);
+                em.clear_gpr_known(R11H);
+            }
+            // Wave 9.2: Hoist a live-flag `MovImm(z, 0)` or `Remat(0) -> Reg(z)` edit
+            // to `xor z32, z32` right before a full-flag-overwriting `cmp`/`test`/`alu`
+            // that does not touch `z` (`wave9_bt_hoist_fallthrough_const.lean` §2).
+            if !dup_cmp
+                && !em.setcc_zeroed
+                && peepholes()
+                && flags_live
+                && em.zero_regs == 0
+                && i + 1 < mb.end
+                && matches!(
+                    mi,
+                    MInst::Cmp { .. }
+                        | MInst::CmpImm { .. }
+                        | MInst::CmpMem { .. }
+                        | MInst::CmpMemImm { .. }
+                        | MInst::Test { .. }
+                        | MInst::TestImm { .. }
+                        | MInst::TestMem { .. }
+                        | MInst::TestMemImm { .. }
+                        | MInst::FCmp { .. }
+                        | MInst::FCmpMem { .. }
+                        | MInst::VTest { .. }
+                        | MInst::Alu {
+                            op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
+                            flags: true,
+                            ..
+                        }
+                        | MInst::AluImm {
+                            op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
+                            flags: true,
+                            ..
+                        }
+                )
+            {
+                let mut cand_p: Option<PReg> = None;
+                if edits.get(ek).is_some_and(|e| e.gap == i + 1) {
+                    let mut scan_ek = ek;
+                    let mut touched_gprs = 0u16;
+                    while scan_ek < edits.len() && edits[scan_ek].gap == i + 1 {
+                        let e = edits[scan_ek];
+                        if e.class == RegClass::Int
+                            && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
+                            && !is_xmm(p)
+                        {
+                            let zh = hw(p);
+                            if zh != RSPH
+                                && zh != R11H
+                                && (touched_gprs & (1u16 << zh)) == 0
+                                && let Some(&di) = em.remat_def.get(v as usize)
+                                && let Some(MInst::MovImm { sz: msz, value: mv, .. }) = lc.insts.get(di as usize)
+                            {
+                                let v0 = if *msz == Sz::L { mv & 0xffff_ffff } else { *mv };
+                                if v0 == 0 {
+                                    cand_p = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Loc::Reg(r) | Loc::RematBase(_, Some(r)) = e.from
+                            && !is_xmm(r)
+                        {
+                            touched_gprs |= 1u16 << hw(r);
+                        }
+                        if let Loc::Reg(r) = e.to
+                            && !is_xmm(r)
+                        {
+                            touched_gprs |= 1u16 << hw(r);
+                        }
+                        scan_ek += 1;
+                    }
+                } else if !dead_inst.get(i as usize + 1).copied().unwrap_or(false)
+                    && flags_after[i as usize + 1]
+                    && let MInst::MovImm { sz: msz, rd: zrd, value: mv } = lc.insts[i as usize + 1]
+                {
+                    let v0 = if msz == Sz::L { mv & 0xffff_ffff } else { mv };
+                    if v0 == 0 {
+                        let p = zrd.to_preg();
+                        if !is_xmm(p) && hw(p) != RSPH && hw(p) != R11H {
+                            cand_p = Some(p);
+                        }
+                    }
+                }
+                if let Some(p) = cand_p {
+                    let pr = Reg::preg(p);
+                    let mut touched = false;
+                    let mut tmp = mi;
+                    tmp.visit_operands(&lc.call_infos, &mut |r, _| touched |= *r == pr);
+                    if !touched {
+                        let zh = hw(p);
+                        em.grp1_rr(6, Sz::L, zh, zh);
+                        em.set_gpr_const(zh, 0);
+                    }
+                }
             }
             if r11_free && let MInst::StoreImm { sz, imm, mem } = mi {
                 // Hoist an imminent `MovImm(z, 0)` across consecutive `StoreImm(0)`
@@ -5744,29 +5955,13 @@ fn emit_body(
                         }
                         if addr_safe {
                             em.grp1_rr(6, Sz::L, zh, zh);
-                            em.zero_regs |= 1u16 << zh;
-                            em.u8_regs |= 1u16 << zh;
-                            em.u32_regs |= 1u16 << zh;
+                            em.set_gpr_const(zh, 0);
                         }
                     }
                 }
                 em.emit_store_imm_cached(sz, imm, mem, flags_live, &lc.insts, dead_inst, edits, ek, i, mb.end);
-                if em.r11_const == Some(0) {
-                    em.zero_regs |= 1u16 << R11H;
-                    em.u8_regs |= 1u16 << R11H;
-                    em.u32_regs |= 1u16 << R11H;
-                } else if let Some(v) = em.r11_const {
-                    em.zero_regs &= !(1u16 << R11H);
-                    if v <= 0xFF {
-                        em.u8_regs |= 1u16 << R11H;
-                    } else {
-                        em.u8_regs &= !(1u16 << R11H);
-                    }
-                    if v <= 0xFFFF_FFFF {
-                        em.u32_regs |= 1u16 << R11H;
-                    } else {
-                        em.u32_regs &= !(1u16 << R11H);
-                    }
+                if let Some(v) = em.r11_const {
+                    em.set_gpr_const(R11H, v);
                 }
             } else {
                 em.carry_live = if flags_live
@@ -5808,6 +6003,24 @@ fn emit_body(
                     seen_loop[l as usize] = true;
                     l = lc.loop_parent.get(l as usize).copied().unwrap_or(NONE);
                 }
+            }
+        }
+        if em.entry_tests.get(mb.id as usize).copied().unwrap_or(NONE) == NONE
+            && (matches!(last, MInst::CondBr { .. } | MInst::Jump { .. }) || !is_terminator_inst(*last))
+        {
+            let jump_inlined_test = matches!(*last, MInst::Jump { target } if em.entry_test(forward[target as usize], next, forward).is_some());
+            if !jump_inlined_test && let Some(slot) = out_state.get_mut(mb.id as usize) {
+                *slot = Some(BlockExitState {
+                    xscratch_mask: em.xscratch_mask,
+                    r11_const: em.r11_const,
+                    zero_regs: em.zero_regs,
+                    u8_regs: em.u8_regs,
+                    u32_regs: em.u32_regs,
+                    zero_xmms: em.zero_xmms,
+                    reg_const: em.reg_const,
+                    last_flags: em.last_flags,
+                    dirty_upper: em.dirty_upper,
+                });
             }
         }
     }
@@ -6886,6 +7099,7 @@ impl Emitter<'_> {
     }
     /// `op r/m, r` of the classic ALU group (`n` = 0 add ... 7 cmp).
     fn grp1_rr(&mut self, n: u8, sz: Sz, rm: u8, reg: u8) {
+        self.last_flags = None;
         let (pfx, opc, byte) = match sz {
             Sz::B => (0, n << 3, 3),
             Sz::W => (0x66, n << 3 | 1, 0),
@@ -6894,6 +7108,7 @@ impl Emitter<'_> {
         enc::rr(self.code, pfx, sz == Sz::Q, opc as u32, reg, rm, byte);
     }
     fn grp1_ri(&mut self, n: u8, sz: Sz, rm: u8, imm: i32) {
+        self.last_flags = None;
         let short = match sz {
             Sz::B => false,
             Sz::W => (-128..=127).contains(&i32::from(imm as i16)),
@@ -6925,6 +7140,7 @@ impl Emitter<'_> {
     }
     /// `op r, [m]` of the classic ALU group.
     fn grp1_rm(&mut self, n: u8, sz: Sz, reg: u8, m: Mem) {
+        self.last_flags = None;
         let (pfx, opc) = match sz {
             Sz::B => (0, n << 3 | 2),
             Sz::W => (0x66, n << 3 | 3),
@@ -7090,70 +7306,192 @@ impl Emitter<'_> {
         }
     }
 
-    /// Updates `zero_regs`, `u8_regs`, `u32_regs`, and `zero_xmms` after
-    /// emitting `mi`, using a strict positive whitelist
-    /// (`wave7_spill_zero_and_bits.lean` §2.3 & §3.3, `wave8_narrow_forward_and_bits.lean` §3).
+    fn reset_gpr_state(&mut self) {
+        self.xscratch_mask = None;
+        self.r11_const = None;
+        self.zero_regs = 0;
+        self.u8_regs = 0;
+        self.u32_regs = 0;
+        self.zero_xmms = 0;
+        self.reg_const = [None; 16];
+        self.last_flags = None;
+    }
+
+    fn invalidate_last_flags_reg(&mut self, hw_reg: u8) {
+        if let Some(lf) = self.last_flags {
+            let hit = match lf {
+                MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } => {
+                    hw(rn.to_preg()) == hw_reg || hw(rm.to_preg()) == hw_reg
+                }
+                MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => hw(rn.to_preg()) == hw_reg,
+                _ => true,
+            };
+            if hit {
+                self.last_flags = None;
+            }
+        }
+    }
+
+    fn clear_gpr_known(&mut self, d: u8) {
+        let bit = !(1u16 << d);
+        self.zero_regs &= bit;
+        self.u8_regs &= bit;
+        self.u32_regs &= bit;
+        self.reg_const[d as usize] = None;
+        self.invalidate_last_flags_reg(d);
+    }
+
+    fn set_gpr_const(&mut self, d: u8, v: u64) {
+        self.invalidate_last_flags_reg(d);
+        if d == RSPH {
+            self.clear_gpr_known(d);
+            return;
+        }
+        let bit = 1u16 << d;
+        if v == 0 {
+            self.zero_regs |= bit;
+        } else {
+            self.zero_regs &= !bit;
+        }
+        if v <= 0xFF {
+            self.u8_regs |= bit;
+        } else {
+            self.u8_regs &= !bit;
+        }
+        if v <= 0xFFFF_FFFF {
+            self.u32_regs |= bit;
+        } else {
+            self.u32_regs &= !bit;
+        }
+        self.reg_const[d as usize] = Some(v);
+    }
+
+    fn copy_gpr_known(&mut self, d: u8, s: u8) {
+        if d == s {
+            return;
+        }
+        self.invalidate_last_flags_reg(d);
+        if d == RSPH {
+            self.clear_gpr_known(d);
+            return;
+        }
+        let mask = 1u16 << d;
+        if (self.zero_regs & (1u16 << s)) != 0 {
+            self.zero_regs |= mask;
+        } else {
+            self.zero_regs &= !mask;
+        }
+        if (self.u8_regs & (1u16 << s)) != 0 {
+            self.u8_regs |= mask;
+        } else {
+            self.u8_regs &= !mask;
+        }
+        if (self.u32_regs & (1u16 << s)) != 0 {
+            self.u32_regs |= mask;
+        } else {
+            self.u32_regs &= !mask;
+        }
+        self.reg_const[d as usize] = self.reg_const[s as usize];
+    }
+
+    /// Picks a hardware GPR (`0..15`, never `RSP`, never `R11` if forbidden/busy)
+    /// holding exact 64-bit constant `v`, preferring low registers `0..8`.
+    fn pick_const_reg(&self, v: u64, forbid_r11: bool) -> Option<u8> {
+        let mut best: Option<u8> = None;
+        for (idx, &c) in self.reg_const.iter().enumerate() {
+            let r = idx as u8;
+            if r == RSPH || (r == R11H && (forbid_r11 || self.scratch_busy)) {
+                continue;
+            }
+            if c == Some(v) {
+                if r < 8 {
+                    return Some(r);
+                }
+                if best.is_none() {
+                    best = Some(r);
+                }
+            }
+        }
+        best
+    }
+
+    /// Picks a hardware GPR whose low 32 bits equal `v32` (for 32-bit `StoreImm`).
+    fn pick_const_low32_reg(&self, v32: u32, forbid_r11: bool) -> Option<u8> {
+        let target = u64::from(v32);
+        let mut best: Option<u8> = None;
+        for (idx, &c) in self.reg_const.iter().enumerate() {
+            let r = idx as u8;
+            if r == RSPH || (r == R11H && (forbid_r11 || self.scratch_busy)) {
+                continue;
+            }
+            if let Some(cv) = c && (cv & 0xffff_ffff) == target {
+                if r < 8 {
+                    return Some(r);
+                }
+                if best.is_none() {
+                    best = Some(r);
+                }
+            }
+        }
+        best
+    }
+
+    fn canon_flag_inst(mi: &MInst) -> Option<MInst> {
+        match *mi {
+            MInst::Cmp { sz, rn, rm } => Some(MInst::Cmp { sz, rn, rm }),
+            MInst::CmpImm { sz, rn, imm: 0 } => Some(MInst::Test { sz, rn, rm: rn }),
+            MInst::CmpImm { sz, rn, imm } => Some(MInst::CmpImm { sz, rn, imm }),
+            MInst::Test { sz, rn, rm } => Some(MInst::Test { sz, rn, rm }),
+            MInst::TestImm { sz, rn, imm } => Some(MInst::TestImm { sz, rn, imm }),
+            _ => None,
+        }
+    }
+
+    fn matches_last_flags(&self, mi: &MInst) -> bool {
+        let Some(lf) = self.last_flags else { return false };
+        let Some(c) = Self::canon_flag_inst(mi) else { return false };
+        if lf == c {
+            return true;
+        }
+        if let (MInst::Test { sz: s1, rn: a1, rm: b1 }, MInst::Test { sz: s2, rn: a2, rm: b2 }) = (lf, c) {
+            return s1 == s2 && a1 == b2 && b1 == a2;
+        }
+        false
+    }
+
+    /// Updates `zero_regs`, `u8_regs`, `u32_regs`, `reg_const`, `last_flags`, and
+    /// `zero_xmms` after emitting `mi`, using a strict positive whitelist
+    /// (`wave7_spill_zero_and_bits.lean` §2.3 & §3.3, `wave8_narrow_forward_and_bits.lean` §3,
+    /// `wave9_bt_hoist_fallthrough_const.lean` §3-4).
     fn update_zero_after_inst(&mut self, mi: &MInst) {
         match *mi {
+            MInst::CondBr { .. } | MInst::Jump { .. } => {
+                // Branches preserve all GPRs, XMMs, and RFLAGS along fallthrough
+                // (`wave9_bt_hoist_fallthrough_const.lean` §3.1).
+            }
             MInst::Call { .. } | MInst::CallInd { .. } => {
+                self.last_flags = None;
                 if let Some(clob) = mi.clobbers(self.infos) {
                     for p in clob.iter() {
                         if !is_xmm(p) {
-                            let bit = !(1u16 << hw(p));
-                            self.zero_regs &= bit;
-                            self.u8_regs &= bit;
-                            self.u32_regs &= bit;
+                            self.clear_gpr_known(hw(p));
                         } else if !is_upper(p) {
                             self.zero_xmms &= !(1u16 << hw(p));
                         }
                     }
-                    self.zero_regs &= !(1u16 << R11H);
-                    self.u8_regs &= !(1u16 << R11H);
-                    self.u32_regs &= !(1u16 << R11H);
+                    self.clear_gpr_known(R11H);
                     self.zero_xmms &= !(1u16 << self.frame.xscratch);
                 } else {
-                    self.zero_regs = 0;
-                    self.u8_regs = 0;
-                    self.u32_regs = 0;
-                    self.zero_xmms = 0;
+                    self.reset_gpr_state();
                 }
             }
             MInst::Mov { rd, rm } => {
-                let (d, s) = (hw(rd.to_preg()), hw(rm.to_preg()));
-                if (self.zero_regs & (1u16 << s)) != 0 {
-                    self.zero_regs |= 1u16 << d;
-                } else {
-                    self.zero_regs &= !(1u16 << d);
-                }
-                if (self.u8_regs & (1u16 << s)) != 0 {
-                    self.u8_regs |= 1u16 << d;
-                } else {
-                    self.u8_regs &= !(1u16 << d);
-                }
-                if (self.u32_regs & (1u16 << s)) != 0 {
-                    self.u32_regs |= 1u16 << d;
-                } else {
-                    self.u32_regs &= !(1u16 << d);
-                }
+                self.copy_gpr_known(hw(rd.to_preg()), hw(rm.to_preg()));
             }
             MInst::MovImm { sz, rd, value } => {
                 let d = hw(rd.to_preg());
                 let v = if sz == Sz::L { value & 0xffff_ffff } else { value };
-                if v == 0 {
-                    self.zero_regs |= 1u16 << d;
-                } else {
-                    self.zero_regs &= !(1u16 << d);
-                }
-                if v <= 0xFF {
-                    self.u8_regs |= 1u16 << d;
-                } else {
-                    self.u8_regs &= !(1u16 << d);
-                }
-                if v <= 0xFFFF_FFFF {
-                    self.u32_regs |= 1u16 << d;
-                } else {
-                    self.u32_regs &= !(1u16 << d);
-                }
+                self.set_gpr_const(d, v);
             }
             MInst::VMov { rd, rn } => {
                 let (dp, np) = (rd.to_preg(), rn.to_preg());
@@ -7311,14 +7649,20 @@ impl Emitter<'_> {
                         }
                     }
                 });
-                self.zero_regs &= !clr_g;
-                self.u8_regs &= !clr_g;
-                self.u32_regs &= !clr_g;
+                let mut g = clr_g;
+                while g != 0 {
+                    let b = g.trailing_zeros() as u8;
+                    self.clear_gpr_known(b);
+                    g &= g - 1;
+                }
                 self.zero_xmms &= !clr_x;
                 if !r11_preserving(mi) {
-                    self.zero_regs &= !(1u16 << R11H);
-                    self.u8_regs &= !(1u16 << R11H);
-                    self.u32_regs &= !(1u16 << R11H);
+                    self.clear_gpr_known(R11H);
+                }
+                if let Some(cf) = Self::canon_flag_inst(mi) {
+                    self.last_flags = Some(cf);
+                } else if !mi.keeps_flags() {
+                    self.last_flags = None;
                 }
                 // Hardware zero-extending GPR producers (`wave8_narrow_forward_and_bits.lean` §3).
                 match *mi {
@@ -7454,35 +7798,37 @@ impl Emitter<'_> {
                 }
             }
             _ => {
-                self.zero_regs = 0;
-                self.u8_regs = 0;
-                self.u32_regs = 0;
-                self.zero_xmms = 0;
+                self.reset_gpr_state();
             }
         }
         self.zero_regs &= !(1u16 << 4);
         self.u8_regs &= !(1u16 << 4);
         self.u32_regs &= !(1u16 << 4);
-        if self.r11_const == Some(0) && !self.scratch_busy {
-            self.zero_regs |= 1u16 << R11H;
-            self.u8_regs |= 1u16 << R11H;
-            self.u32_regs |= 1u16 << R11H;
-        } else if let Some(v) = self.r11_const && !self.scratch_busy {
-            self.zero_regs &= !(1u16 << R11H);
-            if v <= 0xFF {
-                self.u8_regs |= 1u16 << R11H;
+        self.reg_const[RSPH as usize] = None;
+        if let Some(v) = self.r11_const && !self.scratch_busy {
+            let bit = 1u16 << R11H;
+            if v == 0 {
+                self.zero_regs |= bit;
             } else {
-                self.u8_regs &= !(1u16 << R11H);
+                self.zero_regs &= !bit;
+            }
+            if v <= 0xFF {
+                self.u8_regs |= bit;
+            } else {
+                self.u8_regs &= !bit;
             }
             if v <= 0xFFFF_FFFF {
-                self.u32_regs |= 1u16 << R11H;
+                self.u32_regs |= bit;
             } else {
-                self.u32_regs &= !(1u16 << R11H);
+                self.u32_regs &= !bit;
             }
+            self.reg_const[R11H as usize] = Some(v);
         } else if self.r11_const.is_some() {
-            self.zero_regs &= !(1u16 << R11H);
-            self.u8_regs &= !(1u16 << R11H);
-            self.u32_regs &= !(1u16 << R11H);
+            let bit = !(1u16 << R11H);
+            self.zero_regs &= bit;
+            self.u8_regs &= bit;
+            self.u32_regs &= bit;
+            self.reg_const[R11H as usize] = None;
         }
     }
 
@@ -7512,7 +7858,16 @@ impl Emitter<'_> {
             self.store(sz, z, m);
             return;
         }
-        if m.base == R11H || m.index == R11H {
+        let forbid_r11 = m.base == R11H || m.index == R11H;
+        if sz == Sz::Q && let Some(s) = self.pick_const_reg(imm as i64 as u64, forbid_r11) {
+            self.store(Sz::Q, s, m);
+            return;
+        }
+        if sz == Sz::L && let Some(s) = self.pick_const_low32_reg(imm as u32, forbid_r11) {
+            self.store(Sz::L, s, m);
+            return;
+        }
+        if forbid_r11 {
             self.store_imm(sz, m, imm);
             return;
         }
@@ -8343,23 +8698,7 @@ impl Emitter<'_> {
         match (reg_of(from), reg_of(to)) {
             (Some(a), Some(b)) => match (is_xmm(a), is_xmm(b)) {
                 (false, false) => {
-                    let (ah, bh) = (hw(a), hw(b));
-                    let mask = (1u16 << bh) & !(1u16 << 4);
-                    if (self.zero_regs & (1u16 << ah)) != 0 {
-                        self.zero_regs |= mask;
-                    } else {
-                        self.zero_regs &= !(1u16 << bh);
-                    }
-                    if (self.u8_regs & (1u16 << ah)) != 0 {
-                        self.u8_regs |= mask;
-                    } else {
-                        self.u8_regs &= !(1u16 << bh);
-                    }
-                    if (self.u32_regs & (1u16 << ah)) != 0 {
-                        self.u32_regs |= mask;
-                    } else {
-                        self.u32_regs &= !(1u16 << bh);
-                    }
+                    self.copy_gpr_known(hw(b), hw(a));
                 }
                 (true, true) => {
                     if !is_upper(b) {
@@ -8372,10 +8711,7 @@ impl Emitter<'_> {
                     }
                 }
                 (true, false) => {
-                    let bit = !(1u16 << hw(b));
-                    self.zero_regs &= bit;
-                    self.u8_regs &= bit;
-                    self.u32_regs &= bit;
+                    self.clear_gpr_known(hw(b));
                 }
                 (false, true) => {
                     if !is_upper(b) {
@@ -8385,19 +8721,14 @@ impl Emitter<'_> {
             },
             (None, Some(b)) => {
                 if !is_xmm(b) {
-                    let bit = !(1u16 << hw(b));
-                    self.zero_regs &= bit;
-                    self.u8_regs &= bit;
-                    self.u32_regs &= bit;
+                    self.clear_gpr_known(hw(b));
                 } else if !is_upper(b) {
                     self.zero_xmms &= !(1u16 << hw(b));
                 }
             }
             (None, None) => {
                 if self.xscratch_busy {
-                    self.zero_regs &= !(1u16 << R11H);
-                    self.u8_regs &= !(1u16 << R11H);
-                    self.u32_regs &= !(1u16 << R11H);
+                    self.clear_gpr_known(R11H);
                 } else {
                     self.zero_xmms &= !(1u16 << self.frame.xscratch);
                 }
@@ -8413,26 +8744,17 @@ impl Emitter<'_> {
     /// directly (4 bytes vs 7-8 bytes); when `v` does not fit in a sign-extended
     /// 32-bit immediate and `r11` is free, materializes `v` into `r11`.
     fn store_imm64(&mut self, m: Mem, v: u64) {
-        if v == 0 && peepholes() && let Some(z) = self.pick_zero_reg(Sz::Q) {
-            self.store64(z, m);
-        } else if !self.scratch_busy && self.r11_const == Some(v) && m.base != R11H && m.index != R11H {
+        let forbid_r11 = m.base == R11H || m.index == R11H;
+        if peepholes() && let Some(s) = self.pick_const_reg(v, forbid_r11) {
+            self.store64(s, m);
+        } else if !self.scratch_busy && self.r11_const == Some(v) && !forbid_r11 {
             self.store64(R11H, m);
         } else if v as i64 == (v as i64 as i32) as i64 {
             self.store_imm(Sz::Q, m, v as i64 as i32);
         } else if !self.scratch_busy {
             self.mov_ri(R11H, v);
             self.r11_const = Some(v);
-            self.zero_regs &= !(1u16 << R11H);
-            if v <= 0xFF {
-                self.u8_regs |= 1u16 << R11H;
-            } else {
-                self.u8_regs &= !(1u16 << R11H);
-            }
-            if v <= 0xFFFF_FFFF {
-                self.u32_regs |= 1u16 << R11H;
-            } else {
-                self.u32_regs &= !(1u16 << R11H);
-            }
+            self.set_gpr_const(R11H, v);
             self.store64(R11H, m);
         } else {
             self.store_imm(Sz::L, m, v as u32 as i32);
@@ -8463,36 +8785,17 @@ impl Emitter<'_> {
             (MInst::MovImm { sz, value, .. }, Loc::Reg(p)) => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
                 let d = hw(p);
-                if value == 0 {
-                    if peepholes() && (self.zero_regs & (1u16 << d)) != 0 {
-                        return Ok(());
-                    }
-                    if !self.gap_flags_live {
-                        self.grp1_rr(6, Sz::L, d, d);
-                    } else if peepholes() && let Some(z) = self.pick_zero_reg(Sz::L) {
-                        self.mov_rr(Sz::L, d, z);
-                    } else {
-                        self.mov_ri_compact(d, 0, self.gap_flags_live);
-                    }
-                    let mask = (1u16 << d) & !(1u16 << 4);
-                    self.zero_regs |= mask;
-                    self.u8_regs |= mask;
-                    self.u32_regs |= mask;
+                if peepholes() && self.reg_const[d as usize] == Some(value) {
+                    return Ok(());
+                }
+                if value == 0 && !self.gap_flags_live {
+                    self.grp1_rr(6, Sz::L, d, d);
+                } else if peepholes() && let Some(s) = self.pick_const_reg(value, false) {
+                    self.mov_rr(if value <= 0xFFFF_FFFF { Sz::L } else { Sz::Q }, d, s);
                 } else {
                     self.mov_ri_compact(d, value, self.gap_flags_live);
-                    let mask = (1u16 << d) & !(1u16 << 4);
-                    self.zero_regs &= !(1u16 << d);
-                    if value <= 0xFF {
-                        self.u8_regs |= mask;
-                    } else {
-                        self.u8_regs &= !(1u16 << d);
-                    }
-                    if value <= 0xFFFF_FFFF {
-                        self.u32_regs |= mask;
-                    } else {
-                        self.u32_regs &= !(1u16 << d);
-                    }
                 }
+                self.set_gpr_const(d, value);
             }
             (MInst::MovImm { sz, value, .. }, Loc::Stack(s)) => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
@@ -8505,36 +8808,17 @@ impl Emitter<'_> {
                 } else {
                     let val = if sz == FSz::H { bits & 0xffff } else { bits };
                     let d = hw(p);
-                    if val == 0 {
-                        if peepholes() && (self.zero_regs & (1u16 << d)) != 0 {
-                            return Ok(());
-                        }
-                        if !self.gap_flags_live {
-                            self.grp1_rr(6, Sz::L, d, d);
-                        } else if peepholes() && let Some(z) = self.pick_zero_reg(Sz::L) {
-                            self.mov_rr(Sz::L, d, z);
-                        } else {
-                            self.mov_ri_compact(d, 0, self.gap_flags_live);
-                        }
-                        let mask = (1u16 << d) & !(1u16 << 4);
-                        self.zero_regs |= mask;
-                        self.u8_regs |= mask;
-                        self.u32_regs |= mask;
+                    if peepholes() && self.reg_const[d as usize] == Some(val) {
+                        return Ok(());
+                    }
+                    if val == 0 && !self.gap_flags_live {
+                        self.grp1_rr(6, Sz::L, d, d);
+                    } else if peepholes() && let Some(s) = self.pick_const_reg(val, false) {
+                        self.mov_rr(if val <= 0xFFFF_FFFF { Sz::L } else { Sz::Q }, d, s);
                     } else {
                         self.mov_ri_compact(d, val, self.gap_flags_live);
-                        let mask = (1u16 << d) & !(1u16 << 4);
-                        self.zero_regs &= !(1u16 << d);
-                        if val <= 0xFF {
-                            self.u8_regs |= mask;
-                        } else {
-                            self.u8_regs &= !(1u16 << d);
-                        }
-                        if val <= 0xFFFF_FFFF {
-                            self.u32_regs |= mask;
-                        } else {
-                            self.u32_regs &= !(1u16 << d);
-                        }
                     }
+                    self.set_gpr_const(d, val);
                 }
             }
             (MInst::FConst { sz, bits, .. }, Loc::Stack(s)) => {
@@ -8588,10 +8872,7 @@ impl Emitter<'_> {
             (MInst::StackAddr { slot, off, .. }, Loc::Reg(p)) => {
                 let m = self.amode(AMode::Slot { slot, off });
                 self.lea(Sz::Q, hw(p), m);
-                let bit = !(1u16 << hw(p));
-                self.zero_regs &= bit;
-                self.u8_regs &= bit;
-                self.u32_regs &= bit;
+                self.clear_gpr_known(hw(p));
             }
             (MInst::StackAddr { slot, off, .. }, Loc::Stack(s)) => {
                 if self.scratch_busy {
@@ -8606,18 +8887,13 @@ impl Emitter<'_> {
                     self.rsp_bias -= 8;
                     self.pop(R11H);
                 } else {
-                    self.zero_regs &= !(1u16 << R11H);
-                    self.u8_regs &= !(1u16 << R11H);
-                    self.u32_regs &= !(1u16 << R11H);
+                    self.clear_gpr_known(R11H);
                 }
             }
             (MInst::SymbolAddr { target, offset, got: false, .. }, Loc::Reg(p)) => {
                 let at = enc::rm(self.code, 0, true, 0x8D, hw(p), Mem::rip(), false);
                 self.reloc(at, RelocKind::X86PcRel32, target, offset as i64);
-                let bit = !(1u16 << hw(p));
-                self.zero_regs &= bit;
-                self.u8_regs &= bit;
-                self.u32_regs &= bit;
+                self.clear_gpr_known(hw(p));
             }
             (MInst::SymbolAddr { target, offset, got: false, .. }, Loc::Stack(s)) => {
                 if self.scratch_busy {
@@ -8632,9 +8908,7 @@ impl Emitter<'_> {
                     self.rsp_bias -= 8;
                     self.pop(R11H);
                 } else {
-                    self.zero_regs &= !(1u16 << R11H);
-                    self.u8_regs &= !(1u16 << R11H);
-                    self.u32_regs &= !(1u16 << R11H);
+                    self.clear_gpr_known(R11H);
                 }
             }
             _ => return err("bad rematerialization"),
@@ -8672,13 +8946,9 @@ impl Emitter<'_> {
             Loc::Reg(p) if !is_xmm(p) => {
                 let ph = hw(p);
                 self.lea(sz, ph, Mem::base(src_hw, disp));
-                let bit = !(1u16 << ph);
-                self.zero_regs &= bit;
-                self.u8_regs &= bit;
+                self.clear_gpr_known(ph);
                 if sz == Sz::L {
                     self.u32_regs |= (1u16 << ph) & !(1u16 << 4);
-                } else {
-                    self.u32_regs &= bit;
                 }
             }
             Loc::Stack(s) => {
@@ -8694,12 +8964,9 @@ impl Emitter<'_> {
                     self.rsp_bias -= 8;
                     self.pop(R11H);
                 } else {
-                    self.zero_regs &= !(1u16 << R11H);
-                    self.u8_regs &= !(1u16 << R11H);
+                    self.clear_gpr_known(R11H);
                     if sz == Sz::L {
                         self.u32_regs |= 1u16 << R11H;
-                    } else {
-                        self.u32_regs &= !(1u16 << R11H);
                     }
                 }
             }
@@ -9232,12 +9499,12 @@ impl Emitter<'_> {
             MInst::MovImm { sz, rd, value } => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
                 let d = h(rd);
-                if value == 0 && peepholes() && (self.zero_regs & (1u16 << d)) != 0 {
+                if peepholes() && self.reg_const[d as usize] == Some(value) {
                     self.num_insts -= 1;
                 } else if value == 0 && !flags_live {
                     self.grp1_rr(6, Sz::L, d, d);
-                } else if value == 0 && peepholes() && let Some(z) = self.pick_zero_reg(Sz::L) {
-                    self.mov_rr(Sz::L, d, z);
+                } else if peepholes() && let Some(s) = self.pick_const_reg(value, false) {
+                    self.mov_rr(if value <= 0xFFFF_FFFF { Sz::L } else { Sz::Q }, d, s);
                 } else {
                     self.mov_ri_compact(d, value, flags_live);
                 }
@@ -9346,9 +9613,17 @@ impl Emitter<'_> {
                 let m = self.amode(mem);
                 self.grp1_mr(op as u8, sz, m, h(rs));
             }
-            MInst::Cmp { sz, rn, rm } => self.grp1_rr(7, sz, h(rn), h(rm)),
+            MInst::Cmp { sz, rn, rm } => {
+                if peepholes() && self.matches_last_flags(mi) {
+                    self.num_insts -= 1;
+                } else {
+                    self.grp1_rr(7, sz, h(rn), h(rm));
+                }
+            }
             MInst::CmpImm { sz, rn, imm } => {
-                if imm == 0 {
+                if peepholes() && self.matches_last_flags(mi) {
+                    self.num_insts -= 1;
+                } else if imm == 0 {
                     self.test_rr(sz, h(rn), h(rn));
                 } else {
                     self.grp1_ri(7, sz, h(rn), imm);
@@ -9396,7 +9671,13 @@ impl Emitter<'_> {
                     _ => enc::imm32(self.code, imm),
                 }
             }
-            MInst::Test { sz, rn, rm } => self.test_rr(sz, h(rn), h(rm)),
+            MInst::Test { sz, rn, rm } => {
+                if peepholes() && self.matches_last_flags(mi) {
+                    self.num_insts -= 1;
+                } else {
+                    self.test_rr(sz, h(rn), h(rm));
+                }
+            }
             MInst::BtImm { rn, bit } => {
                 debug_assert!(bit < 64);
                 enc::rr(self.code, 0, bit >= 32, 0x0fba, 4, h(rn), 0);
@@ -9407,6 +9688,11 @@ impl Emitter<'_> {
                 enc::rr(self.code, 0, sz == Sz::Q, 0x0fa3, h(rm), h(rn), 0);
             }
             MInst::TestImm { sz, rn, imm } => {
+                if peepholes() && self.matches_last_flags(mi) {
+                    self.num_insts -= 1;
+                    return Ok(());
+                }
+                self.last_flags = None;
                 let r = h(rn);
                 // `0..=0x7F` preserves all flags (ZF, SF, PF, CF, OF) across widths;
                 // `0x80..=0x7FFF_FFFF` preserves all flags when narrowing Q -> L.
@@ -10826,8 +11112,10 @@ impl Emitter<'_> {
                 if forward[target as usize] == next {
                     self.num_insts -= 1;
                 } else if let Some((test, cc, taken, not_taken)) = self.entry_test(forward[target as usize], next, forward) {
+                    self.last_flags = None;
                     self.emit_inst(&test, NONE, forward, jt, false)?;
                     self.emit_cond_br(cc, taken, not_taken, next, forward);
+                    self.last_flags = None;
                 } else {
                     self.jmp_label(target, forward);
                 }
@@ -10942,6 +11230,7 @@ impl Emitter<'_> {
     }
 
     fn test_rr(&mut self, sz: Sz, a: u8, b: u8) {
+        self.last_flags = None;
         let (pfx, opc, byte) = match sz {
             Sz::B => (0, 0x84, 3),
             Sz::W => (0x66, 0x85, 0),
@@ -11560,6 +11849,8 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         zero_regs: 0,
         u8_regs: 0,
         u32_regs: 0,
+        reg_const: [None; 16],
+        last_flags: None,
         zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
@@ -14274,6 +14565,8 @@ block0:
             zero_regs: 0,
             u8_regs: 0,
             u32_regs: 0,
+            reg_const: [None; 16],
+            last_flags: None,
             zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
@@ -14332,6 +14625,39 @@ block0:
         let len_after_ld64 = em.code.len();
         em.emit_inst(&zext32, NONE, &[], &[], false).unwrap();
         assert!(em.code.len() > len_after_ld64, "Ext after 64-bit load must NOT be elided");
+
+        // 5. Wave 9.4 `reg_const` tracking: self-elide identical MovImm, copy-from-reg on second GPR,
+        //    and invalidate cleanly when register is overwritten.
+        em.reset_gpr_state();
+        let mi1 = MInst::MovImm { sz: Sz::L, rd: rr(RAX), value: 0x1234 };
+        em.emit_inst(&mi1, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&mi1);
+        let len1 = em.code.len();
+        em.emit_inst(&mi1, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&mi1);
+        assert_eq!(em.code.len(), len1, "duplicate MovImm to same GPR must elide");
+
+        let mi2 = MInst::MovImm { sz: Sz::L, rd: rr(RCX), value: 0x1234 };
+        em.emit_inst(&mi2, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&mi2);
+        assert_eq!(em.code.len() - len1, 2, "duplicate MovImm to other low GPR must emit 2B `mov eax, ecx`");
+
+        // 6. Wave 9.3 `last_flags`: duplicate `Cmp` elides, and writing an operand invalidates `last_flags`.
+        let cmp = MInst::Cmp { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) };
+        em.emit_inst(&cmp, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&cmp);
+        let len_cmp = em.code.len();
+        em.emit_inst(&cmp, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&cmp);
+        assert_eq!(em.code.len(), len_cmp, "duplicate Cmp must elide");
+
+        let clob_rdi = MInst::MovImm { sz: Sz::L, rd: rr(RDI), value: 99 };
+        em.emit_inst(&clob_rdi, NONE, &[], &[], true).unwrap();
+        em.update_zero_after_inst(&clob_rdi);
+        let len_clob = em.code.len();
+        em.emit_inst(&cmp, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&cmp);
+        assert!(em.code.len() > len_clob, "Cmp after modifying RDI must NOT elide");
     }
 
 }

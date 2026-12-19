@@ -3486,3 +3486,157 @@ block0(p: i64, _y: i64):
         ],
     );
 }
+
+#[test]
+fn wave9_bt_hoist_fallthrough_and_const_reuse() {
+    // 1. Wave 9.1: `((x >> k) & 1) != 0` and `(x & (1 << k)) != 0` lower to `bt` (`0f a3`),
+    //    without `shr`/`shrx` + `test $1`.
+    let bt_ushr_ir = r#"
+func @bt_ushr(i64, i64) -> i64 export {
+block0(x: i64, k: i64):
+  s = ushr x, k
+  one = iconst.i64 1
+  m = band s, one
+  z = iconst.i64 0
+  c = icmp ne m, z
+  brif c, block1, block2
+block1:
+  r1 = iconst.i64 111
+  return r1
+block2:
+  r2 = iconst.i64 222
+  return r2
+}
+"#;
+    let cf_bt_ushr = compile(bt_ushr_ir);
+    assert!(
+        cf_bt_ushr.code.windows(2).any(|w| w == [0x0f, 0xa3]),
+        "((x >> k) & 1) != 0 should emit `bt` (`0f a3`): {:02x?}",
+        cf_bt_ushr.code
+    );
+
+    let bt_shl_ir = r#"
+func @bt_shl(i64, i64) -> i64 export {
+block0(x: i64, k: i64):
+  one = iconst.i64 1
+  mask = ishl one, k
+  m = band x, mask
+  brif m, block1, block2
+block1:
+  r1 = iconst.i64 111
+  return r1
+block2:
+  r2 = iconst.i64 222
+  return r2
+}
+"#;
+    let cf_bt_shl = compile(bt_shl_ir);
+    assert!(
+        cf_bt_shl.code.windows(2).any(|w| w == [0x0f, 0xa3]),
+        "(x & (1 << k)) != 0 should emit `bt` (`0f a3`): {:02x?}",
+        cf_bt_shl.code
+    );
+
+    // 2. Wave 9.2: saturating-sub / cmov-zero hoists `xor z, z` before `cmp`/`sub`
+    //    instead of emitting 5-6B `mov $0, z32` (`b8..bf 00 00 00 00`) after `cmp`.
+    let cmov_zero_ir = r#"
+func @cmov_zero(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 6
+  z = iconst.i64 0
+  c = icmp ugt a, k
+  r = select c, z, b
+  return r
+}
+"#;
+    let cf_cmov_zero = compile(cmov_zero_ir);
+    assert!(
+        !cf_cmov_zero.code.windows(5).any(|w| (0xb8..=0xbf).contains(&w[0]) && w[1..5] == [0, 0, 0, 0]),
+        "cmov-zero should hoist `xor` before `cmp` instead of 5B `mov $0, r32`: {:02x?}",
+        cf_cmov_zero.code
+    );
+
+    // 3. Wave 9.3: three-way compare across single-predecessor fallthrough elides the duplicate `cmp`.
+    let cmp3_ir = r#"
+func @cmp3_ft(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c1 = icmp ult a, b
+  brif c1, block1, block2
+block1:
+  r1 = iconst.i64 10
+  return r1
+block2:
+  c2 = icmp eq a, b
+  brif c2, block3, block4
+block3:
+  r2 = iconst.i64 20
+  return r2
+block4:
+  r3 = iconst.i64 30
+  return r3
+}
+"#;
+    let cf_cmp3 = compile(cmp3_ir);
+    // `cmp %rsi, %rdi` (`48 39 f7` or `48 3b fe`) should appear only ONCE across block0 -> block2!
+    let cmp_count = count(&cf_cmp3.code, &[0x48, 0x39, 0xf7]) + count(&cf_cmp3.code, &[0x48, 0x3b, 0xfe]);
+    assert_eq!(
+        cmp_count, 1,
+        "duplicate `cmp` across unique-predecessor fallthrough should be elided: {:02x?}",
+        cf_cmp3.code
+    );
+
+    // 4. Wave 9.4: repeated non-zero 64-bit constant stores reuse cached GPR constant.
+    let const_store_ir = r#"
+func @const_reuse(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  k = iconst.i64 0x123456789abcdef0
+  store k, p+0
+  store k, p+8
+  return k
+}
+"#;
+    let cf_const = compile(const_store_ir);
+
+    // Execute all compiled functions on hardware across edge inputs!
+    let bt_cases: Vec<(u64, u64, u64)> = [
+        (0u64, 0u64),
+        (1, 0),
+        (1, 1),
+        (1u64 << 63, 63),
+        (1u64 << 63, 127), // k >= 64 wraps mod 64
+        (0x8000_0001_0000_0004, 2),
+        (0x8000_0001_0000_0004, 32),
+        (0x8000_0001_0000_0004, 33),
+        (0x8000_0001_0000_0004, 63),
+    ]
+    .into_iter()
+    .map(|(x, k)| (x, k, if ((x >> (k & 63)) & 1) != 0 { 111 } else { 222 }))
+    .collect();
+
+    let cmov_cases: Vec<(u64, u64, u64)> = [(0, 42), (6, 42), (7, 42), (u64::MAX, 99)]
+        .into_iter()
+        .map(|(a, b)| (a, b, if a > 6 { 0 } else { b }))
+        .collect();
+
+    let cmp3_cases: Vec<(u64, u64, u64)> = [(0, 1), (1, 1), (2, 1), (u64::MAX, 0), (u64::MAX, u64::MAX)]
+        .into_iter()
+        .map(|(a, b)| (a, b, if a < b { 10 } else if a == b { 20 } else { 30 }))
+        .collect();
+
+    run(
+        "wave9",
+        &[
+            (&cf_bt_ushr, Run::Values(bt_cases.clone())),
+            (&cf_bt_shl, Run::Values(bt_cases)),
+            (&cf_cmov_zero, Run::Values(cmov_cases)),
+            (&cf_cmp3, Run::Values(cmp3_cases)),
+            (
+                &cf_const,
+                Run::Buffer(
+                    buffer(&[(0, 0x123456789abcdef0), (1, 0x123456789abcdef0)]),
+                    Some(0x123456789abcdef0),
+                ),
+            ),
+        ],
+    );
+}

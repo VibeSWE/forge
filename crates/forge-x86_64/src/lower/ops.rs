@@ -2512,7 +2512,7 @@ impl<'a> Lower<'a> {
 
     /// x86 and the narrow-shift expansion below only observe the low
     /// log2(width) bits. Strip single-use masks and extensions preserving them.
-    fn shift_count(&mut self, mut count: Value, mut user: Inst, bits: u32) -> Value {
+    pub(super) fn shift_count(&mut self, mut count: Value, mut user: Inst, bits: u32) -> Value {
         let needed = u64::from(bits - 1);
         while let Some(d) = self.fusable(count, user) {
             count = match *self.f.inst(d) {

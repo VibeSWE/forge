@@ -2929,6 +2929,54 @@ impl<'a> Lower<'a> {
         let ty = self.ty(x);
         if let Some(bits) = self.iconst(m) {
             let mask_bits = bits & ty.mask();
+            // Wave 9.1: `((val >> cnt) & 1) != 0` (optionally through `trunc`) -> `bt val, cnt` (`Cc::B`)
+            // (`wave9_bt_hoist_fallthrough_const.lean` §1): replaces `shrx + test $1` (9B, 2 uOps)
+            // with 4B, 1 uOp `bt` and frees a temporary GPR.
+            if mask_bits == 1 && let Some(mu) = mask {
+                let mut shift_cand: Option<(Option<Inst>, Inst, Value, Value, Type)> = None;
+                if matches!(ty, Type::I32 | Type::I64)
+                    && let Some(sh_d) = self.fusable(x, mu)
+                    && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [val, cnt] } = *self.f.inst(sh_d)
+                {
+                    shift_cand = Some((None, sh_d, val, cnt, ty));
+                } else if let Some(tr_d) = self.fusable(x, mu)
+                    && let InstData::Unary { op: UnaryOp::Trunc, arg: wide, .. } = *self.f.inst(tr_d)
+                    && let wty = self.ty(wide)
+                    && matches!(wty, Type::I32 | Type::I64)
+                    && let Some(sh_d) = self.fusable(wide, tr_d)
+                    && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [val, cnt] } = *self.f.inst(sh_d)
+                {
+                    shift_cand = Some((Some(tr_d), sh_d, val, cnt, wty));
+                }
+                if let Some((tr_d, sh_d, val, cnt, wty)) = shift_cand {
+                    if let Some(td) = tr_d {
+                        self.fuse(td);
+                    }
+                    self.fuse(sh_d);
+                    self.consume(m);
+                    let count = self.shift_count(cnt, sh_d, wty.bits());
+                    if let Some(c) = self.iconst(count) {
+                        self.consume(count);
+                        let bit = (c % u64::from(wty.bits())) as u8;
+                        let rn = self.reg(val);
+                        if matches!(bit, 7 | 15 | 31 | 63) {
+                            self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
+                            return Cc::S;
+                        } else if bit < 7 {
+                            self.emit(MInst::TestImm { sz: Sz::B, rn, imm: 1 << bit });
+                            return Cc::Ne;
+                        } else {
+                            self.emit(MInst::BtImm { rn, bit });
+                            return Cc::B;
+                        }
+                    } else {
+                        let rn = self.reg(val);
+                        let rm = self.reg(count);
+                        self.emit(MInst::Bt { sz: nat_sz(wty), rn, rm });
+                        return Cc::B;
+                    }
+                }
+            }
             // Narrow `test [mem], imm` to a single byte lane `k ∈ 0..7` (`testb [mem+k], imm8`)
             // or the high 32-bit dword (`testl [mem+4], imm32`) when `ZF` is the only consumer.
             let mem_test = if mask_bits == 0 {
@@ -2977,6 +3025,40 @@ impl<'a> Lower<'a> {
                 let rn = self.reg(x);
                 self.emit(MInst::TestImm { sz, rn, imm });
                 return Cc::Ne;
+            }
+        }
+        // Wave 9.1: `(val & (1 << cnt)) != 0` -> `bt val, cnt` (`Cc::B`)
+        // (`wave9_bt_hoist_fallthrough_const.lean` §1).
+        if matches!(ty, Type::I32 | Type::I64) && let Some(mu) = mask {
+            for (val, shl_v) in [(x, m), (m, x)] {
+                if let Some(sh_d) = self.fusable(shl_v, mu)
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: [one, cnt] } = *self.f.inst(sh_d)
+                    && self.iconst(one) == Some(1)
+                {
+                    self.fuse(sh_d);
+                    self.consume(one);
+                    let count = self.shift_count(cnt, sh_d, ty.bits());
+                    if let Some(c) = self.iconst(count) {
+                        self.consume(count);
+                        let bit = (c % u64::from(ty.bits())) as u8;
+                        let rn = self.reg(val);
+                        if matches!(bit, 7 | 15 | 31 | 63) {
+                            self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
+                            return Cc::S;
+                        } else if bit < 7 {
+                            self.emit(MInst::TestImm { sz: Sz::B, rn, imm: 1 << bit });
+                            return Cc::Ne;
+                        } else {
+                            self.emit(MInst::BtImm { rn, bit });
+                            return Cc::B;
+                        }
+                    } else {
+                        let rn = self.reg(val);
+                        let rm = self.reg(count);
+                        self.emit(MInst::Bt { sz: nat_sz(ty), rn, rm });
+                        return Cc::B;
+                    }
+                }
             }
         }
         // Both are read where the flags are set, perhaps after the mask.
@@ -3113,6 +3195,19 @@ impl<'a> Lower<'a> {
                 {
                     return flags;
                 }
+            }
+            // `(x & 1) ==/!= 1` is `(x & 1) !=/== 0` (`wave9_bt_hoist_fallthrough_const.lean` §1).
+            if matches!(cc, IntCC::Eq | IntCC::Ne)
+                && self.iconst(b) == Some(1)
+                && let Some(u) = user
+                && let Some(d) = self.fusable(a, u)
+                && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+                && (self.iconst(args[0]) == Some(1) || self.iconst(args[1]) == Some(1))
+            {
+                self.fuse(d);
+                self.consume(b);
+                let set = self.masked_nonzero(args, Some(d), at);
+                return if cc == IntCC::Eq { set } else { set.invert() };
             }
             // (x & y) ==/!= 0: test
             if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
