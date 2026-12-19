@@ -599,10 +599,10 @@ fn root_of(root: &[u32], v: Value) -> Option<Value> {
 
 /// True when `lower_memop` lowers this constant-length `MemOp` directly to
 /// `MInst::Load`/`MInst::Store` using folded `AMode` operands.
-pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64) -> bool {
+pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64, min_size: bool) -> bool {
     match kind {
-        MemOpKind::Copy => len > 0 && len <= 8 * chunk,
-        MemOpKind::Move => (16..=64).contains(&len),
+        MemOpKind::Copy => len > 0 && len <= if min_size { 32 } else { 8 * chunk },
+        MemOpKind::Move => (16..=if min_size { 32 } else { 64 }).contains(&len),
         MemOpKind::Set => false,
     }
 }
@@ -1011,7 +1011,7 @@ impl<'a> Lower<'a> {
                         c.other_uses[a.index()] -= 1;
                     }
                 } else if let InstData::MemOp { kind, args: [dst, src, len] } = *d
-                    && const_val(len).is_some_and(|n| memop_uses_amode(kind, n, memop_chunk))
+                    && const_val(len).is_some_and(|n| memop_uses_amode(kind, n, memop_chunk, c.min_size))
                 {
                     for addr in [dst, src] {
                         let a = f.resolve(addr);

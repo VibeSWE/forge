@@ -662,6 +662,9 @@ pub enum MemKind {
     Copy,
     Move,
     Set,
+    /// Constant-zero `memset` (`len >= 16`): zeroes `xscratch` directly via
+    /// `vxorps`/`xorps` without a GPR zero operand or `movq`/`punpcklqdq`.
+    SetZero,
 }
 
 /// FMA3 operation kind (`+fma`).
@@ -1021,8 +1024,15 @@ pub enum MInst {
     /// returns; no code is emitted when that call is what precedes it.
     Trap { code: u16, after_noreturn: bool },
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`,
-    /// `src` holds the byte replicated to 64 bits.
+    /// `src` holds the byte replicated to 64 bits; for `SetZero`, `src` is unused.
     MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },
+    /// `rep movsb` (`F3 A4`, `DF = 0` per SysV/Win64 ABI): non-overlapping copy
+    /// of `rcx` bytes from `[rsi]` to `[rdi]`, advancing `rdi`/`rsi` and zeroing `rcx`.
+    /// Strictly for `MemOpKind::Copy`, NEVER overlapping `MemOpKind::Move`.
+    RepMovsb,
+    /// `rep stosb` (`F3 AA`, `DF = 0` per SysV/Win64 ABI): fill `rcx` bytes at
+    /// `[rdi]` with `al`, advancing `rdi` and zeroing `rcx`.
+    RepStosb,
 }
 
 const _: () = assert!(std::mem::size_of::<MInst>() <= 40);
@@ -1334,9 +1344,27 @@ impl MInst {
                 v(rd, Def);
                 v(idx, Use)
             }
+            MInst::MemInline { kind: MemKind::SetZero, dst, .. } => {
+                v(dst, Use);
+            }
             MInst::MemInline { dst, src, .. } => {
                 v(dst, Use);
                 v(src, Use)
+            }
+            MInst::RepMovsb => {
+                v(&mut rr(RDI), Use);
+                v(&mut rr(RSI), Use);
+                v(&mut rr(RCX), Use);
+                v(&mut rr(RDI), Def);
+                v(&mut rr(RSI), Def);
+                v(&mut rr(RCX), Def);
+            }
+            MInst::RepStosb => {
+                v(&mut rr(RDI), Use);
+                v(&mut rr(RAX), Use);
+                v(&mut rr(RCX), Use);
+                v(&mut rr(RDI), Def);
+                v(&mut rr(RCX), Def);
             }
         }
     }
@@ -1453,6 +1481,8 @@ impl MInst {
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
+                | MInst::RepMovsb
+                | MInst::RepStosb
                 | MInst::Prefetch { .. }
                 | MInst::Setcc { .. }
                 | MInst::Cmov { .. }

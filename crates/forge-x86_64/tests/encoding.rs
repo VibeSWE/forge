@@ -322,7 +322,8 @@ fn cases() -> Vec<Case> {
     t.c(MInst::MovImm { sz: L, rd: rdi, value: 0xffff_ffff }, "mov edi, 0xffffffff");
     t.c(MInst::MovImm { sz: Q, rd: rdx, value: 0x7fff_ffff }, "mov edx, 0x7fffffff");
     t.c(MInst::MovImm { sz: Q, rd: r15, value: 0xffff_ffff }, "mov r15d, 0xffffffff");
-    t.c(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "mov rbx, -1");
+    t.c(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "xor ebx, ebx; dec rbx");
+    t.live(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "mov rbx, -1");
     t.c(MInst::MovImm { sz: Q, rd: r14, value: -0x8000_0000i64 as u64 }, "mov r14, -0x80000000");
     t.c(MInst::MovImm { sz: Q, rd: rax, value: -2i64 as u64 }, "mov rax, -2");
     t.c(MInst::MovImm { sz: Q, rd: rsi, value: 0x1_0000_0000 }, "movabs rsi, 0x100000000");
@@ -3386,6 +3387,12 @@ fn bmi_movbe_and_vex2_encodings_match_clang() {
     push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [0x1234_5678_1234_5678; 4] }, false, true, "vbroadcastss ymm3, dword ptr [rip]");
     push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [0x1234_5678_9abc_def0; 4] }, false, true, "vbroadcastsd ymm3, qword ptr [rip]");
     push_avx(&mut cases, MInst::VConst256 { rd: x(3), bits: [1, 2, 1, 2] }, true, true, "vbroadcasti128 ymm3, xmmword ptr [rip]");
+
+    // 8. Wave 4: `rep movsb`, `rep stosb`, `MemKind::SetZero`, and `-1` `xor+dec`.
+    push(&mut cases, MInst::RepMovsb, "rep movsb");
+    push(&mut cases, MInst::RepStosb, "rep stosb");
+    push_avx(&mut cases, MInst::MemInline { kind: MemKind::SetZero, dst: rdi, src: rdi, len: 32 }, true, true, "vxorps xmm15, xmm15, xmm15; vmovups ymmword ptr [rdi], ymm15");
+    push(&mut cases, MInst::MovImm { sz: Sz::Q, rd: rax, value: u64::MAX }, "xor eax, eax; dec rax");
 
     check_bytes("bmi-movbe-vex2", &cases);
 }

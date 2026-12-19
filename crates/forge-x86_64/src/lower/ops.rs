@@ -3010,10 +3010,8 @@ impl<'a> Lower<'a> {
             {
                 let norm = if let Some(k) = self.iconst(q) {
                     self.iconst(p).is_none().then_some((p, q, k, cc))
-                } else if let Some(k) = self.iconst(p) {
-                    Some((q, p, k, cc.swap()))
                 } else {
-                    None
+                    self.iconst(p).map(|k| (q, p, k, cc.swap()))
                 };
                 if let Some((x, k_val, k, norm_cc)) = norm {
                     let eff_cc = if ones_if_true { norm_cc } else { norm_cc.inverse() };
@@ -4776,7 +4774,7 @@ impl<'a> Lower<'a> {
         // `mov` tails for 24, 40, and 56-byte copies instead of overlapping
         // 16-byte `movups`, which cause STLF stalls on Zen 4).
         if let Some(n) = self.iconst(len)
-            && super::memop_uses_amode(kind, n, chunk)
+            && super::memop_uses_amode(kind, n, chunk, self.c.min_size)
         {
             self.consume(len);
             let n = n as i32;
@@ -4860,11 +4858,51 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // Under `-Oz` (`min_size`), emit compact 2-byte `rep movsb` / `rep stosb`
+        // for medium constant-size non-overlapping `Copy` / `Set` (33..=512 bytes)
+        // instead of 6..16 unrolled `vmovups` instructions (~45-110B -> ~13-15B).
+        // `MemOpKind::Move` (`memmove`) is strictly excluded (`wave4_memops_and_opts.lean` §1.2).
+        if self.c.min_size
+            && let Some(n) = self.iconst(len)
+            && (33..=512).contains(&n)
+            && matches!(kind, MemOpKind::Copy | MemOpKind::Set)
+        {
+            self.consume(len);
+            let d = self.reg(dst);
+            match kind {
+                MemOpKind::Copy => {
+                    let s = self.reg(src);
+                    self.emit(MInst::Mov { rd: rr(RDI), rm: d });
+                    self.emit(MInst::Mov { rd: rr(RSI), rm: s });
+                    self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RCX), value: n });
+                    self.emit(MInst::RepMovsb);
+                }
+                MemOpKind::Set => {
+                    let byte_val = self.iconst(src);
+                    let s_reg = if byte_val.is_some() {
+                        self.consume(src);
+                        None
+                    } else {
+                        Some(self.reg(src))
+                    };
+                    self.emit(MInst::Mov { rd: rr(RDI), rm: d });
+                    if let Some(byte) = byte_val {
+                        self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RAX), value: byte & 0xff });
+                    } else {
+                        self.emit(MInst::Mov { rd: rr(RAX), rm: s_reg.unwrap() });
+                    }
+                    self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RCX), value: n });
+                    self.emit(MInst::RepStosb);
+                }
+                MemOpKind::Move => unreachable!(),
+            }
+            return Ok(());
+        }
         // Remaining inline cases: 0-byte copies, <=15-byte memmove, and memset.
         let inline = match (kind, self.iconst(len)) {
             (MemOpKind::Move, Some(n)) => n <= 16 && n != 3,
-            (MemOpKind::Copy, Some(n)) => n <= 8 * chunk,
-            (_, Some(n)) => n <= 128,
+            (MemOpKind::Copy, Some(n)) => n <= if self.c.min_size { 32 } else { 8 * chunk },
+            (MemOpKind::Set, Some(n)) => n <= if self.c.min_size { 32 } else { 128 },
             _ => false,
         };
         if inline {
@@ -4880,17 +4918,22 @@ impl<'a> Lower<'a> {
                 MemOpKind::Copy => (MemKind::Copy, self.reg(src)),
                 MemOpKind::Move => (MemKind::Move, self.reg(src)),
                 MemOpKind::Set => {
-                    let s = if let Some(byte) = self.iconst(src) {
+                    if self.iconst(src) == Some(0) && n >= 16 {
                         self.consume(src);
-                        self.load_const(Sz::Q, (byte & 0xff).wrapping_mul(0x0101_0101_0101_0101))
+                        (MemKind::SetZero, rr(RAX))
                     } else {
-                        let b = self.ext32(src, false);
-                        let k = self.load_const(Sz::Q, 0x0101_0101_0101_0101);
-                        let t = self.new_int();
-                        self.emit(MInst::Alu { op: AluOp::Imul, sz: Sz::Q, flags: false, rd: t, rn: b, rm: k });
-                        t
-                    };
-                    (MemKind::Set, s)
+                        let s = if let Some(byte) = self.iconst(src) {
+                            self.consume(src);
+                            self.load_const(Sz::Q, (byte & 0xff).wrapping_mul(0x0101_0101_0101_0101))
+                        } else {
+                            let b = self.ext32(src, false);
+                            let k = self.load_const(Sz::Q, 0x0101_0101_0101_0101);
+                            let t = self.new_int();
+                            self.emit(MInst::Alu { op: AluOp::Imul, sz: Sz::Q, flags: false, rd: t, rn: b, rm: k });
+                            t
+                        };
+                        (MemKind::Set, s)
+                    }
                 }
             };
             self.emit(MInst::MemInline { kind: mk, dst: d, src: s, len: n as u32 });

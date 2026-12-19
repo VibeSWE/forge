@@ -4658,7 +4658,6 @@ fn emit_body(
             let flags_live = flags_after[i as usize];
             em.gap_flags_live = mi.reads_flags() || (flags_live && mi.keeps_flags());
             while ek < edits.len() && edits[ek].gap == i {
-                em.r11_const = None;
                 let e = edits[ek];
                 if track_dirty && edit_uses_ymm(&e, lc, em.remat_def, wide) {
                     em.dirty_upper = true;
@@ -4669,6 +4668,16 @@ fn emit_body(
                 {
                     ek += n;
                     continue;
+                }
+                // Only clear `r11_const` when the edit may clobber `r11` (preserves
+                // `r11_const` across `Remat(imm) -> Stack` and plain GPR/XMM moves).
+                let fscratch = e.class != RegClass::Int;
+                let may_clobber_r11 = (!fscratch && (e.to == Loc::Scratch || e.from == Loc::Scratch))
+                    || e.to == Loc::Reg(R11)
+                    || matches!(e.from, Loc::RematBase(..))
+                    || (matches!(e.from, Loc::Stack(_)) && matches!(e.to, Loc::Stack(_)) && em.xscratch_busy);
+                if may_clobber_r11 {
+                    em.r11_const = None;
                 }
                 em.emit_edit(e.from, e.to, e.class)?;
                 ek += 1;
@@ -4895,8 +4904,8 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::EvexMaskLoad { ll, .. }
         | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
-        // `mem_inline` copies through `ymm` / `zmm` in such a function.
-        MInst::MemInline { kind: MemKind::Copy, len, .. } => wide && len >= 32,
+        // `mem_inline` copies/zeroes through `ymm` / `zmm` in such a function.
+        MInst::MemInline { kind: MemKind::Copy | MemKind::SetZero, len, .. } => wide && len >= 32,
         _ => false,
     }
 }
@@ -5155,13 +5164,45 @@ enum EpilogueKind {
 }
 
 /// Conservative whitelist of `MInst`s guaranteed never to clobber scratch `r11`
-/// when `!lc.asm_regs.contains(R11)` (`wave3_abi_and_opts.lean` §1).
+/// when `!lc.asm_regs.contains(R11)` (`wave3_abi_and_opts.lean` §1, Wave 4).
 fn r11_preserving(mi: &MInst) -> bool {
     match *mi {
         MInst::StoreImm { .. } => true,
         MInst::Store { op, .. } => !matches!(op, StoreOp::F16),
         MInst::Load { op, rd, .. } => !matches!(op, LoadOp::F16) && rd.as_preg() != Some(R11),
-        MInst::Mov { rd, .. } | MInst::MovImm { rd, .. } | MInst::Lea { rd, .. } => rd.as_preg() != Some(R11),
+        MInst::Mov { rd, .. }
+        | MInst::MovImm { rd, .. }
+        | MInst::Lea { rd, .. }
+        | MInst::Ext { rd, .. }
+        | MInst::Bmi { rd, .. }
+        | MInst::BmiUn { rd, .. }
+        | MInst::Rorx { rd, .. } => rd.as_preg() != Some(R11),
+        MInst::Cmp { .. }
+        | MInst::CmpImm { .. }
+        | MInst::CmpMem { .. }
+        | MInst::CmpMemImm { .. }
+        | MInst::Test { .. }
+        | MInst::TestImm { .. }
+        | MInst::TestMem { .. }
+        | MInst::TestMemImm { .. }
+        | MInst::Bt { .. }
+        | MInst::BtImm { .. }
+        | MInst::FMov { .. }
+        | MInst::VMov { .. }
+        | MInst::FConst { .. }
+        | MInst::VConst { .. }
+        | MInst::VConst256 { .. }
+        | MInst::VAlu { .. }
+        | MInst::VexAlu256 { .. } => true,
+        MInst::Un { op: UnOp::Not | UnOp::Neg | UnOp::NegFlags | UnOp::Bswap, rd, rn, .. } => {
+            rd == rn && rd.as_preg() != Some(R11)
+        }
+        MInst::Alu { op, rd, rn, rm, .. } => {
+            rd.as_preg() != Some(R11) && (rd == rn || (rd == rm && op.commutes()))
+        }
+        MInst::AluImm { rd, rn, .. } | MInst::ShiftImm { rd, rn, .. } => {
+            rd == rn && rd.as_preg() != Some(R11)
+        }
         _ => false,
     }
 }
@@ -5334,6 +5375,19 @@ impl Emitter<'_> {
             self.b(0x6A);
             self.b(sv as i8 as u8);
             enc::op_plus_reg(self.code, false, 0x58, d);
+            return;
+        }
+        // Shrink 7-byte `movq $-1, r64` when flags are dead outside hot loops
+        // (`wave4_memops_and_opts.lean` §3): 4-byte `or $-1, r64` under `-Oz`
+        // (frameless/red-zone/Win64 where `push/pop` is unavailable), or 5-6 byte
+        // dependency-breaking `xor r32, r32; dec r64` under `-O3`.
+        if v == u64::MAX && !flags_live && !in_loop {
+            if self.min_size {
+                self.grp1_ri(1, Sz::Q, d, -1);
+                return;
+            }
+            self.grp1_rr(6, Sz::L, d, d);
+            enc::rr(self.code, 0, true, 0xFF, 1, d, 0);
             return;
         }
         // Under `-Oz` outside hot loops, shrink 10-byte `movabs` into 7-9 bytes
@@ -5911,7 +5965,7 @@ impl Emitter<'_> {
         block_end: u32,
     ) {
         let m = self.amode(mem);
-        if m.base == R11H || m.index == R11H {
+        if !peepholes() || m.base == R11H || m.index == R11H {
             self.store_imm(sz, m, imm);
             return;
         }
@@ -6718,10 +6772,13 @@ impl Emitter<'_> {
     /// and emits one 64-bit store instead of two 32-bit stores, avoiding a
     /// store-forwarding stall on a subsequent 64-bit reload.
     fn store_imm64(&mut self, m: Mem, v: u64) {
-        if v as i64 == (v as i64 as i32) as i64 {
+        if !self.scratch_busy && self.r11_const == Some(v) && m.base != R11H && m.index != R11H {
+            self.store64(R11H, m);
+        } else if v as i64 == (v as i64 as i32) as i64 {
             self.store_imm(Sz::Q, m, v as i64 as i32);
         } else if !self.scratch_busy {
             self.mov_ri(R11H, v);
+            self.r11_const = Some(v);
             self.store64(R11H, m);
         } else {
             self.store_imm(Sz::L, m, v as u32 as i32);
@@ -8978,7 +9035,18 @@ impl Emitter<'_> {
                 }
                 self.dead_end = self.pos();
             }
+            MInst::MemInline { kind: MemKind::SetZero, dst, len, .. } => {
+                self.mem_inline(MemKind::SetZero, h(dst), 0, len as i32);
+            }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
+            MInst::RepMovsb => {
+                self.b(0xF3);
+                self.b(0xA4);
+            }
+            MInst::RepStosb => {
+                self.b(0xF3);
+                self.b(0xAA);
+            }
         }
         if matches!(
             *mi,
@@ -9506,6 +9574,32 @@ impl Emitter<'_> {
                 self.store(sz, src, d(0));
                 if len > n {
                     self.store(sz, src, d(len - n));
+                }
+            }
+            MemKind::SetZero => {
+                // Zero `xscratch` directly (zeroes full XMM/YMM/ZMM width under AVX/AVX-512)
+                // and emit widest vector stores + overlapping tail (`wave4_memops_and_opts.lean` §2).
+                let x = self.frame.xscratch;
+                let widest = copy_chunk(self.frame.ymm, self.frame.zmm) as i32;
+                if widest == 64 && len >= 64 {
+                    self.vconst512(x, [0; 8]);
+                } else {
+                    self.vconst(x, [0, 0]);
+                }
+                let store_w = |me: &mut Self, w: i32, off: i32| match w {
+                    64 => me.vmovdqu512_st(x, d(off)),
+                    32 => me.vmovups256_st(x, d(off)),
+                    _ => { me.sse_m(sse::MOVUPS_ST, x, d(off)); }
+                };
+                let mut off = 0;
+                for w in [64, 32, 16] {
+                    while w <= widest && len - off >= w {
+                        store_w(self, w, off);
+                        off += w;
+                    }
+                }
+                if off < len {
+                    store_w(self, 16, len - 16);
                 }
             }
         }
@@ -10051,15 +10145,16 @@ mod tests {
         let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
         for op in [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor] {
             let alu = MInst::Alu { op, sz: Sz::Q, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+            let alu_f = MInst::Alu { op, sz: Sz::Q, flags: true, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
             let cmp = MInst::CmpImm { sz: Sz::Q, rn: tmp, imm: 0 };
-            assert_eq!(optimize(&[alu, cmp, set(Cc::Ns)], &[]), [alu, set(Cc::Ns)]);
+            assert_eq!(optimize(&[alu, cmp, set(Cc::Ns)], &[]), [alu_f, set(Cc::Ns)]);
             let narrow = MInst::Test { sz: Sz::L, rn: tmp, rm: tmp };
             assert_eq!(optimize(&[alu, narrow, set(Cc::Ne)], &[]), [alu, narrow, set(Cc::Ne)]);
             let both = [alu, test, set(Cc::E), set(Cc::B)];
             if matches!(op, AluOp::Add | AluOp::Sub) {
                 assert_eq!(optimize(&both, &[]), both);
             } else {
-                assert_eq!(optimize(&both, &[]), [alu, set(Cc::E), set(Cc::B)]);
+                assert_eq!(optimize(&both, &[]), [alu_f, set(Cc::E), set(Cc::B)]);
             }
             let clobbered = [alu, set(Cc::FEq), test, set(Cc::E)];
             assert_eq!(optimize(&clobbered, &[]), clobbered);
@@ -10074,14 +10169,16 @@ mod tests {
 
         // `andl $3, tmp` clears bit 31 and zero-extends to 64 bits: every TEST flag matches `testq`.
         let low_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 3 };
+        let low_and_f = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: true, rd: tmp, rn: rr(RDI), imm: 3 };
         for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::B, Cc::L, Cc::G] {
-            assert_eq!(optimize(&[low_and, test_q, set(cc)], &[]), [low_and, set(cc)], "{cc:?}");
+            assert_eq!(optimize(&[low_and, test_q, set(cc)], &[]), [low_and_f, set(cc)], "{cc:?}");
         }
 
         // `andl $0x8000_0003, tmp` can set bit 31 (SF=1), whereas `testq` always produces SF=0.
         let high_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 0x8000_0003u32 as i32 };
+        let high_and_f = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: true, rd: tmp, rn: rr(RDI), imm: 0x8000_0003u32 as i32 };
         for cc in [Cc::E, Cc::Ne, Cc::B, Cc::A, Cc::O, Cc::P] {
-            assert_eq!(optimize(&[high_and, test_q, set(cc)], &[]), [high_and, set(cc)], "{cc:?}");
+            assert_eq!(optimize(&[high_and, test_q, set(cc)], &[]), [high_and_f, set(cc)], "{cc:?}");
         }
         for cc in [Cc::S, Cc::Ns, Cc::L, Cc::Ge, Cc::Le, Cc::G] {
             let code = [high_and, test_q, set(cc)];
@@ -10090,14 +10187,15 @@ mod tests {
         // Dropping an earlier ZF-only `testq` must not let a later SF reader skip its own `testq`.
         assert_eq!(
             optimize(&[high_and, test_q, set(Cc::Ne), test_q, set(Cc::S)], &[]),
-            [high_and, set(Cc::Ne), test_q, set(Cc::S)],
+            [high_and_f, set(Cc::Ne), test_q, set(Cc::S)],
         );
 
         // 32-bit ADD/SUB only agree with 64-bit TEST on ZF and PF.
         for op in [AluOp::Add, AluOp::Sub] {
             let alu32 = MInst::Alu { op, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+            let alu32_f = MInst::Alu { op, sz: Sz::L, flags: true, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
             for cc in [Cc::E, Cc::Ne, Cc::P, Cc::Np] {
-                assert_eq!(optimize(&[alu32, test_q, set(cc)], &[]), [alu32, set(cc)], "{op:?} {cc:?}");
+                assert_eq!(optimize(&[alu32, test_q, set(cc)], &[]), [alu32_f, set(cc)], "{op:?} {cc:?}");
             }
             for cc in [Cc::S, Cc::Ns, Cc::B, Cc::O, Cc::L] {
                 let code = [alu32, test_q, set(cc)];
@@ -11668,10 +11766,12 @@ block0:
         let neg = MInst::Un { op: UnOp::Neg, sz: Sz::Q, rd: tmp, rn: rr(RDI) };
         let not = MInst::Un { op: UnOp::Not, sz: Sz::Q, rd: tmp, rn: rr(RDI) };
         let adc = MInst::AluImm { op: AluOp::Adc, sz: Sz::Q, flags: false, rd: tmp, rn: rr(RDI), imm: 0 };
+        let adc_f = MInst::AluImm { op: AluOp::Adc, sz: Sz::Q, flags: true, rd: tmp, rn: rr(RDI), imm: 0 };
         let sbb = MInst::Alu { op: AluOp::Sbb, sz: Sz::Q, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
-        for prod in [neg, adc, sbb] {
+        let sbb_f = MInst::Alu { op: AluOp::Sbb, sz: Sz::Q, flags: true, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+        for (prod, prod_f) in [(neg, neg), (adc, adc_f), (sbb, sbb_f)] {
             for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns] {
-                assert_eq!(optimize(&[prod, test_q, set(cc)], live_tmp), [prod, set(cc)], "{prod:?} {cc:?}");
+                assert_eq!(optimize(&[prod, test_q, set(cc)], live_tmp), [prod_f, set(cc)], "{prod:?} {cc:?}");
             }
             for cc in [Cc::B, Cc::L, Cc::O] {
                 assert_eq!(optimize(&[prod, test_q, set(cc)], live_tmp), [prod, test_q, set(cc)], "{prod:?} {cc:?}");
@@ -11895,6 +11995,64 @@ block0:
         );
         assert!(insts_ovf.iter().any(|i| matches!(i, MInst::Mul1 { signed: false, sz: Sz::Q, .. })), "{insts_ovf:?}");
         assert!(!insts_ovf.iter().any(|i| matches!(i, MInst::Mulx { .. })));
+    }
+
+    #[test]
+    fn wave4_memops_overlap_safety_and_compact_neg1() {
+        use crate::X64Isa;
+        use forge_codegen::{TargetIsa, Triple};
+        let lower_and_emit = |ir: &str| {
+            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let isa = X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+            let mut ctx = forge_codegen::CodegenContext::default();
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+            let mut lc = LowerCtx::default();
+            let feat = crate::X86Features::of(&m.decls, f);
+            lc.set_features(feat, false, false);
+            crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            (lc.insts, cf.code)
+        };
+
+        // 1. Under `-Oz`, non-overlapping 64B memcpy lowers to `RepMovsb` (`f3 a4`),
+        //    whereas 64B memmove MUST NOT lower to `RepMovsb` (overlap safety!).
+        let (cpy_oz, cpy_oz_code) = lower_and_emit(
+            "func @cpy_oz(i64, i64) export {\n  opt_size z\nblock0(dst: i64, src: i64):\n  n = iconst.i64 64\n  memcpy dst, src, n\n  return\n}\n",
+        );
+        assert!(cpy_oz.iter().any(|i| matches!(i, MInst::RepMovsb)), "expected RepMovsb under -Oz: {cpy_oz:?}");
+        assert!(cpy_oz_code.windows(2).any(|w| w == [0xF3, 0xA4]), "expected f3 a4 bytes: {cpy_oz_code:02x?}");
+
+        let (mov_oz, mov_oz_code) = lower_and_emit(
+            "func @mov_oz(i64, i64) export {\n  opt_size z\nblock0(dst: i64, src: i64):\n  n = iconst.i64 64\n  memmove dst, src, n\n  return\n}\n",
+        );
+        assert!(!mov_oz.iter().any(|i| matches!(i, MInst::RepMovsb)), "memmove must NEVER emit RepMovsb: {mov_oz:?}");
+        assert!(!mov_oz_code.windows(2).any(|w| w == [0xF3, 0xA4]), "memmove must NEVER emit f3 a4: {mov_oz_code:02x?}");
+
+        // 2. Under `-Oz`, 64B non-zero memset lowers to `RepStosb` (`f3 aa`).
+        let (set_oz, set_oz_code) = lower_and_emit(
+            "func @set_oz(i64) export {\n  opt_size z\nblock0(dst: i64):\n  v = iconst.i8 90\n  n = iconst.i64 64\n  memset dst, v, n\n  return\n}\n",
+        );
+        assert!(set_oz.iter().any(|i| matches!(i, MInst::RepStosb)), "expected RepStosb under -Oz: {set_oz:?}");
+        assert!(set_oz_code.windows(2).any(|w| w == [0xF3, 0xAA]), "expected f3 aa bytes: {set_oz_code:02x?}");
+
+        // 3. Under `-O3`, 64B zero memset lowers to `MemKind::SetZero` (vector zero stores).
+        let (zero_o3, zero_o3_code) = lower_and_emit(
+            "func @zero_o3(i64) export {\nblock0(dst: i64):\n  v = iconst.i8 0\n  n = iconst.i64 64\n  memset dst, v, n\n  return\n}\n",
+        );
+        assert!(
+            zero_o3.iter().any(|i| matches!(i, MInst::MemInline { kind: MemKind::SetZero, len: 64, .. })),
+            "expected MemKind::SetZero: {zero_o3:?}",
+        );
+        // Must contain `0f 11` (movups store) and NOT `f3 aa` (rep stosb).
+        assert!(zero_o3_code.windows(2).any(|w| w == [0x0F, 0x11]), "expected movups zero stores: {zero_o3_code:02x?}");
+        assert!(!zero_o3_code.windows(2).any(|w| w == [0xF3, 0xAA]));
+
+        // 4. Under `-Oz` in a frameless leaf (`!can_push_pop`), `movq $-1, %rax` encodes as 4-byte `or $-1, %rax` (`48 83 c8 ff`).
+        let (_, neg1_oz_code) = lower_and_emit(
+            "func @neg1_oz() -> i64 export {\n  opt_size z\nblock0:\n  v = iconst.i64 -1\n  return v\n}\n",
+        );
+        assert_eq!(neg1_oz_code, [0x48, 0x83, 0xC8, 0xFF, 0xC3], "expected `or rax, -1; ret`: {neg1_oz_code:02x?}");
     }
 
 }

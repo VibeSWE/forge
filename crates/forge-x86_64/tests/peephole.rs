@@ -31,10 +31,16 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
-/// `mov qword ptr [..], imm32` through a register without REX.B (the
-/// functions here address through `rdi`, `rsp` and `rbp`).
+/// Scalar 64-bit constant stores: `mov qword ptr [..], imm32` (`48 c7`) or
+/// cached-zero `mov qword ptr [..], r11` (`4c 89` with ModRM reg=3, mod!=3).
 fn imm_q_stores(f: &CompiledFunction) -> usize {
-    count(&f.code, &[0x48, 0xc7])
+    let imm = count(&f.code, &[0x48, 0xc7]);
+    let r11 = f
+        .code
+        .windows(3)
+        .filter(|w| w[0] == 0x4c && w[1] == 0x89 && (w[2] & 0xc0) != 0xc0 && ((w[2] >> 3) & 7) == 3)
+        .count();
+    imm + r11
 }
 /// `movups [..], xmm` (also the tail of `movss` / `movsd` stores).
 fn sse_stores(f: &CompiledFunction) -> usize {
