@@ -3921,3 +3921,189 @@ block4:
         ],
     );
 }
+
+/// Wave 12 hardware-executed tests:
+/// 1. Multi-return (3-value and 5-value) functions with an 8-byte stack local (`fr.locals == 8`)
+///    must NEVER clobber `INT_RETS[2] = RCX` in the epilogue (Parseable `FORGE_PGO_USE` fix).
+/// 2. Memory-indirect non-tail calls (`CallIndMem`, `call qword ptr [mem]`) fold single-use
+///    same-color loads and refuse to fold across an intervening aliased store.
+#[test]
+fn wave12_pgo_epilogue_and_callindmem_hardware() {
+    // 1. 3-return-value non-leaf helper with 2 callee-saved regs and 0 locals, forcing
+    //    `fr.locals == 8` alignment padding (exact shape of Parseable's `Builder::build.cold.0`!).
+    //    Before Wave 12.1, its epilogue emitted `pop rcx` (0x59) and clobbered `INT_RETS[2] = RCX`!
+    let multi_ret3_nonleaf_ir = r#"
+func @bump(i64) -> i64 local noinline {
+block0(x: i64):
+  k7 = iconst.i64 7
+  y = iadd x, k7
+  return y
+}
+func @callee3_nonleaf(i64, i64) -> i64, i64, i64 local noinline {
+block0(x: i64, z: i64):
+  y = call @bump(x)
+  w = call @bump(z)
+  a = iadd y, x
+  b = iadd w, z
+  k16 = iconst.i64 16
+  c = iadd x, k16
+  return a, b, c
+}
+func @caller3_nonleaf(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  r0, r1, r2 = call @callee3_nonleaf(x, y)
+  k10 = iconst.i64 10
+  k100 = iconst.i64 100
+  t1 = imul r1, k10
+  t2 = imul r2, k100
+  s1 = iadd r0, t1
+  s2 = iadd s1, t2
+  return s2
+}
+"#;
+    let module = forge_ir::parse::parse_module(multi_ret3_nonleaf_ir).expect("parse multi_ret3_nonleaf");
+    forge_ir::verify::verify_module(&module).expect("verify multi_ret3_nonleaf");
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let mut compiled = Vec::new();
+    for (id, body) in module.defined_funcs() {
+        let name = module.decls.func(id).name.clone();
+        let cf = isa.compile_function(&module.decls, body, &mut Default::default()).expect("compile");
+        if name == "callee3_nonleaf" {
+            // Confirm `callee3_nonleaf` emits `pop rdi` (0x5f), NEVER `pop rcx` (0x59) before `pop/ret`!
+            assert!(
+                !cf.code.windows(2).any(|w| w == [0x59, 0x5b] || w == [0x59, 0x5d] || w == [0x59, 0xc3]),
+                "callee3_nonleaf must NOT emit `pop rcx` before pop/ret: {:02x?}",
+                cf.code
+            );
+            assert!(
+                cf.code.contains(&0x5f),
+                "callee3_nonleaf with 8-byte stack local must emit `pop rdi` (0x5f): {:02x?}",
+                cf.code
+            );
+        }
+        compiled.push((name, cf));
+    }
+
+    // 2. `CallIndMem`: load function pointer from vtable `[rdi + 24]` and call non-tail;
+    //    must emit `ff 5? 18` (`call qword ptr [reg + 0x18]`).
+    let call_ind_mem_ir = r#"
+func @vtable_dispatch(i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(vtable: i64, arg: i64):
+  fp = load.i64 vtable+24
+  r = call_indirect sig0, fp(arg)
+  k5 = iconst.i64 5
+  out = iadd r, k5
+  return out
+}
+"#;
+    let cf_vtable = compile(call_ind_mem_ir);
+    assert!(
+        cf_vtable.code.windows(3).any(|w| w[0] == 0xFF && (w[1] & 0xF8) == 0x50 && w[2] == 0x18),
+        "vtable_dispatch must emit `call qword ptr [reg + 0x18]` (ff 5x 18): {:02x?}",
+        cf_vtable.code
+    );
+
+    // Negative aliasing test: store to `vtable+24` between load and call MUST NOT fold into `CallIndMem`!
+    let call_ind_alias_ir = r#"
+func @vtable_alias(i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(vtable: i64, arg: i64):
+  fp = load.i64 vtable+24
+  z = iconst.i64 0
+  store z, vtable+24
+  r = call_indirect sig0, fp(arg)
+  k5 = iconst.i64 5
+  out = iadd r, k5
+  return out
+}
+"#;
+    let cf_alias = compile(call_ind_alias_ir);
+    assert!(
+        !cf_alias.code.windows(3).any(|w| w[0] == 0xFF && (w[1] & 0xF8) == 0x50 && w[2] == 0x18),
+        "vtable_alias with intervening store must NOT fold into `call [reg + 0x18]`: {:02x?}",
+        cf_alias.code
+    );
+
+    // 3. Hardware-execute BOTH `caller3_nonleaf` (verifying `RCX` 3rd return value survives
+    //    `fr.locals == 8` epilogue) AND `vtable_dispatch` + `vtable_alias` on real x86-64!
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("forge_w12_hw_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let asm_path = dir.join("w12.s");
+    let c_path = dir.join("driver.c");
+    let bin_path = dir.join("driver");
+
+    let mut asm = String::from(".text\n");
+    let emit_fn = |asm: &mut String, name: &str, cf: &CompiledFunction, decls: Option<&forge_ir::Module>| {
+        writeln!(asm, ".p2align 4\n.globl {name}\n{name}:").unwrap();
+        let mut reloc_at: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        if let Some(m) = decls {
+            for r in &cf.relocs {
+                if let forge_codegen::RelocTarget::Func(fid) = r.target {
+                    reloc_at.insert(r.offset, m.decls.func(fid).name.clone());
+                }
+            }
+        }
+        let mut pos = 0usize;
+        while pos < cf.code.len() {
+            if let Some(target) = reloc_at.get(&(pos as u32)) {
+                writeln!(asm, "  .long {target} - . - 4").unwrap();
+                pos += 4;
+            } else {
+                writeln!(asm, "  .byte 0x{:02x}", cf.code[pos]).unwrap();
+                pos += 1;
+            }
+        }
+    };
+    for (name, cf) in &compiled {
+        emit_fn(&mut asm, name, cf, Some(&module));
+    }
+    emit_fn(&mut asm, "vtable_dispatch", &cf_vtable, None);
+    emit_fn(&mut asm, "vtable_alias", &cf_alias, None);
+    std::fs::write(&asm_path, &asm).unwrap();
+    std::fs::write(
+        &c_path,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+static uint64_t times3(uint64_t x) { return x * 3 + 1; }
+extern uint64_t caller3_nonleaf(uint64_t x, uint64_t y);
+extern uint64_t vtable_dispatch(uint64_t vtable, uint64_t arg);
+extern uint64_t vtable_alias(uint64_t vtable, uint64_t arg);
+int main(void) {
+    for (uint64_t x = 0; x < 20; x++) {
+        uint64_t got = caller3_nonleaf(x, x + 3);
+        uint64_t exp = (2 * x + 7) + 10 * (2 * (x + 3) + 7) + 100 * (x + 16);
+        if (got != exp) {
+            fprintf(stderr, "RET3 MISMATCH x=%llu got=%llu exp=%llu\n", (unsigned long long)x, (unsigned long long)got, (unsigned long long)exp);
+            return 1;
+        }
+        uint64_t vt[4] = {0, 0, 0, (uint64_t)(uintptr_t)times3};
+        uint64_t g1 = vtable_dispatch((uint64_t)(uintptr_t)vt, x);
+        if (g1 != x * 3 + 6) {
+            fprintf(stderr, "VTABLE MISMATCH x=%llu got=%llu\n", (unsigned long long)x, (unsigned long long)g1);
+            return 2;
+        }
+        uint64_t g2 = vtable_alias((uint64_t)(uintptr_t)vt, x);
+        if (g2 != x * 3 + 6 || vt[3] != 0) {
+            fprintf(stderr, "ALIAS MISMATCH x=%llu got=%llu vt3=%llu\n", (unsigned long long)x, (unsigned long long)g2, (unsigned long long)vt[3]);
+            return 3;
+        }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let status = Command::new("cc")
+        .args([c_path.to_str().unwrap(), asm_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .status()
+        .expect("cc link");
+    assert!(status.success(), "cc link failed");
+    let run_status = Command::new(&bin_path).status().expect("run driver");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run_status.success(), "Wave 12 hardware execution FAILED!");
+}

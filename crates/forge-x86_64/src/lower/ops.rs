@@ -1202,12 +1202,13 @@ impl<'a> Lower<'a> {
     /// The address of the load that reads `callee` (through `nonnull`),
     /// folded into the indirect call `call`: the load's one use, in its
     /// block, with no write to memory between them but the call's own.
-    fn loaded_target(&mut self, callee: Value, call: Inst) -> Option<AMode> {
-        // The jump reads its target after the epilogue frees the frame. A
+    fn loaded_target(&mut self, callee: Value, call: Inst, tail: bool) -> Option<AMode> {
+        // A tail jump reads its target after the epilogue frees the frame. A
         // slot's address held in a plain register (a block parameter, a
         // select, a Win64 slot aligned above 16) is no register the
         // emitter knows to read before it: such a function loads first.
-        if self.c.has_stack_addr {
+        // Non-tail `CallIndMem` executes while the frame is still live.
+        if tail && self.c.has_stack_addr {
             return None;
         }
         let f = self.f;
@@ -3486,9 +3487,9 @@ impl<'a> Lower<'a> {
             moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
-        // A tail call to what a load just read jumps through memory.
+        // An indirect call (tail or non-tail) to what a load just read calls/jumps through memory.
         let callee_mem = match target {
-            Err(v) if tail => self.loaded_target(v, inst),
+            Err(v) => self.loaded_target(v, inst, tail),
             _ => None,
         };
         let callee = match target {
@@ -3539,8 +3540,8 @@ impl<'a> Lower<'a> {
             returns_ymm,
             got,
         });
-        match (target, callee) {
-            (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
+        match (target, callee, callee_mem) {
+            (Ok(RelocTarget::Func(id)), ..) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
                 let kind = match crate::lookup_x86_intrinsic(&self.decls.func(id).name) {
                     Some((spec, _)) if spec.kind == crate::X86IntrinsicKind::RawCall => match spec.name {
                         "cpuid" => 0,
@@ -3551,8 +3552,9 @@ impl<'a> Lower<'a> {
                 };
                 self.emit(MInst::RawCall { kind, win64_args: win64, info });
             }
-            (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
-            (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
+            (Ok(t), ..) => self.emit(MInst::Call { target: t, info }),
+            (Err(_), _, Some(mem)) => self.emit(MInst::CallIndMem { mem, info }),
+            (Err(_), Some(rn), None) => self.emit(MInst::CallInd { rn, info }),
             _ => unreachable!(),
         }
         if self.c.invoke_call == Some(inst) {
@@ -6451,6 +6453,7 @@ block0(s: f64, v: v128):
                     i,
                     MInst::Call { .. }
                         | MInst::CallInd { .. }
+                        | MInst::CallIndMem { .. }
                         | MInst::RawCall { .. }
                         | MInst::Prefetch { .. }
                         | MInst::Mfence

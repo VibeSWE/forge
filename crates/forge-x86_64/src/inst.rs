@@ -1018,6 +1018,9 @@ pub enum MInst {
     /// Inline `asm!` code `LowerCtx::asm[idx]` with the register interface of `info`.
     Asm { idx: u32, info: u32 },
     CallInd { rn: Reg, info: u32 },
+    /// Non-tail indirect call through memory (`call qword ptr [mem]`): folds a
+    /// single-use, non-volatile, same-color load directly into the call.
+    CallIndMem { mem: AMode, info: u32 },
     Ret { info: u32 },
     /// Epilogue, then `jmp target`: a call in tail position.
     TailCall { target: RelocTarget, info: u32 },
@@ -1355,7 +1358,7 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
-            MInst::TailCallIndMem { mem, info } => {
+            MInst::CallIndMem { mem, info } | MInst::TailCallIndMem { mem, info } => {
                 amode(mem, &mut v);
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
@@ -1476,7 +1479,12 @@ impl MInst {
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
         match self {
-            MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::Asm { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
+            MInst::Call { info, .. }
+            | MInst::RawCall { info, .. }
+            | MInst::Asm { info, .. }
+            | MInst::CallInd { info, .. }
+            | MInst::CallIndMem { info, .. }
+            | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
             MInst::F16Cvt { .. } => Some(PRegSet::EMPTY.with(RAX).with(RCX).with(RDX)),

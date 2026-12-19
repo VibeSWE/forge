@@ -129,7 +129,7 @@ fn rewrite_pre_inst(
 ) -> bool {
     match mi {
         MInst::Call { .. }
-        | MInst::CallInd { .. }
+        | MInst::CallInd { .. } | MInst::CallIndMem { .. }
         | MInst::RawCall { .. }
         | MInst::Asm { .. }
         | MInst::Invoke { .. }
@@ -574,7 +574,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
         let mut mi = lc.insts[i as usize];
         match mi {
             MInst::Call { .. }
-            | MInst::CallInd { .. }
+            | MInst::CallInd { .. } | MInst::CallIndMem { .. }
             | MInst::RawCall { .. }
             | MInst::Asm { .. }
             | MInst::Invoke { .. }
@@ -690,7 +690,7 @@ pub(super) fn plan(
         for i in entry_mb.start..entry_mb.end {
             match lc.insts[i as usize] {
                 MInst::Call { .. }
-                | MInst::CallInd { .. }
+                | MInst::CallInd { .. } | MInst::CallIndMem { .. }
                 | MInst::RawCall { .. }
                 | MInst::Asm { .. }
                 | MInst::Invoke { .. }

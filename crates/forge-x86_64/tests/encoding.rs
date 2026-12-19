@@ -1474,6 +1474,10 @@ fn cases() -> Vec<Case> {
     t.c(MInst::CallInd { rn: r10, info: 0 }, "call r10");
     t.c(MInst::CallInd { rn: rbx, info: 0 }, "call rbx");
     t.c(MInst::CallInd { rn: r13, info: 0 }, "call r13");
+    t.c(MInst::CallIndMem { mem: AMode::Base { base: rax, disp: 0 }, info: 0 }, "call qword ptr [rax]");
+    t.c(MInst::CallIndMem { mem: AMode::Base { base: rbx, disp: 0x18 }, info: 0 }, "call qword ptr [rbx + 24]");
+    t.c(MInst::CallIndMem { mem: AMode::Base { base: r13, disp: 0 }, info: 0 }, "call qword ptr [r13]");
+    t.c(MInst::CallIndMem { mem: AMode::Index { base: r12, index: r13, shift: 3, disp: 0x20 }, info: 0 }, "call qword ptr [r12 + r13*8 + 32]");
     t.c(MInst::Trap { code: 0, after_noreturn: false }, "ud2");
     t.c(MInst::Trap { code: 7, after_noreturn: false }, "ud2");
 
