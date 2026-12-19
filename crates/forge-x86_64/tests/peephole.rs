@@ -4330,3 +4330,44 @@ block0(a: i64, b: i64):
         )],
     );
 }
+
+/// Wave 17.3: cross-block `zero_xmms` propagation + AVX 3-op `vcvtsi2sd` elides
+/// the redundant loop-body `vxorps` on `U64ToF`/`IntToF` while keeping both
+/// `< 2^63` hot path and `>= 2^63` cold stub IEEE-754 bit-exact.
+#[test]
+fn wave17_avx_u64tof_reuses_cross_block_zero_xmm_and_matches_ieee754() {
+    let ir = r#"
+func @f(i64, i64) -> i64 export target_features "avx" {
+block0(base: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  f0 = fconst.f64 0x0
+  jump block1(z, f0)
+block1(i: i64, acc: f64):
+  v = iadd base, i
+  fv = utof.f64 v
+  acc2 = fadd acc, fv
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(res: f64):
+  out = bitcast.i64 res
+  return out
+}
+"#;
+    let cf = compile(ir);
+    let mut cases = Vec::new();
+    for &(base, n) in &[
+        (0u64, 5u64),
+        (100, 10),
+        ((1u64 << 63) - 2, 5), // crosses 2^63 boundary (exercises BOTH hot path and cold stub!)
+        (u64::MAX - 3, 3),     // high >= 2^63 rounding edge cases
+    ] {
+        let mut acc = 0.0f64;
+        for i in 0..n {
+            acc += (base.wrapping_add(i)) as f64;
+        }
+        cases.push((base, n, acc.to_bits()));
+    }
+    run("wave17-avx-u64tof", &[(&cf, Run::Values(cases))]);
+}

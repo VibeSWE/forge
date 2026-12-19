@@ -2326,6 +2326,27 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 }
             }
         }
+        // Wave 17.1: 2-way exact closed-set guarded devirtualization in non-cold
+        // O2/O3 loops so both target methods can inline before late loop passes.
+        if level >= OptLevel::O2 && devirt {
+            let mut small_callees = BitSet::new(nf);
+            for (idx, body) in m.bodies.iter().enumerate() {
+                if let Some(bf) = body
+                    && bf.layout.iter().map(|&b| bf.block_insts(b).len()).sum::<usize>() <= O2_THRESHOLD
+                {
+                    small_callees.insert(idx);
+                }
+            }
+            for i in 0..nf {
+                let (fid, Some(f)) = (FuncId::new(i), m.bodies[i].as_mut()) else { continue };
+                if !f.layout_insts().any(|(_, x)| matches!(f.inst(x), InstData::CallIndirect { .. })) {
+                    continue;
+                }
+                if crate::devirt::speculate_two_way(f, fid, decls, &small_callees, &mut direct) {
+                    early_clean[i] = 0;
+                }
+            }
+        }
         let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
         direct.sort_unstable_by_key(|&(f, g)| (f.index(), g.index()));
         direct.dedup();

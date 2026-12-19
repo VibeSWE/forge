@@ -848,3 +848,77 @@ fn o1_calls_known_targets_of_helpers_and_results_directly() {
     let m = o1(&apply("(i64) -> i64", "triple", "double"), &helper_runs());
     assert!(whole(&m, "apply").contains("call_indirect"));
 }
+
+/// Wave 17.1: a loop `call_indirect` whose closed target set is exactly two
+/// small local methods (`join_two`) is guarded-devirtualized, inlined, and
+/// path-specialized with zero remaining `call_indirect`.
+#[test]
+fn two_way_closed_loop_devirtualizes_and_inlines_both_methods() {
+    let src = format!(
+        r#"
+func @sq_area(i64) -> i64 local {{
+block0(p: i64):
+  x = load.i64 notrap aligned p
+  r = imul x, x
+  return r
+}}
+func @rect_area(i64) -> i64 local {{
+block0(p: i64):
+  x = load.i64 notrap aligned p
+  y = load.i64 notrap aligned p+8
+  r = imul x, y
+  return r
+}}
+{vt_sq}
+{vt_rect}
+data @sq_val local rodata align 8 = "0700000000000000"
+data @rect_val local rodata align 8 = "05000000000000000900000000000000"
+func @join_two(i64, i64, i64) -> i64 local noinline {{
+  ro_args 0 8 1 16
+  deref_args 0 8 1 16
+  noalias_args 0 1
+  sig0 = (i64) -> i64
+block0(a: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ugt n, i
+  brif go, block5, block6
+block2:
+  v7 = symbol_addr @vt_sq
+  jump block4(a, v7)
+block3:
+  v8 = symbol_addr @vt_rect
+  jump block4(b, v8)
+block4(obj: i64, vt: i64):
+  m = load.i64 notrap aligned readonly vt+24
+  val = call_indirect sig0, m(obj)
+  t = iadd i, val
+  acc2 = bxor acc, t
+  jump block1(i2, acc2)
+block5:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  mask = iconst.i64 3
+  rem = band i, mask
+  brif rem, block3, block2
+block6:
+  return acc
+}}
+func @drive(i64) -> i64 export {{
+block0(n: i64):
+  a = symbol_addr @sq_val
+  b = symbol_addr @rect_val
+  r = call @join_two(a, b, n)
+  return r
+}}
+"#,
+        vt_sq = table("vt_sq", "local rodata", &["0", "8", "8", "@sq_area"]),
+        vt_rect = table("vt_rect", "local rodata", &["0", "16", "8", "@rect_area"]),
+    );
+    let runs: Vec<(&str, Vec<Val>)> = [0u64, 1, 2, 4, 5, 10].iter().map(|&n| ("drive", u(&[n]))).collect();
+    let m = opt(&src, &runs);
+    let t = whole(&m, "join_two");
+    assert!(!t.contains("call_indirect"), "2-way loop call_indirect must devirtualize:\n{t}");
+    assert!(!t.contains("call @"), "both tiny methods must inline into join_two:\n{t}");
+}

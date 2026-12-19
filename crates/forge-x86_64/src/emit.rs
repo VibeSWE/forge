@@ -360,6 +360,9 @@ struct U64ToFStub {
     resume_off: u32,
     /// Source location active at the `MInst::U64ToF` site (for `.debug_line`).
     loc: u64,
+    /// True when the hot path elided `vxorps d, d, d` via AVX 3-op `vcvtsi2s{s,d}`
+    /// using another known-zero XMM register, so the cold stub must clear `d`.
+    need_xor: bool,
 }
 
 /// Out-of-line NaN slow path for `MInst::FMinMax`, emitted after the function's
@@ -467,6 +470,9 @@ struct Emitter<'a> {
     last_flags: Option<MInst>,
     /// Intra-block bitmask of hardware XMM/YMM registers (`0..15`) currently
     /// known to hold all-zeros (`wave7_spill_zero_and_bits.lean` §3).
+    /// Bitmask of XMM registers (`0..16`) guaranteed to have bits `[127:64] == 0`
+    /// (`wave17_devirt_select_licm_avx_inttof.lean` T14, safe as AVX `vcvtsi2sd` `vvvv`).
+    zero_hi64_xmms: u16,
     zero_xmms: u16,
     rsp_bias: i32,
     num_insts: u32,
@@ -2004,6 +2010,7 @@ fn emit_once(
         reg_const: [None; 16],
         reg_eq: [0; 16],
         last_flags: None,
+        zero_hi64_xmms: 0,
         zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
@@ -7054,7 +7061,10 @@ fn emit_body(
         zero_regs: u16,
         u8_regs: u16,
         u32_regs: u16,
-        zero_xmms: u16,
+        /// Bitmask of XMM registers (`0..16`) guaranteed to have bits `[127:64] == 0`
+    /// (`wave17_devirt_select_licm_avx_inttof.lean` T14, safe as AVX `vcvtsi2sd` `vvvv`).
+    zero_hi64_xmms: u16,
+    zero_xmms: u16,
         reg_const: [Option<u64>; 16],
         reg_eq: [u16; 16],
         last_flags: Option<MInst>,
@@ -7183,6 +7193,22 @@ fn emit_body(
     if let Some(&first_li) = post_live.first() {
         bump(&mut pred_count, &mut sole_pred, lc.mblocks[first_li].id, NONE, 2);
     }
+    // Wave 17.3: Cross-block `zero_xmms` / `zero_hi64_xmms` meet dataflow for AVX
+    // `IntToF`/`U64ToF` (`wave17_devirt_select_licm_avx_inttof.lean` T13–T20).
+    let (zero_xmms_in, zero_hi64_in) = if em.frame.avx && peepholes() {
+        compute_zero_xmms_in(
+            lc,
+            edits,
+            em.remat_def,
+            em.frame.xscratch,
+            post_live,
+            forward,
+            shrink,
+            num_ids,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut seen_loop = vec![false; lc.loop_parent.len()];
     let mut prev_fallthrough_ir_block = NONE;
     let mut prev_shared_tail = false;
@@ -7269,6 +7295,7 @@ fn emit_body(
             em.zero_regs = st.zero_regs;
             em.u8_regs = st.u8_regs;
             em.u32_regs = st.u32_regs;
+            em.zero_hi64_xmms = st.zero_hi64_xmms;
             em.zero_xmms = st.zero_xmms;
             em.reg_const = st.reg_const;
             em.reg_eq = st.reg_eq;
@@ -7279,6 +7306,14 @@ fn emit_body(
         };
         if !restored {
             em.reset_gpr_state();
+            if let Some(&z) = zero_xmms_in.get(mb.id as usize) {
+                em.zero_xmms = z;
+            }
+            if let Some(&zh) = zero_hi64_in.get(mb.id as usize) {
+                em.zero_hi64_xmms = zh;
+            }
+        } else if let Some(&zh) = zero_hi64_in.get(mb.id as usize) {
+            em.zero_hi64_xmms = zh | em.zero_xmms;
         }
         let r11_free = !lc.asm_regs.contains(R11);
         for i in mb.start..mb.end {
@@ -7586,6 +7621,7 @@ fn emit_body(
                     zero_regs: em.zero_regs,
                     u8_regs: em.u8_regs,
                     u32_regs: em.u32_regs,
+                    zero_hi64_xmms: em.zero_hi64_xmms,
                     zero_xmms: em.zero_xmms,
                     reg_const: em.reg_const,
                     reg_eq: em.reg_eq,
@@ -7621,6 +7657,347 @@ fn edit_uses_ymm(e: &forge_codegen::Edit, lc: &LowerCtx, remat_def: &[u32], wide
         }
         _ => true,
     }
+}
+
+/// Cross-block forward meet dataflow computing, for each block ID, the bitmask
+/// of XMM registers (`0..16`) guaranteed to hold all-zero bits on EVERY path
+/// entering that block (`wave17_devirt_select_licm_avx_inttof.lean` T13–T20).
+/// Only runs when AVX peepholes are active and the function contains an
+/// `IntToF` or `U64ToF` instruction.
+#[allow(clippy::too_many_arguments)]
+fn compute_zero_xmms_in(
+    lc: &LowerCtx,
+    edits: &[forge_codegen::Edit],
+    remat_def: &[u32],
+    xscratch: u8,
+    post_live: &[usize],
+    forward: &[u32],
+    shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
+    num_ids: usize,
+) -> (Vec<u16>, Vec<u16>) {
+    let has_int_to_f = post_live.iter().any(|&li| {
+        let mb = &lc.mblocks[li];
+        lc.insts[mb.start as usize..mb.end as usize]
+            .iter()
+            .any(|m| matches!(m, MInst::IntToF { .. } | MInst::U64ToF { .. }))
+    });
+    if !has_int_to_f {
+        return (Vec::new(), Vec::new());
+    }
+    let is_zero_const_inst = |mi: &MInst| match *mi {
+        MInst::FConst { bits, .. } => bits == 0,
+        MInst::VConst { bits, .. } => bits == [0, 0],
+        MInst::VConst256 { bits, .. } => bits == [0, 0, 0, 0],
+        MInst::VConst512 { idx, .. } => lc.consts512[idx as usize] == [0; 8],
+        _ => false,
+    };
+    let is_hi64_zero_const_inst = |mi: &MInst| {
+        is_zero_const_inst(mi)
+            || matches!(
+                *mi,
+                MInst::FConst { sz: FSz::S | FSz::D, .. } | MInst::Load { op: LoadOp::F32 | LoadOp::F64, .. }
+            )
+    };
+    let mut gen_z = vec![0u16; num_ids];
+    let mut gen_hi64 = vec![0u16; num_ids];
+    let mut kill = vec![0xFFFFu16; num_ids];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); num_ids];
+    let mut pinned_zero = vec![false; num_ids];
+
+    let apply_edit = |e: &forge_codegen::Edit, g: &mut u16, gh: &mut u16, k: &mut u16| {
+        if e.class == RegClass::Int {
+            return;
+        }
+        if let Loc::Reg(to_p) = e.to
+            && is_xmm(to_p)
+            && !is_upper(to_p)
+        {
+            let bit = 1u16 << hw(to_p);
+            match e.from {
+                Loc::Reg(from_p) if from_p == to_p => {}
+                Loc::Reg(from_p) if is_xmm(from_p) && !is_upper(from_p) => {
+                    let sbit = 1u16 << hw(from_p);
+                    *k |= bit;
+                    if (*g & sbit) != 0 {
+                        *g |= bit;
+                    } else {
+                        *g &= !bit;
+                    }
+                    if (*gh & sbit) != 0 {
+                        *gh |= bit;
+                    } else {
+                        *gh &= !bit;
+                    }
+                }
+                Loc::Remat(v) => {
+                    let di = remat_def.get(v as usize).copied().unwrap_or(NONE);
+                    *k |= bit;
+                    if di != NONE && lc.insts.get(di as usize).is_some_and(is_zero_const_inst) {
+                        *g |= bit;
+                        *gh |= bit;
+                    } else if di != NONE && lc.insts.get(di as usize).is_some_and(is_hi64_zero_const_inst) {
+                        *g &= !bit;
+                        *gh |= bit;
+                    } else {
+                        *g &= !bit;
+                        *gh &= !bit;
+                    }
+                }
+                _ => {
+                    *k |= bit;
+                    *g &= !bit;
+                    *gh &= !bit;
+                }
+            }
+        }
+    };
+
+    for &li in post_live {
+        let mb = &lc.mblocks[li];
+        let id = mb.id as usize;
+        let mut g = 0u16;
+        let mut gh = 0u16;
+        let mut k = 1u16 << xscratch;
+        let mut ek = edits.partition_point(|e| e.gap < mb.start);
+        for i in mb.start..mb.end {
+            while ek < edits.len() && edits[ek].gap == i {
+                apply_edit(&edits[ek], &mut g, &mut gh, &mut k);
+                ek += 1;
+            }
+            let mi = lc.insts[i as usize];
+            match mi {
+                MInst::Call { .. }
+                | MInst::CallInd { .. }
+                | MInst::CallIndMem { .. }
+                | MInst::Invoke { .. }
+                | MInst::TailCall { .. }
+                | MInst::TailCallInd { .. }
+                | MInst::TailCallIndMem { .. }
+                | MInst::Asm { .. }
+                | MInst::TlsAddr { .. }
+                | MInst::TlsLoad { .. }
+                | MInst::TlsStore { .. } => {
+                    k = 0xFFFF;
+                    g = 0;
+                    gh = 0;
+                }
+                MInst::FConst { rd, bits: 0, .. }
+                | MInst::VConst { rd, bits: [0, 0], .. }
+                | MInst::VConst256 { rd, bits: [0, 0, 0, 0], .. } => {
+                    let p = rd.to_preg();
+                    if is_xmm(p) && !is_upper(p) {
+                        let bit = 1u16 << hw(p);
+                        k |= bit;
+                        g |= bit;
+                        gh |= bit;
+                    }
+                }
+                MInst::VConst512 { rd, idx } if lc.consts512[idx as usize] == [0; 8] => {
+                    let p = rd.to_preg();
+                    if is_xmm(p) && !is_upper(p) {
+                        let bit = 1u16 << hw(p);
+                        k |= bit;
+                        g |= bit;
+                        gh |= bit;
+                    }
+                }
+                MInst::FConst { sz: FSz::S | FSz::D, rd, .. }
+                | MInst::Load { op: LoadOp::F32 | LoadOp::F64, rd, .. }
+                | MInst::GprToXmm { rd, .. } => {
+                    let p = rd.to_preg();
+                    if is_xmm(p) && !is_upper(p) {
+                        let bit = 1u16 << hw(p);
+                        k |= bit;
+                        g &= !bit;
+                        gh |= bit;
+                    }
+                }
+                MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
+                    let (dp, sp) = (rd.to_preg(), rn.to_preg());
+                    if dp != sp && is_xmm(dp) && !is_upper(dp) {
+                        let bit = 1u16 << hw(dp);
+                        k |= bit;
+                        if is_xmm(sp) && !is_upper(sp) {
+                            let sbit = 1u16 << hw(sp);
+                            if (g & sbit) != 0 { g |= bit; } else { g &= !bit; }
+                            if (gh & sbit) != 0 { gh |= bit; } else { gh &= !bit; }
+                        } else {
+                            g &= !bit;
+                            gh &= !bit;
+                        }
+                    }
+                }
+                _ => {
+                    let mut tmp = mi;
+                    tmp.visit_operands(&lc.call_infos, &mut |r, kind| {
+                        if kind != OperandKind::Use {
+                            let p = r.to_preg();
+                            if is_xmm(p) && !is_upper(p) {
+                                let bit = 1u16 << hw(p);
+                                k |= bit;
+                                g &= !bit;
+                                gh &= !bit;
+                            }
+                        }
+                    });
+                    if let Some(clob) = mi.clobbers(&lc.call_infos) {
+                        for p in clob.iter() {
+                            if is_xmm(p) && !is_upper(p) {
+                                let bit = 1u16 << hw(p);
+                                k |= bit;
+                                g &= !bit;
+                                gh &= !bit;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        while ek < edits.len() && edits[ek].gap == mb.end {
+            apply_edit(&edits[ek], &mut g, &mut gh, &mut k);
+            ek += 1;
+        }
+        gen_z[id] = g;
+        gen_hi64[id] = gh;
+        kill[id] = k;
+    }
+
+    // Entry and shrink-wrap pre-block targets cannot assume any zero XMMs.
+    if let Some(&first_li) = post_live.first() {
+        pinned_zero[lc.mblocks[first_li].id as usize] = true;
+    }
+    if let Some(plan) = shrink {
+        for pb in &plan.pre_blocks {
+            if let Some(&(_, last)) = pb.insts.last() {
+                let mut pin = |t: u32| {
+                    let id = plan.pre_forward[t as usize] as usize;
+                    if id < num_ids {
+                        pinned_zero[id] = true;
+                    }
+                };
+                match last {
+                    MInst::Jump { target } => pin(target),
+                    MInst::CondBr { taken, not_taken, .. } => {
+                        pin(taken);
+                        pin(not_taken);
+                    }
+                    MInst::CmpBr3 { lt, eq, gt } => {
+                        pin(lt);
+                        pin(eq);
+                        pin(gt);
+                    }
+                    MInst::JumpTable { start, len, .. } => {
+                        for &t in &lc.jt_targets[start as usize..(start + len) as usize] {
+                            pin(t);
+                        }
+                    }
+                    MInst::Invoke { normal, pad, .. } => {
+                        pin(normal);
+                        pin(pad);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (p, &li) in post_live.iter().enumerate() {
+        let mb = &lc.mblocks[li];
+        let from = mb.id;
+        let last = lc.insts[mb.end as usize - 1];
+        let mut add_edge = |to_id: u32, pin: bool| {
+            let tid = to_id as usize;
+            if tid >= num_ids {
+                return;
+            }
+            if pin {
+                pinned_zero[tid] = true;
+            } else if !preds[tid].contains(&from) {
+                preds[tid].push(from);
+            }
+        };
+        match last {
+            MInst::Jump { target } => add_edge(forward[target as usize], false),
+            MInst::CondBr { taken, not_taken, .. } => {
+                add_edge(forward[taken as usize], false);
+                add_edge(forward[not_taken as usize], false);
+            }
+            MInst::CmpBr3 { lt, eq, gt } => {
+                add_edge(forward[lt as usize], false);
+                add_edge(forward[eq as usize], false);
+                add_edge(forward[gt as usize], false);
+            }
+            MInst::JumpTable { start, len, .. } => {
+                for &t in &lc.jt_targets[start as usize..(start + len) as usize] {
+                    add_edge(forward[t as usize], true);
+                }
+            }
+            MInst::Invoke { normal, pad, .. } => {
+                add_edge(forward[normal as usize], true);
+                add_edge(forward[pad as usize], true);
+            }
+            MInst::Ret { .. }
+            | MInst::TailCall { .. }
+            | MInst::TailCallInd { .. }
+            | MInst::TailCallIndMem { .. }
+            | MInst::Trap { .. } => {}
+            _ => {
+                if let Some(&nli) = post_live.get(p + 1) {
+                    add_edge(lc.mblocks[nli].id, false);
+                }
+            }
+        }
+    }
+
+    let mut in_zero = vec![0u16; num_ids];
+    let mut out_zero = vec![0u16; num_ids];
+    let mut in_hi64 = vec![0u16; num_ids];
+    let mut out_hi64 = vec![0u16; num_ids];
+    for &li in post_live {
+        let id = lc.mblocks[li].id as usize;
+        if !pinned_zero[id] && !preds[id].is_empty() {
+            in_zero[id] = 0xFFFF;
+            in_hi64[id] = 0xFFFF;
+        }
+        out_zero[id] = (in_zero[id] & !kill[id]) | gen_z[id];
+        out_hi64[id] = (in_hi64[id] & !kill[id]) | gen_hi64[id];
+    }
+    for _ in 0..16 {
+        let mut changed = false;
+        for &li in post_live {
+            let id = lc.mblocks[li].id as usize;
+            if !pinned_zero[id] && !preds[id].is_empty() {
+                let mut m = 0xFFFFu16;
+                let mut mh = 0xFFFFu16;
+                for &pr in &preds[id] {
+                    m &= out_zero[pr as usize];
+                    mh &= out_hi64[pr as usize];
+                }
+                if m != in_zero[id] {
+                    in_zero[id] = m;
+                    changed = true;
+                }
+                if mh != in_hi64[id] {
+                    in_hi64[id] = mh;
+                    changed = true;
+                }
+            }
+            let o = (in_zero[id] & !kill[id]) | gen_z[id];
+            if o != out_zero[id] {
+                out_zero[id] = o;
+                changed = true;
+            }
+            let oh = (in_hi64[id] & !kill[id]) | gen_hi64[id];
+            if oh != out_hi64[id] {
+                out_hi64[id] = oh;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (in_zero, in_hi64)
 }
 
 /// Abstract 1-bit `dirty_upper` transfer function (`agent_03_x86_frames.lean` §3).
@@ -8895,6 +9272,7 @@ impl Emitter<'_> {
         self.u8_regs = 0;
         self.u32_regs = 0;
         self.zero_xmms = 0;
+        self.zero_hi64_xmms = 0;
         self.reg_const = [None; 16];
         self.reg_eq = [0; 16];
         self.last_flags = None;
@@ -9355,6 +9733,7 @@ impl Emitter<'_> {
                     g &= g - 1;
                 }
                 self.zero_xmms &= !clr_x;
+                self.zero_hi64_xmms &= !clr_x;
                 if !r11_preserving(mi) {
                     self.clear_gpr_known(R11H);
                 }
@@ -9576,6 +9955,14 @@ impl Emitter<'_> {
                 if !preserves_xscratch {
                     self.zero_xmms &= !(1u16 << self.frame.xscratch);
                 }
+            }
+            MInst::U64ToF { rd, .. } => {
+                let saved_zero_xmms = self.zero_xmms;
+                let saved_hi64 = self.zero_hi64_xmms;
+                let d = hw(rd.to_preg());
+                self.reset_gpr_state();
+                self.zero_xmms = saved_zero_xmms & !(1u16 << d);
+                self.zero_hi64_xmms = saved_hi64 & !(1u16 << d);
             }
             _ => {
                 self.reset_gpr_state();
@@ -11108,7 +11495,10 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_u64tof_slow_path(&mut self, fsz: FSz, d: u8, n: u8) {
+    fn emit_u64tof_slow_path(&mut self, fsz: FSz, d: u8, n: u8, need_xor: bool) {
+        if need_xor {
+            self.sse(sse::XORPS, d, d);
+        }
         self.mov_rr(Sz::Q, R11H, n);
         self.shift_imm(ShOp::Shr, Sz::Q, R11H, 1);
         let even = self.jcc8(Cc::Ae);
@@ -11136,7 +11526,7 @@ impl Emitter<'_> {
             if dbg {
                 self.row(stub.loc);
             }
-            self.emit_u64tof_slow_path(stub.fsz, stub.d, stub.n);
+            self.emit_u64tof_slow_path(stub.fsz, stub.d, stub.n, stub.need_xor);
             self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
         }
     }
@@ -12611,12 +13001,48 @@ impl Emitter<'_> {
             }
             MInst::IntToF { isz, fsz, rd, rn } => {
                 let d = h(rd);
-                self.sse(sse::XORPS, d, d);
-                self.cvtsi2f(isz, fsz, d, h(rn));
+                if self.frame.avx && peepholes() {
+                    let clean_mask = if fsz == FSz::D {
+                        self.zero_xmms | self.zero_hi64_xmms
+                    } else {
+                        self.zero_xmms
+                    };
+                    let other_zero = clean_mask & !(1u16 << d);
+                    if other_zero != 0 {
+                        self.cvtsi2f_src(isz, fsz, d, other_zero.trailing_zeros() as u8, h(rn));
+                    } else if (clean_mask & (1u16 << d)) != 0 {
+                        self.cvtsi2f_src(isz, fsz, d, d, h(rn));
+                    } else {
+                        self.sse(sse::XORPS, d, d);
+                        self.cvtsi2f(isz, fsz, d, h(rn));
+                    }
+                } else {
+                    self.sse(sse::XORPS, d, d);
+                    self.cvtsi2f(isz, fsz, d, h(rn));
+                }
             }
             MInst::U64ToF { fsz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
-                self.sse(sse::XORPS, d, d);
+                let (src_opt, need_slow_xor) = if self.frame.avx && peepholes() {
+                    let clean_mask = if fsz == FSz::D {
+                        self.zero_xmms | self.zero_hi64_xmms
+                    } else {
+                        self.zero_xmms
+                    };
+                    let other_zero = clean_mask & !(1u16 << d);
+                    if other_zero != 0 {
+                        (Some(other_zero.trailing_zeros() as u8), true)
+                    } else if (clean_mask & (1u16 << d)) != 0 {
+                        (Some(d), fsz == FSz::D && (self.zero_xmms & (1u16 << d)) == 0)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
+                if src_opt.is_none() {
+                    self.sse(sse::XORPS, d, d);
+                }
                 self.test_rr(Sz::Q, n, n);
                 if self.allow_cold_stubs && !self.in_pre_prologue {
                     let (ord, short) = self.branch_ord(NONE);
@@ -12629,15 +13055,31 @@ impl Emitter<'_> {
                         self.b(0x80 + Cc::S.enc());
                         self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
                     }
-                    self.cvtsi2f(Sz::Q, fsz, d, n);
+                    if let Some(src) = src_opt {
+                        self.cvtsi2f_src(Sz::Q, fsz, d, src, n);
+                    } else {
+                        self.cvtsi2f(Sz::Q, fsz, d, n);
+                    }
                     let resume_off = self.pos();
-                    self.u64tof_stubs.push(U64ToFStub { fsz, d, n, js_fixup, resume_off, loc: self.cur_row });
+                    self.u64tof_stubs.push(U64ToFStub {
+                        fsz,
+                        d,
+                        n,
+                        js_fixup,
+                        resume_off,
+                        loc: self.cur_row,
+                        need_xor: need_slow_xor,
+                    });
                 } else {
                     let big = self.jcc8(Cc::S);
-                    self.cvtsi2f(Sz::Q, fsz, d, n);
+                    if let Some(src) = src_opt {
+                        self.cvtsi2f_src(Sz::Q, fsz, d, src, n);
+                    } else {
+                        self.cvtsi2f(Sz::Q, fsz, d, n);
+                    }
                     let done = self.jmp8();
                     self.bind8(big);
-                    self.emit_u64tof_slow_path(fsz, d, n);
+                    self.emit_u64tof_slow_path(fsz, d, n, need_slow_xor);
                     self.bind8(done);
                 }
             }
@@ -13195,12 +13637,7 @@ impl Emitter<'_> {
     }
     fn cvtsi2f(&mut self, isz: Sz, fsz: FSz, d: u8, n: u8) {
         if self.frame.avx {
-            let pp = match fsz {
-                FSz::S => VexPp::PF3,
-                FSz::D => VexPp::PF2,
-                FSz::H => unreachable!("f16 int conversions lower through f32"),
-            };
-            enc::vex_rr(self.code, VexMap::Of, pp, isz == Sz::Q, false, 0x2A, d, d, n);
+            self.cvtsi2f_src(isz, fsz, d, d, n);
             return;
         }
         let pfx = match fsz {
@@ -13209,6 +13646,16 @@ impl Emitter<'_> {
             FSz::H => unreachable!("f16 int conversions lower through f32"),
         };
         enc::rr(self.code, pfx, isz == Sz::Q, 0x0F2A, d, n, 0);
+    }
+    /// AVX 3-operand `vcvtsi2ss`/`vcvtsi2sd d, src, n` copying upper bits from `src`.
+    fn cvtsi2f_src(&mut self, isz: Sz, fsz: FSz, d: u8, src: u8, n: u8) {
+        debug_assert!(self.frame.avx);
+        let pp = match fsz {
+            FSz::S => VexPp::PF3,
+            FSz::D => VexPp::PF2,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
+        enc::vex_rr(self.code, VexMap::Of, pp, isz == Sz::Q, false, 0x2A, d, src, n);
     }
     /// cvt{,t}ss2si / cvt{,t}sd2si
     fn cvtf2si(&mut self, truncate: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
@@ -13793,6 +14240,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         reg_const: [None; 16],
         reg_eq: [0; 16],
         last_flags: None,
+        zero_hi64_xmms: 0,
         zero_xmms: 0,
         rsp_bias: 0,
         num_insts: 0,
@@ -16510,7 +16958,8 @@ block0:
             reg_const: [None; 16],
             reg_eq: [0; 16],
             last_flags: None,
-            zero_xmms: 0,
+            zero_hi64_xmms: 0,
+        zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
             darwin: false,
@@ -16685,7 +17134,8 @@ block0:
             reg_const: [None; 16],
             reg_eq: [0; 16],
             last_flags: None,
-            zero_xmms: 0,
+            zero_hi64_xmms: 0,
+        zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
             darwin: false,
@@ -16984,7 +17434,8 @@ block0:
             reg_const: [None; 16],
             reg_eq: [0; 16],
             last_flags: None,
-            zero_xmms: 0,
+            zero_hi64_xmms: 0,
+        zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
             darwin: false,
@@ -17145,7 +17596,8 @@ block0:
                 reg_const: [None; 16],
                 reg_eq: [0; 16],
                 last_flags: None,
-                zero_xmms: 0,
+                zero_hi64_xmms: 0,
+        zero_xmms: 0,
                 rsp_bias: 0,
                 num_insts: 0,
                 darwin: false,
@@ -17271,7 +17723,8 @@ block0:
             reg_const: [None; 16],
             reg_eq: [0; 16],
             last_flags: None,
-            zero_xmms: 0,
+            zero_hi64_xmms: 0,
+        zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
             darwin: false,
@@ -17567,7 +18020,8 @@ block0:
             reg_const: [None; 16],
             reg_eq: [0; 16],
             last_flags: None,
-            zero_xmms: 0,
+            zero_hi64_xmms: 0,
+        zero_xmms: 0,
             rsp_bias: 0,
             num_insts: 0,
             darwin: false,
@@ -17787,6 +18241,7 @@ block0:
             reg_const: [None; 16],
             reg_eq: [0; 16],
             last_flags: None,
+            zero_hi64_xmms: 0,
             zero_xmms: (1u16 << 3) | (1u16 << 15),
             rsp_bias: 0,
             num_insts: 0,
