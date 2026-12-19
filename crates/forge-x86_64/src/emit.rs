@@ -502,6 +502,9 @@ struct Emitter<'a> {
     /// Code range `[start, end)` of the last macro-fusable flag-setting instruction.
     last_fuse_start: u32,
     last_fuse_end: u32,
+    /// Whether `CF` (carry/borrow) is read by any flag consumer after the current
+    /// instruction (`wave6_perf_and_logic.lean` §2).
+    carry_live: bool,
 }
 
 /// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
@@ -1131,6 +1134,7 @@ fn emit_once(
         entry_tests: &ec.entry_tests,
         last_fuse_start: NONE,
         last_fuse_end: NONE,
+        carry_live: true,
     };
     emit_body(
         &mut em,
@@ -1973,6 +1977,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::ShiftImm { .. }
         | MInst::DoubleShift { .. }
         | MInst::Lea { .. }
+        | MInst::LeaIndex { .. }
         | MInst::Ext { .. }
         | MInst::FMov { .. }
         | MInst::VMov { .. }
@@ -2037,6 +2042,26 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
             _ => return None,
         }),
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
+        MInst::AluImm { op: AluOp::Or | AluOp::Xor, sz: sz @ (Sz::L | Sz::Q), rd, rn, imm, .. } if imm >= 0 => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let imm_bits = 32 - imm.leading_zeros();
+            (rd, rn_bits.max(imm_bits).min(sz.bits()))
+        }
+        MInst::Alu { op: AluOp::And, sz: sz @ (Sz::L | Sz::Q), rd, rn, rm, .. } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let rm_bits = rm.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.min(rm_bits).min(sz.bits()))
+        }
+        MInst::Alu { op: AluOp::Or | AluOp::Xor, sz: sz @ (Sz::L | Sz::Q), rd, rn, rm, .. } => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let rm_bits = rm.as_vreg().map_or(64, |v| widths[v.index()]);
+            (rd, rn_bits.max(rm_bits).min(sz.bits()))
+        }
+        MInst::ShiftImm { op: ShOp::Shr, sz: sz @ (Sz::L | Sz::Q), rd, rn, amt } if u32::from(amt) % sz.bits() != 0 => {
+            let rn_bits = rn.as_vreg().map_or(64, |v| widths[v.index()]);
+            let k = u32::from(amt) % sz.bits();
+            (rd, rn_bits.min(sz.bits()).saturating_sub(k))
+        }
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
         | MInst::Bmi { sz: Sz::L, rd, .. }
@@ -2044,7 +2069,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         | MInst::Rorx { sz: Sz::L, rd, .. }
         | MInst::Mulx { sz: Sz::L, hi: rd, lo: None, .. }
         | MInst::Crc32 { rd, .. }
-        | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
+        | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::LeaIndex { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } | MInst::VexMovmsk256 { rd, .. } => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
         _ => return None,
@@ -2095,6 +2120,33 @@ fn reads_within_flags(insts: &[MInst], dead: &[bool], start: usize, end: usize, 
         if !mi.keeps_flags() { break; }
     }
     true
+}
+
+/// Whether any flag consumer in `insts[start..end]` before the next flag-writing
+/// instruction reads `CF` (carry/borrow). `inc`/`dec` and `add/sub ±128` agree
+/// identically on value, `ZF`, `SF`, `PF`, and `OF` (`wave6_perf_and_logic.lean` §2).
+fn carry_live_after(insts: &[MInst], dead: &[bool], start: usize, end: usize) -> bool {
+    for (offset, &mi) in insts[start..end].iter().enumerate() {
+        if dead.get(start + offset).copied().unwrap_or(false) {
+            continue;
+        }
+        if mi.reads_flags() {
+            let reads_cf = match mi {
+                MInst::Setcc { cc, .. }
+                | MInst::Cmov { cc, .. }
+                | MInst::FCmov { cc, .. }
+                | MInst::CondBr { cc, .. } => matches!(cc, Cc::B | Cc::Ae | Cc::Be | Cc::A),
+                _ => true,
+            };
+            if reads_cf {
+                return true;
+            }
+        }
+        if !mi.keeps_flags() {
+            return false;
+        }
+    }
+    false
 }
 
 /// Hoists repeated `VAluPoolV` vector constants (`>= 2` identical constants
@@ -2364,6 +2416,7 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                         | MInst::VConst { .. }
                         | MInst::VConst256 { .. }
                         | MInst::Lea { .. }
+                        | MInst::LeaIndex { .. }
                         | MInst::Mov { .. }
                         | MInst::MovImm { .. } => {}
                         _ => break,
@@ -2673,7 +2726,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
         let mut result_flags_only = false;
         let mut no_parity = false;
         let mut zext32 = false;
-        let mut zext32_sign_clear = false;
+        let mut cur_bits = 64u32;
         for i in mb.start as usize..mb.end as usize {
             if dead[i] {
                 continue;
@@ -2715,10 +2768,35 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                         // A 32-bit ALU/shift write zero-extends `rn` to 64 bits: ZF and PF always match
                         // `testq rn, rn`, logical ops also clear CF/OF, and SF (=0 in 64 bits)
                         // matches whenever bit 31 of the result is known to be clear.
+                        let sign_clear = cur_bits <= 31;
                         Some(if no_parity {
                             FlagMask::ZeroOnly
                         } else {
-                            match (result_flags_only, zext32_sign_clear) {
+                            match (result_flags_only, sign_clear) {
+                                (false, true) => FlagMask::All,
+                                (false, false) => FlagMask::NoSign,
+                                (true, true) => FlagMask::Result,
+                                (true, false) => FlagMask::ZeroParity,
+                            }
+                        })
+                    } else if let (
+                            Some(MInst::Test { sz: Sz::L | Sz::Q, rn, rm }),
+                            MInst::Test { sz: narrow @ (Sz::B | Sz::W), rn: qn, rm: qm },
+                        ) = (cur, mi)
+                        && rn == rm
+                        && qn == rn
+                        && qm == rn
+                        && cur_bits <= narrow.bits()
+                    {
+                        flag_producer = cur_producer;
+                        // Upper bits at or above `narrow.bits()` are known zero (`wave6_perf_and_logic.lean` §3):
+                        // wide ZF and PF match `testb`/`testw`, logical ops also clear CF/OF,
+                        // and SF (= 0) matches whenever `cur_bits < narrow.bits()`.
+                        let sign_ok = cur_bits < narrow.bits();
+                        Some(if no_parity {
+                            if sign_ok { FlagMask::ZeroSign } else { FlagMask::ZeroOnly }
+                        } else {
+                            match (result_flags_only, sign_ok) {
                                 (false, true) => FlagMask::All,
                                 (false, false) => FlagMask::NoSign,
                                 (true, true) => FlagMask::Result,
@@ -2744,7 +2822,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                         result_flags_only = false;
                         no_parity = false;
                         zext32 = false;
-                        zext32_sign_clear = false;
+                        cur_bits = 64;
                     }
                 }
                 MInst::Alu { op, sz, rd, rn, rm, .. }
@@ -2754,7 +2832,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     result_flags_only = matches!(op, AluOp::Add | AluOp::Sub | AluOp::Adc | AluOp::Sbb);
                     no_parity = false;
                     zext32 = sz == Sz::L;
-                    zext32_sign_clear = false;
+                    cur_bits = unsigned_result(mi, widths).map_or(64, |(_, b)| b);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                     cur_producer = Some(i);
                     cur_cmp = if op == AluOp::Sub && rd != rn && rd != rm {
@@ -2768,7 +2846,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     result_flags_only = matches!(op, AluOp::Add | AluOp::Sub | AluOp::Adc | AluOp::Sbb);
                     no_parity = false;
                     zext32 = sz == Sz::L;
-                    zext32_sign_clear = op == AluOp::And && sz == Sz::L && imm >= 0;
+                    cur_bits = unsigned_result(mi, widths).map_or(64, |(_, b)| b);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                     cur_producer = Some(i);
                     cur_cmp = if op == AluOp::Sub && rd != rn && imm != 0 {
@@ -2782,17 +2860,17 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     result_flags_only = matches!(op, AluOp::Add | AluOp::Sub | AluOp::Adc | AluOp::Sbb);
                     no_parity = false;
                     zext32 = sz == Sz::L;
-                    zext32_sign_clear = false;
+                    cur_bits = unsigned_result(mi, widths).map_or(64, |(_, b)| b);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                     cur_producer = None;
                     cur_cmp = None;
                 }
-                MInst::ShiftImm { op: op @ (ShOp::Shl | ShOp::Shr | ShOp::Sar), sz, rd, amt, .. }
+                MInst::ShiftImm { op: ShOp::Shl | ShOp::Shr | ShOp::Sar, sz, rd, amt, .. }
                     if u32::from(amt) % sz.bits() != 0 => {
                     result_flags_only = true;
                     no_parity = false;
                     zext32 = sz == Sz::L;
-                    zext32_sign_clear = op == ShOp::Shr && sz == Sz::L;
+                    cur_bits = unsigned_result(mi, widths).map_or(64, |(_, b)| b);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                     cur_producer = None;
                     cur_cmp = None;
@@ -2801,7 +2879,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     result_flags_only = true;
                     no_parity = false;
                     zext32 = sz == Sz::L;
-                    zext32_sign_clear = false;
+                    cur_bits = unsigned_result(mi, widths).map_or(64, |(_, b)| b);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                     cur_producer = None;
                     cur_cmp = None;
@@ -2814,7 +2892,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     result_flags_only = true;
                     no_parity = true;
                     zext32 = sz == Sz::L;
-                    zext32_sign_clear = false;
+                    cur_bits = unsigned_result(mi, widths).map_or(64, |(_, b)| b);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                     cur_producer = None;
                     cur_cmp = None;
@@ -2825,7 +2903,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     cur_cmp = None;
                     no_parity = false;
                     zext32 = false;
-                    zext32_sign_clear = false;
+                    cur_bits = 64;
                 }
                 _ => {
                     let invalidates = |mi: &mut MInst, c: MInst| {
@@ -2842,7 +2920,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                         cur = None;
                         cur_producer = None;
                         zext32 = false;
-                        zext32_sign_clear = false;
+                        cur_bits = 64;
                     }
                     if let Some((c, _)) = cur_cmp && invalidates(&mut mi, c) {
                         cur_cmp = None;
@@ -4343,7 +4421,8 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::Mov { rd, .. }
         | MInst::FMov { rd, .. }
         | MInst::VMov { rd, .. }
-        | MInst::Lea { rd, .. } => rd,
+        | MInst::Lea { rd, .. }
+        | MInst::LeaIndex { rd, .. } => rd,
         _ => return None,
     };
     let p = rd.to_preg();
@@ -4795,7 +4874,16 @@ fn emit_body(
             if r11_free && let MInst::StoreImm { sz, imm, mem } = mi {
                 em.emit_store_imm_cached(sz, imm, mem, flags_live, &lc.insts, dead_inst, edits, ek, i, mb.end);
             } else {
+                em.carry_live = if flags_live
+                    && peepholes()
+                    && matches!(mi, MInst::AluImm { op: AluOp::Add | AluOp::Sub, flags: true, imm: 1 | -1 | 128, .. })
+                {
+                    carry_live_after(&lc.insts, dead_inst, i as usize + 1, mb.end as usize)
+                } else {
+                    true
+                };
                 em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
+                em.carry_live = true;
                 if !r11_preserving(&mi) {
                     em.r11_const = None;
                 }
@@ -5273,6 +5361,7 @@ fn r11_preserving(mi: &MInst) -> bool {
         MInst::Mov { rd, .. }
         | MInst::MovImm { rd, .. }
         | MInst::Lea { rd, .. }
+        | MInst::LeaIndex { rd, .. }
         | MInst::StackAddr { rd, .. }
         | MInst::SymbolAddr { rd, .. }
         | MInst::Ext { rd, .. }
@@ -7626,18 +7715,19 @@ impl Emitter<'_> {
                         (AluOp::Add, -1) | (AluOp::Sub, 1) => Some(1),
                         _ => None,
                     };
+                    let keep_cf = flags && self.carry_live;
                     match step {
-                        // `inc` / `dec` (one byte shorter): they leave the
-                        // carry flag alone, and no one reads it.
-                        Some(ext) if !flags && matches!(sz, Sz::L | Sz::Q) => {
+                        // `inc` / `dec` (one byte shorter, macro-fuses with jcc):
+                        // they leave CF alone, and no consumer reads it (`wave6_perf_and_logic.lean` §2).
+                        Some(ext) if !keep_cf && matches!(sz, Sz::L | Sz::Q) => {
                             enc::rr(self.code, 0, sz == Sz::Q, 0xFF, ext, d, 0)
                         }
                         // `sub/add r, 128` -> `add/sub r, -128` (4 bytes vs 7);
-                        // exact on value/ZF/SF/PF/OF (CF inverted, so `!flags`).
-                        _ if !flags && sz != Sz::B && imm == 128 && op == AluOp::Sub => {
+                        // exact on value/ZF/SF/PF/OF (CF inverted, so `!keep_cf`).
+                        _ if !keep_cf && sz != Sz::B && imm == 128 && op == AluOp::Sub => {
                             self.grp1_ri(0, sz, d, -128);
                         }
-                        _ if !flags && sz != Sz::B && imm == 128 && op == AluOp::Add => {
+                        _ if !keep_cf && sz != Sz::B && imm == 128 && op == AluOp::Add => {
                             self.grp1_ri(5, sz, d, -128);
                         }
                         _ => self.alu_ri(op, sz, d, imm),
@@ -7798,6 +7888,21 @@ impl Emitter<'_> {
             MInst::Lea { sz, rd, mem } => {
                 let m = self.amode(mem);
                 self.lea(sz, h(rd), m);
+            }
+            MInst::LeaIndex { sz, rd, index, shift, disp } => {
+                let (d, n) = (h(rd), h(index));
+                debug_assert!((1..=3).contains(&shift) && matches!(sz, Sz::L | Sz::Q));
+                if n == RSPH {
+                    // SIB index == 4 (RSP) means "no index"; RSP is non-allocatable
+                    // in normal codegen, but guard safely against direct test inputs.
+                    self.mov_rr(sz, d, n);
+                    self.shift_imm(ShOp::Shl, sz, d, shift);
+                    if disp != 0 {
+                        self.alu_ri(AluOp::Add, sz, d, disp);
+                    }
+                } else {
+                    enc::rm_index_only(self.code, sz == Sz::Q, 0x8D, d, n, shift, disp);
+                }
             }
             MInst::Ext { signed, from, to, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
@@ -8571,17 +8676,31 @@ impl Emitter<'_> {
                 self.sign_mask(sz, abs);
                 let op = if abs { sse::ANDPS } else { sse::XORPS };
                 let (d, n) = (h(rd), h(rn));
-                self.movaps(d, n);
-                self.sse(op, d, self.frame.xscratch);
+                if self.frame.avx {
+                    // 3-operand VEX (`vxorps/vandps d, xscratch, n`, `wave6_perf_and_logic.lean` §1):
+                    // eliminates `vmovaps` and uses 2-byte `0xC5` VEX whenever `n < 8`.
+                    self.sse3(op, d, self.frame.xscratch, n);
+                } else {
+                    self.movaps(d, n);
+                    self.sse(op, d, self.frame.xscratch);
+                }
             }
             MInst::FCopysign { sz, rd, rn, rm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
                 self.sign_mask(sz, false);
                 self.xscratch_mask = None;
-                self.movaps(d, self.frame.xscratch);
-                self.sse(sse::ANDPS, d, m);
-                self.sse(sse::ANDNPS, self.frame.xscratch, n);
-                self.sse(sse::ORPS, d, self.frame.xscratch);
+                if self.frame.avx {
+                    // 3-operand VEX (`wave6_perf_and_logic.lean` §1): `rd` is `EarlyDef`
+                    // (`d != n && d != m`), eliminating `vmovaps` and using 2-byte `0xC5` VEX.
+                    self.sse3(sse::ANDPS, d, self.frame.xscratch, m);
+                    self.sse3(sse::ANDNPS, self.frame.xscratch, self.frame.xscratch, n);
+                    self.sse3(sse::ORPS, d, d, self.frame.xscratch);
+                } else {
+                    self.movaps(d, self.frame.xscratch);
+                    self.sse(sse::ANDPS, d, m);
+                    self.sse(sse::ANDNPS, self.frame.xscratch, n);
+                    self.sse(sse::ORPS, d, self.frame.xscratch);
+                }
             }
             MInst::FMinMax { max, sz, rd, rn, rm } => {
                 self.xscratch_mask = None;
@@ -9840,6 +9959,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         entry_tests: &[],
         last_fuse_start: NONE,
         last_fuse_end: NONE,
+        carry_live: true,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
@@ -12221,6 +12341,99 @@ block0:
         assert_eq!(setae_dead.len(), 4, "expected 4-byte `sbb eax, eax; inc eax`: {setae_dead:02x?}");
         let setb_live = encode_inst(&MInst::Setcc { cc: Cc::B, rd: rr(RAX) }, true).unwrap();
         assert_eq!(setb_live.len(), 6, "expected 6-byte `setb al; movzx eax, al`: {setb_live:02x?}");
+    }
+
+    #[test]
+    fn wave6_avx_fneg_dec_narrow_test_and_lea_index() {
+        use crate::X64Isa;
+        use forge_codegen::{TargetIsa, Triple};
+        let compile_fn = |ir: &str| {
+            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let isa = X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+            let mut ctx = forge_codegen::CodegenContext::default();
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+            let mut lc = LowerCtx::default();
+            let feat = crate::X86Features::of(&m.decls, f);
+            lc.set_features(feat, false, false);
+            crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            (lc.insts, cf.code)
+        };
+
+        // 1. AVX `FNegAbs`: single 3-operand `vxorps/vandps d, xmm15, n` without `vmovaps`.
+        //    `fneg(a)` with `rd = xmm0, rn = xmm1` under `+avx` must NOT emit `vmovaps` (`c5 f8 28`).
+        let (_, fneg_avx) = compile_fn(
+            "func @fneg_second(f64, f64) -> f64 export target_features \"avx\" {\n\
+             block0(a: f64, b: f64):\n  r = fneg.f64 b\n  return r\n}\n",
+        );
+        assert!(!fneg_avx.windows(3).any(|w| w == [0xC5, 0xF8, 0x28]), "unexpected vmovaps in AVX fneg: {fneg_avx:02x?}");
+        // Must contain 2-byte `0xC5` VEX `vxorps xmm0, xmm15, xmm1` (`c5 80 57 c1`).
+        assert!(fneg_avx.windows(4).any(|w| w == [0xC5, 0x80, 0x57, 0xC1]), "expected 4-byte 0xC5 vxorps: {fneg_avx:02x?}");
+
+        // 2. Non-carry-live `dec` vs carry-live `sub $1`:
+        //    `dec %rdi; je ...` (3-byte `48 ff cf`, no `48 83 ef 01` or `48 83 c7 ff`).
+        let (_, dec_eq) = compile_fn(
+            "func @dec_eq(i64) -> i64 export {\n\
+             block0(n: i64):\n  one = iconst.i64 1\n  m = isub n, one\n  z = iconst.i64 0\n  c = icmp eq m, z\n  brif c, block1, block2\n\
+             block1:\n  return z\n\
+             block2:\n  return m\n}\n",
+        );
+        assert!(dec_eq.windows(3).any(|w| w == [0x48, 0xFF, 0xCF]), "expected 3-byte `dec rdi` (`48 ff cf`): {dec_eq:02x?}");
+
+        //    Carry-live `carry_live_after` MUST return true for `Cc::B` / `Adc` and false for `Cc::E` / `Cc::L`.
+        let r0 = rr(RAX);
+        assert!(!carry_live_after(&[MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 }], &[false], 0, 1));
+        assert!(!carry_live_after(&[MInst::CondBr { cc: Cc::L, taken: 1, not_taken: 2 }], &[false], 0, 1));
+        assert!(carry_live_after(&[MInst::CondBr { cc: Cc::B, taken: 1, not_taken: 2 }], &[false], 0, 1));
+        assert!(carry_live_after(&[MInst::AluImm { op: AluOp::Adc, sz: Sz::Q, flags: false, rd: r0, rn: r0, imm: 0 }], &[false], 0, 1));
+
+        // 3. Narrow-width `testb` elision after `xor $1, bool` (and safety rejection when upper bits are unknown):
+        let v0 = Reg::vreg(VReg(0));
+        let v1 = Reg::vreg(VReg(1));
+        let v2 = Reg::vreg(VReg(2));
+        let bool_xor_testb = [
+            MInst::Setcc { cc: Cc::E, rd: v0 },
+            MInst::AluImm { op: AluOp::Xor, sz: Sz::L, flags: false, rd: v1, rn: v0, imm: 1 },
+            MInst::Test { sz: Sz::B, rn: v1, rm: v1 },
+            MInst::CondBr { cc: Cc::Ne, taken: 1, not_taken: 2 },
+        ];
+        let opt_bool = optimize(&bool_xor_testb, &[]);
+        assert!(!opt_bool.iter().any(|i| matches!(i, MInst::Test { .. })), "expected testb elided after bool xor $1: {opt_bool:?}");
+        assert!(opt_bool.iter().any(|i| matches!(i, MInst::AluImm { op: AluOp::Xor, flags: true, .. })));
+
+        // Unknown-width `v2` (`widths = 64`): `xor $1, v2` may have bits 8..31 set -> MUST keep `testb`!
+        let wide_xor_testb = [
+            MInst::AluImm { op: AluOp::Xor, sz: Sz::L, flags: false, rd: v1, rn: v2, imm: 1 },
+            MInst::Test { sz: Sz::B, rn: v1, rm: v1 },
+            MInst::CondBr { cc: Cc::Ne, taken: 1, not_taken: 2 },
+        ];
+        let opt_wide = optimize(&wide_xor_testb, &[]);
+        assert!(opt_wide.iter().any(|i| matches!(i, MInst::Test { sz: Sz::B, .. })), "must keep testb when upper bits unknown: {opt_wide:?}");
+
+        // 4. Single-instruction `lea` for `(x << 2) + 8`, `(x << 3) - 16`, and `(x * 5) + 12`,
+        //    while `(x << 2) - i32::MIN` MUST NOT wrap-negate `i32::MIN`.
+        let (shl2_add8, _) = compile_fn(
+            "func @shl2_add8(i64) -> i64 export {\n\
+             block0(x: i64):\n  k = iconst.i64 2\n  s = ishl x, k\n  d = iconst.i64 8\n  r = iadd s, d\n  return r\n}\n",
+        );
+        assert!(shl2_add8.iter().any(|i| matches!(i, MInst::LeaIndex { sz: Sz::Q, shift: 2, disp: 8, .. })), "{shl2_add8:?}");
+        assert!(!shl2_add8.iter().any(|i| matches!(i, MInst::ShiftImm { .. })));
+
+        let (mul5_sub12, _) = compile_fn(
+            "func @mul5_sub12(i64) -> i64 export {\n\
+             block0(x: i64):\n  k = iconst.i64 5\n  p = imul x, k\n  d = iconst.i64 12\n  r = isub p, d\n  return r\n}\n",
+        );
+        assert!(
+            mul5_sub12.iter().any(|i| matches!(i, MInst::Lea { sz: Sz::Q, mem: AMode::Index { shift: 2, disp: -12, .. }, .. })),
+            "{mul5_sub12:?}",
+        );
+
+        let (sub_min, _) = compile_fn(
+            "func @sub_i32_min(i64) -> i64 export {\n\
+             block0(x: i64):\n  k = iconst.i64 2\n  s = ishl x, k\n  d = iconst.i64 -2147483648\n  r = isub s, d\n  return r\n}\n",
+        );
+        assert!(!sub_min.iter().any(|i| matches!(i, MInst::LeaIndex { .. })), "must not negate i32::MIN into LeaIndex: {sub_min:?}");
     }
 
 }

@@ -671,6 +671,10 @@ fn cases() -> Vec<Case> {
         };
         t.c(MInst::Lea { sz: L, rd, mem }, asm);
     }
+    // Wave 6: scaled index-only `lea disp(, index, 1 << shift), rd`
+    t.c(MInst::LeaIndex { sz: Q, rd: rax, index: rdi, shift: 2, disp: 8 }, "lea rax, [rdi*4 + 8]");
+    t.c(MInst::LeaIndex { sz: Q, rd: r8, index: r12, shift: 3, disp: -16 }, "lea r8, [r12*8 - 16]");
+    t.c(MInst::LeaIndex { sz: L, rd: rdx, index: rcx, shift: 2, disp: 0 }, "lea edx, [rcx*4 + 0]");
 
     // ---------------------------------------------------------------- Ext
     let ext = |signed, from, to, rd, rn| MInst::Ext { signed, from, to, rd, rn };
@@ -2928,6 +2932,10 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::FConst { sz: FSz::D, rd: x(8), bits: 0 }, false, false, "vxorps xmm8, xmm8, xmm8");
     push(MInst::VConst { rd: x(8), bits: [0, 0] }, false, false, "vxorps xmm8, xmm8, xmm8");
     push(MInst::VConst { rd: x(8), bits: [u64::MAX, u64::MAX] }, false, false, "vpcmpeqd xmm8, xmm8, xmm8");
+    // Wave 6: 3-operand VEX `FNegAbs` & `FCopysign` (no `vmovaps`, 2-byte 0xC5 VEX when rm < 8).
+    push(MInst::FNegAbs { abs: false, sz: FSz::D, rd: x(0), rn: x(1) }, false, false, "vpcmpeqd xmm15, xmm15, xmm15; vpsllq xmm15, xmm15, 63; vxorps xmm0, xmm15, xmm1");
+    push(MInst::FNegAbs { abs: true, sz: FSz::S, rd: x(8), rn: x(2) }, false, false, "vpcmpeqd xmm15, xmm15, xmm15; vpsrld xmm15, xmm15, 1; vandps xmm8, xmm15, xmm2");
+    push(MInst::FCopysign { sz: FSz::D, rd: x(0), rn: x(1), rm: x(2) }, false, false, "vpcmpeqd xmm15, xmm15, xmm15; vpsllq xmm15, xmm15, 63; vandps xmm0, xmm15, xmm2; vandnps xmm15, xmm15, xmm1; vorps xmm0, xmm15, xmm0");
 
     // SHA-NI MUST stay legacy SSE even in AVX functions (no VEX encoding exists).
     push(MInst::VAlu { op: sse::SHA1NEXTE, comm: false, rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha1nexte xmm8, xmm9");

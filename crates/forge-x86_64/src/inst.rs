@@ -741,6 +741,9 @@ pub enum MInst {
     DoubleShift { left: bool, sz: Sz, rd: Reg, rn: Reg, rm: Reg, amt: Option<u8> },
     /// rd = address of `mem` (`sz` L or Q).
     Lea { sz: Sz, rd: Reg, mem: AMode },
+    /// `lea disp32(, index, 1 << shift), rd` (`sz` L or Q, `shift` in 1..=3):
+    /// single-instruction `(index << shift) + disp` without a base register.
+    LeaIndex { sz: Sz, rd: Reg, index: Reg, shift: u8, disp: i32 },
     /// Zero/sign extension of the low `from` bits into a `to`-sized register
     /// (32-bit results zero the upper half).
     Ext { signed: bool, from: Sz, to: Sz, rd: Reg, rn: Reg },
@@ -1142,6 +1145,7 @@ impl MInst {
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }
             | MInst::ShiftImm { rd, rn, .. }
+            | MInst::LeaIndex { rd, index: rn, .. }
             | MInst::BmiUn { rd, rn, .. }
             | MInst::Rorx { rd, rn, .. }
             | MInst::Ext { rd, rn, .. }
@@ -1472,6 +1476,7 @@ impl MInst {
             MInst::Mov { .. }
                 | MInst::MovImm { .. }
                 | MInst::Lea { .. }
+                | MInst::LeaIndex { .. }
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
                 | MInst::LoadFs { .. }

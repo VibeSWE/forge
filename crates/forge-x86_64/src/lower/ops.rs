@@ -1795,18 +1795,74 @@ impl<'a> Lower<'a> {
                             self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd, rn: tmp, imm });
                             return Ok(());
                         }
-                        // x + c with x = y + (z << k): one lea.
-                        if op == BinaryOp::Iadd
+                        // (y + (z << k)) ± disp, (z << 1..=3) ± disp, and (z * {2,3,4,5,8,9}) ± disp:
+                        // fold into a single non-destructive `lea` (`wave6_perf_and_logic.lean` §4).
+                        if matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
                             && bits >= 32
+                            && let Some(disp) = if op == BinaryOp::Isub { imm.checked_neg() } else { Some(imm) }
                             && let Some(d) = self.fusable(a, inst)
-                            && let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(d)
-                            && self.iconst(args[0]).is_none()
-                            && self.iconst(args[1]).is_none()
                         {
-                            self.fuse(d);
-                            let mem = self.add_amode(d, args[0], args[1], imm);
-                            self.emit(MInst::Lea { sz, rd, mem });
-                            return Ok(());
+                            match *f.inst(d) {
+                                InstData::Binary { op: BinaryOp::Iadd, args }
+                                    if self.iconst(args[0]).is_none() && self.iconst(args[1]).is_none() =>
+                                {
+                                    self.fuse(d);
+                                    let mem = self.add_amode(d, args[0], args[1], disp);
+                                    self.emit(MInst::Lea { sz, rd, mem });
+                                    return Ok(());
+                                }
+                                InstData::Binary { op: BinaryOp::Ishl, args }
+                                    if self.iconst(args[0]).is_none()
+                                        && let Some(k) = self.iconst(args[1])
+                                        && (1..=3).contains(&k) =>
+                                {
+                                    self.fuse(d);
+                                    self.consume(args[1]);
+                                    let index = self.reg(args[0]);
+                                    if k == 1 {
+                                        self.emit(MInst::Lea {
+                                            sz,
+                                            rd,
+                                            mem: AMode::Index { base: index, index, shift: 0, disp },
+                                        });
+                                    } else {
+                                        self.emit(MInst::LeaIndex { sz, rd, index, shift: k as u8, disp });
+                                    }
+                                    return Ok(());
+                                }
+                                InstData::Binary { op: BinaryOp::Imul, args } => {
+                                    let pair = match (self.iconst(args[0]), self.iconst(args[1])) {
+                                        (None, Some(c)) => Some((args[0], args[1], c)),
+                                        (Some(c), None) => Some((args[1], args[0], c)),
+                                        _ => None,
+                                    };
+                                    if let Some((z, cv, c)) = pair && matches!(c, 2 | 3 | 4 | 5 | 8 | 9) {
+                                        self.fuse(d);
+                                        self.consume(cv);
+                                        let index = self.reg(z);
+                                        match c {
+                                            2 => self.emit(MInst::Lea {
+                                                sz,
+                                                rd,
+                                                mem: AMode::Index { base: index, index, shift: 0, disp },
+                                            }),
+                                            4 => self.emit(MInst::LeaIndex { sz, rd, index, shift: 2, disp }),
+                                            8 => self.emit(MInst::LeaIndex { sz, rd, index, shift: 3, disp }),
+                                            3 | 5 | 9 => {
+                                                let shift = (c - 1).trailing_zeros() as u8;
+                                                self.emit(MInst::Lea {
+                                                    sz,
+                                                    rd,
+                                                    mem: AMode::Index { base: index, index, shift, disp },
+                                                });
+                                            }
+                                            _ => unreachable!(),
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         let rn = self.reg(a);
                         if op == BinaryOp::Isub && imm != i32::MIN {

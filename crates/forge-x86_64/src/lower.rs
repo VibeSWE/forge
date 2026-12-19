@@ -3610,6 +3610,7 @@ fn is_sinkable_pure(mi: &MInst) -> Option<VReg> {
             rd.as_vreg()
         }
         MInst::Mov { rd, rm } if rm.is_virtual() => rd.as_vreg(),
+        MInst::LeaIndex { rd, index, .. } if index.is_virtual() => rd.as_vreg(),
         MInst::Lea { rd, mem, .. } => {
             let ok = match mem {
                 AMode::Base { base, .. } => base.is_virtual(),
