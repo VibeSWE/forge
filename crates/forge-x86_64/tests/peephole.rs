@@ -3640,3 +3640,152 @@ block0(p: i64, _y: i64):
         ],
     );
 }
+
+#[test]
+fn wave10_entry_test_continuity_cmov_u8_and_copy_fold() {
+    // 1. Wave 10.1: non-inlined 2-inst `[Cmp, CondBr]` entry-test block still
+    //    propagates `last_flags` across unique-predecessor edges, eliding the
+    //    duplicate `cmp` in the child block!
+    let chain_ir = r#"
+func @chain_cmp(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  zero = iconst.i64 0
+  c0 = icmp eq a, zero
+  brif c0, block1, block2
+block1:
+  r0 = iconst.i64 100
+  return r0
+block2:
+  ; 2-inst `[Cmp, CondBr]` block NOT inlined by any `Jump`:
+  c1 = icmp ult a, b
+  brif c1, block3, block4
+block3:
+  r1 = iconst.i64 10
+  return r1
+block4:
+  c2 = icmp eq a, b
+  brif c2, block5, block6
+block5:
+  r2 = iconst.i64 20
+  return r2
+block6:
+  r3 = iconst.i64 30
+  return r3
+}
+"#;
+    let cf_chain = compile(chain_ir);
+    // `cmp %rsi, %rdi` (`48 39 f7` or `48 3b fe`) must appear only ONCE across block2 -> block4!
+    let cmp_cnt = count(&cf_chain.code, &[0x48, 0x39, 0xf7]) + count(&cf_chain.code, &[0x48, 0x3b, 0xfe]);
+    assert_eq!(
+        cmp_cnt, 1,
+        "non-inlined 2-inst [Cmp, CondBr] block must propagate last_flags to unique child: {:02x?}",
+        cf_chain.code
+    );
+
+    // 2. Wave 10.3: `setbe` + `test esi, esi; cmove esi, eax` + `zext i8 -> i64`
+    //    must elide the trailing `movzbl` while matching exact hardware semantics.
+    let cmov_u8_ir = r#"
+func @cmov_u8(i64, i64) -> i64 export {
+block0(limit: i64, val: i64):
+  l32 = trunc.i32 limit
+  v32 = trunc.i32 val
+  le = icmp ule v32, l32
+  le8 = uext.i32 le
+  z32 = iconst.i32 0
+  is_z = icmp eq v32, z32
+  sel = select is_z, v32, le8
+  b = trunc.i8 sel
+  res = uext.i64 b
+  return res
+}
+"#;
+    let cf_cmov_u8 = compile(cmov_u8_ir);
+
+    // 3. Wave 10.3: `shr u64, 56` + `xor 1` + `uext.i64 (trunc.i8)` must keep `u8_regs`
+    //    and execute identically across edge 64-bit inputs (including high bits set).
+    let shr_xor_ir = r#"
+func @shr_xor_u8(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  k56 = iconst.i64 56
+  top = ushr x, k56
+  one = iconst.i64 1
+  flipped = bxor top, one
+  b = trunc.i8 flipped
+  res = uext.i64 b
+  return res
+}
+"#;
+    let cf_shr_xor = compile(shr_xor_ir);
+    // No `movzbl` (`0f b6`) needed after `shr $56; xor $1`!
+    assert_eq!(
+        count(&cf_shr_xor.code, &[0x0f, 0xb6]),
+        0,
+        "redundant movzbl after `shr $56; xor $1` should be elided: {:02x?}",
+        cf_shr_xor.code
+    );
+
+    let chain_cases: Vec<(u64, u64, u64)> = [
+        (0, 0),
+        (0, 5),
+        (1, 5),
+        (5, 5),
+        (9, 5),
+        (u64::MAX, 1),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .map(|(a, b)| {
+        let want = if a == 0 {
+            100
+        } else if a < b {
+            10
+        } else if a == b {
+            20
+        } else {
+            30
+        };
+        (a, b, want)
+    })
+    .collect();
+
+    let cmov_u8_cases: Vec<(u64, u64, u64)> = [
+        (10, 0),
+        (10, 0xFFFF_FFFF_0000_0000),
+        (10, 5),
+        (10, 10),
+        (10, 11),
+        (0, 0),
+        (0, 1),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .map(|(lim, val)| {
+        let l = lim as u32;
+        let v = val as u32;
+        let want = if v == 0 { 0 } else if v <= l { 1 } else { 0 };
+        (lim, val, want)
+    })
+    .collect();
+
+    let shr_xor_cases: Vec<(u64, u64, u64)> = [
+        0u64,
+        1,
+        0x00FF_FFFF_FFFF_FFFF,
+        0x0100_0000_0000_0000,
+        0xAA12_3456_789A_BCDE,
+        0xFF00_0000_0000_0000,
+        u64::MAX,
+    ]
+    .into_iter()
+    .map(|x| (x, 0, ((x >> 56) ^ 1) & 0xFF))
+    .collect();
+
+    run(
+        "wave10",
+        &[
+            (&cf_chain, Run::Values(chain_cases)),
+            (&cf_cmov_u8, Run::Values(cmov_u8_cases)),
+            (&cf_shr_xor, Run::Values(shr_xor_cases)),
+        ],
+    );
+}
