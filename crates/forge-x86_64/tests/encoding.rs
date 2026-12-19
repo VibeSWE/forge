@@ -691,6 +691,7 @@ fn cases() -> Vec<Case> {
     t.c(ext(true, W, Q, r12, r13), "movsx r12, r13w");
     t.c(ext(true, W, Q, rcx, rcx), "movsx rcx, cx");
     t.c(ext(true, L, Q, rax, rcx), "movsxd rax, ecx");
+    t.c(ext(true, L, Q, rax, rax), "cdqe");
     t.c(ext(true, L, Q, r14, r8), "movsxd r14, r8d");
     t.c(ext(true, L, Q, rdi, rdi), "movsxd rdi, edi");
 
@@ -761,7 +762,17 @@ fn cases() -> Vec<Case> {
     // ------------------------------------------------------ Setcc / Cmov
     for (k, &(cc, s)) in CC.iter().enumerate() {
         let rd = gp(k);
-        t.c(MInst::Setcc { cc, rd }, format!("set{s} {0}; movzx {1}, {0}", b(rd), d(rd)));
+        match cc {
+            Cc::B => {
+                t.c(MInst::Setcc { cc, rd }, format!("sbb {0}, {0}; neg {0}", d(rd)));
+                t.live(MInst::Setcc { cc, rd }, format!("set{s} {0}; movzx {1}, {0}", b(rd), d(rd)));
+            }
+            Cc::Ae => {
+                t.c(MInst::Setcc { cc, rd }, format!("sbb {0}, {0}; inc {0}", d(rd)));
+                t.live(MInst::Setcc { cc, rd }, format!("set{s} {0}; movzx {1}, {0}", b(rd), d(rd)));
+            }
+            _ => t.c(MInst::Setcc { cc, rd }, format!("set{s} {0}; movzx {1}, {0}", b(rd), d(rd))),
+        }
     }
     for rd in [rax, rsi, r9, rbx, rdi] {
         let (lo, e) = (b(rd), d(rd));

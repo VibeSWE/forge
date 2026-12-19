@@ -2854,6 +2854,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     if peepholes() {
         any |= three_way_sbb(lc, &infos, uses, dead);
         any |= narrow_ext_tests(lc, &infos, uses, dead);
+        any |= merge_const_stores(lc, &infos, dead);
         any |= merge_zero_stores(lc, &infos, dead);
     }
     lc.call_infos = infos;
@@ -3081,6 +3082,103 @@ fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, 
         }
     }
     None
+}
+
+/// Partner finder for adjacent constant-store coalescing (`wave5_store_merge_and_opts.lean` §1).
+/// Returns the first subsequent `StoreImm` of the same width `sz` at `disp ± width`
+/// reachable across only non-aliasing `StoreImm` and non-redefining pure defs.
+fn const_store_partner(
+    insts: &[MInst],
+    dead: &[bool],
+    infos: &[CallInfo],
+    after: std::ops::Range<usize>,
+    sz: Sz,
+    base: AMode,
+    disp: i64,
+) -> Option<usize> {
+    let width = i64::from(sz.bytes());
+    let apart = |m: AMode, size: i64| match split_amode(m) {
+        Some((b, d)) if b == base => d + size <= disp || disp + width <= d,
+        Some((AMode::Slot { .. }, _)) => matches!(base, AMode::Slot { .. }),
+        _ => false,
+    };
+    for j in after {
+        if dead[j] {
+            continue;
+        }
+        let mut mi = insts[j];
+        match mi {
+            MInst::StoreImm { sz: sz2, mem, .. }
+                if sz2 == sz && split_amode(mem).is_some_and(|(b, d)| b == base && (d == disp + width || d + width == disp)) =>
+            {
+                return Some(j);
+            }
+            MInst::StoreImm { sz: sz2, mem, .. } if apart(mem, sz2.bytes().into()) => {}
+            _ if is_pure_def(&mi) => {
+                let mut redefines = false;
+                mi.visit_operands(infos, &mut |r, k| {
+                    redefines |= k != OperandKind::Use
+                        && match base {
+                            AMode::Base { base, .. } => *r == base,
+                            AMode::Index { base, index, .. } => *r == base || *r == index,
+                            _ => false,
+                        };
+                });
+                if redefines {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Coalesces adjacent little-endian immediate stores (`B+B -> W`, `W+W -> L`,
+/// and sign-extended `L+L -> Q`) within each basic block (`wave5_store_merge_and_opts.lean` §1).
+/// Runs right before [`merge_zero_stores`] so coalesced zero quadwords also fold into 16B `movups`.
+fn merge_const_stores(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -> bool {
+    const WINDOW: usize = 16;
+    let mut any = false;
+    for sz in [Sz::B, Sz::W, Sz::L] {
+        let next_sz = match sz {
+            Sz::B => Sz::W,
+            Sz::W => Sz::L,
+            Sz::L => Sz::Q,
+            Sz::Q => unreachable!(),
+        };
+        for bi in 0..lc.mblocks.len() {
+            let (start, end) = (lc.mblocks[bi].start as usize, lc.mblocks[bi].end as usize);
+            for i in start..end {
+                if dead[i] {
+                    continue;
+                }
+                let MInst::StoreImm { sz: s, imm: imm_i, mem: mem_i } = lc.insts[i] else { continue };
+                if s != sz {
+                    continue;
+                }
+                let Some((base, disp_i)) = split_amode(mem_i) else { continue };
+                let Some(j) = const_store_partner(&lc.insts, dead, infos, i + 1..end.min(i + 1 + WINDOW), sz, base, disp_i) else {
+                    continue;
+                };
+                let MInst::StoreImm { imm: imm_j, mem: mem_j, .. } = lc.insts[j] else { unreachable!() };
+                let Some((_, disp_j)) = split_amode(mem_j) else { continue };
+                let (low_mem, lo, hi) = if disp_i < disp_j { (mem_i, imm_i, imm_j) } else { (mem_j, imm_j, imm_i) };
+                let merged = match sz {
+                    Sz::B => Some(((lo as u32 & 0xff) | ((hi as u32 & 0xff) << 8)) as i32),
+                    Sz::W => Some(((lo as u32 & 0xffff) | ((hi as u32 & 0xffff) << 16)) as i32),
+                    Sz::L => ((lo >= 0 && hi == 0) || (lo < 0 && hi == -1)).then_some(lo),
+                    Sz::Q => unreachable!(),
+                };
+                if let Some(imm) = merged {
+                    dead[i] = true;
+                    lc.insts[j] = MInst::StoreImm { sz: next_sz, imm, mem: low_mem };
+                    any = true;
+                }
+            }
+        }
+    }
+    any
 }
 
 /// Two stores of eight zero bytes to adjacent addresses become one store
@@ -5169,10 +5267,14 @@ fn r11_preserving(mi: &MInst) -> bool {
     match *mi {
         MInst::StoreImm { .. } => true,
         MInst::Store { op, .. } => !matches!(op, StoreOp::F16),
-        MInst::Load { op, rd, .. } => !matches!(op, LoadOp::F16) && rd.as_preg() != Some(R11),
+        MInst::Load { op, rd, .. } | MInst::LoadSymbol { op, rd, .. } => {
+            !matches!(op, LoadOp::F16) && rd.as_preg() != Some(R11)
+        }
         MInst::Mov { rd, .. }
         | MInst::MovImm { rd, .. }
         | MInst::Lea { rd, .. }
+        | MInst::StackAddr { rd, .. }
+        | MInst::SymbolAddr { rd, .. }
         | MInst::Ext { rd, .. }
         | MInst::Bmi { rd, .. }
         | MInst::BmiUn { rd, .. }
@@ -6040,8 +6142,12 @@ impl Emitter<'_> {
                 self.store(sz, R11H, m);
                 return;
             } else if imm == -1 && !flags_live {
-                self.grp1_rr(6, Sz::L, R11H, R11H);
-                enc::rr(self.code, 0, true, 0xF7, 2, R11H, 0);
+                if self.min_size && !in_loop {
+                    self.grp1_ri(1, Sz::Q, R11H, -1);
+                } else {
+                    self.grp1_rr(6, Sz::L, R11H, R11H);
+                    enc::rr(self.code, 0, true, 0xF7, 2, R11H, 0);
+                }
                 self.r11_const = Some(val);
                 self.store(sz, R11H, m);
                 return;
@@ -6823,7 +6929,7 @@ impl Emitter<'_> {
                 if is_xmm(p) {
                     self.fconst(sz, hw(p), bits);
                 } else {
-                    self.mov_ri(hw(p), if sz == FSz::H { bits & 0xffff } else { bits });
+                    self.mov_ri_compact(hw(p), if sz == FSz::H { bits & 0xffff } else { bits }, self.gap_flags_live);
                 }
             }
             (MInst::FConst { sz, bits, .. }, Loc::Stack(s)) => {
@@ -7702,7 +7808,14 @@ impl Emitter<'_> {
                     (false, _) => enc::rr(self.code, 0, false, 0x8B, d, n, 0),
                     (true, Sz::B) => enc::rr(self.code, 0, w, 0x0FBE, d, n, 2),
                     (true, Sz::W) => enc::rr(self.code, 0, w, 0x0FBF, d, n, 0),
-                    (true, _) => enc::rr(self.code, 0, true, 0x63, d, n, 0),
+                    (true, _) => {
+                        if d == 0 && n == 0 {
+                            // `cdqe` (`48 98`, 2B) vs `movsxd rax, eax` (`48 63 c0`, 3B).
+                            self.code.extend_from_slice(&[0x48, 0x98]);
+                        } else {
+                            enc::rr(self.code, 0, true, 0x63, d, n, 0);
+                        }
+                    }
                 }
             }
             MInst::Prefetch { hint, mem } => {
@@ -7785,6 +7898,20 @@ impl Emitter<'_> {
             }
             MInst::Setcc { cc, rd } => {
                 let d = h(rd);
+                let zeroed = std::mem::take(&mut self.setcc_zeroed);
+                // When `setcc_zero_first` could not hoist `xor` before the compare and
+                // flags are dead after `Setcc`, `sbb d32, d32; neg/inc d32` is 2 bytes
+                // shorter than `setb/setae d8; movzbl d8, d32` with zero partial-reg write
+                // (`wave5_store_merge_and_opts.lean` §2).
+                if !zeroed && !flags_live && peepholes() && matches!(cc, Cc::B | Cc::Ae) {
+                    self.grp1_rr(3, Sz::L, d, d);
+                    if cc == Cc::B {
+                        enc::rr(self.code, 0, false, 0xF7, 3, d, 0);
+                    } else {
+                        enc::rr(self.code, 0, false, 0xFF, 0, d, 0);
+                    }
+                    return Ok(());
+                }
                 match cc {
                     Cc::FEq | Cc::FNe => {
                         let (c1, c2, opc) = if cc == Cc::FEq { (Cc::Np, Cc::E, 0x20) } else { (Cc::P, Cc::Ne, 0x08) };
@@ -7794,7 +7921,7 @@ impl Emitter<'_> {
                     }
                     _ => self.setcc(cc, d),
                 }
-                if !std::mem::take(&mut self.setcc_zeroed) {
+                if !zeroed {
                     enc::rr(self.code, 0, false, 0x0FB6, d, d, 2);
                 }
             }
@@ -10363,9 +10490,10 @@ mod tests {
         let narrow = |disp| MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(disp) };
         let one = |disp| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(disp) };
         let phys = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp } };
-        for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
+        for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(16)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
             assert_eq!(stores(&code), code);
         }
+        assert_eq!(stores(&[narrow(8), narrow(12)]), [zero(8)]);
         // What the first store may pass: pure definitions of other
         // registers, immediate stores to other bytes of the same base.
         let def = |rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 };
@@ -12053,6 +12181,46 @@ block0:
             "func @neg1_oz() -> i64 export {\n  opt_size z\nblock0:\n  v = iconst.i64 -1\n  return v\n}\n",
         );
         assert_eq!(neg1_oz_code, [0x48, 0x83, 0xC8, 0xFF, 0xC3], "expected `or rax, -1; ret`: {neg1_oz_code:02x?}");
+    }
+
+    #[test]
+    fn wave5_const_store_merge_cdqe_and_sbb_setcc() {
+        let p = Reg::vreg(forge_codegen::VReg(0));
+        let base = |disp| AMode::Base { base: p, disp };
+        let st = |sz, imm, disp| MInst::StoreImm { sz, imm, mem: base(disp) };
+
+        // 1. 4x consecutive byte stores coalesce through B+B->W and W+W->L into one L store.
+        let b4 = [st(Sz::B, 0x11, 0), st(Sz::B, 0x22, 1), st(Sz::B, 0x33, 2), st(Sz::B, 0x44, 3)];
+        assert_eq!(optimize(&b4, &[]), [st(Sz::L, 0x4433_2211u32 as i32, 0)]);
+
+        // 2. Sign-extended L+L -> Q merges (pos, 0) and (neg, -1), but REJECTS (i32::MIN, 0)!
+        assert_eq!(optimize(&[st(Sz::L, 0x1234, 8), st(Sz::L, 0, 12)], &[]), [st(Sz::Q, 0x1234, 8)]);
+        assert_eq!(optimize(&[st(Sz::L, -5, 8), st(Sz::L, -1, 12)], &[]), [st(Sz::Q, -5, 8)]);
+        let bad_ll = [st(Sz::L, i32::MIN, 8), st(Sz::L, 0, 12)];
+        assert_eq!(optimize(&bad_ll, &[]), bad_ll, "must not sign-extend high bit into hi=0");
+
+        // 3. 4x W(0) + Q(0) coalesce into Q(0)+Q(0) and then VConst(0) + Store(V128)!
+        let z16 = [st(Sz::W, 0, 0), st(Sz::W, 0, 2), st(Sz::W, 0, 4), st(Sz::W, 0, 6), st(Sz::Q, 0, 8)];
+        let opt_z16 = optimize(&z16, &[]);
+        assert!(opt_z16.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, .. })), "{opt_z16:?}");
+        assert!(!opt_z16.iter().any(|i| matches!(i, MInst::StoreImm { .. })), "{opt_z16:?}");
+
+        // 4. Intervening load blocks store coalescing.
+        let blocked = [st(Sz::B, 1, 0), MInst::Load { op: LoadOp::U8, rd: rr(RAX), mem: base(0) }, st(Sz::B, 2, 1)];
+        assert_eq!(optimize(&blocked, &[]), blocked);
+
+        // 5. `sext.i64` of `%eax -> %rax` emits 2-byte `cdqe` (`48 98`).
+        let cdqe = encode_inst(&MInst::Ext { signed: true, from: Sz::L, to: Sz::Q, rd: rr(RAX), rn: rr(RAX) }, false).unwrap();
+        assert_eq!(cdqe, [0x48, 0x98], "expected cdqe: {cdqe:02x?}");
+
+        // 6. `Setcc(Cc::B / Cc::Ae)` emits 4-byte `sbb; neg/inc` when flags are dead,
+        //    and preserves flags (`setb/setae; movzx`) when flags are live.
+        let setb_dead = encode_inst(&MInst::Setcc { cc: Cc::B, rd: rr(RAX) }, false).unwrap();
+        assert_eq!(setb_dead.len(), 4, "expected 4-byte `sbb eax, eax; neg eax`: {setb_dead:02x?}");
+        let setae_dead = encode_inst(&MInst::Setcc { cc: Cc::Ae, rd: rr(RAX) }, false).unwrap();
+        assert_eq!(setae_dead.len(), 4, "expected 4-byte `sbb eax, eax; inc eax`: {setae_dead:02x?}");
+        let setb_live = encode_inst(&MInst::Setcc { cc: Cc::B, rd: rr(RAX) }, true).unwrap();
+        assert_eq!(setb_live.len(), 6, "expected 6-byte `setb al; movzx eax, al`: {setb_live:02x?}");
     }
 
 }
