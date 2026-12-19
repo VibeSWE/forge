@@ -1395,34 +1395,46 @@ impl MInst {
     /// Two-address instruction: the def (first operand) should share the
     /// register of the first input (second operand).
     pub fn wants_reuse(&self) -> bool {
-        matches!(
-            self,
+        self.wants_reuse_for(false)
+    }
+
+    /// Two-address reuse hint parameterized by `avx`: under AVX (`avx == true`),
+    /// true 3-operand non-destructive VEX instructions (`VAlu`, `VAluImm`,
+    /// `VAluMem`, `VAluPool`, `VAluPoolV { wide: false }`, `VShiftImm`, `VInsr`,
+    /// `FNegAbs`) do not require `rd == rn` (`gap_closure_proofs.lean` §2),
+    /// letting regalloc coalesce directly with loop-carried phi registers.
+    pub fn wants_reuse_for(&self, avx: bool) -> bool {
+        use crate::emit::{Vex128Kind, vex128_kind};
+        match *self {
             MInst::Alu { .. }
-                | MInst::AluImm { .. }
-                | MInst::AluMem { .. }
-                | MInst::Crc32 { .. }
-                | MInst::Un { .. }
-                | MInst::Shift { .. }
-                | MInst::ShiftImm { .. }
-                | MInst::DoubleShift { .. }
-                | MInst::Cmov { .. }
-                | MInst::FCmov { .. }
-                | MInst::VAlu { .. }
-                | MInst::VAluImm { .. }
-                | MInst::Sha256Rnds2 { .. }
-                | MInst::VAluMem { .. }
-                | MInst::VAluPool { .. }
-                | MInst::VAluPoolV { wide: false, .. }
-                | MInst::VShiftImm { .. }
-                | MInst::VInsr { .. }
-                | MInst::FNegAbs { .. }
-                | MInst::Fma { .. }
-                | MInst::EvexTern { .. }
-                | MInst::EvexTernMem { .. }
-                | MInst::EvexTernPoolBcst { .. }
-                | MInst::EvexK { mode: KMode::Merge, .. }
-                | MInst::EvexMaskLoad { merge: true, .. }
-        )
+            | MInst::AluImm { .. }
+            | MInst::AluMem { .. }
+            | MInst::Crc32 { .. }
+            | MInst::Un { .. }
+            | MInst::Shift { .. }
+            | MInst::ShiftImm { .. }
+            | MInst::DoubleShift { .. }
+            | MInst::Cmov { .. }
+            | MInst::FCmov { .. }
+            | MInst::Sha256Rnds2 { .. }
+            | MInst::Fma { .. }
+            | MInst::EvexTern { .. }
+            | MInst::EvexTernMem { .. }
+            | MInst::EvexTernPoolBcst { .. }
+            | MInst::EvexK { mode: KMode::Merge, .. }
+            | MInst::EvexMaskLoad { merge: true, .. } => true,
+            MInst::VAlu { op, .. } => {
+                !(avx && matches!(vex128_kind(op), Some(Vex128Kind::V3 | Vex128Kind::V2MemOnly)))
+            }
+            MInst::VAluImm { op, .. }
+            | MInst::VAluMem { op, .. }
+            | MInst::VAluPool { op, .. }
+            | MInst::VAluPoolV { op, wide: false, .. } => {
+                !(avx && vex128_kind(op) == Some(Vex128Kind::V3))
+            }
+            MInst::VShiftImm { .. } | MInst::VInsr { .. } | MInst::FNegAbs { .. } => !avx,
+            _ => false,
+        }
     }
 
     /// With [`MInst::wants_reuse`]: `rd` may take `rm`'s register as well

@@ -3735,7 +3735,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
             });
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
-            } else if mi.wants_reuse() {
+            } else if mi.wants_reuse_for(lc.avx) {
                 if mi.reuse_commutes() { INST_REUSE_HINT_FLAG | INST_REUSE_COMMUTES_FLAG } else { INST_REUSE_HINT_FLAG }
             } else if matches!(mi, MInst::Invoke { .. }) {
                 INST_UNWINDS_FLAG
@@ -5549,7 +5549,7 @@ pub(crate) fn copy_chunk(ymm: bool, zmm: bool) -> u32 {
 /// Opcodes not in this allowlist (SHA-NI, implicit-`xmm0` `pblendvb` /
 /// `blendvps` / `blendvpd`) stay legacy SSE.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Vex128Kind {
+pub(crate) enum Vex128Kind {
     /// 2-operand VEX.128 (`VEX.vvvv = 0`).
     V2,
     /// 3-operand VEX.128 (`VEX.vvvv = first source`, or `dst` for in-place SSE forms).
@@ -5559,7 +5559,7 @@ enum Vex128Kind {
     V2MemOnly,
 }
 
-fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
+pub(crate) fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
     use Vex128Kind::*;
     match op {
         sse::SQRTPS
@@ -5983,48 +5983,57 @@ impl Emitter<'_> {
         // Under `-Oz` (`MinSize`), `push imm8; pop r64` encodes sign-extended
         // 8-bit immediates in 3 bytes (r0-r7) or 4 bytes (r8-r15) instead of
         // 5-6 bytes (`mov r32, imm32`) or 7 bytes (`mov r64, imm32`) without
-        // clobbering EFLAGS (matching LLVM's `-Oz` x86-64 lowering). Restricted
-        // to non-Win64 frame-pointer bodies so async DWARF CFA stays on `rbp`.
-        // Skip loop bodies so hot loops keep single-uop `mov` instructions
-        // (cold/sunk blocks have `cur_src_block == NONE` and still fold).
+        // clobbering EFLAGS (matching LLVM's `-Oz` x86-64 lowering). Frame-pointer
+        // bodies keep async DWARF CFA on `rbp` (0B `.eh_frame`); frameless
+        // non-red-zone framed bodies emit exact `CfaOffset` (+8/-8) rows
+        // (`gap_closure_proofs.lean` §4).
         let in_loop = self.cur_src_block != NONE
             && self.loop_of.get(self.cur_src_block as usize).copied().unwrap_or(NONE) != NONE;
+        let cfa_base = 8u32
+            .saturating_add(8 * self.frame.saved.len() as u32)
+            .saturating_add(self.frame.locals as u32);
         let can_push_pop = self.min_size
-            && self.frame.fp
+            && (self.frame.fp || (self.frame.needs_frame && self.frame.realign == 0 && self.frame.locals < u64::from(u32::MAX - 128)))
             && !self.frame.red_zone
             && !self.frame.win64
             && !self.frame.funclet
             && !self.in_pre_prologue
-            && !in_loop
             && d != 4;
         if can_push_pop && (-128..=127).contains(&sv) {
             self.b(0x6A);
             self.b(sv as i8 as u8);
+            if !self.frame.fp {
+                self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_base + 8)));
+            }
             enc::op_plus_reg(self.code, false, 0x58, d);
+            if !self.frame.fp {
+                self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_base)));
+            }
             return;
         }
-        // Shrink 7-byte `movq $-1, r64` when flags are dead outside hot loops
-        // (`wave4_memops_and_opts.lean` §3): 4-byte `or $-1, r64` under `-Oz`
-        // (frameless/red-zone/Win64 where `push/pop` is unavailable), or 5-6 byte
-        // dependency-breaking `xor r32, r32; dec r64` under `-O3`.
-        if v == u64::MAX && !flags_live && !in_loop {
+        // Shrink 7-byte `movq $-1, r64` when flags are dead (`wave4_memops_and_opts.lean` §3,
+        // `gap_closure_proofs.lean` §4): 4-byte `or $-1, r64` under `-Oz` (including loops),
+        // or 5-6 byte dependency-breaking `xor r32, r32; dec r64` outside hot loops under `-O3`.
+        if v == u64::MAX && !flags_live {
             if self.min_size {
                 self.grp1_ri(1, Sz::Q, d, -1);
                 return;
             }
-            self.grp1_rr(6, Sz::L, d, d);
-            enc::rr(self.code, 0, true, 0xFF, 1, d, 0);
-            return;
+            if !in_loop {
+                self.grp1_rr(6, Sz::L, d, d);
+                enc::rr(self.code, 0, true, 0xFF, 1, d, 0);
+                return;
+            }
         }
-        // Under `-Oz` outside hot loops, `or $-1, r32` (3-4B) produces exact
-        // `0x0000_0000_FFFF_FFFF` via 32-bit zero-extension (`wave7_spill_zero_and_bits.lean` §5.3).
-        if self.min_size && !in_loop && !flags_live && v == u32::MAX as u64 {
+        // Under `-Oz`, `or $-1, r32` (3-4B) produces exact `0x0000_0000_FFFF_FFFF`
+        // via 32-bit zero-extension (`wave7_spill_zero_and_bits.lean` §5.3).
+        if self.min_size && !flags_live && v == u32::MAX as u64 {
             self.grp1_ri(1, Sz::L, d, -1);
             return;
         }
-        // Under `-Oz` outside hot loops, shrink 10-byte `movabs` into 7-9 bytes
-        // (verified in `wave2c_tuning.lean` §4):
-        if self.min_size && !in_loop && v > u32::MAX as u64 && sv != (sv as i32) as i64 {
+        // Under `-Oz`, shrink 10-byte `movabs` into 7-9 bytes
+        // (`wave2c_tuning.lean` §4, `gap_closure_proofs.lean` §4):
+        if self.min_size && v > u32::MAX as u64 && sv != (sv as i32) as i64 {
             // 1. Flag-preserving complement form: `mov r32, ~v; not r64` (8-9B).
             if (!v) <= u32::MAX as u64 {
                 enc::op_plus_reg(self.code, false, 0xB8, d);
@@ -6039,7 +6048,13 @@ impl Emitter<'_> {
                 if can_push_pop && (-128..=127).contains(&sbase) && (((sbase as i8 as i64) << tz) as u64) == v {
                     self.b(0x6A);
                     self.b(sbase as i8 as u8);
+                    if !self.frame.fp {
+                        self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_base + 8)));
+                    }
                     enc::op_plus_reg(self.code, false, 0x58, d);
+                    if !self.frame.fp {
+                        self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_base)));
+                    }
                     self.shift_imm(ShOp::Shl, Sz::Q, d, tz as u8);
                     return;
                 }
@@ -6999,32 +7014,38 @@ impl Emitter<'_> {
                 }
             }
         }
-        let in_loop = self.cur_src_block != NONE
-            && self.loop_of.get(self.cur_src_block as usize).copied().unwrap_or(NONE) != NONE;
         if imm == 0 && !flags_live {
-            if extra_q + extra_l >= 1 || (self.min_size && !in_loop && sz == Sz::Q) {
+            if extra_q + extra_l >= 1 || (self.min_size && sz == Sz::Q) {
                 self.grp1_rr(6, Sz::L, R11H, R11H);
                 self.r11_const = Some(0);
                 self.store(sz, R11H, m);
                 return;
             }
         } else if sz == Sz::Q && extra_q >= 1 {
+            let cfa_base = 8u32
+                .saturating_add(8 * self.frame.saved.len() as u32)
+                .saturating_add(self.frame.locals as u32);
             let can_push_pop = self.min_size
-                && self.frame.fp
+                && (self.frame.fp || (self.frame.needs_frame && self.frame.realign == 0 && self.frame.locals < u64::from(u32::MAX - 128)))
                 && !self.frame.red_zone
                 && !self.frame.win64
                 && !self.frame.funclet
-                && !self.in_pre_prologue
-                && !in_loop;
+                && !self.in_pre_prologue;
             if can_push_pop && (-128..=127).contains(&imm) {
                 self.b(0x6A);
                 self.b(imm as i8 as u8);
+                if !self.frame.fp {
+                    self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_base + 8)));
+                }
                 enc::op_plus_reg(self.code, false, 0x58, R11H);
+                if !self.frame.fp {
+                    self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_base)));
+                }
                 self.r11_const = Some(val);
                 self.store(sz, R11H, m);
                 return;
             } else if imm == -1 && !flags_live {
-                if self.min_size && !in_loop {
+                if self.min_size {
                     self.grp1_ri(1, Sz::Q, R11H, -1);
                 } else {
                     self.grp1_rr(6, Sz::L, R11H, R11H);
@@ -13378,6 +13399,36 @@ block0:
              block0(x: i64):\n  k = iconst.i64 2\n  s = ishl x, k\n  d = iconst.i64 -2147483648\n  r = isub s, d\n  return r\n}\n",
         );
         assert!(!sub_min.iter().any(|i| matches!(i, MInst::LeaIndex { .. })), "must not negate i32::MIN into LeaIndex: {sub_min:?}");
+    }
+
+    #[test]
+    fn gap_closure_avx_reuse_and_oz_push_pop_cfi() {
+        use forge_codegen::{TargetIsa, Triple};
+        // 1. AVX 3-operand VEX instructions drop the destructive two-address hint
+        //    under `avx == true` while preserving it under SSE2 (`avx == false`).
+        let valu = MInst::VAlu { op: sse::ADDSD, comm: true, rd: rr(xmm(0)), rn: rr(xmm(1)), rm: rr(xmm(2)) };
+        assert!(valu.wants_reuse_for(false));
+        assert!(!valu.wants_reuse_for(true));
+        let fneg = MInst::FNegAbs { abs: false, sz: FSz::D, rd: rr(xmm(0)), rn: rr(xmm(1)) };
+        assert!(fneg.wants_reuse_for(false));
+        assert!(!fneg.wants_reuse_for(true));
+        let fma = MInst::Fma { op: FmaOp::Fmadd, kind: FmaKind::Sd, rd: rr(xmm(0)), ra: rr(xmm(1)), rb: rr(xmm(2)), rc: rr(xmm(3)) };
+        assert!(fma.wants_reuse_for(true), "FMA remains destructive under AVX");
+
+        // 2. Frameless non-red-zone `-Oz` leaf (`160 B` slot -> `!fp, needs_frame, !red_zone`)
+        //    emits 3B `push imm8; pop r64` (`6a 07 58`) AND records paired DWARF
+        //    `DW_CFA_def_cfa_offset` (`0x0e`) rows (+8 / -8).
+        let ir = "func @oz_frameless(i64) -> i64 export {\n  opt_size z\n  ss0 = slot 160 align 8\n\
+                  block0(x: i64):\n  p = stack_addr ss0\n  store.i64 x, p\n  c = iconst.i64 7\n  return c\n}\n";
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = crate::X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+        let mut ctx = forge_codegen::CodegenContext::default();
+        let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+        assert!(cf.code.windows(2).any(|w| w == [0x6A, 0x07]), "expected push 7; pop r64: {:02x?}", cf.code);
+        let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("expected DwarfCfi, got {:?}", cf.unwind) };
+        assert!(cfi.iter().filter(|&&b| b == 0x0E).count() >= 3, "expected prologue + paired push/pop DW_CFA_def_cfa_offset rows: {:02x?}", cfi);
     }
 
 }

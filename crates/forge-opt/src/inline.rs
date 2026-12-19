@@ -3936,6 +3936,14 @@ fn should_inline(
             threshold = (threshold * 2).min(O3_NONHOT_HINT_CAP);
         } else if level >= OptLevel::O3 && !single_site && loop_depth == 0 && crate::options().inline_threshold.is_none() {
             threshold = (threshold * 2).min(O3_FEW_THRESHOLD);
+        } else if min_size && !wasm32 {
+            // Under native `-Oz`, only double `MIN_SIZE_THRESHOLD` (6 -> 12) for
+            // tiny leaf, acyclic, zero-slot `#[inline]` helpers that actually
+            // eliminate a call without introducing nested calls or stack frames;
+            // never double `O2_THRESHOLD` (45 -> 90) or non-leaf/slot helpers.
+            if threshold <= MIN_SIZE_THRESHOLD && cd.is_leaf() && !cd.has_loop && cd.slot_bytes == 0 {
+                threshold *= 2;
+            }
         } else {
             threshold *= 2;
         }
@@ -5323,7 +5331,12 @@ fn inline_into(
                     }
                 }
                 if pad && decls.func(callee).inline != InlineHint::Always {
-                    choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
+                    let pad_limit = if caller_size >= 2 && !decls.ptr_32 {
+                        if dn.is_leaf() { COLD_GLUE_THRESHOLD } else { MIN_SIZE_THRESHOLD }
+                    } else {
+                        CLEANUP_THRESHOLD
+                    };
+                    choice = choice.filter(|&(cost, partial)| !partial && cost <= pad_limit);
                 }
                 if choice.is_some()
                     && xcrate(callee)
