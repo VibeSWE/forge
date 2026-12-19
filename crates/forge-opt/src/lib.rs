@@ -193,6 +193,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "runroll", run: runroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "loop_unswitch", run: unswitch::run },
+    Pass { name: "hoist_guards", run: unswitch::hoist_guards },
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "carry_lanes", run: slp::run_carry_lanes },
@@ -364,7 +365,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
             "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -592,6 +593,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            "hoist_guards",
+            "licm",
             // After the loop passes, which want the counters as they were.
             "poly_iv",
             "hoist",
@@ -680,6 +683,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            "hoist_guards",
+            "licm",
             // After the loop passes, which want the counters as they were.
             "poly_iv",
             "hoist",
@@ -844,7 +849,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 reads_attrs: matches!(
                     name,
-                    "cse" | "memcpyopt" | "dse" | "heap2stack" | "heapfwd" | "licm"
+                    "cse" | "memcpyopt" | "dse" | "heap2stack" | "heapfwd" | "licm" | "hoist_guards"
                         | "append_copy" | "rewalk" | "slp" | "tagphi" | "loop_vectorize" | "cfg_simplify"
                 ),
                 cfg_preserving: matches!(

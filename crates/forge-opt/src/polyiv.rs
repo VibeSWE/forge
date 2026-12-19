@@ -332,6 +332,47 @@ fn clone_at_entry(f: &mut Function, v: Value, at: &Entry, memo: &mut FxHashMap<V
             let ty = f.value_type(v);
             let args: SmallVec<[Value; 2]> = f.inst_args(i).iter().copied().collect();
             let mapped: SmallVec<[Value; 2]> = args.iter().map(|&a| clone_at_entry(f, a, at, memo, out)).collect();
+            // Simplify algebraic identities introduced when entry values are 0 or 1
+            // (`wave16_upstream_licm_guard_polyiv_runroll.lean` T12–T15).
+            if let InstData::Binary { op, .. } = d {
+                let c0 = iconst_of(f, mapped[0]).map(|(_, k)| k);
+                let c1 = iconst_of(f, mapped[1]).map(|(_, k)| k);
+                match op {
+                    BinaryOp::Iadd | BinaryOp::Bor | BinaryOp::Bxor => {
+                        if c1 == Some(0) {
+                            memo.insert(v, mapped[0]);
+                            return mapped[0];
+                        }
+                        if c0 == Some(0) {
+                            memo.insert(v, mapped[1]);
+                            return mapped[1];
+                        }
+                    }
+                    BinaryOp::Isub | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr if c1 == Some(0) => {
+                        memo.insert(v, mapped[0]);
+                        return mapped[0];
+                    }
+                    BinaryOp::Imul => {
+                        if c1 == Some(1) {
+                            memo.insert(v, mapped[0]);
+                            return mapped[0];
+                        }
+                        if c0 == Some(1) {
+                            memo.insert(v, mapped[1]);
+                            return mapped[1];
+                        }
+                        if c0 == Some(0) {
+                            memo.insert(v, mapped[0]);
+                            return mapped[0];
+                        }
+                        if c1 == Some(0) {
+                            memo.insert(v, mapped[1]);
+                            return mapped[1];
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let ni = f.make_inst(d, &[ty]);
             let mut n = 0;
             f.map_args(ni, |_| {
@@ -384,20 +425,54 @@ fn apply(f: &mut Function, p: &Plan) {
             out.push(i);
             v
         };
-        let m0 = bin(f, &mut pre, BinaryOp::Imul, [x0, y0]);
+        let add_val = |f: &mut Function, out: &mut Vec<Inst>, a: Value, b: Value| {
+            if iconst_of(f, b).is_some_and(|(_, k)| k == 0) {
+                a
+            } else if iconst_of(f, a).is_some_and(|(_, k)| k == 0) {
+                b
+            } else {
+                bin(f, out, BinaryOp::Iadd, [a, b])
+            }
+        };
+        let mul_const = |f: &mut Function, out: &mut Vec<Inst>, x: Value, k: u128| {
+            if k == 0 {
+                konst(f, out, 0)
+            } else if k == 1 {
+                x
+            } else {
+                let ck = konst(f, out, k);
+                bin(f, out, BinaryOp::Imul, [x, ck])
+            }
+        };
+        let m0 = if iconst_of(f, x0).is_some_and(|(_, k)| k == 0) || iconst_of(f, y0).is_some_and(|(_, k)| k == 0) {
+            konst(f, &mut pre, 0)
+        } else if iconst_of(f, y0).is_some_and(|(_, k)| k == 1) {
+            x0
+        } else if iconst_of(f, x0).is_some_and(|(_, k)| k == 1) {
+            y0
+        } else {
+            bin(f, &mut pre, BinaryOp::Imul, [x0, y0])
+        };
         // d0 = x0 beta + y0 alpha + alpha beta: the product's first step.
-        let cb = konst(f, &mut pre, beta);
-        let ca = konst(f, &mut pre, alpha);
-        let t1 = bin(f, &mut pre, BinaryOp::Imul, [x0, cb]);
-        let t2 = bin(f, &mut pre, BinaryOp::Imul, [y0, ca]);
-        let t3 = bin(f, &mut pre, BinaryOp::Iadd, [t1, t2]);
-        let cab = konst(f, &mut pre, ab);
-        let d0 = bin(f, &mut pre, BinaryOp::Iadd, [t3, cab]);
+        let t1 = mul_const(f, &mut pre, x0, beta);
+        let t2 = mul_const(f, &mut pre, y0, alpha);
+        let t3 = add_val(f, &mut pre, t1, t2);
+        let d0 = if ab == 0 {
+            t3
+        } else {
+            let cab = konst(f, &mut pre, ab);
+            add_val(f, &mut pre, t3, cab)
+        };
         let mp = f.append_block_param(p.header, ty);
         let dp = f.append_block_param(p.header, ty);
         let m1 = bin(f, &mut lat, BinaryOp::Iadd, [mp, dp]);
-        let c2 = konst(f, &mut lat, m(ab.wrapping_mul(2)));
-        let d1 = bin(f, &mut lat, BinaryOp::Iadd, [dp, c2]);
+        let step2 = m(ab.wrapping_mul(2));
+        let d1 = if step2 == 0 {
+            dp
+        } else {
+            let c2 = konst(f, &mut lat, step2);
+            bin(f, &mut lat, BinaryOp::Iadd, [dp, c2])
+        };
         init.extend([m0, d0]);
         next.extend([m1, d1]);
         params.push((mp, f.first_result(pr.inst)));
@@ -631,5 +706,42 @@ block3:
         assert_eq!((muls(&m, "mixed"), muls(&m, "three")), (2, 3));
         same(&orig, &m, "mixed");
         same(&orig, &m, "three");
+    }
+
+    #[test]
+    fn unit_slope_simplifies_mul_one_and_add_zero() {
+        let src = r#"
+func @unit(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(c: i64, acc: i64):
+  go = icmp ult c, n
+  brif go, block2, block3
+block2:
+  x = iadd c, a
+  one = iconst.i64 1
+  y = iadd x, one
+  p = imul x, y
+  acc2 = iadd acc, p
+  c2 = iadd c, one
+  jump block1(c2, acc2)
+block3:
+  return acc
+}
+"#;
+        let (orig, m, changed) = opt(src);
+        assert!(changed, "{m}");
+        assert_eq!(muls(&m, "unit"), 1, "only initial m0 = x0*y0 should remain, no imul by 1:\n{m}");
+        let f = m.bodies[m.decls.func_by_name("unit").unwrap().index()].as_ref().unwrap();
+        for (_, i) in f.layout_insts() {
+            if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(i) {
+                assert!(
+                    iconst_of(f, x).is_none_or(|(_, k)| k != 0) && iconst_of(f, y).is_none_or(|(_, k)| k != 0),
+                    "polyiv must not emit identity iadd by 0:\n{f}"
+                );
+            }
+        }
+        same(&orig, &m, "unit");
     }
 }

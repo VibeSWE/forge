@@ -1069,7 +1069,7 @@ fn guardable(f: &Function, l: &Loop, in_loop: &BitSet, accesses: &[Inst]) -> boo
 /// to the header becomes a `brif` to the exit or to a new block that jumps
 /// to the header, returned as the loop's preheader: what it holds runs only
 /// when the loop's first turn enters the body.
-fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
+pub(crate) fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
     let h = l.header;
     let t = f.terminator(ph).unwrap();
     let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };

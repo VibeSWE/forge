@@ -4294,3 +4294,39 @@ block0(a: i64, b: i64):
     }
     run("wave15-u8-narrow", &[(&cf_u8, Run::Values(cases))]);
 }
+
+/// Wave 16: algebraic identity ops (`x * 1`, `x + 0`, `x - 0`, `x | 0`, `x ^ 0`)
+/// surviving past late IR passes lower to coalescible `Mov`, emitting zero `shl $0`
+/// or `add/sub/or/xor $0` machine instructions.
+#[test]
+fn wave16_identity_mul_one_and_alu_zero_emit_no_noop_alu() {
+    let ir = r#"
+func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k0 = iconst.i64 0
+  k1 = iconst.i64 1
+  t1 = imul a, k1
+  t2 = iadd t1, k0
+  t3 = isub t2, k0
+  t4 = bor t3, k0
+  t5 = bxor t4, k0
+  out = iadd t5, b
+  return out
+}
+"#;
+    let cf = compile(ir);
+    // Only `lea (%rdi,%rsi,1), %rax; ret` (or `add + mov + ret`) — <= 9 bytes, zero `shl $0` (c1 e0 00) or `add $0` (83 c0 00).
+    assert!(cf.code.len() <= 10, "expected coalesced identity ops, got {} bytes: {:02x?}", cf.code.len(), cf.code);
+    run(
+        "wave16-ident",
+        &[(
+            &cf,
+            Run::Values(vec![
+                (0, 0, 0),
+                (42, 100, 142),
+                (u64::MAX, 1, 0),
+                (0xDEAD_BEEF_CAFE_BABE, 0x1234_5678, 0xDEAD_BEEF_CAFE_BABEu64.wrapping_add(0x1234_5678)),
+            ]),
+        )],
+    );
+}

@@ -1753,6 +1753,18 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut b);
                 }
                 if let Some(c) = self.iconst(b) {
+                    // Algebraic identity ops surviving past late IR passes (e.g. `polyiv`):
+                    // lower to a coalescible `Mov` instead of `add/sub/or/xor $0`
+                    // (`wave16_upstream_licm_guard_polyiv_runroll.lean` T12, T14).
+                    if c == 0
+                        && matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor)
+                        && !self.c.fused[inst.index()]
+                    {
+                        self.consume(b);
+                        let rn = self.reg(a);
+                        self.emit(MInst::Mov { rd, rm: rn });
+                        return Ok(());
+                    }
                     // Single-bit 64-bit `or`/`and`/`xor` (bits 31..=63) and `add`/`sub`
                     // of `i64::MIN` (`1 << 63`): `bts`/`btr`/`btc r64, k` (5B, 1 insn,
                     // 0 extra regs) replaces 10B `movabs` + 3B ALU (13B)
@@ -2011,6 +2023,12 @@ impl<'a> Lower<'a> {
             BinaryOp::Imul => {
                 for (x, y) in [(a, b), (b, a)] {
                     if let Some(c) = self.iconst(y) {
+                        if c == 1 {
+                            self.consume(y);
+                            let rn = self.reg(x);
+                            self.emit(MInst::Mov { rd, rm: rn });
+                            return Ok(());
+                        }
                         if c.is_power_of_two() {
                             self.consume(y);
                             let rn = self.reg(x);

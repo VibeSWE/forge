@@ -54,7 +54,7 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
 
 /// True if executing `d` is guaranteed to transfer control normally to the next
 /// instruction without trapping, unwinding, diverging, or synchronizing.
-fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
+pub(crate) fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
     match *d {
         InstData::Binary { op, args: [_, b] } if op.can_trap() => {
             iconst_of(f, b).is_some_and(|(ty, k)| k != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sext(ty, k) != -1))
@@ -74,18 +74,28 @@ fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
     }
 }
 
+/// True if executing `d` is transfer-safe AND performs no memory writes or
+/// lifetime clobbers (so a potentially trapping load after `d` can still be
+/// hoisted ahead of `d` without reordering a fault past a store).
+pub(crate) fn transfer_no_write_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
+    transfer_safe_inst(f, cx, d) && !d.writes_memory() && !matches!(*d, InstData::Lifetime { .. })
+}
+
 /// Marks every block in `blocks` (a loop's blocks in RPO, starting at its
 /// header `blocks[0]`) that is guaranteed to be entered on the first iteration
 /// before any loop exit, backedge/inner cycle, trap, unwind, call, or sync
-/// barrier.
-fn compute_must_exec(
+/// barrier. Also marks `must_exec_no_write` for the prefix of those blocks
+/// reached before any memory write or lifetime marker.
+pub(crate) fn compute_must_exec(
     f: &Function,
     cx: &PassCtx,
     blocks: &[Block],
     block_pos: &mut [usize],
     must_exec: &mut BitSet,
+    must_exec_no_write: &mut BitSet,
 ) {
     must_exec.clear();
+    must_exec_no_write.clear();
     let m = blocks.len();
     if m == 0 {
         return;
@@ -96,12 +106,16 @@ fn compute_must_exec(
     let mut reach = SmallVec::<[bool; 16]>::from_elem(false, m);
     reach[0] = true;
     let mut max_jump = 0usize;
+    let mut seen_write = false;
     for (idx, &b) in blocks.iter().enumerate() {
         if !reach[idx] {
             continue;
         }
         if max_jump <= idx {
             must_exec.insert(b.index());
+            if !seen_write {
+                must_exec_no_write.insert(b.index());
+            }
         }
         let insts = f.block_insts(b);
         let Some((&term, body)) = insts.split_last() else {
@@ -112,6 +126,9 @@ fn compute_must_exec(
             // Execution may stop inside `b`, so no strictly later block is
             // guaranteed to be reached before stopping.
             break;
+        }
+        if !seen_write && !body.iter().all(|&i| transfer_no_write_inst(f, cx, f.inst(i))) {
+            seen_write = true;
         }
         f.for_each_dest(term, |bc| {
             let sp = block_pos[bc.block.index()];
@@ -228,6 +245,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
     let mut must_exec = BitSet::new(f.blocks.len());
+    let mut must_exec_no_write = BitSet::new(f.blocks.len());
     let mut block_pos = vec![usize::MAX; f.blocks.len()];
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
@@ -313,7 +331,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         }
         let mut blocks: SmallVec<[Block; 16]> = l.blocks.iter().copied().filter(|b| dt.is_reachable(*b)).collect();
         blocks.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
-        compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec);
+        compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec, &mut must_exec_no_write);
         // A `readonly notrap` load cannot fault where it is, which may be
         // only because a test before it found its pointer valid (a vtable
         // entry behind `Option<&dyn T>`, `None` passing a null vtable) or
@@ -371,18 +389,23 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Keep at most one additional stack value live around a loop and
         // avoid adding liveness across a call.
         let mut stack_hoisted = false;
+        let mut guaranteed_hoisted = 0usize;
         for &b in &blocks {
             let n = f.blocks[b.index()].insts.len();
             let mut prefix_safe = must_exec.contains(b.index());
+            let mut prefix_no_write = must_exec_no_write.contains(b.index());
             for k in 0..n.saturating_sub(1) {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
                 let guaranteed = prefix_safe;
+                let no_prior_write = prefix_no_write;
                 prefix_safe &= transfer_safe_inst(f, cx, &d);
+                prefix_no_write &= transfer_no_write_inst(f, cx, &d);
                 let is_load = matches!(d, InstData::Load { .. });
                 if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b)) && !guaranteed {
                     continue;
                 }
+                let mut used_guaranteed_load = false;
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
                     false
                 } else if let InstData::Call { callee, .. } = d
@@ -424,7 +447,16 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                                 && (!flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && l.off % 16 == 0));
                             size <= 8 && aligned && l.off >= 0 && l.off <= i64::from(slot.size) - size
                         });
-                    let need_stack_proof = if in_arg || in_slot_notrap || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                    // Guaranteed must-exec non-slot scalar load: safe to hoist
+                    // when `notrap` or no write precedes it on iteration 0
+                    // (`wave16_upstream_licm_guard_polyiv_runroll.lean` T1-T6).
+                    let guaranteed_load = guaranteed
+                        && !ty.is_vector()
+                        && !matches!(l.base, crate::alias::Base::Slot(_))
+                        && (flags.contains(MemFlags::NOTRAP) || no_prior_write)
+                        && (!has_non_math_call || guaranteed_hoisted < 2);
+                    let need_stack_proof = if in_arg || in_slot_notrap || guaranteed_load || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                        used_guaranteed_load = guaranteed_load && !in_arg && !in_slot_notrap;
                         false
                     } else {
                         if b != h || stack_hoisted || !calls.is_empty() {
@@ -504,6 +536,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 hoisted_set.insert(i.index());
                 hoisted.push(i);
                 stack_hoisted |= stack_proof;
+                if used_guaranteed_load {
+                    guaranteed_hoisted += 1;
+                }
             }
         }
         if hoisted.is_empty() {
@@ -1167,5 +1202,82 @@ block2(res: f32):
             });
             assert_eq!(in_entry, expect_hoisted, "{name}:\n{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
         }
+    }
+
+    #[test]
+    fn guaranteed_non_slot_load_hoists_only_when_notrap_or_no_prior_write() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Case 1: Rotated loop with `notrap` non-slot load + `imul`: both hoist.
+        let src_notrap = r#"
+data @vals local rodata align 8 = "0700000000000000"
+func @kernel(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  x = load.i64 notrap aligned p
+  sq = imul x, x
+  acc2 = iadd acc, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  p = symbol_addr @vals
+  r = call @kernel(p, n)
+  return r
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src_notrap).unwrap();
+        let mut opt = orig.clone();
+        let kid = opt.decls.func_by_name("kernel").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(licm(opt.bodies[kid.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let kf = opt.bodies[kid.index()].as_ref().unwrap();
+        let entry = kf.entry_block().unwrap();
+        assert!(kf.block_insts(entry).iter().any(|&i| matches!(*kf.inst(i), InstData::Load { .. })), "{kf}");
+        assert!(kf.block_insts(entry).iter().any(|&i| matches!(*kf.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })), "{kf}");
+        let did = orig.decls.func_by_name("drive").unwrap();
+        for n in [1i64, 2, 5] {
+            check_refines(&run_outcome(&orig, did, &[Val::i64(n)], 10_000), &run_outcome(&opt, did, &[Val::i64(n)], 10_000))
+                .unwrap_or_else(|e| panic!("notrap n={n}: {e}"));
+        }
+
+        // Case 2: Potentially trapping load (no `notrap`) AFTER a disjoint store
+        // MUST NOT hoist (would reorder fault ahead of store; Lean T4).
+        let src_trap_after_store = r#"
+func @f(i64, i64, i64) -> i64 export {
+  noalias_args 0 1
+block0(p: i64, q: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  store i, q
+  x = load.i64 p
+  acc2 = iadd acc, x
+  one = iconst.i64 1
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(src_trap_after_store).unwrap();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
+        licm(m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        forge_ir::verify::verify_module(&m2).unwrap();
+        let f2 = m2.bodies[id2.index()].as_ref().unwrap();
+        assert!(
+            !f2.block_insts(f2.entry_block().unwrap()).iter().any(|&i| matches!(*f2.inst(i), InstData::Load { .. })),
+            "trapping load after store must not hoist:\n{f2}"
+        );
     }
 }

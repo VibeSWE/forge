@@ -441,6 +441,528 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     Some(hc)
 }
 
+const MAX_GUARD_ROUNDS: usize = 16;
+const MAX_EXIT_HOISTS: usize = 16;
+
+/// Zero-clone hoisting of pure must-exec loop-invariant exit guards, plus
+/// targeted preheader guarding of top-tested loops that unlock post-rotate
+/// LICM of guaranteed non-slot loads or invariant exit-guard hoisting
+/// (`wave16_upstream_licm_guard_polyiv_runroll.lean` T1–T11).
+pub fn hoist_guards(f: &mut Function, cx: &PassCtx) -> bool {
+    if !may_have_loops(f) {
+        return false;
+    }
+    let mut guarded = false;
+    if cx.level >= crate::OptLevel::O2 && f.opt_size == OptSize::None {
+        for _ in 0..MAX_GUARD_ROUNDS {
+            if !guard_one_loop_for_hoist(f, cx) {
+                break;
+            }
+            guarded = true;
+        }
+    }
+    let mut hoisted_exit = false;
+    for _ in 0..MAX_EXIT_HOISTS {
+        if !hoist_one_invariant_exit(f) {
+            break;
+        }
+        hoisted_exit = true;
+    }
+    if guarded || hoisted_exit {
+        crate::run_pass("rotate", f, cx);
+        crate::run_pass("cfg_simplify", f, cx);
+        crate::run_pass("dce", f, cx);
+        true
+    } else {
+        false
+    }
+}
+
+struct InvariantExit {
+    br_block: Block,
+    cond: Value,
+    exit_is_then: bool,
+    exit_dest: BlockCall,
+    stay_dest: BlockCall,
+}
+
+struct GuardPlan {
+    loop_idx: usize,
+    ph: Block,
+    exit: Block,
+    exit_edge_idx: usize,
+    ht: Inst,
+    outside_h_vals: SmallVec<[Value; 4]>,
+}
+
+struct LoopCtx<'a> {
+    cfg: &'a Cfg,
+    dt: &'a DomTree,
+    blocks_of: &'a [Block],
+    in_loop: &'a BitSet,
+}
+
+/// Walks a pure single-entry linear chain from `start` (at most 4 blocks inside
+/// `in_loop`) looking for a `Brif(inv_cond, exit_dest, stay_dest)` whose exit
+/// target and reachable outside region use zero values defined inside `in_loop`.
+fn find_pure_invariant_exit(
+    f: &Function,
+    lctx: &LoopCtx<'_>,
+    header: Block,
+    ph: Block,
+    start: Block,
+) -> Option<InvariantExit> {
+    let LoopCtx { cfg, dt, blocks_of, in_loop } = *lctx;
+    let mut cur = start;
+    let mut prev: Option<Block> = None;
+    let mut seen: SmallVec<[Block; 4]> = SmallVec::new();
+    for _ in 0..4 {
+        if !in_loop.contains(cur.index()) || seen.contains(&cur) {
+            return None;
+        }
+        if let Some(p) = prev
+            && (cur == header || cfg.preds(cur) != [p])
+        {
+            return None;
+        }
+        seen.push(cur);
+        let insts = f.block_insts(cur);
+        let (&term, body) = insts.split_last()?;
+        if !body.iter().all(|&i| f.inst(i).is_pure()) {
+            return None;
+        }
+        match *f.inst(term) {
+            InstData::Jump { dest } => {
+                if in_loop.contains(dest.block.index()) && dest.block != header {
+                    prev = Some(cur);
+                    cur = dest.block;
+                    continue;
+                }
+                return None;
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                let (tin, ein) = (
+                    in_loop.contains(then_dest.block.index()),
+                    in_loop.contains(else_dest.block.index()),
+                );
+                if tin == ein {
+                    return None;
+                }
+                let (exit_is_then, exit_dest, stay_dest) = if !tin {
+                    (true, then_dest, else_dest)
+                } else {
+                    (false, else_dest, then_dest)
+                };
+                if stay_dest.block == header {
+                    return None;
+                }
+                let cond = f.resolve(cond);
+                if const_of(f, cond).is_some() {
+                    return None;
+                }
+                let cb = value_block(f, blocks_of, cond)?;
+                if in_loop.contains(cb.index()) || !dt.dominates(cb, ph) {
+                    return None;
+                }
+                for &a in f.list(exit_dest.args) {
+                    let a = f.resolve(a);
+                    let ab = value_block(f, blocks_of, a)?;
+                    if in_loop.contains(ab.index()) || !dt.dominates(ab, ph) {
+                        return None;
+                    }
+                }
+                if f.block_insts(exit_dest.block).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad)) {
+                    return None;
+                }
+                // Airtight SSA dominance check: no block reachable from `exit_dest`
+                // may use any value defined inside the loop or re-enter the loop.
+                let mut vis = BitSet::new(f.blocks.len());
+                let mut work: SmallVec<[Block; 16]> = SmallVec::new();
+                vis.insert(exit_dest.block.index());
+                work.push(exit_dest.block);
+                while let Some(xb) = work.pop() {
+                    if in_loop.contains(xb.index()) {
+                        return None;
+                    }
+                    for &i in f.block_insts(xb) {
+                        let mut uses_loop_val = false;
+                        f.for_each_arg(i, |a| {
+                            if let Some(db) = value_block(f, blocks_of, f.resolve(a))
+                                && in_loop.contains(db.index())
+                            {
+                                uses_loop_val = true;
+                            }
+                        });
+                        if uses_loop_val {
+                            return None;
+                        }
+                    }
+                    for s in f.successors(xb) {
+                        if !vis.contains(s.index()) {
+                            vis.insert(s.index());
+                            work.push(s);
+                        }
+                    }
+                }
+                return Some(InvariantExit { br_block: cur, cond, exit_is_then, exit_dest, stay_dest });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Checks whether rotating a top-tested loop (making `body` the guaranteed
+/// entry block) would unlock LICM hoisting of at least one non-slot scalar load.
+fn has_hoistable_guaranteed_load(
+    f: &Function,
+    cx: &PassCtx,
+    lctx: &LoopCtx<'_>,
+    l: &forge_ir::analysis::Loop,
+    body: Block,
+) -> bool {
+    let LoopCtx { dt, blocks_of, in_loop, .. } = *lctx;
+    let h = l.header;
+    // Only guard for LICM when `rotate_one` will actually rotate the loop
+    // (the loop is left only from `h`).
+    if l.blocks.iter().any(|&x| x != h && f.successors(x).iter().any(|s| !in_loop.contains(s.index()))) {
+        return false;
+    }
+    let mut writes: SmallVec<[(crate::alias::Loc, Block, Inst); 8]> = SmallVec::new();
+    let mut calls: SmallVec<[Inst; 8]> = SmallVec::new();
+    for &b in &l.blocks {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Store { addr, offset, value, .. } => {
+                    if writes.len() >= 64 {
+                        return false;
+                    }
+                    writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                }
+                InstData::MemOp { args: [d, _, n], .. } => {
+                    if writes.len() >= 64 {
+                        return false;
+                    }
+                    let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
+                    writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                }
+                InstData::Lifetime { slot, .. } => {
+                    if writes.len() >= 64 {
+                        return false;
+                    }
+                    let size = u64::from(f.slots[slot.index()].size);
+                    writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
+                }
+                ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
+                    if crate::fnattr::inst_clobbers(cx, d) {
+                        if calls.len() >= 16 {
+                            return false;
+                        }
+                        calls.push(i);
+                    }
+                }
+                ref d if d.is_sync_barrier() || d.writes_memory() => return false,
+                _ => {}
+            }
+        }
+    }
+    let mut body_blocks: SmallVec<[Block; 16]> = l
+        .blocks
+        .iter()
+        .copied()
+        .filter(|&b| b != h && dt.is_reachable(b))
+        .collect();
+    body_blocks.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
+    if body_blocks.first() != Some(&body) {
+        return false;
+    }
+    let mut block_pos = vec![usize::MAX; f.blocks.len()];
+    let mut must_exec = BitSet::new(f.blocks.len());
+    let mut must_exec_no_write = BitSet::new(f.blocks.len());
+    crate::licm::compute_must_exec(f, cx, &body_blocks, &mut block_pos, &mut must_exec, &mut must_exec_no_write);
+    let mut alias: Option<crate::alias::AliasInfo> = None;
+    for &b in &body_blocks {
+        let n = f.blocks[b.index()].insts.len();
+        let mut prefix_safe = must_exec.contains(b.index());
+        let mut prefix_no_write = must_exec_no_write.contains(b.index());
+        for k in 0..n.saturating_sub(1) {
+            let i = f.blocks[b.index()].insts[k];
+            let d = *f.inst(i);
+            let guaranteed = prefix_safe;
+            let no_prior_write = prefix_no_write;
+            prefix_safe &= crate::licm::transfer_safe_inst(f, cx, &d);
+            prefix_no_write &= crate::licm::transfer_no_write_inst(f, cx, &d);
+            if !guaranteed {
+                break;
+            }
+            let InstData::Load { ty, flags, addr, offset } = d else { continue };
+            if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
+                continue;
+            }
+            if !(flags.contains(MemFlags::NOTRAP) || no_prior_write) {
+                continue;
+            }
+            let addr_inv = const_of(f, addr).is_some()
+                || value_block(f, blocks_of, f.resolve(addr)).is_some_and(|ab| !in_loop.contains(ab.index()));
+            if !addr_inv {
+                continue;
+            }
+            let loc = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
+            if matches!(loc.base, crate::alias::Base::Slot(_)) {
+                continue;
+            }
+            if writes.iter().any(|&(w, _, _)| w.base == loc.base && w.base != crate::alias::Base::Unknown && w.overlaps(&loc, f.ptr_32)) {
+                continue;
+            }
+            if !writes.is_empty() || !calls.is_empty() {
+                let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
+                if writes.iter().any(|&(w, wb, wi)| a.may_alias_at(wb, wi, &w, &loc))
+                    || calls.iter().any(|&c| a.call_may_write(f, cx, c, &loc))
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Guards one top-tested innermost loop whose body contains a hoistable
+/// invariant exit guard or guaranteed non-slot load, so `hoist_one_invariant_exit`,
+/// `rotate`, and post-rotate `licm` can eliminate the per-iteration work.
+fn guard_one_loop_for_hoist(f: &mut Function, cx: &PassCtx) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let blocks_of = inst_blocks(f);
+    let mut plan: Option<GuardPlan> = None;
+    'loops: for (idx, l) in li.loops.iter().enumerate().rev() {
+        let h = l.header;
+        if h == entry || f.blocks[h.index()].cold {
+            continue;
+        }
+        if li.loops.iter().any(|other| other.parent == Some(idx as u32)) {
+            continue;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &l.blocks {
+            in_loop.insert(b.index());
+        }
+        // Single preheader ending in Jump(h), single latch != h ending in Jump(h).
+        let mut outside = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index()));
+        let (Some(ph), None) = (outside.next(), outside.next()) else { continue };
+        if !dt.is_reachable(ph) {
+            continue;
+        }
+        if !matches!(f.terminator(ph).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
+            continue;
+        }
+        // Skip loops already guarded on entry (`rotate` handles them directly).
+        if crate::rotate::guarded_stay_body(f, cfg, &in_loop, h, ph).is_some() {
+            continue;
+        }
+        let mut latches = cfg.preds(h).iter().copied().filter(|p| in_loop.contains(p.index()));
+        let (Some(latch), None) = (latches.next(), latches.next()) else { continue };
+        if latch == h || !matches!(f.terminator(latch).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
+            continue;
+        }
+        for &b in &l.blocks {
+            if f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad))
+                || f.terminator(b).is_some_and(|t| matches!(*f.inst(t), InstData::Invoke { .. }))
+            {
+                continue 'loops;
+            }
+        }
+        let Some((&ht, test)) = f.block_insts(h).split_last() else { continue };
+        if test.is_empty() || test.len() > 4 || !test.iter().all(|&i| f.inst(i).is_pure() && f.num_results(i) == 1) {
+            continue;
+        }
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { continue };
+        // `rotate::guarded` requires the header condition to be an Icmp in `h`.
+        let cond_r = f.resolve(cond);
+        let ValueDef::Result(ci, 0) = f.value_def(cond_r) else { continue };
+        if !test.contains(&ci) || !matches!(*f.inst(ci), InstData::Icmp { .. }) {
+            continue;
+        }
+        let (body_dest, exit_dest, exit_edge_idx) = match (
+            in_loop.contains(then_dest.block.index()),
+            in_loop.contains(else_dest.block.index()),
+        ) {
+            (true, false) => (then_dest, else_dest, 1usize),
+            (false, true) => (else_dest, then_dest, 0usize),
+            _ => continue,
+        };
+        let body = body_dest.block;
+        let exit = exit_dest.block;
+        if body == h || !body_dest.args.is_empty() || cfg.preds(body) != [h] {
+            continue;
+        }
+        // No header test instruction used in the loop body.
+        for &b in &l.blocks {
+            if b == h {
+                continue;
+            }
+            for &i in f.block_insts(b) {
+                let mut uses_test = false;
+                f.for_each_arg(i, |a| {
+                    if let ValueDef::Result(di, _) = f.value_def(f.resolve(a)) {
+                        uses_test |= test.contains(&di);
+                    }
+                });
+                if uses_test {
+                    continue 'loops;
+                }
+            }
+        }
+        // Check outside uses of `h`'s params/test results.
+        let of_header = |v: Value| match f.value_def(f.resolve(v)) {
+            ValueDef::Param(b, _) => b == h,
+            ValueDef::Result(i, _) => test.contains(&i),
+            ValueDef::Alias(_) => false,
+        };
+        let mut outside_h_vals: SmallVec<[Value; 4]> = SmallVec::new();
+        let mut outside_ok = true;
+        for &b in f.layout.iter().filter(|b| !in_loop.contains(b.index()) && dt.is_reachable(**b)) {
+            let mut b_uses = false;
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |a| {
+                    let a = f.resolve(a);
+                    if of_header(a) {
+                        b_uses = true;
+                        if !outside_h_vals.contains(&a) {
+                            outside_h_vals.push(a);
+                        }
+                    }
+                });
+            }
+            if b_uses && !dt.dominates(exit, b) {
+                outside_ok = false;
+                break;
+            }
+        }
+        if !outside_ok {
+            continue;
+        }
+        if !outside_h_vals.is_empty()
+            && (cfg.preds(exit) != [h]
+                || then_dest.block == else_dest.block
+                || f.block_params(exit).len() + outside_h_vals.len() > MAX_BLOCK_PARAMS)
+        {
+            continue;
+        }
+        let lctx = LoopCtx { cfg, dt, blocks_of: &blocks_of, in_loop: &in_loop };
+        let win_exit = find_pure_invariant_exit(f, &lctx, h, ph, body).is_some();
+        let win_load = !win_exit && has_hoistable_guaranteed_load(f, cx, &lctx, l, body);
+        if win_exit || win_load {
+            plan = Some(GuardPlan { loop_idx: idx, ph, exit, exit_edge_idx, ht, outside_h_vals });
+            break;
+        }
+    }
+    let Some(GuardPlan { loop_idx: idx, ph, exit, exit_edge_idx, ht, outside_h_vals }) = plan else {
+        return false;
+    };
+    let l = li.loops[idx].clone();
+    let mut in_loop = BitSet::new(f.blocks.len());
+    for &b in &l.blocks {
+        in_loop.insert(b.index());
+    }
+    drop(ana);
+    if !outside_h_vals.is_empty() {
+        let mut repl: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+        for &hv in &outside_h_vals {
+            let ep = f.append_block_param(exit, f.value_type(hv));
+            repl.push((hv, ep));
+        }
+        append_edge_args(f, ht, exit_edge_idx, &outside_h_vals);
+        let outside_blocks: Vec<Block> = f
+            .layout
+            .iter()
+            .copied()
+            .filter(|b| !in_loop.contains(b.index()))
+            .collect();
+        for b in outside_blocks {
+            let insts: SmallVec<[Inst; 16]> = SmallVec::from_slice(f.block_insts(b));
+            for i in insts {
+                resolve_args(f, i);
+                f.map_args(i, |v| {
+                    repl.iter().find(|&&(old, _)| old == v).map_or(v, |&(_, ep)| ep)
+                });
+            }
+        }
+    }
+    let _q = crate::promote::guard(f, &l, ph);
+    true
+}
+
+/// Zero-clone hoisting of one pure must-exec loop-invariant exit `Brif` to the
+/// loop's preheader (`wave16_upstream_licm_guard_polyiv_runroll.lean` T7–T11).
+fn hoist_one_invariant_exit(f: &mut Function) -> bool {
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let blocks_of = inst_blocks(f);
+    let mut found: Option<(Block, BlockCall, InvariantExit)> = None;
+    for l in li.loops.iter().rev() {
+        let h = l.header;
+        if f.blocks[h.index()].cold {
+            continue;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &l.blocks {
+            in_loop.insert(b.index());
+        }
+        let mut outside = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index()));
+        let (Some(ph), None) = (outside.next(), outside.next()) else { continue };
+        if !dt.is_reachable(ph) {
+            continue;
+        }
+        let Some(pterm) = f.terminator(ph) else { continue };
+        let InstData::Jump { dest: ph_dest } = *f.inst(pterm) else { continue };
+        if ph_dest.block != h {
+            continue;
+        }
+        let lctx = LoopCtx { cfg, dt, blocks_of: &blocks_of, in_loop: &in_loop };
+        if let Some(inv) = find_pure_invariant_exit(f, &lctx, h, ph, h) {
+            found = Some((ph, ph_dest, inv));
+            break;
+        }
+        if let Some(body) = crate::rotate::guarded_stay_body(f, cfg, &in_loop, h, ph)
+            && let Some(inv) = find_pure_invariant_exit(f, &lctx, h, ph, body)
+        {
+            found = Some((ph, ph_dest, inv));
+            break;
+        }
+    }
+    drop(ana);
+    let Some((ph, ph_dest, inv)) = found else { return false };
+    let eargs: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(inv.exit_dest.args));
+    let new_exit = f.block_call(inv.exit_dest.block, &eargs);
+    let q = f.create_block();
+    f.blocks[q.index()].cold = f.blocks[ph.index()].cold;
+    let qj = f.make_inst(InstData::Jump { dest: ph_dest }, &[]);
+    f.append_inst(q, qj);
+    let q_call = f.block_call(q, &[]);
+    let (then_dest, else_dest) = if inv.exit_is_then {
+        (new_exit, q_call)
+    } else {
+        (q_call, new_exit)
+    };
+    let br = f.make_inst(InstData::Brif { cond: inv.cond, then_dest, else_dest }, &[]);
+    let ph_insts = &mut f.blocks[ph.index()].insts;
+    ph_insts.pop();
+    ph_insts.push(br);
+    let pos = f.layout.iter().position(|&b| b == ph).map_or(f.layout.len(), |p| p + 1);
+    f.layout.insert(pos, q);
+    let sargs: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(inv.stay_dest.args));
+    let stay_call = f.block_call(inv.stay_dest.block, &sargs);
+    let sj = f.make_inst(InstData::Jump { dest: stay_call }, &[]);
+    let br_insts = &mut f.blocks[inv.br_block.index()].insts;
+    br_insts.pop();
+    br_insts.push(sj);
+    pipe_fast_mark_cfg_dirty();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,6 +2110,123 @@ block0(rows: i64, cols: i64, sel: i8):
                         .unwrap_or_else(|e| panic!("rows={rows} cols={cols} sel={sel}: {e}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hoist_guards_lifts_invariant_exit_and_preserves_zero_trip_no_trap() {
+        let src = r#"
+func @kernel(i64, i64) -> i64 export {
+block0(len: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ugt n, i
+  brif go, block3, block4
+block3:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif len, block2, block5
+block2:
+  acc2 = iadd acc, i2
+  jump block1(i2, acc2)
+block4:
+  return acc
+block5: cold
+  trap 1
+}
+"#;
+        let (orig, opt) = optimize(src, &["hoist_guards"]);
+        let id = orig.decls.func_by_name("kernel").unwrap();
+        let f = opt.bodies[id.index()].as_ref().unwrap();
+        let ana = analyses_loops(f);
+        assert_eq!(ana.li().loops.len(), 1, "zero-clone hoist must keep 1 loop:\n{f}");
+        // In-loop trap exit is gone: the single rotated loop block only branches on the loop counter.
+        assert_eq!(ana.li().loops[0].blocks.len(), 1, "loop should rotate to 1 block without in-loop guard:\n{f}");
+        // (n=0, len=0) MUST NOT trap! (n>0, len=0) MUST trap!
+        for n in [0i64, 1, 2, 5] {
+            for len in [0i64, 1, 7] {
+                let args = [Val::i64(len), Val::i64(n)];
+                check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&opt, id, &args, 10_000))
+                    .unwrap_or_else(|e| panic!("len={len} n={n}: {e}\n{f}"));
+            }
+        }
+
+        // Negative guard (Lean T8): a store before the invariant exit must NOT be bypassed.
+        let src_store = r#"
+func @with_store(i64, i64, i64) -> i64 export {
+block0(p: i64, len: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  store i, p
+  brif len, block2, block3
+block2:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  acc2 = iadd acc, i2
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block4(acc2)
+block3: cold
+  trap 1
+block4(res: i64):
+  return res
+}
+"#;
+        let mut m_store = parse_module(src_store).unwrap();
+        let sid = m_store.decls.func_by_name("with_store").unwrap();
+        let cx = PassCtx { decls: &m_store.decls, level: OptLevel::O3, attrs: None };
+        assert!(!hoist_guards(m_store.bodies[sid.index()].as_mut().unwrap(), &cx));
+        verify_module(&m_store).unwrap();
+    }
+
+    #[test]
+    fn hoist_guards_plus_licm_hoists_load_and_imul_from_top_tested_loop() {
+        let src = r#"
+data @sq local rodata align 8 = "0900000000000000"
+func @kernel(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ugt n, i
+  brif go, block2, block3
+block2:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  x = load.i64 notrap aligned p
+  sq = imul x, x
+  t = bxor i, sq
+  acc2 = iadd acc, t
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  p = symbol_addr @sq
+  r = call @kernel(p, n)
+  return r
+}
+"#;
+        let (orig, opt) = optimize(src, &["hoist_guards", "licm"]);
+        let tid = orig.decls.func_by_name("kernel").unwrap();
+        let tf = opt.bodies[tid.index()].as_ref().unwrap();
+        let ana = analyses_loops(tf);
+        assert_eq!(ana.li().loops.len(), 1, "{tf}");
+        for &b in &ana.li().loops[0].blocks {
+            assert!(
+                !tf.block_insts(b).iter().any(|&i| matches!(*tf.inst(i), InstData::Load { .. } | InstData::Binary { op: BinaryOp::Imul, .. })),
+                "load and imul must be hoisted out of rotated loop:\n{tf}"
+            );
+        }
+        // Zero trips with null pointer MUST NOT fault!
+        let args0 = [Val::i64(0), Val::i64(0)];
+        check_refines(&run_outcome(&orig, tid, &args0, 10_000), &run_outcome(&opt, tid, &args0, 10_000)).unwrap();
+        let did = orig.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 2, 5, 11] {
+            check_refines(&run_outcome(&orig, did, &[Val::i64(n)], 10_000), &run_outcome(&opt, did, &[Val::i64(n)], 10_000))
+                .unwrap_or_else(|e| panic!("n={n}: {e}"));
         }
     }
 }
