@@ -672,8 +672,12 @@ impl FunctionCache {
             self.note_miss();
             return None;
         };
-        // A body recorded before pool ownership may share lists or tables.
-        f.unshare_pool_entries();
+        // A body recorded before pool ownership may share lists or tables;
+        // the copies draw on what is left of the reader's allocation budget.
+        if f.try_unshare_pool_entries(r.allocation_left()).is_err() {
+            self.note_miss();
+            return None;
+        }
         self.note_hit();
         Some(f)
     }
@@ -721,8 +725,12 @@ impl FunctionCache {
             self.note_miss();
             return None;
         };
-        // A body recorded before pool ownership may share lists or tables.
-        f.unshare_pool_entries();
+        // A body recorded before pool ownership may share lists or tables;
+        // the copies draw on what is left of the reader's allocation budget.
+        if f.try_unshare_pool_entries(r.allocation_left()).is_err() {
+            self.note_miss();
+            return None;
+        }
         self.note_hit();
         Some((meta, f))
     }
@@ -1422,6 +1430,24 @@ block2:
                 assert_eq!(f.first_shared_pool_entry(), None, "{f}");
                 crate::verify::verify_function(&f, Some(&m.decls)).unwrap();
             }
+            // The copy draws on the reader's budget: with just enough left to
+            // decode the body, there is none for the second return's list.
+            let mut enc = Vec::new();
+            crate::wire::write_function(&mut crate::wire::Writer::new(&mut enc), m.body(id).unwrap(), true);
+            let mut r = crate::wire::Reader::new(&enc);
+            crate::wire::read_function(&mut r, None).unwrap();
+            let decoded = crate::wire::MAX_DECODE_BYTES - r.allocation_left();
+            let restore = |budget: usize| {
+                crate::wire::TEST_DECODE_BUDGET.with(|b| b.set(Some(budget)));
+                let got = (
+                    bodies.restore_function(id, key).is_some(),
+                    early.restore_with_function::<u32>(id, key_early).is_some(),
+                );
+                crate::wire::TEST_DECODE_BUDGET.with(|b| b.set(None));
+                got
+            };
+            assert_eq!(restore(decoded), (false, false));
+            assert_eq!(restore(decoded + std::mem::size_of::<crate::Value>()), (true, true));
         });
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -2712,3 +2712,58 @@ fn create_switch_privatizes_a_large_table_linearly() {
         assert!(slots.insert(bc.args.start), "two edges share slot {}", bc.args.start);
     }
 }
+
+/// Unsharing fails cleanly, with nothing wrapped: two switches share a
+/// table whose default and case 2 each pass `[x]`. Owning it takes a
+/// three-entry table copy and two one-slot list copies; one byte or one
+/// pool slot short of that (`u32::MAX` slots in production, a small cap
+/// here) is `PoolFull`, where a wrapped `u32` start would have pointed
+/// the second copy back at slot 0.
+#[test]
+fn unsharing_past_its_budget_or_the_slot_reach_fails_cleanly() {
+    let mut m = pool_fn(TWO_SWITCHES);
+    let f = m.bodies[0].as_mut().unwrap();
+    let sws: Vec<Inst> = f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(f.inst(i), InstData::Switch { .. })).collect();
+    let InstData::Switch { table, .. } = *f.inst(sws[0]) else { unreachable!() };
+    let InstData::Switch { arg, .. } = *f.inst(sws[1]) else { unreachable!() };
+    f.insts[sws[1].index()] = InstData::Switch { arg, table };
+    let n = f.pool.len();
+    let need = 3 * std::mem::size_of::<(u64, BlockCall)>() + 2 * std::mem::size_of::<Value>();
+    assert_eq!(f.clone().try_unshare_pool_entries(need - 1), Err(PoolFull));
+    assert_eq!(f.clone().unshare_within(usize::MAX, n + 1), Err(PoolFull));
+    let before = operand_lists(f);
+    assert_eq!(f.unshare_within(need, n + 2), Ok(true));
+    assert_eq!(f.pool.len(), n + 2);
+    assert_eq!(f.first_shared_pool_entry(), None, "{f}");
+    assert_eq!(operand_lists(f), before);
+    verify_module(&m).unwrap();
+}
+
+/// `create_switch` copies exactly the lists that overlap one kept before
+/// them, however far apart the lists sit: lists at `i` and `i + 500` stay
+/// (the old span bitset cost `Θ(n)` per table here); a list nested in an
+/// earlier-starting one, and the second of two equal ones, get copies.
+#[test]
+fn create_switch_copies_only_overlapping_lists_whatever_their_span() {
+    let mut m = pool_fn(TWO_SWITCHES);
+    let f = m.bodies[0].as_mut().unwrap();
+    let x = f.block_params(f.layout[0])[2];
+    let b3 = f.layout[3];
+    let lists: Vec<ValueList> = (0..1000).map(|_| f.make_list(&[x])).collect();
+    let wide = f.make_list(&[x, x, x]);
+    let edge = |args| BlockCall { block: b3, args };
+    for i in 0..500 {
+        let n = f.pool.len();
+        let t = f.create_switch(SwitchData { cases: vec![(0, edge(lists[i]))], default: edge(lists[i + 500]) });
+        assert_eq!(f.pool.len(), n, "lists {i} and {} are apart", i + 500);
+        assert_eq!((f.switches[t.index()].cases[0].1.args, f.switches[t.index()].default.args), (lists[i], lists[i + 500]));
+    }
+    let inner = ValueList { start: wide.start + 1, len: 1 };
+    let n = f.pool.len();
+    let t = f.create_switch(SwitchData { cases: vec![(0, edge(inner)), (1, edge(wide)), (2, edge(lists[7]))], default: edge(lists[7]) });
+    let d = &f.switches[t.index()];
+    assert_eq!(f.pool.len(), n + 2);
+    assert_eq!((d.cases[1].1.args, d.cases[2].1.args), (wide, lists[7]), "the first list to start keeps its own");
+    assert!(d.cases[0].1.args.start as usize >= n && d.default.args.start as usize >= n);
+    assert_eq!((f.list(d.cases[0].1.args), f.list(d.default.args)), (&[x][..], &[x][..]));
+}

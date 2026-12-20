@@ -459,7 +459,10 @@ fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) 
         return Err(invalid());
     }
     // A payload written before pool ownership may share lists or tables.
-    body.unshare_pool_entries();
+    // bincode bounds bytes read, not bytes allocated: the copies get what
+    // is left of the wire reader's per-body budget after the payload.
+    body.try_unshare_pool_entries(crate::wire::MAX_DECODE_BYTES.saturating_sub(slice.len()))
+        .map_err(|_| invalid())?;
     Ok(body)
 }
 
@@ -816,8 +819,9 @@ fn decode_wire_func(
     if scratch.frefs != entry.func_refs || scratch.drefs != entry.data_refs {
         return Err(invalid());
     }
-    // A payload written before pool ownership may share lists or tables.
-    body.unshare_pool_entries();
+    // A payload written before pool ownership may share lists or tables;
+    // the copies draw on what is left of the reader's allocation budget.
+    body.try_unshare_pool_entries(r.allocation_left()).map_err(|_| invalid())?;
     Ok(body)
 }
 

@@ -1064,7 +1064,7 @@ fn run_pass_at(
     if changed && pool_checks_strict() {
         own_pool_entries(func, name, cx.decls);
     }
-    if opts.verify_each {
+    if verify_after_each_pass(opts.verify_each) {
         if let Some((b, i, v)) = util::find_aliased_operand(func) {
             panic!("forge-opt: pass `{name}` left aliased operand {v} in {i} ({b}) of {}", func.name);
         }
@@ -1128,8 +1128,9 @@ pub(crate) fn own_pass_input(func: &mut Function, what: &str, decls: &ModuleDecl
 }
 
 /// Gives every shared pool entry of a body from outside the optimizer (the
-/// frontend's, a reader's: [`optimize_module`] and friends, and
-/// [`optimize_function`], call it on their input) a private copy, in every
+/// frontend's, a reader's: [`optimize_module`] and friends,
+/// [`inline::optimize_module_staged`] and [`optimize_function`] call it on
+/// their input) a private copy, in every
 /// build; such input need not have been checked. The values every operand
 /// reads are unchanged (`wave28_pools_no_sharing.lean`:
 /// `unshare2_preserves_denote`, `unshare2_owned`). The binary and wire
@@ -1138,8 +1139,10 @@ pub(crate) fn own_external_input(func: &mut Function, phase: &str) {
     repair_pool_entries(func, phase);
 }
 
-/// [`own_external_input`] on every body of `module`.
-fn own_module_input(module: &mut Module) {
+/// [`own_external_input`] on every body of `module`: the public module
+/// entries ([`optimize_module`] and friends, [`inline::optimize_module_staged`]
+/// and its wrappers) call it first.
+pub(crate) fn own_module_input(module: &mut Module) {
     for f in module.bodies.iter_mut().flatten() {
         own_external_input(f, "module input");
     }
@@ -1147,6 +1150,45 @@ fn own_module_input(module: &mut Module) {
 
 fn pool_checks_strict() -> bool {
     cfg!(debug_assertions) || options().verify_each
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's override of `FORGE_VERIFY_EACH_PASS` for
+    /// [`run_pass_at`] (see [`TestVerifyEach`]).
+    static TEST_VERIFY_EACH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides `FORGE_VERIFY_EACH_PASS` for this thread's [`run_pass_at`]
+/// calls until dropped: on for a test that must verify after every pass
+/// whatever the environment, off for one whose input breaks the verifier
+/// on purpose.
+#[cfg(test)]
+pub(crate) struct TestVerifyEach(Option<bool>);
+
+#[cfg(test)]
+impl TestVerifyEach {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(TEST_VERIFY_EACH.with(|c| c.replace(Some(on))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestVerifyEach {
+    fn drop(&mut self) {
+        TEST_VERIFY_EACH.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether [`run_pass_at`] verifies its pass's output: `FORGE_VERIFY_EACH_PASS`
+/// (`env`), unless a test overrides it ([`TestVerifyEach`]).
+#[inline]
+fn verify_after_each_pass(env: bool) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VERIFY_EACH.with(|c| c.get()) {
+        return on;
+    }
+    env
 }
 
 #[cfg(test)]

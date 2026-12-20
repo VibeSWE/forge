@@ -1545,6 +1545,9 @@ fn pipeline_threads(bodies: usize, insts: usize) -> usize {
 pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, stop_after_hook: bool, policy: InlinePolicy) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
+    // A public entry: bodies from outside get owned lists and tables before
+    // any pipeline (which refuses shared ones in debug builds) sees them.
+    crate::own_module_input(m);
     // In a whole program, most of what the libraries define for other
     // programs is not reached. It goes before the call graph is built: a
     // function whose other callers are all unreached has one call site,
@@ -7656,6 +7659,10 @@ block0(x: i64):
     /// parameters it is not passed.
     #[test]
     fn a_call_that_does_not_match_the_body_signature_is_not_inlined() {
+        // The mismatched call (2 arguments, a 3-parameter callee) is the
+        // input under test, and the verifier rejects it: no pass output
+        // that keeps the call can verify, so `FORGE_VERIFY_EACH_PASS` is off.
+        let _verify = crate::TestVerifyEach::set(false);
         let mut m = parse_module(r#"
 func @div(i64, i64) -> i64 local {
 block0(a: i64, b: i64):
@@ -7670,8 +7677,8 @@ block0(a: i64, b: i64):
 "#).unwrap();
         // The definition that replaced the declaration the call was made for.
         let mut def = parse_module(r#"
-func @div(i32 sret, i64, i64) local {
-block0(p: i32, a: i64, b: i64):
+func @div(ptr sret, i64, i64) local {
+block0(p: ptr, a: i64, b: i64):
   q = udiv a, b
   store q, p
   return

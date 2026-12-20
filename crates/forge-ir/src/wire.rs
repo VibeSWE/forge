@@ -171,15 +171,34 @@ pub(crate) struct Reader<'a> {
 pub(crate) const MAX_DECODE_BYTES: usize = 512 << 20;
 const MAX_INITIAL_RESERVE: usize = 1 << 20;
 
+#[cfg(test)]
+thread_local! {
+    /// A smaller per-reader budget than [`MAX_DECODE_BYTES`], for tests of
+    /// what happens when a body does not fit.
+    pub(crate) static TEST_DECODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data, allocation_left: MAX_DECODE_BYTES }
+        #[cfg(test)]
+        let allocation_left = TEST_DECODE_BUDGET.with(|b| b.get()).unwrap_or(MAX_DECODE_BYTES);
+        #[cfg(not(test))]
+        let allocation_left = MAX_DECODE_BYTES;
+        Self { data, allocation_left }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.data.is_empty()
+    }
+
+    /// Bytes this reader may still allocate: what is left of
+    /// [`MAX_DECODE_BYTES`] after what it decoded. Work done on the decoded
+    /// body before it is accepted (pool unsharing) draws on the same budget.
+    #[inline]
+    pub(crate) fn allocation_left(&self) -> usize {
+        self.allocation_left
     }
 
     #[inline(always)]

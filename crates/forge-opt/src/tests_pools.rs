@@ -488,3 +488,37 @@ block4:
     assert_eq!(f.first_shared_pool_entry(), None, "{f}");
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
 }
+
+/// `inline::optimize_module_staged` is a public entry as well: a body from
+/// outside whose two returns share `[r]` gets owners there, before any
+/// pipeline (whose input check panics on shared entries in debug builds)
+/// sees it, and it keeps its results.
+#[test]
+fn staged_inline_entry_gives_outside_bodies_owners() {
+    let mut m = parse_module(
+        r#"
+func @pick(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  r = iadd x, y
+  brif c, block1, block2
+block1:
+  return r
+block2:
+  return r
+}
+"#,
+    )
+    .unwrap();
+    let rets = returns(&m, "pick");
+    let f = body(&mut m, "pick");
+    f.insts[rets[1].index()] = f.insts[rets[0].index()];
+    assert_rejected_as_shared(&m, "pick", "shares value-list pool slot");
+    for (level, policy) in [(OptLevel::O2, inline::InlinePolicy::Default), (OptLevel::O3, inline::InlinePolicy::MinSize)] {
+        let mut out = m.clone();
+        inline::optimize_module_staged(&mut out, level, None, false, policy);
+        verify_module(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        for c in [0, 1] {
+            assert_eq!(call_i64(&out, "pick", &[Val::i8(c), Val::i64(5), Val::i64(7)]), 12);
+        }
+    }
+}

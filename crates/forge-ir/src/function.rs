@@ -168,6 +168,11 @@ pub fn lists_overlap(a: ValueList, b: ValueList) -> bool {
     a.len != 0 && b.len != 0 && a0 < b1 && b0 < a1
 }
 
+/// [`Function::try_unshare_pool_entries`] would exceed its allocation
+/// budget or the `u32` reach of a [`ValueList`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolFull;
+
 /// A function body in SSA form.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Function {
@@ -706,8 +711,32 @@ impl Function {
     /// Returns whether anything was copied. Indices out of range (a
     /// corrupt body, `check_indices`' to report) are skipped. Readers of
     /// bodies from outside (wire and binary sidecars, the body cache) call
-    /// it, so passes only ever see owned lists.
+    /// [`Function::try_unshare_pool_entries`] within their allocation
+    /// budget, so passes only ever see owned lists. Panics where that one
+    /// fails for want of `u32` slots.
     pub fn unshare_pool_entries(&mut self) -> bool {
+        self.try_unshare_pool_entries(usize::MAX)
+            .unwrap_or_else(|PoolFull| panic!("forge-ir: unsharing {} takes its value pool past u32::MAX slots", self.name))
+    }
+
+    /// [`Function::unshare_pool_entries`] within an allocation budget of
+    /// `budget` bytes (each copied pool slot and each copied table entry
+    /// counts its size), for readers that bound what a body may allocate.
+    /// Fails with [`PoolFull`] when the copies would exceed the budget or
+    /// take the pool past `u32::MAX` slots (the reach of a [`ValueList`]):
+    /// the body is then left partly unshared and the reader rejects it.
+    pub fn try_unshare_pool_entries(&mut self, budget: usize) -> Result<bool, PoolFull> {
+        self.unshare_within(budget, u32::MAX as usize)
+    }
+
+    /// [`Function::try_unshare_pool_entries`] with the pool's end held to
+    /// `slot_cap` (`u32::MAX` but in tests, which cannot build `2^32` slots).
+    pub(crate) fn unshare_within(&mut self, budget: usize, slot_cap: usize) -> Result<bool, PoolFull> {
+        let mut left = budget;
+        let mut charge = |bytes: usize| -> Result<(), PoolFull> {
+            left = left.checked_sub(bytes).ok_or(PoolFull)?;
+            Ok(())
+        };
         let mut changed = false;
         // Walk 1: one table per laid-out switch.
         let nt = self.switches.len();
@@ -721,6 +750,8 @@ impl Function {
                     && table.index() < nt
                     && !tables.insert(table.index())
                 {
+                    let entries = self.switches[table.index()].cases.len() + 1;
+                    charge(entries.saturating_mul(std::mem::size_of::<(u64, BlockCall)>()))?;
                     let t = self.push_switch(self.switches[table.index()].clone());
                     self.insts[i.index()] = InstData::Switch { arg, table: t };
                     changed = true;
@@ -731,17 +762,21 @@ impl Function {
         let n = self.pool.len();
         let mut slots = BitSet::new(n);
         // Claims `l`'s slots; returns a private copy if one was needed.
-        let mut own = |f: &mut Function, l: ValueList| -> Option<ValueList> {
+        let mut own = |f: &mut Function, l: ValueList| -> Result<Option<ValueList>, PoolFull> {
             let (s, e) = (l.start as usize, l.start as usize + l.len as usize);
             if e > n || (s..e).all(|k| !slots.contains(k)) {
                 (s.min(n)..e.min(n)).for_each(|k| {
                     slots.insert(k);
                 });
-                return None;
+                return Ok(None);
             }
-            let start = f.pool.len() as u32;
+            charge(l.len as usize * std::mem::size_of::<Value>())?;
+            if f.pool.len().checked_add(l.len as usize).is_none_or(|end| end > slot_cap) {
+                return Err(PoolFull);
+            }
+            let start = u32::try_from(f.pool.len()).map_err(|_| PoolFull)?;
             f.pool.extend_from_within(s..e);
-            Some(ValueList { start, len: l.len })
+            Ok(Some(ValueList { start, len: l.len }))
         };
         for bi in 0..self.layout.len() {
             let b = self.layout[bi];
@@ -753,20 +788,20 @@ impl Function {
                 let mut copied = false;
                 match &mut data {
                     InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => {
-                        if let Some(l) = own(self, *args) {
+                        if let Some(l) = own(self, *args)? {
                             *args = l;
                             copied = true;
                         }
                     }
                     InstData::Jump { dest } => {
-                        if let Some(l) = own(self, dest.args) {
+                        if let Some(l) = own(self, dest.args)? {
                             dest.args = l;
                             copied = true;
                         }
                     }
                     InstData::Brif { then_dest: x, else_dest: y, .. } | InstData::Invoke { normal: x, unwind: y, .. } => {
                         for d in [x, y] {
-                            if let Some(l) = own(self, d.args) {
+                            if let Some(l) = own(self, d.args)? {
                                 d.args = l;
                                 copied = true;
                             }
@@ -776,7 +811,7 @@ impl Function {
                         let t = table.index();
                         for k in 0..=self.switches[t].cases.len() {
                             let l = self.switches[t].cases.get(k).map_or(self.switches[t].default.args, |c| c.1.args);
-                            if let Some(nl) = own(self, l) {
+                            if let Some(nl) = own(self, l)? {
                                 match self.switches[t].cases.get_mut(k) {
                                     Some(c) => c.1.args = nl,
                                     None => self.switches[t].default.args = nl,
@@ -793,7 +828,7 @@ impl Function {
                 }
             }
         }
-        changed
+        Ok(changed)
     }
 
     /// `data` with a private copy of the second edge's arguments when the
@@ -819,8 +854,11 @@ impl Function {
         if l.is_empty() {
             return ValueList::EMPTY;
         }
-        let start = self.pool.len() as u32;
-        self.pool.extend_from_within(l.start as usize..(l.start + l.len) as usize);
+        let start = u32::try_from(self.pool.len())
+            .ok()
+            .filter(|s| s.checked_add(l.len).is_some())
+            .unwrap_or_else(|| panic!("forge-ir: the value pool of {} is past u32::MAX slots", self.name));
+        self.pool.extend_from_within(l.start as usize..l.start as usize + l.len as usize);
         ValueList { start, len: l.len }
     }
 
@@ -1192,9 +1230,10 @@ impl Function {
 
     /// Adds a switch table. Edges given an argument list another edge of the
     /// table already has get a copy of it (pool ownership, see
-    /// [`Function::first_shared_pool_entry`]). Linear in the number of
-    /// edges, their lengths and the span of pool slots they cover (one bit
-    /// per slot).
+    /// [`Function::first_shared_pool_entry`]). `O(e log e)` in the number
+    /// `e` of edges with arguments, whatever slots their lists name: the
+    /// lists are sorted by first slot, and one that starts before the end
+    /// of the lists kept so far overlaps one of them.
     ///
     /// As with [`Function::make_inst`], the table's lists must not be read
     /// by another laid-out instruction: across instructions ownership is
@@ -1203,33 +1242,26 @@ impl Function {
     pub fn create_switch(&mut self, data: SwitchData) -> SwitchRef {
         let mut data = data;
         let edge = |d: &SwitchData, k: usize| d.cases.get(k).map_or(d.default.args, |c| c.1.args);
-        let span = |l: ValueList| l.start as usize..l.start as usize + l.len as usize;
-        let (mut lo, mut hi, mut lists) = (usize::MAX, 0, 0);
+        let mut spans: SmallVec<[(usize, usize, usize); 16]> = SmallVec::new();
         for k in 0..=data.cases.len() {
             let l = edge(&data, k);
             if !l.is_empty() {
-                lo = lo.min(span(l).start);
-                hi = hi.max(span(l).end);
-                lists += 1;
+                spans.push((l.start as usize, l.start as usize + l.len as usize, k));
             }
         }
-        if lists >= 2 {
-            let mut slots = BitSet::new(hi - lo);
-            for k in 0..=data.cases.len() {
-                let l = edge(&data, k);
-                if l.is_empty() {
-                    continue;
-                }
-                if span(l).any(|s| slots.contains(s - lo)) {
-                    let nl = self.copy_list(l);
+        if spans.len() >= 2 {
+            // Of lists starting at one slot, the edge listed first keeps its own.
+            spans.sort_unstable();
+            let mut end = 0;
+            for (s, e, k) in spans {
+                if s < end {
+                    let nl = self.copy_list(edge(&data, k));
                     match data.cases.get_mut(k) {
                         Some(c) => c.1.args = nl,
                         None => data.default.args = nl,
                     }
                 } else {
-                    span(l).for_each(|s| {
-                        slots.insert(s - lo);
-                    });
+                    end = e;
                 }
             }
         }

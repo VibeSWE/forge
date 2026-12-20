@@ -12801,12 +12801,7 @@ block4:
     assert!(!fastpath(&kept, 64).1);
 }
 
-/// A call of the rest that unwinds leaves through the copy's landing pad;
-/// the kept part has no call and no pad.
-#[test]
-fn fastpath_takes_the_cleanup_with_the_rest() {
-    use forge_interp::Val;
-    let src = "unwind\ndecl @__forge_test_throw(i64, i64) import\ndecl @sink_mem(i64, i64) import nounwind\ndecl @_Unwind_Resume(i64) import cold\n\
+const FASTPATH_CLEANUP: &str = "unwind\ndecl @__forge_test_throw(i64, i64) import\ndecl @sink_mem(i64, i64) import nounwind\ndecl @_Unwind_Resume(i64) import cold\n\
 func @guard(i64, i64) -> i64 export {
   ss0 = slot 16 align 8
 block0(v0: i64, v1: i64):
@@ -12831,6 +12826,13 @@ block4: cold
   trap 1
 }
 ";
+
+/// A call of the rest that unwinds leaves through the copy's landing pad;
+/// the kept part has no call and no pad.
+#[test]
+fn fastpath_takes_the_cleanup_with_the_rest() {
+    use forge_interp::Val;
+    let src = FASTPATH_CLEANUP;
     let (m, changed) = fastpath(src, 8);
     assert!(changed);
     let (fast, slow) = (text(&m, "guard"), text(&m, "guard.slow"));
@@ -12838,6 +12840,20 @@ block4: cold
     assert_not(&fast, "slot");
     assert_has(&slow, "landingpad");
     check_runs(src, &m, &[("guard", vec![Val::i64(1), Val::i64(2)]), ("guard", vec![Val::i64(0), Val::i64(2)])]);
+}
+
+/// The same shape with every pass verified, as `FORGE_VERIFY_EACH_PASS=1`:
+/// the fast half drops its frame while the slow arm's `stack_addr ss0` and
+/// `invoke` are already off its layout but still in its instructions, and
+/// the verifier checks every instruction's slot. Each cleanup pass before
+/// `compact` must leave a valid body, which is also what the output is
+/// with `compact` disabled.
+#[test]
+fn fastpath_cleanup_verifies_after_every_pass() {
+    let _verify = crate::TestVerifyEach::set(true);
+    let (m, changed) = fastpath(FASTPATH_CLEANUP, 8);
+    assert!(changed);
+    assert_not(&text(&m, "guard"), "slot");
 }
 
 #[test]
