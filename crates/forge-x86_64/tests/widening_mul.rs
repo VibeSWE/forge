@@ -70,23 +70,36 @@ fn mul_epi32_encodes_as_pmuldq_alone() {
 
 #[test]
 fn constant_and_shifted_operands_multiply_without_scalar_code() {
-    // A constant with clear high halves comes from the 8-byte literal pool via movddup.
+    // A constant with clear high halves is read straight from the naturally aligned
+    // 16-byte literal pool (`.rodata.cst16`): one `pmuludq xmm0, [rip + pool]`, no scratch register.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x9e3779b1\n  r = vimul.i64x2 x, k"));
     let at = code.iter().position(|&b| b == RET).unwrap();
-    // movddup xmm7, qword ptr [rip + pool]; pmuludq xmm0, xmm7
-    assert_eq!(code[..4], [0xf2, 0x0f, 0x12, 0x3d], "{code:02x?}");
-    assert_eq!(code[8..at], [0x66, 0x0f, 0xf4, 0xc7], "{code:02x?}");
-    assert!(code[at..].windows(8).any(|w| w == 0x9e3779b1u64.to_le_bytes()), "{code:02x?}");
+    assert_eq!(code[..4], [0x66, 0x0f, 0xf4, 0x05], "{code:02x?}");
+    assert_eq!(at, 8, "{code:02x?}");
+    // The legacy-SSE memory operand must be 16-byte aligned and hold the constant in both lanes.
+    let disp = i32::from_le_bytes([code[4], code[5], code[6], code[7]]);
+    let pool = usize::try_from(8 + i64::from(disp)).unwrap();
+    assert_eq!(pool % 16, 0, "{code:02x?}");
+    let lane = 0x9e3779b1u64.to_le_bytes();
+    assert_eq!(code[pool..pool + 8], lane, "{code:02x?}");
+    assert_eq!(code[pool + 8..pool + 16], lane, "{code:02x?}");
     // `x >> 32` is one `psrlq`.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 32, 32\n  x = vushr.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
     // psrlq xmm0, 32; pmuludq xmm0, xmm1
     assert_eq!(body(&code, 9), [0x66, 0x0f, 0x73, 0xd0, 0x20, 0x66, 0x0f, 0xf4, 0xc1]);
     // A mask of fewer bits is needed, the one of `mul_epu32` next to it is not.
-    // `0xffff` in both 64-bit lanes synthesizes via `pcmpeqd xmm7, xmm7; psrlq xmm7, 48` (zero `.rodata`).
+    // `0xffff` in both 64-bit lanes is read from the aligned 16-byte pool by `pand`'s memory operand.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 0xffff, 0xffff\n  x = vband.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
     let at = code.iter().position(|&b| b == RET).unwrap();
-    // pcmpeqd xmm7, xmm7; psrlq xmm7, 48; pand xmm0, xmm7; pmuludq xmm0, xmm1
-    assert_eq!(code[..at], [0x66, 0x0f, 0x76, 0xff, 0x66, 0x0f, 0x73, 0xd7, 0x30, 0x66, 0x0f, 0xdb, 0xc7, 0x66, 0x0f, 0xf4, 0xc1], "{code:02x?}");
+    // pand xmm0, [rip + pool]; pmuludq xmm0, xmm1
+    assert_eq!(code[..4], [0x66, 0x0f, 0xdb, 0x05], "{code:02x?}");
+    assert_eq!(code[8..at], [0x66, 0x0f, 0xf4, 0xc1], "{code:02x?}");
+    let disp = i32::from_le_bytes([code[4], code[5], code[6], code[7]]);
+    let pool = usize::try_from(8 + i64::from(disp)).unwrap();
+    assert_eq!(pool % 16, 0, "{code:02x?}");
+    let lane = 0xffffu64.to_le_bytes();
+    assert_eq!(code[pool..pool + 8], lane, "{code:02x?}");
+    assert_eq!(code[pool + 8..pool + 16], lane, "{code:02x?}");
 }
 
 #[test]
