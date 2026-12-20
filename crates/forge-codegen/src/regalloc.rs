@@ -718,6 +718,115 @@ fn mirrors_at_block_starts(
     None
 }
 
+/// `FORGE_NO_CHAIN_HOIST=1` turns off the second step of
+/// [`hoist_partial_reloads`]: reloads in a successor whose only predecessor
+/// is the block (see there).
+fn chain_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_CHAIN_HOIST").is_none())
+}
+
+/// `FORGE_NO_CALL_EDGE_HOIST=1`: in [`hoist_partial_reloads`], an empty
+/// edge block on the way back from a call does not take reloads.
+fn call_edge_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_CALL_EDGE_HOIST").is_none())
+}
+
+/// The registers each block reads before it writes them, on some way on
+/// from its start: a backward data flow over the instructions as allocated
+/// and the moves. What is live right after an invoking call is also what
+/// its unwind edges need (the moves in the gap after the call run only if
+/// it returns). `None` if the flow does not settle in a few rounds. Its
+/// fixpoint is a `liveCert` of wave27_regalloc_chain_hoist.lean: a register
+/// not live into a block is written before it is read, or not read, on
+/// every way on (reads before writes within an instruction, a clobber
+/// writes).
+fn regs_live_in(f: &RaFunc, allocs: &[PReg], edits: &[Edit], ranges: &[(u32, u32)]) -> Option<Vec<PRegSet>> {
+    let nb = f.blocks.len();
+    let minus = |a: PRegSet, b: PRegSet| PRegSet([a.0[0] & !b.0[0], a.0[1] & !b.0[1]]);
+    let back = |e: &Edit, cur: &mut PRegSet| {
+        if let Loc::Reg(r) = e.to {
+            cur.remove(r);
+        }
+        if let Some(r) = e.from.read_reg() {
+            cur.insert(r);
+        }
+    };
+    let mut live = vec![PRegSet::EMPTY; nb];
+    for _ in 0..32 {
+        let mut changed = false;
+        for b in (0..nb).rev() {
+            let blk = &f.blocks[b];
+            let unwinds = after_invoking_call(f, b);
+            let (mut cur, mut unwind_live) = (PRegSet::EMPTY, PRegSet::EMPTY);
+            for (k, &s) in f.block_succs(b).iter().enumerate() {
+                if unwinds.is_some() && k > 0 {
+                    unwind_live = unwind_live.union(live[s as usize]);
+                } else {
+                    cur = cur.union(live[s as usize]);
+                }
+            }
+            let (es, mut ei) = (ranges[b].0 as usize, ranges[b].1 as usize);
+            while ei > es && edits[ei - 1].gap >= blk.inst_end {
+                ei -= 1;
+                back(&edits[ei], &mut cur);
+            }
+            for i in (blk.inst_start..blk.inst_end).rev() {
+                let inst = &f.insts[i as usize];
+                let ops = inst.op_start as usize..inst.op_start as usize + inst.op_len as usize;
+                for k in ops.clone() {
+                    if f.operands[k].kind != OperandKind::Use {
+                        cur.remove(allocs[k]);
+                    }
+                }
+                if inst.clobber != NO_CLOBBER {
+                    cur = minus(cur, f.clobbers[inst.clobber as usize]);
+                }
+                for k in ops {
+                    if f.operands[k].kind == OperandKind::Use {
+                        cur.insert(allocs[k]);
+                    }
+                }
+                while ei > es && edits[ei - 1].gap == i {
+                    ei -= 1;
+                    back(&edits[ei], &mut cur);
+                }
+                if unwinds == Some(i) {
+                    cur = cur.union(unwind_live);
+                }
+            }
+            if cur != live[b] {
+                live[b] = cur;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some(live);
+        }
+    }
+    None
+}
+
+/// Whether the way from block `o` on is colder than a block of weight `w`
+/// (`block_weight`): `o`, or a block that `o` comes to through at most
+/// three blocks with one successor each, has a lower weight or leaves the
+/// function. A loop's exit edge block, laid out inside the loop, counts as
+/// what it jumps to.
+fn way_is_colder(f: &RaFunc, block_weight: &[u32], mut o: usize, w: u32) -> bool {
+    for _ in 0..4 {
+        if block_weight[o] < w {
+            return true;
+        }
+        match f.block_succs(o) {
+            [] => return true,
+            &[s] => o = s as usize,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Reloads in a block with several predecessors, before anything touches
 /// their register, that only some of the predecessors need: the others
 /// arrive with the register still mirroring the slot. Such a reload moves to the end of the predecessors that need
@@ -730,8 +839,42 @@ fn mirrors_at_block_starts(
 /// A predecessor takes the reload when it costs no branch there: it has
 /// code of its own, it falls into the block, or it enters a loop whose
 /// back edge has the register (an empty edge block would otherwise stop
-/// being a conditional branch straight to the block). Returns whether
-/// `edits` changed.
+/// being a conditional branch straight to the block). It also takes it
+/// when it is the empty edge block on the way back from a call (its one
+/// predecessor calls): the branch is small next to the call.
+///
+/// With `block_weight`, a reload also qualifies in a successor `c` whose
+/// only predecessor is the block, when its register is dead at the start
+/// of the block (no way on from there reads it before writing it:
+/// [`regs_live_in`]), the block calls nothing and touches neither the
+/// register nor the slot (nor do `c`'s instructions and moves before the
+/// reload), and every other way out of the block is colder than `c` (it
+/// leaves `c`'s loop): the reload could as well be at the start of the
+/// block, and it moves on from there. A latch that tests for the end of a
+/// loop and then steps to the next turn reloads, every turn, the values that
+/// only a rare call in the loop takes from their registers; now only the way
+/// back from that call does.
+///
+/// Each reload goes to a predecessor once, however many successors of the
+/// block reload it, and none goes when two reloads into one register (from
+/// different slots) qualify at one block: each would undo the other at the
+/// predecessors that take both.
+///
+/// Why this is sound (wave27_regalloc_chain_hoist.lean): every move added
+/// is a reload at the end of a predecessor, before its jump to the block
+/// (its only successor; the jump neither reads nor clobbers the register),
+/// into a register that is dead at the start of the block: `insert_refines`
+/// (any number of them at once). The register is dead there because the
+/// block's own moves start with a reload into it, before anything reads or
+/// writes it or calls (`liveCert_entry_write`), or because
+/// [`regs_live_in`]'s fixpoint (`liveCert`) says so. Which reloads became
+/// redundant is then up to [`forward_reloads`], on the facts it recomputes
+/// and checks after the insertions (`forward_refines`; together
+/// `hoist_refines`). Everything else here (which predecessors already have
+/// the fact, the weights, the slot not written before the reload, in the
+/// chain step the block calling nothing and it and `c` not touching the
+/// register, one reload into a register per block) only decides where a
+/// reload pays. Returns whether `edits` changed.
 #[allow(clippy::too_many_arguments)]
 fn hoist_partial_reloads(
     f: &RaFunc,
@@ -742,17 +885,64 @@ fn hoist_partial_reloads(
     predecessors: BlockPredecessors<'_>,
     outs: &[Option<Holds>],
     ins: &[Holds],
+    block_weight: Option<&[u32]>,
+    has_pairs: bool,
 ) -> bool {
     // (index in `edits` to insert before, the reload)
     let mut inserts: Vec<(u32, Edit)> = Vec::new();
+    let call_edge = call_edge_hoist_enabled();
+    // An empty block that only jumps on, entered from a block that calls.
+    let after_call = |p: u32| {
+        let pb = &f.blocks[p as usize];
+        let pp = predecessors.at(p as usize);
+        call_edge
+            && pb.inst_end - pb.inst_start == 1
+            && ranges[p as usize].0 == ranges[p as usize].1
+            && pp.len() == 1
+            && (f.blocks[pp[0] as usize].inst_start..f.blocks[pp[0] as usize].inst_end).any(|i| f.insts[i as usize].clobber != NO_CLOBBER)
+    };
+    // The predecessors of `h` that the reload `fact` moves to (those that
+    // do not have it), if some predecessor has it and all others take it.
+    let takers = |h: usize, fact: (PReg, u32, RegClass), out: &mut SmallVec<[u32; 4]>| {
+        let ps = predecessors.at(h);
+        let q = fact.0;
+        let has = |p: u32| outs[p as usize].as_ref().is_some_and(|o| o.contains(&fact));
+        let around = ps.iter().any(|&p| p as usize >= h && has(p));
+        let takes = |p: u32| {
+            let pb = &f.blocks[p as usize];
+            let term = pb.inst_end - 1;
+            let ops = f.insts[term as usize].op_start as usize;
+            // The reload goes before the predecessor's jump, its only way
+            // on, which neither reads nor writes the register nor clobbers
+            // (`insert_refines`: the register is dead from there).
+            let free = f.insts[term as usize].clobber == NO_CLOBBER && (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
+            let own_code = pb.inst_end - pb.inst_start > 1 || ranges[p as usize].0 != ranges[p as usize].1;
+            pb.succ_len == 1 && free && (own_code || p as usize + 1 == h || ((p as usize) < h && around) || after_call(p))
+        };
+        out.clear();
+        if ps.iter().any(|&p| has(p)) && ps.iter().all(|&p| has(p) || takes(p)) {
+            out.extend(ps.iter().copied().filter(|&p| !has(p)));
+            true
+        } else {
+            false
+        }
+    };
+    let mut takers_buf: SmallVec<[u32; 4]> = SmallVec::new();
+    let chain = chain_hoist_enabled();
+    let mut live: Option<Option<Vec<PRegSet>>> = None;
+    // The reloads that move to the predecessors of the current block, each
+    // once (its register is dead at the start of the block).
+    let mut hoist: SmallVec<[(PReg, u32, RegClass); 8]> = SmallVec::new();
     for (h, blk) in f.blocks.iter().enumerate() {
         let ps = predecessors.at(h);
-        if h == 0 || ps.len() < 2 || ranges[h].0 == ranges[h].1 || ps.iter().any(|&p| outs[p as usize].is_none()) {
+        if h == 0 || ps.len() < 2 || ps.iter().any(|&p| outs[p as usize].is_none()) {
             continue;
         }
+        hoist.clear();
         // The moves of the block, in order, up to its first call: a reload
         // qualifies while nothing before it read or wrote its register or
-        // wrote its slot (it could as well be at the start of the block).
+        // wrote its slot (it could as well be at the start of the block, and
+        // its register is dead there: `liveCert_entry_write`).
         let mut regs = PRegSet::EMPTY;
         let mut slots: SmallVec<[(u32, u32); 4]> = SmallVec::new();
         let all = &edits[ranges[h].0 as usize..ranges[h].1 as usize];
@@ -773,33 +963,18 @@ fn hoist_partial_reloads(
                 let fact = (q, s, e.class);
                 let written = slots.iter().any(|&(t, n)| t < s + env.slot_units(e.class) && s < t + n);
                 let mirrored = ins[h].iter().any(|m| m.1 == s && m.2 == e.class);
-                // One `ldp` with the reload next to it: half of it is no gain.
+                // One `ldp` with the reload next to it: half of it is no gain
+                // (only where loads pair: on x86-64 each reload is its own).
                 let pairs = |o: &Edit| {
-                    o.gap == e.gap
+                    has_pairs
+                        && o.gap == e.gap
                         && o.class != RegClass::Vector
                         && e.class != RegClass::Vector
                         && matches!((o.from, o.to), (Loc::Stack(t), Loc::Reg(_)) if t + 1 == s || s + 1 == t)
                 };
                 let paired = (k > 0 && pairs(&all[k - 1])) || all.get(k + 1).is_some_and(pairs);
-                if !regs.contains(q) && !written && !mirrored && !paired {
-                    let has = |p: u32| outs[p as usize].as_ref().is_some_and(|o| o.contains(&fact));
-                    let around = ps.iter().any(|&p| p as usize >= h && has(p));
-                    let takes = |p: u32| {
-                        let pb = &f.blocks[p as usize];
-                        let term = pb.inst_end - 1;
-                        let ops = f.insts[term as usize].op_start as usize;
-                        // (The reload goes before the predecessor's jump,
-                        // which neither reads nor clobbers the register.)
-                        let free = f.insts[term as usize].clobber == NO_CLOBBER && (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
-                        let own_code = pb.inst_end - pb.inst_start > 1 || ranges[p as usize].0 != ranges[p as usize].1;
-                        pb.succ_len == 1 && free && (own_code || p as usize + 1 == h || ((p as usize) < h && around))
-                    };
-                    if ps.iter().any(|&p| has(p)) && ps.iter().all(|&p| has(p) || takes(p)) {
-                        for &p in ps.iter().filter(|&&p| !has(p)) {
-                            let gap = f.blocks[p as usize].inst_end - 1;
-                            inserts.push((ranges[p as usize].1, Edit { gap, from: e.from, to: e.to, class: e.class }));
-                        }
-                    }
+                if !regs.contains(q) && !written && !mirrored && !paired && !hoist.contains(&fact) && takers(h, fact, &mut takers_buf) {
+                    hoist.push(fact);
                 }
             }
             if let Some(r) = e.from.read_reg() {
@@ -810,6 +985,117 @@ fn hoist_partial_reloads(
             }
             if let Loc::Stack(t) = e.to {
                 slots.push((t, env.slot_units(e.class)));
+            }
+        }
+        // Reloads in a successor `c` whose only predecessor is `h`, into a
+        // register `q` that is dead at the start of `h` (`regs_live_in`, the
+        // `liveCert` of `hoist_refines`; with the takers' jumps this is the
+        // guard of `insert_refines`). The rest only chooses where it pays:
+        // `h` calls nothing and neither its instructions nor its moves touch
+        // `q` or write the slot (`hregs`, `hslots`), nor do `c`'s before the
+        // reload (up to its first call), `c` is in a loop that every other
+        // way out of `h` leaves, every predecessor without the fact takes
+        // it and `c` is not one of them.
+        'chain: {
+            let Some(weight) = block_weight else { break 'chain };
+            let succs = f.block_succs(h);
+            if !chain || succs.len() < 2 || (blk.inst_start..blk.inst_end).any(|i| f.insts[i as usize].clobber != NO_CLOBBER) {
+                break 'chain;
+            }
+            // What all of `h` reads and writes, registers and slots.
+            let mut hregs = PRegSet::EMPTY;
+            for i in blk.inst_start..blk.inst_end {
+                let inst = &f.insts[i as usize];
+                let start = inst.op_start as usize;
+                for &reg in &allocs[start..start + inst.op_len as usize] {
+                    hregs.insert(reg);
+                }
+            }
+            let mut hslots: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+            for e in all {
+                if let Some(r) = e.from.read_reg() {
+                    hregs.insert(r);
+                }
+                if let Loc::Reg(r) = e.to {
+                    hregs.insert(r);
+                }
+                if let Loc::Stack(t) = e.to {
+                    hslots.push((t, env.slot_units(e.class)));
+                }
+            }
+            for &c in succs {
+                let c = c as usize;
+                if c == 0 || c == h || predecessors.at(c) != [h as u32] || ranges[c].0 == ranges[c].1 {
+                    continue;
+                }
+                // `c` is in a loop and every other way out of `h` leaves it.
+                if weight[c] <= weight[0] || !succs.iter().all(|&o| o as usize == c || way_is_colder(f, weight, o as usize, weight[c])) {
+                    continue;
+                }
+                let Some(live) = live.get_or_insert_with(|| regs_live_in(f, allocs, edits, ranges)) else { break 'chain };
+                let cblk = &f.blocks[c];
+                let cedits = &edits[ranges[c].0 as usize..ranges[c].1 as usize];
+                let mut regs = hregs;
+                let mut slots = hslots.clone();
+                let mut i = cblk.inst_start;
+                'c: for (k, e) in cedits.iter().enumerate() {
+                    while i < e.gap.min(cblk.inst_end) {
+                        let inst = &f.insts[i as usize];
+                        if inst.clobber != NO_CLOBBER {
+                            break 'c;
+                        }
+                        let start = inst.op_start as usize;
+                        for &reg in &allocs[start..start + inst.op_len as usize] {
+                            regs.insert(reg);
+                        }
+                        i += 1;
+                    }
+                    if let (Loc::Stack(s), Loc::Reg(q)) = (e.from, e.to) {
+                        let fact = (q, s, e.class);
+                        let written = slots.iter().any(|&(t, n)| t < s + env.slot_units(e.class) && s < t + n);
+                        let mirrored = ins[c].iter().any(|m| m.1 == s && m.2 == e.class);
+                        let pairs = |o: &Edit| {
+                            has_pairs
+                                && o.gap == e.gap
+                                && o.class != RegClass::Vector
+                                && e.class != RegClass::Vector
+                                && matches!((o.from, o.to), (Loc::Stack(t), Loc::Reg(_)) if t + 1 == s || s + 1 == t)
+                        };
+                        let paired = (k > 0 && pairs(&cedits[k - 1])) || cedits.get(k + 1).is_some_and(pairs);
+                        if !live[h].contains(q)
+                            && !regs.contains(q)
+                            && !written
+                            && !mirrored
+                            && !paired
+                            && !hoist.contains(&fact)
+                            && takers(h, fact, &mut takers_buf)
+                            && !takers_buf.contains(&(c as u32))
+                        {
+                            hoist.push(fact);
+                        }
+                    }
+                    if let Some(r) = e.from.read_reg() {
+                        regs.insert(r);
+                    }
+                    if let Loc::Reg(r) = e.to {
+                        regs.insert(r);
+                    }
+                    if let Loc::Stack(t) = e.to {
+                        slots.push((t, env.slot_units(e.class)));
+                    }
+                }
+            }
+        }
+        // To the predecessors that take them: one reload into a register
+        // per block, or none (another slot's reload into it would undo this
+        // one at the predecessors that take both).
+        for &fact in &hoist {
+            if hoist.iter().any(|o| o.0 == fact.0 && *o != fact) || !takers(h, fact, &mut takers_buf) {
+                continue;
+            }
+            for &p in &takers_buf {
+                let gap = f.blocks[p as usize].inst_end - 1;
+                inserts.push((ranges[p as usize].1, Edit { gap, from: Loc::Stack(fact.1), to: Loc::Reg(fact.0), class: fact.2 }));
             }
         }
     }
@@ -853,8 +1139,23 @@ fn hoist_partial_reloads(
 /// starts with what all its predecessors end with
 /// ([`mirrors_at_block_starts`]), after the reloads that only some of them
 /// need have moved to those ([`hoist_partial_reloads`]).
+///
+/// Why this is sound (wave27_regalloc_chain_hoist.lean, `forward_refines`):
+/// what a register is said to mirror is true whenever the walk gets there
+/// (`sat_transR`: [`forward_edit`] keeps the facts of a move it drops, which
+/// changes nothing where they hold), so each move dropped or turned into a
+/// register move does what it did; the facts a block starts with are
+/// checked against its predecessors' ends before they count
+/// ([`forward_walk`]).
 #[cfg(test)]
 fn forward_reloads(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
+    forward_reloads_weighted(f, env, None, true, out);
+}
+
+/// [`forward_reloads`] with block weights (which turn on the chain step of
+/// [`hoist_partial_reloads`]) and the target's load pairing.
+#[cfg(test)]
+fn forward_reloads_weighted(f: &RaFunc, env: &RegEnv, block_weight: Option<&[u32]>, has_pairs: bool, out: &mut RaOutput) {
     let nb = f.blocks.len();
     let mut pred_start: Vec<u32> = vec![0; nb + 1];
     for &s in &f.succs {
@@ -872,7 +1173,7 @@ fn forward_reloads(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
         }
     }
     let predecessors = BlockPredecessors { blocks: &preds, offsets: &pred_start };
-    forward_reloads_with_preds(f, env, predecessors, None, out);
+    forward_reloads_with_preds(f, env, predecessors, None, block_weight, has_pairs, out);
 }
 
 fn forward_reloads_with_preds(
@@ -880,6 +1181,8 @@ fn forward_reloads_with_preds(
     env: &RegEnv,
     predecessors: BlockPredecessors<'_>,
     def_pos: Option<&[u32]>,
+    block_weight: Option<&[u32]>,
+    has_pairs: bool,
     out: &mut RaOutput,
 ) {
     let mut reloads = false;
@@ -938,24 +1241,74 @@ fn forward_reloads_with_preds(
     let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     let mut hoisted_any = false;
     if let Some(i) = &ins
-        && hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i)
+        && hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i, block_weight, has_pairs)
     {
         hoisted_any = true;
         ranges = block_edits(f, &out.edits);
         ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     }
     let track_dead_remat = !out.dead_remat_defs.is_empty() && !rematted.is_empty();
-    let mut forwarded_remat: Vec<bool> = if track_dead_remat {
-        if hoisted_any { rematted.clone() } else { vec![false; f.vreg_class.len()] }
-    } else {
-        Vec::new()
+    let fresh_forwarded_remat = || -> Vec<bool> {
+        if track_dead_remat {
+            if hoisted_any { rematted.clone() } else { vec![false; f.vreg_class.len()] }
+        } else {
+            Vec::new()
+        }
     };
+    let mut forwarded_remat = fresh_forwarded_remat();
     let edits = std::mem::take(&mut out.edits);
+    let walk = |ins: Option<&[Holds]>, forwarded_remat: &mut [bool]| {
+        forward_walk(f, env, predecessors, ins, &ranges, &edits, &out.allocs, &rematted, &remat_defs, forwarded_remat)
+    };
+    let kept = match walk(ins.as_deref(), &mut forwarded_remat) {
+        Some(kept) => kept,
+        // The facts at the block starts do not all follow from what the
+        // predecessors end with: none of them counts.
+        None => {
+            forwarded_remat = fresh_forwarded_remat();
+            walk(None, &mut forwarded_remat).unwrap_or_else(|| edits.clone())
+        }
+    };
+    if track_dead_remat {
+        out.dead_remat_defs.retain(|&(v, _)| !forwarded_remat[v as usize]);
+    }
+    out.edits = kept;
+}
+
+/// The walk of [`forward_reloads`] that keeps what [`forward_edit`] leaves
+/// of each move, with what the registers mirror from `ins` at the start of
+/// each block, or without `ins` from what the block right before leaves
+/// when it is the only predecessor.
+///
+/// It checks `ins` as it goes (wave27_regalloc_chain_hoist.lean,
+/// `forward_refines`: its `FwdCert` holds): the entry block starts with
+/// nothing (`entry`), and what a block starts with holds at the end of
+/// each predecessor as this walk leaves it, at its invoking call too for
+/// the unwind edge (`meet`). The walk itself, [`forward_edit`] and
+/// [`forward_inst`] on each move and instruction, is `walk` (`Fwd` with
+/// `transR`). `None` if a check fails; without `ins` there is nothing to
+/// check.
+#[allow(clippy::too_many_arguments)]
+fn forward_walk(
+    f: &RaFunc,
+    env: &RegEnv,
+    predecessors: BlockPredecessors<'_>,
+    ins: Option<&[Holds]>,
+    ranges: &[(u32, u32)],
+    edits: &[Edit],
+    allocs: &[PReg],
+    rematted: &[bool],
+    remat_defs: &[u32],
+    forwarded_remat: &mut [bool],
+) -> Option<Vec<Edit>> {
+    if ins.is_some_and(|ins| ins.first().is_some_and(|h| !h.is_empty())) {
+        return None;
+    }
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
     let mut holds = Holds::new();
     let mut ri = 0usize;
     for (b, blk) in f.blocks.iter().enumerate() {
-        match &ins {
+        match ins {
             Some(ins) => holds.clone_from(&ins[b]),
             // Unsettled: only what a block's single predecessor, the block
             // right before it, leaves.
@@ -972,7 +1325,7 @@ fn forward_reloads_with_preds(
             ri += 1;
         }
         let has_block_remat = ri < remat_defs.len() && remat_defs[ri] < blk.inst_end;
-        let tail = if ins.is_none() { after_invoking_call(f, b) } else { None };
+        let tail = after_invoking_call(f, b);
         let mut at_call: Option<Holds> = None;
         if !(holds.is_empty() && ei == ee && !has_block_remat) {
             let mut i = blk.inst_start;
@@ -992,7 +1345,7 @@ fn forward_reloads_with_preds(
                     at_call = Some(holds.clone());
                 }
                 while ei < ee && edits[ei].gap <= i {
-                    kept.extend(forward_edit(&mut holds, edits[ei], env, &mut forwarded_remat));
+                    kept.extend(forward_edit(&mut holds, edits[ei], env, forwarded_remat));
                     ei += 1;
                 }
                 while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -1002,22 +1355,24 @@ fn forward_reloads_with_preds(
                 if is_remat {
                     ri += 1;
                 }
-                forward_inst(f, env, &out.allocs, &rematted, is_remat, &mut holds, i);
+                forward_inst(f, env, allocs, rematted, is_remat, &mut holds, i);
                 i += 1;
             }
             while ei < ee {
-                kept.extend(forward_edit(&mut holds, edits[ei], env, &mut forwarded_remat));
+                kept.extend(forward_edit(&mut holds, edits[ei], env, forwarded_remat));
                 ei += 1;
             }
         }
         if let Some(c) = at_call {
             holds.retain(|h| c.contains(h));
         }
+        if let Some(ins) = ins
+            && f.block_succs(b).iter().any(|&s| !ins[s as usize].iter().all(|h| holds.contains(h)))
+        {
+            return None;
+        }
     }
-    if track_dead_remat {
-        out.dead_remat_defs.retain(|&(v, _)| !forwarded_remat[v as usize]);
-    }
-    out.edits = kept;
+    Some(kept)
 }
 
 /// Spill stores nothing reads, and stores only some ways out of their
@@ -2685,7 +3040,8 @@ impl RegAllocator {
         if !self.fast && forward_enabled() {
             if self.has_spills {
                 let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
-                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
+                let has_pairs = !self.callee_pairs.is_empty();
+                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), Some(&self.block_weight), has_pairs, out);
             }
             if out.num_spill_slots > 0 {
                 sink_spill_stores_with(f, env, &self.block_weight, !self.callee_pairs.is_empty(), out);

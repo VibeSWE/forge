@@ -2577,6 +2577,377 @@ fn reloads_moved_to_several_predecessors_stay_in_gap_order() {
 }
 
 #[test]
+fn reloads_after_a_loop_test_move_to_the_way_back_from_a_call() {
+    // B0: v (p3); v (p4); [store p3 -> s0, p4 -> s1]; jump B1
+    // B1: ..; brif B2, B5          h: the loop test, touches neither
+    // B2: [reload s0 -> p3, s1 -> p4]; ..; brif B3, B4     c: only B1 enters
+    // B3: call (clobbers p3, p4); jump B1    the rare way around
+    // B4: ..; jump B1                         p3 and p4 still mirror the slots
+    // B5: ret                                 colder, reads neither
+    // The reloads of every turn go to the end of B3 (its jump is
+    // instruction 8): wave27_regalloc_chain_hoist.lean, `hoist_refines`.
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let nn: &[(Option<u8>, &[u8])] = &[(None, &[]), (None, &[])];
+    let blocks = |h: &'static [(Option<u8>, &'static [u8])]| -> Vec<EditTestBlock<'static>> {
+        vec![
+            (&[(Some(3), &[]), (Some(4), &[]), (None, &[])], &[1]),
+            (h, &[2, 5]),
+            (&[(None, &[]), (None, &[])], &[3, 4]),
+            (&[(None, &[3, 4]), (None, &[])], &[1]),
+            (&[(None, &[]), (None, &[])], &[1]),
+            (&[(None, &[])], &[]),
+        ]
+    };
+    let (f, allocs) = edit_func(&blocks(nn));
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, p4, s0, s1, s2) = (Loc::Reg(PReg(3)), Loc::Reg(PReg(4)), Loc::Stack(0), Loc::Stack(1), Loc::Stack(2));
+    let edits = vec![mv(2, p3, s0), mv(2, p4, s1), mv(5, s0, p3), mv(5, s1, p4)];
+    let weights: &[u32] = &[1, 4, 4, 4, 4, 1];
+    let run = |f: &RaFunc, allocs: &[PReg], edits: Vec<Edit>, w: Option<&[u32]>, pairs: bool| {
+        let mut o = RaOutput { allocs: allocs.to_vec(), edits, num_spill_slots: 3, ..Default::default() };
+        forward_reloads_weighted(f, &env(5), w, pairs, &mut o);
+        assert!(o.edits.is_sorted_by_key(|e| e.gap));
+        o.edits
+    };
+    assert_eq!(run(&f, &allocs, edits.clone(), Some(weights), false), [mv(2, p3, s0), mv(2, p4, s1), mv(8, s0, p3), mv(8, s1, p4)]);
+    // Without weights there is no chain step; where loads pair, half of an
+    // `ldp` is no gain.
+    assert_eq!(run(&f, &allocs, edits.clone(), None, false), edits);
+    assert_eq!(run(&f, &allocs, edits.clone(), Some(weights), true), edits);
+    // B5 reads p3 (stores it): p3 is live at the start of B1, and its reload
+    // stays in B2 (the guard of `insert_refines`).
+    let mut live = edits.clone();
+    live.push(mv(11, p3, s2));
+    assert_eq!(run(&f, &allocs, live, Some(weights), false), [mv(2, p3, s0), mv(2, p4, s1), mv(5, s0, p3), mv(8, s1, p4), mv(11, p3, s2)]);
+    // B1 writes p3: a reload before it gains nothing.
+    let (f3, allocs3) = edit_func(&blocks(&[(Some(3), &[]), (None, &[])]));
+    assert_eq!(run(&f3, &allocs3, edits.clone(), Some(weights), false), [mv(2, p3, s0), mv(2, p4, s1), mv(5, s0, p3), mv(8, s1, p4)]);
+    // B2 is the way back itself and calls after its reload: it would take
+    // the reload itself, which gains nothing.
+    // B0: v (p3); [store p3 -> s0]; jump B1    B1: ..; brif B2, B3
+    // B2: [reload s0 -> p3]; call; jump B1    B3: ret
+    let (f4, allocs4) = edit_func(&[(&[(Some(3), &[]), (None, &[])], &[1]), (nn, &[2, 3]), (&[(None, &[3]), (None, &[])], &[1]), (j, &[])]);
+    let edits4 = vec![mv(1, p3, s0), mv(4, s0, p3)];
+    assert_eq!(run(&f4, &allocs4, edits4.clone(), Some(&[1, 4, 4, 1]), false), edits4);
+}
+
+/// An instruction of [`use_func`]: the register it defines, the registers
+/// it reads and the registers it clobbers.
+type UseInst<'a> = (Option<u8>, &'a [u8], &'a [u8]);
+type UseBlock<'a> = (&'a [UseInst<'a>], &'a [u32]);
+
+/// A function whose instructions read and define integer registers;
+/// instruction `k` is the `k`-th of all blocks in order.
+fn use_func(blocks: &[UseBlock<'_>]) -> (RaFunc, Vec<PReg>) {
+    let mut f = RaFunc::default();
+    let mut allocs = Vec::new();
+    for (insts, succs) in blocks {
+        f.begin_block();
+        for &(def, uses, clobbers) in insts.iter() {
+            let s = f.operands.len() as u32;
+            for &u in uses {
+                let v = f.new_vreg(RegClass::Int);
+                f.operands.push(Operand::new(Reg::vreg(v), OperandKind::Use));
+                allocs.push(PReg(u));
+            }
+            if let Some(p) = def {
+                let v = f.new_vreg(RegClass::Int);
+                f.operands.push(Operand::new(Reg::vreg(v), OperandKind::Def));
+                allocs.push(PReg(p));
+            }
+            let c = if clobbers.is_empty() {
+                NO_CLOBBER
+            } else {
+                let mut set = PRegSet::EMPTY;
+                clobbers.iter().for_each(|&r| set.insert(PReg(r)));
+                f.add_clobber_set(set)
+            };
+            f.add_inst(s, 0, c);
+        }
+        succs.iter().for_each(|&s| f.add_succ(s));
+    }
+    (f, allocs)
+}
+
+/// What the instructions of `f` read along the blocks of `path`, with the
+/// moves `edits`: each register and slot starts with a value of its own,
+/// and each definition or clobber writes a new one.
+fn observe(f: &RaFunc, allocs: &[PReg], edits: &[Edit], path: &[usize]) -> Vec<u64> {
+    let mut regs: Vec<u64> = (0..128).map(|r| 1000 + r).collect();
+    let mut slots: Vec<u64> = (0..64).map(|s| 5000 + s).collect();
+    let mut fresh = 100_000u64;
+    let mut seen = Vec::new();
+    let apply = |e: &Edit, regs: &mut Vec<u64>, slots: &mut Vec<u64>| {
+        let v = match e.from {
+            Loc::Reg(r) => regs[r.0 as usize],
+            Loc::Stack(s) => slots[s as usize],
+            other => panic!("{other:?}"),
+        };
+        match e.to {
+            Loc::Reg(r) => regs[r.0 as usize] = v,
+            Loc::Stack(s) => slots[s as usize] = v,
+            other => panic!("{other:?}"),
+        }
+    };
+    let last = f.blocks.len() - 1;
+    for (n, &b) in path.iter().enumerate() {
+        if n > 0 {
+            assert!(f.block_succs(path[n - 1]).contains(&(b as u32)), "no edge {} -> {b}", path[n - 1]);
+        }
+        let blk = f.blocks[b];
+        let mut ei = edits.partition_point(|e| e.gap < blk.inst_start);
+        for i in blk.inst_start..blk.inst_end {
+            while ei < edits.len() && edits[ei].gap == i {
+                apply(&edits[ei], &mut regs, &mut slots);
+                ei += 1;
+            }
+            let inst = &f.insts[i as usize];
+            let ops = inst.op_start as usize..inst.op_start as usize + inst.op_len as usize;
+            for k in ops.clone() {
+                if f.operands[k].kind == OperandKind::Use {
+                    seen.push(regs[allocs[k].0 as usize]);
+                }
+            }
+            if inst.clobber != NO_CLOBBER {
+                for r in 0..128u8 {
+                    if f.clobbers[inst.clobber as usize].contains(PReg(r)) {
+                        fresh += 1;
+                        regs[r as usize] = fresh;
+                    }
+                }
+            }
+            for k in ops {
+                if f.operands[k].kind != OperandKind::Use {
+                    fresh += 1;
+                    regs[allocs[k].0 as usize] = fresh;
+                }
+            }
+        }
+        if b == last {
+            while ei < edits.len() {
+                apply(&edits[ei], &mut regs, &mut slots);
+                ei += 1;
+            }
+        }
+    }
+    seen
+}
+
+/// The predecessors of every block, as [`forward_reloads_weighted`] finds them.
+fn predecessor_lists(f: &RaFunc) -> (Vec<u32>, Vec<u32>) {
+    let nb = f.blocks.len();
+    let mut offsets: Vec<u32> = vec![0; nb + 1];
+    for &s in &f.succs {
+        offsets[s as usize + 1] += 1;
+    }
+    for b in 0..nb {
+        offsets[b + 1] += offsets[b];
+    }
+    let mut blocks: Vec<u32> = vec![0; f.succs.len()];
+    let mut fill = offsets.clone();
+    for b in 0..nb {
+        for &s in f.block_succs(b) {
+            blocks[fill[s as usize] as usize] = b as u32;
+            fill[s as usize] += 1;
+        }
+    }
+    (blocks, offsets)
+}
+
+/// `forward_reloads` with block weights and no load pairing; the result
+/// reads what the moves `edits` read on every way in `paths`.
+fn forwarded_same(f: &RaFunc, allocs: &[PReg], edits: &[Edit], weights: &[u32], paths: &[&[usize]]) -> Vec<Edit> {
+    let mut o = RaOutput { allocs: allocs.to_vec(), edits: edits.to_vec(), num_spill_slots: 4, ..Default::default() };
+    forward_reloads_weighted(f, &env(6), Some(weights), false, &mut o);
+    assert!(o.edits.is_sorted_by_key(|e| e.gap));
+    for path in paths {
+        assert_eq!(observe(f, allocs, &o.edits, path), observe(f, allocs, edits, path), "path {path:?}: {:?}", o.edits);
+    }
+    o.edits
+}
+
+#[test]
+fn a_redundant_reload_keeps_the_other_slots_its_register_mirrors() {
+    // B0: v (p3); [store p3 -> s0, p3 -> s1]; brif B1, B2
+    // B1: [reload sX -> p3]; use p3; jump B3
+    // B2: v (p3); jump B3              p3 mirrors neither slot
+    // B3: brif B4, B5                  h
+    // B4: [reload s1 -> p3]; use p3; ret     c
+    // B5: ret
+    // With X = 0 the reload in B1 is redundant: B1 ends with p3 still
+    // mirroring s1 (wave27_regalloc_chain_hoist.lean, `vec_redundant_reload`:
+    // `transR` keeps it, the old `trans0` did not), so only B2 takes the
+    // reload of B4, which the forward pass then drops (`hoist_refines`).
+    let n: UseInst = (None, &[], &[]);
+    let u3: UseInst = (None, &[3], &[]);
+    let d3: UseInst = (Some(3), &[], &[]);
+    let (f, allocs) = use_func(&[(&[d3, n], &[1, 2]), (&[u3, n], &[3]), (&[d3, n], &[3]), (&[n], &[4, 5]), (&[u3, n], &[]), (&[n], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, s0, s1, s2) = (Loc::Reg(PReg(3)), Loc::Stack(0), Loc::Stack(1), Loc::Stack(2));
+    let weights: &[u32] = &[1, 1, 1, 4, 4, 1];
+    let paths: &[&[usize]] = &[&[0, 1, 3, 4], &[0, 2, 3, 4], &[0, 1, 3, 5], &[0, 2, 3, 5]];
+    let edits = vec![mv(1, p3, s0), mv(1, p3, s1), mv(2, s0, p3), mv(7, s1, p3)];
+    // What the mirror analysis has B1 end with.
+    let (pb, po) = predecessor_lists(&f);
+    let preds = BlockPredecessors { blocks: &pb, offsets: &po };
+    let ranges = block_edits(&f, &edits);
+    let mut outs = Vec::new();
+    mirrors_at_block_starts(&f, &env(6), &allocs, &[], &[], &edits, &ranges, preds, &mut outs).unwrap();
+    let b1 = outs[1].as_ref().unwrap();
+    assert!(b1.contains(&(PReg(3), 0, RegClass::Int)) && b1.contains(&(PReg(3), 1, RegClass::Int)), "{:?}", b1.list);
+    assert_eq!(forwarded_same(&f, &allocs, &edits, weights, paths), [mv(1, p3, s0), mv(1, p3, s1), mv(5, s1, p3)]);
+    // With X = 2 it is not: p3 then mirrors s2 only, no predecessor of B3
+    // has the fact and nothing moves.
+    let edits = vec![mv(1, p3, s0), mv(1, p3, s1), mv(2, s2, p3), mv(7, s1, p3)];
+    assert_eq!(forwarded_same(&f, &allocs, &edits, weights, paths), edits);
+}
+
+#[test]
+fn the_forward_walk_refuses_facts_a_predecessor_does_not_end_with() {
+    // As above (X = 0), with B4 said to start with p3 mirroring s1: B3, its
+    // only predecessor, does not end so (B2 wrote p3). The walk checks what
+    // each block starts with (`forward_refines`, `FwdCert.meet`) and refuses.
+    let n: UseInst = (None, &[], &[]);
+    let u3: UseInst = (None, &[3], &[]);
+    let d3: UseInst = (Some(3), &[], &[]);
+    let (f, allocs) = use_func(&[(&[d3, n], &[1, 2]), (&[u3, n], &[3]), (&[d3, n], &[3]), (&[n], &[4, 5]), (&[u3, n], &[]), (&[n], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, s0, s1) = (Loc::Reg(PReg(3)), Loc::Stack(0), Loc::Stack(1));
+    let edits = vec![mv(1, p3, s0), mv(1, p3, s1), mv(2, s0, p3), mv(7, s1, p3)];
+    let (pb, po) = predecessor_lists(&f);
+    let preds = BlockPredecessors { blocks: &pb, offsets: &po };
+    let ranges = block_edits(&f, &edits);
+    let mut ins = vec![Holds::new(); f.blocks.len()];
+    add_hold(&mut ins[4], (PReg(3), 1, RegClass::Int));
+    let got = forward_walk(&f, &env(6), preds, Some(&ins[..]), &ranges, &edits, &allocs, &[], &[], &mut []);
+    if let Some(kept) = &got {
+        for path in [&[0, 2, 3, 4][..], &[0, 1, 3, 4]] {
+            assert_eq!(observe(&f, &allocs, kept, path), observe(&f, &allocs, &edits, path), "path {path:?}: {kept:?}");
+        }
+    }
+    assert!(got.is_none(), "{got:?}");
+    // Nor may the entry block start with anything (`FwdCert.entry`).
+    // B0: [reload s1 -> p3]; use p3; ret
+    let (f0, allocs0) = use_func(&[(&[u3, n], &[])]);
+    let edits0 = [mv(0, s1, p3)];
+    let mut ins0 = [Holds::new()];
+    add_hold(&mut ins0[0], (PReg(3), 1, RegClass::Int));
+    let (pb0, po0) = predecessor_lists(&f0);
+    let preds0 = BlockPredecessors { blocks: &pb0, offsets: &po0 };
+    let got = forward_walk(&f0, &env(6), preds0, Some(&ins0[..]), &[(0, 1)], &edits0, &allocs0, &[], &[], &mut []);
+    if let Some(kept) = &got {
+        assert_eq!(observe(&f0, &allocs0, kept, &[0]), observe(&f0, &allocs0, &edits0, &[0]), "{kept:?}");
+    }
+    assert!(got.is_none(), "{got:?}");
+    // The analysis's own facts pass.
+    let mut outs = Vec::new();
+    let ins = mirrors_at_block_starts(&f, &env(6), &allocs, &[], &[], &edits, &ranges, preds, &mut outs).unwrap();
+    assert_eq!(forward_walk(&f, &env(6), preds, Some(&ins[..]), &ranges, &edits, &allocs, &[], &[], &mut []).unwrap(), [mv(1, p3, s0), mv(1, p3, s1), mv(7, s1, p3)]);
+}
+
+#[test]
+fn two_ways_on_that_reload_one_register_from_different_slots_hoist_neither() {
+    // B0: v (p3); [store p3 -> s0]; brif B1, B2
+    // B1: ..; jump B3                       p3 mirrors s0
+    // B2: v (p3); [store p3 -> s1]; jump B3 p3 mirrors s1
+    // B3: brif B4, B5                       h
+    // B4: [reload s0 -> p3]; use p3; ret    B2 would take this one
+    // B5: [reload s1 -> p3]; use p3; ret    and B1 this one
+    // Taken together each undoes the other (B1 would end with s1 in p3, B2
+    // with s0) and neither reload of B3's successors would go: one reload
+    // into a register per block, or none. The two would still be sound
+    // (`insert_refines`: p3 is dead at the start of B3).
+    let n: UseInst = (None, &[], &[]);
+    let u3: UseInst = (None, &[3], &[]);
+    let d3: UseInst = (Some(3), &[], &[]);
+    let (f, allocs) = use_func(&[(&[d3, n], &[1, 2]), (&[n, n], &[3]), (&[d3, n], &[3]), (&[n], &[4, 5]), (&[u3, n], &[]), (&[u3, n], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, s0, s1) = (Loc::Reg(PReg(3)), Loc::Stack(0), Loc::Stack(1));
+    let weights: &[u32] = &[1, 1, 1, 4, 4, 4];
+    let paths: &[&[usize]] = &[&[0, 1, 3, 4], &[0, 2, 3, 4], &[0, 1, 3, 5], &[0, 2, 3, 5]];
+    let edits = vec![mv(1, p3, s0), mv(5, p3, s1), mv(7, s0, p3), mv(9, s1, p3)];
+    assert_eq!(forwarded_same(&f, &allocs, &edits, weights, paths), edits);
+    // B5 reads p3 as it comes: p3 is live at the start of B3, and B4's
+    // reload stays (`insert_refines`' guard; `insert_dead_needed`).
+    let edits = vec![mv(1, p3, s0), mv(5, p3, s1), mv(7, s0, p3)];
+    assert_eq!(forwarded_same(&f, &allocs, &edits, weights, paths), edits);
+}
+
+#[test]
+fn reloads_of_many_ways_on_go_to_each_predecessor_once() {
+    // B0: v (p3); [store p3 -> s0]; switch B1, B2, B3
+    // B1: ..; jump B4          has it
+    // B2, B3: v (p3); jump B4  take it
+    // B4: switch B5, B6, B7, B8
+    // B5, B6, B7: [reload s0 -> p3]; use p3; ret
+    // B8: ret
+    // The three reloads are one reload for the predecessors of B4: two
+    // moves added, not six.
+    let n: UseInst = (None, &[], &[]);
+    let u3: UseInst = (None, &[3], &[]);
+    let d3: UseInst = (Some(3), &[], &[]);
+    let (f, allocs) = use_func(&[
+        (&[d3, n], &[1, 2, 3]),
+        (&[n, n], &[4]),
+        (&[d3, n], &[4]),
+        (&[d3, n], &[4]),
+        (&[n], &[5, 6, 7, 8]),
+        (&[u3, n], &[]),
+        (&[u3, n], &[]),
+        (&[u3, n], &[]),
+        (&[n], &[]),
+    ]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, s0) = (Loc::Reg(PReg(3)), Loc::Stack(0));
+    let weights: &[u32] = &[1, 1, 1, 1, 4, 4, 4, 4, 1];
+    let edits = vec![mv(1, p3, s0), mv(9, s0, p3), mv(11, s0, p3), mv(13, s0, p3)];
+    let (pb, po) = predecessor_lists(&f);
+    let preds = BlockPredecessors { blocks: &pb, offsets: &po };
+    let ranges = block_edits(&f, &edits);
+    let mut outs = Vec::new();
+    let ins = mirrors_at_block_starts(&f, &env(6), &allocs, &[], &[], &edits, &ranges, preds, &mut outs).unwrap();
+    let mut hoisted = edits.clone();
+    assert!(hoist_partial_reloads(&f, &env(6), &allocs, &mut hoisted, &ranges, preds, &outs, &ins, Some(weights), false));
+    assert_eq!(hoisted, [mv(1, p3, s0), mv(5, s0, p3), mv(7, s0, p3), mv(9, s0, p3), mv(11, s0, p3), mv(13, s0, p3)]);
+    let mut paths: Vec<Vec<usize>> = Vec::new();
+    for p in 1..4 {
+        for c in 5..9 {
+            paths.push(vec![0, p, 4, c]);
+        }
+    }
+    let paths: Vec<&[usize]> = paths.iter().map(|p| &p[..]).collect();
+    assert_eq!(forwarded_same(&f, &allocs, &edits, weights, &paths), [mv(1, p3, s0), mv(5, s0, p3), mv(7, s0, p3)]);
+}
+
+#[test]
+fn mirror_facts_follow_the_lean_transfer() {
+    // What `forward_edit` leaves after each sequence of moves is what
+    // wave27_regalloc_chain_hoist.lean's `transR` gives (its `vec_*`
+    // theorems); a move it drops keeps every fact.
+    let e = env(6);
+    let mv = |from, to| Edit { gap: 0, from, to, class: RegClass::Int };
+    let (r, s) = (|n| Loc::Reg(PReg(n)), Loc::Stack);
+    let facts = |moves: &[Edit]| {
+        let mut h = Holds::new();
+        for &m in moves {
+            forward_edit(&mut h, m, &e, &mut []);
+        }
+        let mut v: Vec<(u8, u32)> = h.iter().map(|h| (h.0.0, h.1)).collect();
+        v.sort_unstable();
+        v
+    };
+    // vec_redundant_reload, vec_reload
+    assert_eq!(facts(&[mv(r(3), s(0)), mv(r(3), s(1)), mv(s(0), r(3))]), [(3, 0), (3, 1)]);
+    assert_eq!(facts(&[mv(r(3), s(0)), mv(r(3), s(1)), mv(s(2), r(3))]), [(3, 2)]);
+    // vec_redundant_store, vec_store
+    assert_eq!(facts(&[mv(r(1), s(0)), mv(r(1), r(2)), mv(r(2), s(0))]), [(1, 0), (2, 0)]);
+    assert_eq!(facts(&[mv(r(1), s(0)), mv(r(2), s(0))]), [(2, 0)]);
+    // vec_redundant_move, vec_move
+    assert_eq!(facts(&[mv(r(1), s(0)), mv(r(1), r(2)), mv(r(2), s(1)), mv(r(1), r(2))]), [(1, 0), (2, 0), (2, 1)]);
+    assert_eq!(facts(&[mv(r(1), s(0)), mv(r(2), s(1)), mv(r(1), r(2))]), [(1, 0), (2, 0)]);
+}
+
+#[test]
 fn remat_base_avoids_spill_slot_when_base_stays_live() {
     // 4 registers (p0, p1 caller-saved; p2, p3 callee-saved).
     // base (v0) and other (v1) take both callee-saved registers across Call;
