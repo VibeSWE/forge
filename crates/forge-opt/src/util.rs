@@ -1677,6 +1677,95 @@ pub(crate) fn drop_speculation_unsafe_flags(f: &mut Function, insts: &[Inst]) {
     }
 }
 
+/// Give `inst` private copies of any pooled `ValueList`s and `SwitchData`
+/// before in-place `map_args`, so branch-local or block-local operand
+/// substitutions never leak across instructions or edges sharing a pool slice
+/// (Wave 30, Lean T28).
+pub(crate) fn unshare_inst_lists(f: &mut Function, inst: Inst) {
+    match f.insts[inst.index()] {
+        InstData::Call { callee, args } => {
+            if args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(args).into();
+                let fresh = f.make_list(&copy);
+                f.insts[inst.index()] = InstData::Call { callee, args: fresh };
+            }
+        }
+        InstData::CallIndirect { callee, sig, args } => {
+            if args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(args).into();
+                let fresh = f.make_list(&copy);
+                f.insts[inst.index()] = InstData::CallIndirect { callee, sig, args: fresh };
+            }
+        }
+        InstData::Return { args } => {
+            if args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 4]> = f.list(args).into();
+                let fresh = f.make_list(&copy);
+                f.insts[inst.index()] = InstData::Return { args: fresh };
+            }
+        }
+        InstData::Jump { dest } => {
+            if dest.args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(dest.args).into();
+                let fresh = f.make_list(&copy);
+                f.insts[inst.index()] = InstData::Jump { dest: BlockCall { block: dest.block, args: fresh } };
+            }
+        }
+        InstData::Brif { cond, then_dest, else_dest } => {
+            let td = if then_dest.args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(then_dest.args).into();
+                BlockCall { block: then_dest.block, args: f.make_list(&copy) }
+            } else {
+                then_dest
+            };
+            let ed = if else_dest.args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(else_dest.args).into();
+                BlockCall { block: else_dest.block, args: f.make_list(&copy) }
+            } else {
+                else_dest
+            };
+            f.insts[inst.index()] = InstData::Brif { cond, then_dest: td, else_dest: ed };
+        }
+        InstData::Invoke { normal, unwind, catch } => {
+            let nd = if normal.args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(normal.args).into();
+                BlockCall { block: normal.block, args: f.make_list(&copy) }
+            } else {
+                normal
+            };
+            let ud = if unwind.args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(unwind.args).into();
+                BlockCall { block: unwind.block, args: f.make_list(&copy) }
+            } else {
+                unwind
+            };
+            f.insts[inst.index()] = InstData::Invoke { normal: nd, unwind: ud, catch };
+        }
+        InstData::Switch { arg, table } => {
+            let orig = f.switches[table.index()].clone();
+            let mut cases = Vec::with_capacity(orig.cases.len());
+            for (k, bc) in orig.cases {
+                let args = if bc.args.len > 0 {
+                    let copy: smallvec::SmallVec<[Value; 8]> = f.list(bc.args).into();
+                    f.make_list(&copy)
+                } else {
+                    bc.args
+                };
+                cases.push((k, BlockCall { block: bc.block, args }));
+            }
+            let def_args = if orig.default.args.len > 0 {
+                let copy: smallvec::SmallVec<[Value; 8]> = f.list(orig.default.args).into();
+                f.make_list(&copy)
+            } else {
+                orig.default.args
+            };
+            let fresh_table = f.create_switch(SwitchData { cases, default: BlockCall { block: orig.default.block, args: def_args } });
+            f.insts[inst.index()] = InstData::Switch { arg, table: fresh_table };
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

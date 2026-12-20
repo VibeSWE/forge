@@ -119,6 +119,11 @@ fn rewrite_amode(mem: &mut AMode, callee_saved: PRegSet, alias: &AliasMap, defer
 
 type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut AliasMap, &'a mut Vec<DeferredOp>);
 
+#[inline]
+fn is_ret_owned_scratch(p: PReg) -> bool {
+    p == regs::R10
+}
+
 fn rewrite_pre_inst(
     mi: &mut MInst,
     infos: &[CallInfo],
@@ -126,7 +131,47 @@ fn rewrite_pre_inst(
     alias: &mut AliasMap,
     deferred_only: PRegSet,
     mut guard_temps: Option<GuardTemps<'_>>,
+    mut ret_owned: Option<&mut AliasMap>,
 ) -> bool {
+    let clobbers = mi.clobbers(infos);
+    if let (Some(clob), Some((sunk_srcs, _, _, _, _))) = (clobbers, guard_temps.as_ref()) {
+        if clob.iter().any(|c| sunk_srcs.contains(c) || is_forbidden_reg(c, callee_saved)) {
+            return false;
+        }
+    } else if let Some(clob) = clobbers
+        && clob.iter().any(|c| is_forbidden_reg(c, callee_saved))
+    {
+        return false;
+    }
+    // Probe raw operands BEFORE `rewrite_amode` rewrites address registers so
+    // we know exact original register identities (for owned-temp exclusivity
+    // and two-address overlap safety).
+    let mut cs_def: Option<PReg> = None;
+    let mut def_count = 0usize;
+    let mut has_early_def = false;
+    let mut raw_regs = PRegSet::EMPTY;
+    let mut probe = *mi;
+    probe.visit_operands(infos, &mut |r, kind| {
+        if r.is_virtual() {
+            return;
+        }
+        let p = r.to_preg();
+        raw_regs.insert(p);
+        match kind {
+            OperandKind::Def => {
+                def_count += 1;
+                if callee_saved.contains(p) && p.0 < 16 && p != RBP && p != RSP {
+                    cs_def = Some(p);
+                }
+            }
+            OperandKind::EarlyDef => {
+                def_count += 1;
+                has_early_def = true;
+            }
+            OperandKind::Use => {}
+        }
+    });
+
     match mi {
         MInst::Call { .. }
         | MInst::CallInd { .. } | MInst::CallIndMem { .. }
@@ -193,29 +238,6 @@ fn rewrite_pre_inst(
         _ => {}
     }
 
-    let mut cs_def: Option<PReg> = None;
-    let mut def_count = 0usize;
-    let mut has_early_def = false;
-    let mut probe = *mi;
-    probe.visit_operands(infos, &mut |r, kind| {
-        if r.is_virtual() {
-            return;
-        }
-        let p = r.to_preg();
-        match kind {
-            OperandKind::Def => {
-                def_count += 1;
-                if callee_saved.contains(p) && p.0 < 16 && p != RBP && p != RSP {
-                    cs_def = Some(p);
-                }
-            }
-            OperandKind::EarlyDef => {
-                def_count += 1;
-                has_early_def = true;
-            }
-            OperandKind::Use => {}
-        }
-    });
     let redirect: Option<(PReg, PReg)> = if let (Some(d), Some((sunk_srcs, pinned_temps, free_temps, owned_tmp, deferred))) = (cs_def, guard_temps.as_mut())
         && def_count == 1
         && !has_early_def
@@ -224,16 +246,40 @@ fn rewrite_pre_inst(
         if let Some(existing) = owned_tmp[d.0 as usize]
             && alias[d.0 as usize] == Some(existing)
             && !pinned_temps.contains(existing)
+            && !clobbers.is_some_and(|c| c.contains(existing))
         {
             Some((d, existing))
         } else if let Some(tmp) = free_temps.pop() {
-            owned_tmp[d.0 as usize] = Some(tmp);
-            sunk_srcs.insert(tmp);
-            deferred.push(DeferredOp::Inst(MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(tmp) }));
-            Some((d, tmp))
+            if clobbers.is_some_and(|c| c.contains(tmp)) {
+                free_temps.push(tmp);
+                None
+            } else {
+                owned_tmp[d.0 as usize] = Some(tmp);
+                sunk_srcs.insert(tmp);
+                deferred.push(DeferredOp::Inst(MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(tmp) }));
+                Some((d, tmp))
+            }
         } else {
             None
         }
+    } else if let (Some(d), Some(owned)) = (cs_def, ret_owned.as_deref())
+        && def_count == 1
+        && !has_early_def
+        && !deferred_only.contains(d)
+        && let Some(tmp) = owned[d.0 as usize]
+        && alias[d.0 as usize] == Some(tmp)
+        && is_ret_owned_scratch(tmp)
+        && !raw_regs.contains(tmp)
+        && !clobbers.is_some_and(|c| c.contains(tmp))
+        && alias.iter().enumerate().all(|(k, v)| k == d.0 as usize || *v != Some(tmp))
+        && owned.iter().enumerate().all(|(k, v)| k == d.0 as usize || *v != Some(tmp))
+    {
+        // Wave 30.1 (Lean T1–T3): `d` owns exclusive guard scratch `tmp`, no
+        // other register aliases `tmp`, `tmp` is not referenced directly by
+        // `mi`, and `mi` has a single non-early GPR def, so redirecting
+        // `d -> tmp` preserves exact two-address operand equality and leaves
+        // every other register untouched on the early-return path.
+        Some((d, tmp))
     } else {
         None
     };
@@ -292,9 +338,25 @@ fn rewrite_pre_inst(
     }
     if let Some((d, tmp)) = redirect {
         alias[d.0 as usize] = Some(tmp);
+        if let Some(owned) = ret_owned.as_deref_mut() {
+            owned[d.0 as usize] = Some(tmp);
+        }
     } else if guard_temps.is_none() {
         for d in defs.iter() {
             clear_alias_source(alias, d);
+            if let Some(owned) = ret_owned.as_deref_mut() {
+                clear_alias_source(owned, d);
+            }
+        }
+    }
+    if guard_temps.is_none()
+        && let Some(clob) = clobbers
+    {
+        for c in clob.iter() {
+            clear_alias_source(alias, c);
+            if let Some(owned) = ret_owned.as_deref_mut() {
+                clear_alias_source(owned, c);
+            }
         }
     }
     true
@@ -465,7 +527,7 @@ fn analyze_guard_block(
             _ => {}
         }
 
-        if !rewrite_pre_inst(&mut mi, &lc.call_infos, callee_saved, alias, *deferred_only, Some((sunk_srcs, pinned_temps, free_temps, owned_tmp, deferred))) {
+        if !rewrite_pre_inst(&mut mi, &lc.call_infos, callee_saved, alias, *deferred_only, Some((sunk_srcs, pinned_temps, free_temps, owned_tmp, deferred)), None) {
             return None;
         }
         pre_insts.push((i, mi));
@@ -483,9 +545,11 @@ fn analyze_ret_block(
     remat_def: &[u32],
     callee_saved: PRegSet,
     mut alias: AliasMap,
+    mut owned: AliasMap,
     deferred_only: PRegSet,
     deferred_imm: &ImmMap,
-) -> Option<(PreBlock, AliasMap)> {
+    allow_owned_ret_def: bool,
+) -> Option<(PreBlock, AliasMap, AliasMap)> {
     let mb = &lc.mblocks[li];
     if mb.end <= mb.start {
         return None;
@@ -518,6 +582,7 @@ fn analyze_ret_block(
                 Loc::Reg(dst) => {
                     if is_forbidden_reg(dst, callee_saved) || deferred_only.contains(dst) { return None; }
                     clear_alias_source(&mut alias, dst);
+                    clear_alias_source(&mut owned, dst);
                 }
                 Loc::Stack(_) | Loc::Remat(_) | Loc::RematBase(_, _) => return None,
                 Loc::Scratch => {}
@@ -564,16 +629,25 @@ fn analyze_ret_block(
             }
             _ => {}
         }
-        if !rewrite_pre_inst(&mut mi, &lc.call_infos, callee_saved, &mut alias, deferred_only, None) {
+        let ret_owned_arg = allow_owned_ret_def.then_some(&mut owned);
+        if !rewrite_pre_inst(&mut mi, &lc.call_infos, callee_saved, &mut alias, deferred_only, None, ret_owned_arg) {
             return None;
         }
         pre_insts.push((i, mi));
     }
 
-    Some((PreBlock { orig_li: li, emit_label, edits: pre_edits, insts: pre_insts }, alias))
+    Some((PreBlock { orig_li: li, emit_label, edits: pre_edits, insts: pre_insts }, alias, owned))
 }
 
-fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u32], callee_saved: PRegSet) -> bool {
+fn block_ret_candidate(
+    lc: &LowerCtx,
+    li: usize,
+    edits: &[Edit],
+    remat_def: &[u32],
+    callee_saved: PRegSet,
+    allow_owned_ret_def: bool,
+    saw_cs_def: &mut bool,
+) -> bool {
     let mb = &lc.mblocks[li];
     if mb.end <= mb.start {
         return false;
@@ -592,6 +666,8 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::StackAddr { .. }
             | MInst::JumpTable { .. }
             | MInst::LoadFs { .. }
+            | MInst::TlsLoad { .. }
+            | MInst::TlsStore { .. }
             | MInst::Trap { .. } => return false,
             MInst::AluMem { mem, .. }
             | MInst::AluMemImm { mem, .. }
@@ -638,15 +714,39 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             _ => {}
         }
         let mut bad = false;
+        let mut def_count = 0usize;
+        let mut cs_gpr_def = false;
         mi.visit_operands(&lc.call_infos, &mut |r, kind| {
-            if r.is_virtual()
-                || (matches!(kind, OperandKind::Def | OperandKind::EarlyDef) && is_forbidden_reg(r.to_preg(), callee_saved))
-            {
+            if r.is_virtual() {
                 bad = true;
+                return;
+            }
+            let p = r.to_preg();
+            match kind {
+                OperandKind::Def => {
+                    def_count += 1;
+                    if is_forbidden_reg(p, callee_saved) {
+                        if allow_owned_ret_def && callee_saved.contains(p) && p.0 < 16 && p != RBP && p != RSP {
+                            cs_gpr_def = true;
+                        } else {
+                            bad = true;
+                        }
+                    }
+                }
+                OperandKind::EarlyDef => {
+                    def_count += 1;
+                    if is_forbidden_reg(p, callee_saved) {
+                        bad = true;
+                    }
+                }
+                OperandKind::Use => {}
             }
         });
-        if bad {
+        if bad || (cs_gpr_def && def_count != 1) {
             return false;
+        }
+        if cs_gpr_def {
+            *saw_cs_def = true;
         }
     }
     let mut ek = edits.partition_point(|e| e.gap < mb.start);
@@ -684,10 +784,38 @@ pub(super) fn plan(
     edits: &[Edit],
     remat_def: &[u32],
     live: &[usize],
+    darwin: bool,
 ) -> Option<ShrinkWrapPlan> {
     if !enabled() || !frame.needs_frame || frame.win64 || frame.win64_abi || lc.canary_slot.is_some() || live.len() < 2 {
         return None;
     }
+    // Wave 30.1: gate early-return owned-scratch def redirection off on Mach-O
+    // (`darwin`), where compact unwind records a single prefix boundary.
+    // On ELF, try with `allow_owned_ret_def = true` first and fall back to
+    // `false` only if a newly admitted callee-saved def candidate prevented
+    // shrink-wrapping an earlier guard prefix.
+    if !darwin {
+        let mut saw_cs_def = false;
+        if let Some(p) = plan_inner(lc, forward, edits, remat_def, live, true, &mut saw_cs_def) {
+            return Some(p);
+        }
+        if !saw_cs_def {
+            return None;
+        }
+    }
+    let mut ignored = false;
+    plan_inner(lc, forward, edits, remat_def, live, false, &mut ignored)
+}
+
+fn plan_inner(
+    lc: &LowerCtx,
+    forward: &[u32],
+    edits: &[Edit],
+    remat_def: &[u32],
+    live: &[usize],
+    allow_owned_ret_def: bool,
+    saw_cs_def: &mut bool,
+) -> Option<ShrinkWrapPlan> {
     // `rbp` is deliberately absent here even when a frameless function
     // allocates it as callee-saved: `is_forbidden_reg` rejects every guard
     // instruction/edit touching physical `rbp`, so shrink-wrapping declines
@@ -765,7 +893,7 @@ pub(super) fn plan(
             let mb = &lc.mblocks[li];
             mb.end > mb.start
                 && matches!(lc.insts[mb.end as usize - 1], MInst::Ret { .. })
-                && block_ret_candidate(lc, li, edits, remat_def, callee_saved)
+                && block_ret_candidate(lc, li, edits, remat_def, callee_saved, allow_owned_ret_def, saw_cs_def)
         });
         if !has_ret_cand {
             return None;
@@ -847,7 +975,7 @@ pub(super) fn plan(
     let mut ret_cand = vec![false; num_ids];
     for &li in live {
         let id = lc.mblocks[li].id as usize;
-        if !pads[id] && block_ret_candidate(lc, li, edits, remat_def, callee_saved) {
+        if !pads[id] && block_ret_candidate(lc, li, edits, remat_def, callee_saved, allow_owned_ret_def, saw_cs_def) {
             ret_cand[id] = true;
         }
     }
@@ -906,6 +1034,7 @@ pub(super) fn plan(
     let mut guards: Vec<u32> = Vec::new();
     let mut guard_blocks: Vec<PreBlock> = Vec::new();
     let mut guard_aliases: Vec<AliasMap> = Vec::new();
+    let mut guard_owned: Vec<AliasMap> = Vec::new();
     let mut guard_deferred_only: Vec<PRegSet> = Vec::new();
     let mut guard_deferred_imm: Vec<ImmMap> = Vec::new();
     let mut guard_deferred_len: Vec<usize> = Vec::new();
@@ -960,6 +1089,7 @@ pub(super) fn plan(
         in_guards[cur as usize] = true;
         guard_blocks.push(pb);
         guard_aliases.push(alias);
+        guard_owned.push(owned_tmp);
         guard_deferred_only.push(deferred_only);
         guard_deferred_imm.push(deferred_imm);
         guard_deferred_len.push(deferred.len());
@@ -1079,6 +1209,7 @@ pub(super) fn plan(
                 };
                 if deferred.len() != saved_def_len
                     || arm_alias != alias
+                    || arm_owned != owned_tmp
                     || arm_deferred_only != deferred_only
                     || arm_deferred_imm != deferred_imm
                 {
@@ -1101,6 +1232,7 @@ pub(super) fn plan(
                 in_guards[arm as usize] = true;
                 guard_blocks.push(apb);
                 guard_aliases.push(alias);
+                guard_owned.push(owned_tmp);
                 guard_deferred_only.push(deferred_only);
                 guard_deferred_imm.push(deferred_imm);
                 guard_deferred_len.push(deferred.len());
@@ -1118,6 +1250,7 @@ pub(super) fn plan(
     guards.truncate(guard_len);
     guard_blocks.truncate(guard_len);
     guard_aliases.truncate(guard_len);
+    guard_owned.truncate(guard_len);
     guard_deferred_only.truncate(guard_len);
     guard_deferred_imm.truncate(guard_len);
     deferred.truncate(guard_deferred_len[guard_len - 1]);
@@ -1183,6 +1316,7 @@ pub(super) fn plan(
     }
 
     let mut ret_in_alias: Vec<Option<AliasMap>> = vec![None; num_ids];
+    let mut ret_in_owned: Vec<Option<AliasMap>> = vec![None; num_ids];
     let mut ret_in_deferred: Vec<PRegSet> = vec![PRegSet::EMPTY; num_ids];
     let mut ret_in_imm: Vec<Option<ImmMap>> = vec![None; num_ids];
     let intersect_alias = |a: &mut AliasMap, b: &AliasMap| {
@@ -1206,6 +1340,10 @@ pub(super) fn plan(
                     Some(cur) => intersect_alias(cur, &guard_aliases[gi]),
                     slot => *slot = Some(guard_aliases[gi]),
                 }
+                match &mut ret_in_owned[s as usize] {
+                    Some(cur) => intersect_alias(cur, &guard_owned[gi]),
+                    slot => *slot = Some(guard_owned[gi]),
+                }
                 match &mut ret_in_imm[s as usize] {
                     Some(cur) => intersect_imm(cur, &guard_deferred_imm[gi]),
                     slot => *slot = Some(guard_deferred_imm[gi]),
@@ -1228,10 +1366,11 @@ pub(super) fn plan(
     while let Some(r) = topo_q.pop_front() {
         visited_ret += 1;
         let in_al = ret_in_alias[r as usize]?;
+        let in_ow = ret_in_owned[r as usize].unwrap_or([None; 32]);
         let def_only = ret_in_deferred[r as usize];
         let in_imm = ret_in_imm[r as usize].unwrap_or([None; 32]);
         let lbl = if clone_label[r as usize] != NONE { clone_label[r as usize] } else { r };
-        let (mut pb, out_al) = analyze_ret_block(
+        let (mut pb, out_al, out_ow) = analyze_ret_block(
             lc,
             index_of[r as usize] as usize,
             lbl,
@@ -1239,8 +1378,10 @@ pub(super) fn plan(
             remat_def,
             callee_saved,
             in_al,
+            in_ow,
             def_only,
             &in_imm,
+            allow_owned_ret_def,
         )?;
         if fallthrough[r as usize] != NONE {
             let last_i = lc.mblocks[index_of[r as usize] as usize].end - 1;
@@ -1252,6 +1393,10 @@ pub(super) fn plan(
                 match &mut ret_in_alias[s as usize] {
                     Some(cur) => intersect_alias(cur, &out_al),
                     slot => *slot = Some(out_al),
+                }
+                match &mut ret_in_owned[s as usize] {
+                    Some(cur) => intersect_alias(cur, &out_ow),
+                    slot => *slot = Some(out_ow),
                 }
                 match &mut ret_in_imm[s as usize] {
                     Some(cur) => intersect_imm(cur, &in_imm),
@@ -1448,7 +1593,7 @@ mod tests {
         let (lc, forward, live) = build_lc(&[(0, &guard), (1, &ret_blk), (2, &body_blk)]);
         let frame = test_frame();
 
-        if let Some(p) = plan(&lc, &frame, &forward, &[], &[], &live) {
+        if let Some(p) = plan(&lc, &frame, &forward, &[], &[], &live, false) {
             let mut init = [0u64; 16];
             init[regs::RDI.0 as usize] = 100;
             init[regs::RSI.0 as usize] = 10;
@@ -1481,7 +1626,7 @@ mod tests {
         let (lc, forward, live) = build_lc(&[(0, &guard0), (1, &guard1), (2, &ret_blk), (3, &body_blk)]);
         let frame = test_frame();
 
-        assert!(plan(&lc, &frame, &forward, &[], &[], &live).is_none(), "ret block reading register sunk in guard1 must refuse shrink-wrap");
+        assert!(plan(&lc, &frame, &forward, &[], &[], &live, false).is_none(), "ret block reading register sunk in guard1 must refuse shrink-wrap");
     }
 
     #[test]
@@ -1502,15 +1647,15 @@ mod tests {
 
         // Guard edit with `Loc::RematBase(_, Some(reg))` declines shrink-wrapping cleanly.
         let guard_edit = [Edit { gap: 0, from: Loc::RematBase(0, Some(regs::RDI)), to: Loc::Reg(regs::R10), class: RegClass::Int }];
-        assert!(plan(&lc, &frame, &forward, &guard_edit, &[], &live).is_none());
+        assert!(plan(&lc, &frame, &forward, &guard_edit, &[], &live, false).is_none());
 
         // Guard edit with `Loc::RematBase(_, None)` (scratch base) declines cleanly.
         let scratch_edit = [Edit { gap: 0, from: Loc::RematBase(0, None), to: Loc::Reg(regs::R10), class: RegClass::Int }];
-        assert!(plan(&lc, &frame, &forward, &scratch_edit, &[], &live).is_none());
+        assert!(plan(&lc, &frame, &forward, &scratch_edit, &[], &live, false).is_none());
 
         // Early-return edit with `Loc::RematBase(_, Some(reg))` declines cleanly.
         let ret_edit = [Edit { gap: 2, from: Loc::RematBase(0, Some(regs::RSI)), to: Loc::Reg(regs::RAX), class: RegClass::Int }];
-        assert!(plan(&lc, &frame, &forward, &ret_edit, &[], &live).is_none());
+        assert!(plan(&lc, &frame, &forward, &ret_edit, &[], &live, false).is_none());
 
         // Second guard block with `Loc::RematBase` stops guard extension and stays post-prologue.
         let guard0 = [
@@ -1523,7 +1668,7 @@ mod tests {
         ];
         let (lc2, forward2, live2) = build_lc(&[(0, &guard0), (1, &guard1), (2, &ret_blk), (3, &body_blk)]);
         let g1_edit = [Edit { gap: 2, from: Loc::RematBase(0, Some(regs::R10)), to: Loc::Reg(regs::RCX), class: RegClass::Int }];
-        let p = plan(&lc2, &frame, &forward2, &g1_edit, &[], &live2).expect("guard0 alone should still shrink-wrap");
+        let p = plan(&lc2, &frame, &forward2, &g1_edit, &[], &live2, false).expect("guard0 alone should still shrink-wrap");
         assert!(p.post_blocks.contains(&1), "guard1 containing RematBase must stay post-prologue");
         assert!(
             p.pre_blocks.iter().all(|pb| pb.edits.iter().all(|e| !matches!(e.from, Loc::RematBase(_, _)))),
@@ -1550,7 +1695,7 @@ mod tests {
         let (lc, forward, live) = build_lc(&[(0, &guard), (1, &slow_fallthrough), (2, &shared_ret)]);
         let frame = test_frame();
 
-        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("must shrink-wrap while keeping shared_ret in post_blocks");
+        let p = plan(&lc, &frame, &forward, &[], &[], &live, false).expect("must shrink-wrap while keeping shared_ret in post_blocks");
         assert_eq!(p.post_blocks, vec![1, 2], "terminatorless prologue_block (1) must stay followed by shared_ret (2)");
         assert_ne!(p.pre_forward[2], 2, "shared_ret (2) must be cloned for pre_blocks since post_blocks still reaches it");
     }
@@ -1574,7 +1719,7 @@ mod tests {
         let (lc, forward, live) = build_lc(&[(0, &guard), (3, &other), (1, &slow_fallthrough), (2, &shared_ret)]);
         let frame = test_frame();
 
-        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("must hoist fallthrough chain intact");
+        let p = plan(&lc, &frame, &forward, &[], &[], &live, false).expect("must hoist fallthrough chain intact");
         let post_ids: Vec<u32> = p.post_blocks.iter().map(|&li| lc.mblocks[li].id).collect();
         assert_eq!(post_ids, vec![1, 2, 3], "fallthrough chain [1, 2] must stay contiguous ahead of 3");
     }
@@ -1599,7 +1744,7 @@ mod tests {
         let (lc, forward, live) = build_lc(&[(0, &guard), (3, &other_fallthrough), (1, &prologue_shared), (2, &ret_blk)]);
         let frame = test_frame();
 
-        assert!(plan(&lc, &frame, &forward, &[], &[], &live).is_none());
+        assert!(plan(&lc, &frame, &forward, &[], &[], &live, false).is_none());
     }
 
     #[test]
@@ -1620,7 +1765,7 @@ mod tests {
         let (lc, forward, live) = build_lc(&[(0, &guard), (1, &ret_prefix), (2, &ret_tail), (3, &body)]);
         let frame = test_frame();
 
-        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("must handle terminatorless ret_only block");
+        let p = plan(&lc, &frame, &forward, &[], &[], &live, false).expect("must handle terminatorless ret_only block");
         let ret_pb = p.pre_blocks.iter().find(|pb| pb.emit_label == 1).expect("ret_prefix in pre_blocks");
         assert!(
             matches!(ret_pb.insts.last(), Some(&(_, MInst::Jump { target: 2 }))),
@@ -1657,7 +1802,7 @@ mod tests {
             build_lc(&[(0, &entry), (1, &copy_block), (2, &early_ret0), (3, &early_ret1), (4, &body)]);
         let frame = test_frame();
 
-        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("entry guard must still shrink-wrap so block placement is checked");
+        let p = plan(&lc, &frame, &forward, &[], &[], &live, false).expect("entry guard must still shrink-wrap so block placement is checked");
         let pre_ids: Vec<u32> = p.pre_blocks.iter().map(|pb| lc.mblocks[pb.orig_li].id).collect();
         let post_ids: Vec<u32> = p.post_blocks.iter().map(|&li| lc.mblocks[li].id).collect();
         assert!(
@@ -1690,8 +1835,217 @@ mod tests {
         let body_inarg = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
         let (lc2, fwd2, live2) = build_lc(&[(0, &entry_inarg), (1, &ret_inarg), (2, &body_inarg)]);
         assert!(
-            plan(&lc2, &frame, &fwd2, &[], &[], &live2).is_none(),
+            plan(&lc2, &frame, &fwd2, &[], &[], &live2, false).is_none(),
             "entry block with InArg-addressed MemCopy256 must decline shrink-wrapping"
         );
+    }
+
+    #[test]
+    fn wave30_owned_ret_def_vec_push_and_negative_guards() {
+        let rax = Reg::preg(regs::RAX);
+        let rbx = Reg::preg(regs::RBX);
+        let r14 = Reg::preg(regs::R14);
+        let r15 = Reg::preg(regs::R15);
+        let rdi = Reg::preg(regs::RDI);
+        let rsi = Reg::preg(regs::RSI);
+        let r10 = Reg::preg(regs::R10);
+        let frame = test_frame();
+
+        // 1. Positive (`Vec::push` shape): guard loads `r15 = [rbx + 16]` (redirected to `r10`),
+        //    fast_ret updates `r15 += 1` and stores `[rbx + 16] = r15` -> redirects `r15 -> r10`.
+        let guard = [
+            MInst::Mov { rd: rbx, rm: rdi },
+            MInst::Mov { rd: r14, rm: rsi },
+            MInst::Load { op: crate::inst::LoadOp::Q64, rd: r15, mem: AMode::Base { base: rbx, disp: 16 } },
+            MInst::CmpMem { sz: Sz::Q, rn: r15, mem: AMode::Base { base: rbx, disp: 0 } },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let fast_ret = [
+            MInst::Load { op: crate::inst::LoadOp::Q64, rd: rax, mem: AMode::Base { base: rbx, disp: 8 } },
+            MInst::Store { op: crate::inst::StoreOp::Q64, rs: r14, mem: AMode::Index { base: rax, index: r15, shift: 3, disp: 0 } },
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r15, rn: r15, imm: 1 },
+            MInst::Store { op: crate::inst::StoreOp::Q64, rs: r15, mem: AMode::Base { base: rbx, disp: 16 } },
+            MInst::Ret { info: 1 },
+        ];
+        let slow_grow = [
+            MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 },
+            MInst::Jump { target: 1 },
+        ];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (1, &fast_ret), (2, &slow_grow)]);
+        let p = plan(&lc, &frame, &forward, &[], &[], &live, false).expect("Vec::push shape must shrink-wrap on ELF");
+        // Early-return clone must redirect `inc r15` to `inc r10` and leave zero callee-saved regs in `pre_blocks`.
+        let callee_saved = regs::callee_saved();
+        for pb in &p.pre_blocks {
+            for &(_, mut mi) in &pb.insts {
+                let snap = mi;
+                mi.visit_operands(&lc.call_infos, &mut |r, _| {
+                    assert!(!callee_saved.contains(r.to_preg()), "callee-saved reg leaked into pre_blocks: {snap:?}");
+                });
+            }
+        }
+        assert!(
+            p.pre_blocks.iter().flat_map(|pb| &pb.insts).any(|&(_, mi)| {
+                matches!(mi, MInst::AluImm { op: AluOp::Add, rd, rn, imm: 1, .. } if rd == r10 && rn == r10)
+            }),
+            "expected `add r10, r10, 1` in pre_blocks"
+        );
+        assert!(
+            p.deferred.iter().any(|d| matches!(d, DeferredOp::Inst(MInst::Mov { rd, rm }) if *rd == r15 && *rm == r10)),
+            "deferred must restore r15 from r10 on slow path"
+        );
+
+        // 2. Negative (Mach-O gate): identical `Vec::push` shape declines when `darwin == true`.
+        assert!(plan(&lc, &frame, &forward, &[], &[], &live, true).is_none(), "Mach-O must gate off early-return owned-def redirection");
+
+        // 3. Negative (Astra 6 T2 counterexample): `mov r15, rdi` is sunk (NOT owned_tmp!), so
+        //    `add r15, 1; mov rax, rdi; ret` MUST NOT redirect `r15 -> rdi` (would clobber `rdi`).
+        let guard_alias = [
+            MInst::Mov { rd: r15, rm: rdi },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
+        ];
+        let ret_clobber = [
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r15, rn: r15, imm: 1 },
+            MInst::Mov { rd: rax, rm: rdi },
+            MInst::Ret { info: 0 },
+        ];
+        let body = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc_a, fwd_a, live_a) = build_lc(&[(0, &guard_alias), (1, &ret_clobber), (2, &body)]);
+        assert!(plan(&lc_a, &frame, &fwd_a, &[], &[], &live_a, false).is_none(), "non-owned alias def must be rejected");
+
+        // 4. Negative (competing alias sharing `r10`): `r15 = [rdi+16]` (owned `r10`), `r14 = r15`
+        //    (sunk -> `alias[r14] = Some(r10)`), then `ret` mutates `r15` and reads `r14` -> must reject.
+        let guard_shared = [
+            MInst::Load { op: crate::inst::LoadOp::Q64, rd: r15, mem: AMode::Base { base: rdi, disp: 16 } },
+            MInst::Mov { rd: r14, rm: r15 },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
+        ];
+        let ret_shared = [
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r15, rn: r15, imm: 1 },
+            MInst::Mov { rd: rax, rm: r14 },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_s, fwd_s, live_s) = build_lc(&[(0, &guard_shared), (1, &ret_shared), (2, &body)]);
+        assert!(plan(&lc_s, &frame, &fwd_s, &[], &[], &live_s, false).is_none(), "shared-alias temp def must be rejected");
+
+        // 5. Fallback monotonicity: `guard0` has a valid early return `ret_ok` and a second guard
+        //    whose branch targets `ret_bad` (defines unowned `r15`). `plan` must fall back cleanly
+        //    and still shrink-wrap `guard0`.
+        let g0 = [
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let g1 = [
+            MInst::Mov { rd: r15, rm: rdi },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 3, not_taken: 4 },
+        ];
+        let ret_ok = [MInst::Mov { rd: rax, rm: rsi }, MInst::Ret { info: 0 }];
+        let (lc_m, fwd_m, live_m) = build_lc(&[(0, &g0), (1, &g1), (2, &ret_ok), (3, &ret_clobber), (4, &body)]);
+        let pm = plan(&lc_m, &frame, &fwd_m, &[], &[], &live_m, false).expect("must fall back and shrink-wrap guard0");
+        assert!(pm.post_blocks.contains(&1), "guard1 must remain post-prologue after fallback");
+
+        // 6. Negative (raw scratch overlap): `ret` directly uses `r10` alongside `r15` -> `busy_temps`
+        //    prevents allocating `r10` and `raw_regs.contains(tmp)` rejects overlap.
+        let guard_r15 = [
+            MInst::Load { op: crate::inst::LoadOp::Q64, rd: r15, mem: AMode::Base { base: rdi, disp: 16 } },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
+        ];
+        let ret_uses_r10 = [
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r15, rn: r15, rm: r10 },
+            MInst::Mov { rd: rax, rm: r15 },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_raw, fwd_raw, live_raw) = build_lc(&[(0, &guard_r15), (1, &ret_uses_r10), (2, &body)]);
+        assert!(plan(&lc_raw, &frame, &fwd_raw, &[], &[], &live_raw, false).is_none(), "raw scratch overlap must reject");
+
+        // 7. Positive (`AMode` address operand using `r15` on owned def `r15 = load [r15]`):
+        //    probing raw operands BEFORE `rewrite_amode` lets `r15 = load [r15]` redirect cleanly to `r10 = load [r10]`.
+        let ret_amode = [
+            MInst::Load { op: crate::inst::LoadOp::Q64, rd: r15, mem: AMode::Base { base: r15, disp: 0 } },
+            MInst::Mov { rd: rax, rm: r15 },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_am, fwd_am, live_am) = build_lc(&[(0, &guard_r15), (1, &ret_amode), (2, &body)]);
+        let p_am = plan(&lc_am, &frame, &fwd_am, &[], &[], &live_am, false).expect("r15 = load [r15] should redirect both def and AMode base to r10");
+        assert!(
+            p_am.pre_blocks.iter().flat_map(|pb| &pb.insts).any(|&(_, mi)| {
+                matches!(mi, MInst::Load { rd, mem: AMode::Base { base, disp: 0 }, .. } if rd == r10 && base == r10)
+            }),
+            "expected `load r10, [r10]` in pre_blocks"
+        );
+
+        // 8. Negative (ownership loss at join in `ret_closure`): `g0` enters `ret_join` with
+        //    `owned[r15] = None`, `g1` enters `ret_join` with `owned[r15] = Some(r10)` -> meet
+        //    clears ownership so `ret_join` defining `r15` declines (and guard0 cannot reach `ret_join`).
+        let gj0 = [
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let gj1 = [
+            MInst::Load { op: crate::inst::LoadOp::Q64, rd: r15, mem: AMode::Base { base: rdi, disp: 16 } },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 3 },
+        ];
+        let ret_join = [
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r15, rn: r15, imm: 1 },
+            MInst::Mov { rd: rax, rm: r15 },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_j, fwd_j, live_j) = build_lc(&[(0, &gj0), (1, &gj1), (2, &ret_join), (3, &body)]);
+        assert!(plan(&lc_j, &frame, &fwd_j, &[], &[], &live_j, false).is_none(), "ownership lost at join must reject");
+
+        // 9. Direct ownership-invalidation check on `analyze_ret_block`: seed `alias[r15] = Some(r10)`
+        //    and `owned[r15] = Some(r10)` directly (bypassing `busy_temps`), then verify:
+        //    (a) an edit writing `r10` clears BOTH `out_alias[r15]` and `out_owned[r15]`,
+        //    (b) an ordinary instruction writing `r10` clears BOTH `out_alias[r15]` and `out_owned[r15]`,
+        //    (c) a subsequent `add r15, r15, 1` after the kill returns `None`.
+        use forge_codegen::RegClass;
+        let mut seeded_al: AliasMap = [None; 32];
+        seeded_al[regs::R15.0 as usize] = Some(regs::R10);
+        let seeded_ow: AliasMap = seeded_al;
+        let zero_imm: ImmMap = [None; 32];
+        let ret_only_ret = [MInst::Mov { rd: rax, rm: rdi }, MInst::Ret { info: 0 }];
+        let (lc_ek1, _, _) = build_lc(&[(0, &ret_only_ret)]);
+        let edit_kill_r10 = [Edit { gap: 0, from: Loc::Reg(regs::RDI), to: Loc::Reg(regs::R10), class: RegClass::Int }];
+        let (_, out_al1, out_ow1) = analyze_ret_block(
+            &lc_ek1, 0, 0, &edit_kill_r10, &[], callee_saved, seeded_al, seeded_ow, PRegSet::EMPTY, &zero_imm, true,
+        ).expect("edit killing r10 with no later r15 use should succeed and clear ownership");
+        assert_eq!(out_al1[regs::R15.0 as usize], None, "edit writing r10 must clear alias[r15]");
+        assert_eq!(out_ow1[regs::R15.0 as usize], None, "edit writing r10 must clear owned[r15]");
+
+        let ret_inst_kill = [
+            MInst::Mov { rd: r10, rm: rdi },
+            MInst::Mov { rd: rax, rm: rdi },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_ek2, _, _) = build_lc(&[(0, &ret_inst_kill)]);
+        let (_, out_al2, out_ow2) = analyze_ret_block(
+            &lc_ek2, 0, 0, &[], &[], callee_saved, seeded_al, seeded_ow, PRegSet::EMPTY, &zero_imm, true,
+        ).expect("inst writing r10 with no later r15 use should clear ownership");
+        assert_eq!(out_al2[regs::R15.0 as usize], None, "inst writing r10 must clear alias[r15]");
+        assert_eq!(out_ow2[regs::R15.0 as usize], None, "inst writing r10 must clear owned[r15]");
+
+        let ret_kill_then_def = [
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r15, rn: r15, imm: 1 },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_ek3, _, _) = build_lc(&[(0, &ret_kill_then_def)]);
+        assert!(
+            analyze_ret_block(&lc_ek3, 0, 0, &edit_kill_r10, &[], callee_saved, seeded_al, seeded_ow, PRegSet::EMPTY, &zero_imm, true).is_none(),
+            "r15 def after edit killing r10 must be rejected"
+        );
+
+        // 10. Negative (`EarlyDef` on callee-saved reg): `FCopysign` has `EarlyDef`
+        //     and must be rejected even if a callee-saved reg were targeted.
+        let xmm0 = Reg::preg(regs::xmm(0));
+        let ret_early = [
+            MInst::FCopysign { sz: crate::inst::FSz::D, rd: r15, rn: xmm0, rm: xmm0 },
+            MInst::Ret { info: 0 },
+        ];
+        let (lc_ed, fwd_ed, live_ed) = build_lc(&[(0, &guard_r15), (1, &ret_early), (2, &body)]);
+        assert!(plan(&lc_ed, &frame, &fwd_ed, &[], &[], &live_ed, false).is_none(), "EarlyDef on callee-saved reg must reject");
     }
 }

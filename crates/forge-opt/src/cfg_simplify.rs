@@ -276,6 +276,14 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if remove_trivial_params_bloom(f, &mut alias_bloom) {
         changed = true;
     }
+    if let Some(cx) = cx
+        && canonicalize_zero_only_params(f, cx)
+    {
+        changed = true;
+        if remove_trivial_params_bloom(f, &mut alias_bloom) {
+            changed = true;
+        }
+    }
     if split_packed_i64_params(f) {
         changed = true;
         remove_trivial_params_bloom(f, &mut alias_bloom);
@@ -1784,6 +1792,269 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
     any_changed
 }
 
+/// Strict nonzero evidence for Wave 30.3 (Lean T20):
+/// accepts `NonNull`, nonzero constants, positive `deref_args`/`ro_args`,
+/// zero-offset `StackAddr`, non-weak `TlsAddr`, non-weak zero-offset `SymbolAddr`,
+/// and recursive `Uext`/`Sext`/`Bor`/`Select` combinations (excluding
+/// arbitrary-offset address arithmetic and weak imports that may resolve to 0).
+fn strict_known_nonzero(f: &Function, decls: &ModuleDecls, v: Value, depth: u32) -> bool {
+    let v = f.resolve(v);
+    if let ValueDef::Param(b, idx) = f.values[v.index()].def {
+        return f.entry_block() == Some(b)
+            && f.deref_args.iter().chain(&f.ro_args).any(|&(i, n)| i == u32::from(idx) && n > 0);
+    }
+    match f.value_inst_data(v) {
+        Some(&InstData::Iconst { ty, imm }) => ty.is_int() && mask(ty, imm as i128 as u128) != 0,
+        Some(InstData::Unary { op: UnaryOp::NonNull, .. }) => true,
+        Some(&InstData::TlsAddr { data }) => decls.data(data).linkage != Linkage::WeakImport,
+        Some(&InstData::StackAddr { offset: 0, .. }) => true,
+        Some(&InstData::SymbolAddr { sym, offset: 0 }) => {
+            let linkage = match sym {
+                Symbol::Func(id) => decls.func(id).linkage,
+                Symbol::Data(id) => decls.data(id).linkage,
+            };
+            linkage != Linkage::WeakImport
+        }
+        Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if depth < 4 => {
+            strict_known_nonzero(f, decls, arg, depth + 1)
+        }
+        Some(&InstData::Select { args: [a, b], .. }) if depth < 4 => {
+            strict_known_nonzero(f, decls, a, depth + 1) && strict_known_nonzero(f, decls, b, depth + 1)
+        }
+        Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) if depth < 4 => {
+            strict_known_nonzero(f, decls, a, depth + 1) || strict_known_nonzero(f, decls, b, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Wave 30.3 (Lean T19–T24): Canonicalizes incoming `NonNull`/nonzero arguments of
+/// zero-test-only integer block parameters (`Option<NonNull<T>>::is_some()`,
+/// `HashMap::contains_key`, etc.) to constant `1`, allocating fresh `ValueList`s
+/// (never mutating shared pooled lists in place) and inserting constants at
+/// `f.end_insert_pos(pred)` to preserve `Invoke` adjacency.
+fn canonicalize_zero_only_params(f: &mut Function, cx: &PassCtx) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let nvals = f.values.len();
+    let mut is_cand = vec![false; nvals];
+    let mut has_any_cand = false;
+    for &b in &f.layout {
+        if b == entry {
+            continue;
+        }
+        for &p in f.block_params(b) {
+            if f.value_type(p).is_int() {
+                is_cand[p.index()] = true;
+                has_any_cand = true;
+            }
+        }
+    }
+    if !has_any_cand {
+        return false;
+    }
+
+    // Exhaustive live-function use classification: reject any param used outside
+    // direct `Brif` cond, `Icmp(Eq|Ne, p, 0)`, or `Select` cond (excluding `p` in
+    // any destination arg, self-cmp `icmp p, p`, or select data arm).
+    let mut seen_use = vec![false; nvals];
+    let mut bad_use = vec![false; nvals];
+    let mut switch_ref_uses: rustc_hash::FxHashMap<SwitchRef, u32> = rustc_hash::FxHashMap::default();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if let InstData::Switch { table, .. } = *f.inst(i) {
+                *switch_ref_uses.entry(table).or_insert(0) += 1;
+            }
+            // Any appearance in a successor edge argument disqualifies the param
+            // (covers self-loops, forwarding edges, and `brif p, b1(p), b2`).
+            f.for_each_dest(i, |bc| {
+                for &a in f.list(bc.args) {
+                    let a = f.resolve(a);
+                    if is_cand[a.index()] {
+                        bad_use[a.index()] = true;
+                    }
+                }
+            });
+            match *f.inst(i) {
+                InstData::Brif { cond, .. } => {
+                    let c = f.resolve(cond);
+                    if is_cand[c.index()] {
+                        seen_use[c.index()] = true;
+                    }
+                }
+                InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    if x == y {
+                        if is_cand[x.index()] {
+                            bad_use[x.index()] = true;
+                        }
+                    } else if iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
+                        if is_cand[x.index()] {
+                            seen_use[x.index()] = true;
+                        }
+                    } else if iconst_of(f, x).is_some_and(|(_, k)| k == 0) {
+                        if is_cand[y.index()] {
+                            seen_use[y.index()] = true;
+                        }
+                    } else {
+                        if is_cand[x.index()] {
+                            bad_use[x.index()] = true;
+                        }
+                        if is_cand[y.index()] {
+                            bad_use[y.index()] = true;
+                        }
+                    }
+                }
+                InstData::Select { cond, args: [t, e] } => {
+                    let (c, t, e) = (f.resolve(cond), f.resolve(t), f.resolve(e));
+                    if is_cand[t.index()] {
+                        bad_use[t.index()] = true;
+                    }
+                    if is_cand[e.index()] {
+                        bad_use[e.index()] = true;
+                    }
+                    if is_cand[c.index()] {
+                        seen_use[c.index()] = true;
+                    }
+                }
+                _ => {
+                    f.for_each_arg(i, |a| {
+                        let a = f.resolve(a);
+                        if is_cand[a.index()] {
+                            bad_use[a.index()] = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let mut eligible = vec![false; nvals];
+    let mut any_eligible = false;
+    for idx in 0..nvals {
+        if is_cand[idx] && seen_use[idx] && !bad_use[idx] {
+            eligible[idx] = true;
+            any_eligible = true;
+        }
+    }
+    if !any_eligible {
+        return false;
+    }
+
+    // Rewrite eligible incoming arguments on every live predecessor terminator,
+    // allocating a fresh `ValueList` per modified `BlockCall` (Lean T22) and
+    // inserting `iconst 1` at `f.end_insert_pos(pred)` (Lean T23).
+    let mut changed = false;
+    let layout_snapshot: Vec<Block> = f.layout.clone();
+    for pred in layout_snapshot {
+        let Some(term) = f.terminator(pred) else { continue };
+        let mut pred_ones: SmallVec<[(Type, Value); 4]> = SmallVec::new();
+        let mut get_one = |f: &mut Function, ty: Type| -> Option<Value> {
+            if let Some(&(_, v)) = pred_ones.iter().find(|&&(t, _)| t == ty) {
+                return Some(v);
+            }
+            let (ci, cv) = make_const(f, ty, 1)?;
+            let at = f.end_insert_pos(pred);
+            f.blocks[pred.index()].insts.insert(at, ci);
+            pred_ones.push((ty, cv));
+            Some(cv)
+        };
+        let mut rewrite_bc = |f: &mut Function, bc: BlockCall| -> Option<BlockCall> {
+            let params = f.block_params(bc.block);
+            if params.is_empty() {
+                return None;
+            }
+            let old_args = f.list(bc.args);
+            if old_args.len() != params.len() {
+                return None;
+            }
+            let mut updates: SmallVec<[(usize, Type); 4]> = SmallVec::new();
+            for (pi, (&pv, &av)) in params.iter().zip(old_args).enumerate() {
+                if !eligible[pv.index()] {
+                    continue;
+                }
+                let a = f.resolve(av);
+                if iconst_of(f, a).is_some_and(|(_, k)| k == 0 || k == 1) {
+                    continue;
+                }
+                if strict_known_nonzero(f, cx.decls, a, 0) {
+                    updates.push((pi, f.value_type(pv)));
+                }
+            }
+            if updates.is_empty() {
+                return None;
+            }
+            let mut new_args: SmallVec<[Value; 8]> = f.list(bc.args).iter().copied().collect();
+            let mut did_any = false;
+            for (pi, ty) in updates {
+                if let Some(one_v) = get_one(f, ty) {
+                    new_args[pi] = one_v;
+                    did_any = true;
+                }
+            }
+            if !did_any {
+                return None;
+            }
+            let fresh = f.make_list(&new_args);
+            Some(BlockCall { block: bc.block, args: fresh })
+        };
+
+        match *f.inst(term) {
+            InstData::Jump { dest } => {
+                if let Some(nd) = rewrite_bc(f, dest) {
+                    *f.inst_mut(term) = InstData::Jump { dest: nd };
+                    changed = true;
+                }
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                let nt = rewrite_bc(f, then_dest);
+                let ne = rewrite_bc(f, else_dest);
+                if nt.is_some() || ne.is_some() {
+                    *f.inst_mut(term) = InstData::Brif {
+                        cond,
+                        then_dest: nt.unwrap_or(then_dest),
+                        else_dest: ne.unwrap_or(else_dest),
+                    };
+                    changed = true;
+                }
+            }
+            InstData::Invoke { normal, unwind, catch } => {
+                let nn = rewrite_bc(f, normal);
+                let nu = rewrite_bc(f, unwind);
+                if nn.is_some() || nu.is_some() {
+                    *f.inst_mut(term) = InstData::Invoke {
+                        normal: nn.unwrap_or(normal),
+                        unwind: nu.unwrap_or(unwind),
+                        catch,
+                    };
+                    changed = true;
+                }
+            }
+            InstData::Switch { table, .. } if switch_ref_uses.get(&table).copied() == Some(1) => {
+                let def = f.switches[table.index()].default;
+                let nd = rewrite_bc(f, def);
+                let ncases = f.switches[table.index()].cases.len();
+                let mut case_updates: SmallVec<[(usize, BlockCall); 4]> = SmallVec::new();
+                for ci in 0..ncases {
+                    let bc = f.switches[table.index()].cases[ci].1;
+                    if let Some(nbc) = rewrite_bc(f, bc) {
+                        case_updates.push((ci, nbc));
+                    }
+                }
+                if let Some(nd) = nd {
+                    f.switches[table.index()].default = nd;
+                    changed = true;
+                }
+                for (ci, nbc) in case_updates {
+                    f.switches[table.index()].cases[ci].1 = nbc;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2244,5 +2515,190 @@ block4:
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
                 .unwrap_or_else(|e| panic!("flag={flag} x={x} y={y}: {e}"));
         }
+    }
+
+    #[test]
+    fn wave30_zero_only_param_canonicalization_and_negative_guards() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        use forge_ir::parse::parse_module;
+        use forge_ir::verify::verify_module;
+
+        // 1. Positive (`Option<NonNull<T>>::is_some` / `HashMap::contains_key` shape):
+        //    `p` receives `nonnull(base - 16)` on one edge and `0` on the other; only zero-tested.
+        let pos_src = r#"
+func @contains(i64, i64) -> i8 export {
+block0(cond: i64, base: i64):
+  brif cond, block1, block2
+block1:
+  c16 = iconst.i64 16
+  sub = isub base, c16
+  nn = nonnull.i64 sub
+  jump block3(nn)
+block2:
+  z = iconst.i64 0
+  jump block3(z)
+block3(p: i64):
+  z0 = iconst.i64 0
+  res = icmp ne p, z0
+  return res
+}
+"#;
+        let orig = parse_module(pos_src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("contains").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(canonicalize_zero_only_params(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let f_pos = m.body(id).unwrap();
+        // Structural check: `block1`'s Jump argument must now be `Iconst { imm: 1 }` (not `NonNull`).
+        let b1_term = f_pos.terminator(Block::new(1)).unwrap();
+        let InstData::Jump { dest } = *f_pos.inst(b1_term) else { panic!("expected jump in block1") };
+        let arg0 = f_pos.list(dest.args)[0];
+        assert!(
+            matches!(f_pos.value_inst_data(arg0), Some(InstData::Iconst { ty: Type::I64, imm: 1 })),
+            "NonNull edge arg must be replaced by iconst.i64 1, got {:?}",
+            f_pos.value_inst_data(arg0)
+        );
+        for &(c, b) in &[(0, 32), (1, 32), (1, 1024)] {
+            check_refines(
+                &run_outcome(&orig, id, &[Val::i64(c), Val::i64(b)], 100),
+                &run_outcome(&m, id, &[Val::i64(c), Val::i64(b)], 100),
+            ).unwrap();
+        }
+
+        // 2. Positive (`Invoke` predecessor inserts `iconst 1` at `end_insert_pos`, rewriting
+        //    the normal edge while preserving Call-Invoke adjacency).
+        let invoke_src = r#"
+decl @may_throw(i64) -> i64 import
+func @inv(i64) -> i8 export {
+block0(base: i64):
+  nn = nonnull.i64 base
+  r = call @may_throw(base)
+  invoke block2(nn), unwind block1
+block1:
+  _lp = landingpad
+  z = iconst.i64 0
+  jump block2(z)
+block2(p: i64):
+  z0 = iconst.i64 0
+  res = icmp ne p, z0
+  return res
+}
+"#;
+        let mut mi = parse_module(invoke_src).unwrap();
+        let idi = mi.decls.func_by_name("inv").unwrap();
+        let cxi = PassCtx { decls: &mi.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(canonicalize_zero_only_params(mi.bodies[idi.index()].as_mut().unwrap(), &cxi));
+        verify_module(&mi).unwrap();
+        let fi = mi.body(idi).unwrap();
+        let b0_term = fi.terminator(Block::new(0)).unwrap();
+        let InstData::Invoke { normal, .. } = *fi.inst(b0_term) else { panic!("expected invoke in block0") };
+        let inv_arg0 = fi.list(normal.args)[0];
+        assert!(
+            matches!(fi.value_inst_data(inv_arg0), Some(InstData::Iconst { ty: Type::I64, imm: 1 })),
+            "Invoke normal-edge arg must be canonicalized to iconst 1"
+        );
+
+        // 3. P0-2 regression: `WeakImport` `TlsAddr` MUST NOT be treated as nonzero, while
+        //    non-weak `TlsAddr` MAY be canonicalized.
+        let tls_src = r#"
+data @weak_tls local tls align 8 zero 8
+data @strong_tls local tls align 8 zero 8
+func @weak_tls_neg(i64) -> i8 export {
+block0(c: i64):
+  brif c, block1, block2
+block1:
+  tp = tls_addr @weak_tls
+  jump block3(tp)
+block2:
+  z = iconst.i64 0
+  jump block3(z)
+block3(p: i64):
+  z0 = iconst.i64 0
+  r = icmp ne p, z0
+  return r
+}
+func @strong_tls_pos(i64) -> i8 export {
+block0(c: i64):
+  brif c, block1, block2
+block1:
+  tp = tls_addr @strong_tls
+  jump block3(tp)
+block2:
+  z = iconst.i64 0
+  jump block3(z)
+block3(p: i64):
+  z0 = iconst.i64 0
+  r = icmp ne p, z0
+  return r
+}
+"#;
+        let mut mtls = parse_module(tls_src).unwrap();
+        let weak_did = mtls.decls.data_by_name("weak_tls").unwrap();
+        mtls.decls.datas[weak_did.index()].linkage = Linkage::WeakImport;
+        let cxtls = PassCtx { decls: &mtls.decls, level: crate::OptLevel::O3, attrs: None };
+        let id_wt = mtls.decls.func_by_name("weak_tls_neg").unwrap();
+        assert!(!canonicalize_zero_only_params(mtls.bodies[id_wt.index()].as_mut().unwrap(), &cxtls), "weak_import TLS addr may be 0 and must not canonicalize");
+        let id_st = mtls.decls.func_by_name("strong_tls_pos").unwrap();
+        assert!(canonicalize_zero_only_params(mtls.bodies[id_st.index()].as_mut().unwrap(), &cxtls), "non-weak TLS addr should canonicalize");
+        verify_module(&mtls).unwrap();
+
+        // 4. Negative guards:
+        //    (a) `icmp eq p, p` (non-zero comparison against self),
+        //    (b) `select cond, p, z` WITH a valid `icmp ne p, 0` use (so `seen_use == true` and
+        //        the select data-arm rejection is what blocks canonicalization),
+        //    (c) nonzero-offset `stack_addr ss0 + 4` (not strict nonzero).
+        let neg_src = r#"
+func @neg_self(i64, i64) -> i8 export {
+block0(c: i64, base: i64):
+  brif c, block1, block2
+block1:
+  nn = nonnull.i64 base
+  jump block3(nn)
+block2:
+  z = iconst.i64 0
+  jump block3(z)
+block3(p: i64):
+  r = icmp eq p, p
+  return r
+}
+func @neg_select(i64, i64) -> i64 export {
+block0(c: i64, base: i64):
+  brif c, block1, block2
+block1:
+  nn = nonnull.i64 base
+  jump block3(nn)
+block2:
+  z = iconst.i64 0
+  jump block3(z)
+block3(p: i64):
+  z0 = iconst.i64 0
+  nz = icmp ne p, z0
+  r = select nz, p, z0
+  return r
+}
+func @neg_stack_off(i64) -> i8 export {
+  ss0 = slot 8 align 8
+block0(c: i64):
+  brif c, block1, block2
+block1:
+  sa = stack_addr ss0 + 4
+  jump block3(sa)
+block2:
+  z = iconst.i64 0
+  jump block3(z)
+block3(p: i64):
+  z0 = iconst.i64 0
+  r = icmp ne p, z0
+  return r
+}
+"#;
+        let mut mn = parse_module(neg_src).unwrap();
+        let cxn = PassCtx { decls: &mn.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["neg_self", "neg_select", "neg_stack_off"] {
+            let idn = mn.decls.func_by_name(name).unwrap();
+            assert!(!canonicalize_zero_only_params(mn.bodies[idn.index()].as_mut().unwrap(), &cxn), "{name} must not canonicalize");
+        }
+        verify_module(&mn).unwrap();
     }
 }
