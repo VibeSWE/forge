@@ -71,6 +71,7 @@ pub mod promote;
 pub mod reassoc;
 pub mod rangever;
 pub mod rotate;
+pub mod incl_range;
 pub mod scale_iv;
 mod bump;
 pub mod sink;
@@ -205,6 +206,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
+    Pass { name: "incl_range", run: incl_range::run },
     Pass { name: "countdown", run: countdown::run },
     Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
@@ -373,7 +375,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "scale_iv" => Self::Loop,
+            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "incl_range" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "scale_iv" => Self::Loop,
             "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -565,6 +567,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O2 => &[
             "ro_args",
             "licm",
+            // `0..=n - 1` as `0..n` for the loop passes (before `rotate`).
+            "incl_range",
             "coiv",
             "modiv",
             "muldiv",
@@ -633,6 +637,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O3 => &[
             "ro_args",
             "licm",
+            // `0..=n - 1` as `0..n` for the loop passes (before `rotate`).
+            "incl_range",
             "coiv",
             "modiv",
             "unroll",
