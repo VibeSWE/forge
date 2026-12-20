@@ -55,8 +55,23 @@ pub(super) fn link_inputs(sess: &Session, info: &mut CrateInfo) -> Option<impl D
         let Ok(mut bytes) = std::fs::read(path) else { continue };
         let replacement = dir.path().join(name);
         if apply(&mut bytes, id, edits) && std::fs::write(&replacement, bytes).is_ok() {
+            let original = path.to_string_lossy().into_owned();
+            retarget_link_args(&mut info.used_libraries, &original, &replacement.to_string_lossy());
             std::sync::Arc::make_mut(src).rlib = Some(replacement);
         }
     }
     Some(dir)
+}
+
+/// Under `-C lto`, `lto::relink_upstream_objects` has already passed the
+/// original archive paths to the linker as raw arguments. Point those
+/// arguments at the relaxed copy too, so the copy is what gets linked.
+/// Only an argument that is exactly the original path is changed.
+fn retarget_link_args(libs: &mut [rustc_codegen_ssa::NativeLib], original: &str, replacement: &str) {
+    use crate::NativeLibKind;
+    for lib in libs {
+        if matches!(lib.kind, NativeLibKind::LinkArg) && lib.name.as_str() == original {
+            lib.name = rustc_span::Symbol::intern(replacement);
+        }
+    }
 }
