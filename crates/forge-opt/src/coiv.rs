@@ -65,7 +65,106 @@ fn same_low_word(f: &Function, wide: Value, narrow: Value) -> bool {
         || matches!(f.value_inst_data(wide), Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if f.resolve(arg) == narrow)
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+/// Collapse an enumerated slice walk to its zero-based index. The pointer is
+/// reconstructed as base + (i << s), an x86 addressing mode for s in 0..=3.
+/// The first equality with base + (len << s) occurs at len % 2^(64-s),
+/// even if the byte count or the pointer wraps. The masked trip count is
+/// essential: Forge IR makes no promise that len << s fits.
+///
+/// Enumerate.refinement (wave27_range_enumerate.lean): the only seed is
+/// (base, 0), and only the unequal arm can reach the sole backedge, which
+/// advances both parameters in lockstep. Thus i never passes the first hit.
+fn fold_enumerate(f: &mut Function, h: Block, edges: &[(Inst, u32)]) -> Option<()> {
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.terminator(h)?) else { return None };
+    let cmp = f.value_inst(f.resolve(cond))?;
+    let InstData::Icmp { cc, args: [x, y] } = *f.inst(cmp) else { return None };
+    let (body, new_cc) = match cc {
+        IntCC::Eq => (else_dest.block, IntCC::Uge),
+        IntCC::Ne => (then_dest.block, IntCC::Ult),
+        _ => return None,
+    };
+    if then_dest.block == else_dest.block || f.value_type(x) != Type::I64 {
+        return None;
+    }
+    let params = f.block_params(h);
+    let cursor = |v| {
+        let (p, off) = base_off(f, v);
+        params.iter().position(|&a| a == p && off == 0)
+    };
+    let (slot, end) = cursor(x).map(|k| (k, f.resolve(y))).or_else(|| cursor(y).map(|k| (k, f.resolve(x))))?;
+    let &InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = f.value_inst_data(end)? else { return None };
+    let analysis = util::analyses_dom(f);
+    let dt = analysis.dt();
+    let pre = dt.idom(h)?;
+    let entry = f.terminator(pre)?;
+    // The loop must be entered by a plain jump or branch: through an
+    // `invoke`'s unwind or catch edge the trip count inserted before the
+    // terminator would not be defined (Enumerate models normal entry only).
+    if !matches!(f.inst(entry), InstData::Jump { .. } | InstData::Brif { .. }) {
+        return None;
+    }
+    let &latch = analysis.cfg.preds(h).iter().find(|&&b| b != pre)?;
+    if !dt.is_reachable(latch) || !dt.dominates(h, latch)
+        || !dt.dominates(h, body) || analysis.cfg.preds(body) != [h] || !dt.dominates(body, latch)
+        || !f.block_insts(h).contains(&cmp) || !f.block_insts(pre).contains(&f.value_inst(end)?)
+    {
+        return None;
+    }
+    let &(t, e) = edges.iter().find(|&&(t, _)| t == entry)?;
+    let initial = f.list(util::edge(f, t, e as usize).args);
+    let &(t, e) = edges.iter().find(|&&(t, _)| t != entry)?;
+    let next = f.list(util::edge(f, t, e as usize).args);
+    let base = f.resolve(initial[slot]);
+    let bytes = if f.resolve(a) == base {
+        f.resolve(b)
+    } else if f.resolve(b) == base {
+        f.resolve(a)
+    } else {
+        return None;
+    };
+    let ptr = params[slot];
+    let (p, step) = base_off(f, next[slot]);
+    if p != ptr || !matches!(step, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let shift = step.trailing_zeros();
+    let (len, scale) = if shift == 0 {
+        (bytes, None)
+    } else {
+        let &InstData::Binary { op: BinaryOp::Ishl, args: [n, s] } = f.value_inst_data(bytes)? else { return None };
+        if util::iconst_of(f, f.resolve(s))?.1 != u128::from(shift) {
+            return None;
+        }
+        (f.resolve(n), Some(f.resolve(s)))
+    };
+    let idx = params.iter().zip(initial).zip(next).find_map(|((&i, &seed), &inc)| {
+        (i != ptr && f.value_type(i) == Type::I64 && f.resolve(i) == i
+            && f.iconst_value(f.resolve(seed)) == Some(0) && base_off(f, inc) == (i, 1))
+            .then_some(i)
+    })?;
+    let keep: SmallVec<[bool; 8]> = (0..params.len()).map(|k| k != slot).collect();
+
+    let (bound, offset) = if let Some(s) = scale {
+        let (ki, mask) = util::make_const(f, Type::I64, u128::from(u64::MAX >> shift))?;
+        let (mi, bound) = util::make1(f, InstData::Binary { op: BinaryOp::Band, args: [len, mask] }, Type::I64);
+        let pos = f.block_insts(pre).len() - 1;
+        f.blocks[pre.index()].insts.splice(pos..pos, [ki, mi]);
+        let (si, offset) = util::make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [idx, s] }, Type::I64);
+        f.blocks[h.index()].insts.insert(0, si);
+        (bound, offset)
+    } else {
+        (len, idx)
+    };
+    let (ai, addr) = util::make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, offset] }, Type::I64);
+    f.blocks[h.index()].insts.insert(usize::from(scale.is_some()), ai);
+    *f.inst_mut(cmp) = InstData::Icmp { cc: new_cc, args: [idx, bound] };
+    remove_block_params(f, h, &keep, edges);
+    f.replace_uses(ptr, addr);
+    util::resolve_aliases(f);
+    Some(())
+}
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let mut bi = 0;
     let mut inc = incoming_edges(f);
@@ -76,6 +175,10 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         let n = params.len();
         if !(2..=32).contains(&n) || edges.is_empty() || edges.len() > 16 {
             bi += 1;
+            continue;
+        }
+        if edges.len() == 2 && cx.decls.x86_64 && !f.ptr_32 && fold_enumerate(f, b, &edges).is_some() {
+            changed = true;
             continue;
         }
         // `args[e * n + k]`: the argument of param `k` on edge `e`.
@@ -414,6 +517,125 @@ mod tests {
         }
     }
 
+
+    const ENUMERATE: &str = r#"
+func @walk(i64, i64, i64) -> i64 export {
+block0(base: i64, len: i64, other: i64):
+  zero = iconst.i64 0
+  shift = iconst.i64 3
+  bytes = ishl len, shift
+  end = iadd base, bytes
+  jump block1(base, zero, zero)
+block1(ptr: i64, i: i64, sum: i64):
+  done = icmp eq ptr, end
+  brif done, block4, block2
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block5
+block3:
+  step = iconst.i64 8
+  one = iconst.i64 1
+  p2 = iadd ptr, step
+  i2 = iadd one, i
+  mix = bxor ptr, i
+  s2 = iadd sum, mix
+  jump block1(p2, i2, s2)
+block4:
+  result = bxor sum, ptr
+  return result
+block5: cold
+  trap 1
+}"#;
+
+    fn walk(src: &str, fold: bool, check_removed: bool) -> (Module, Module) {
+        let mut orig = forge_ir::parse::parse_module(src).unwrap();
+        orig.decls.x86_64 = true;
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("walk").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert_eq!(crate::run_pass("coiv", f, &cx), fold, "{src}");
+        assert!(!crate::run_pass("coiv", f, &cx));
+        if fold {
+            assert_eq!(f.block_params(f.layout[1]).len(), 2);
+            crate::run_passes(&["cse", "cfg_simplify", "dce"], f, &cx);
+            let trap = f.layout_insts().any(|(_, t)| matches!(f.inst(t), InstData::Trap { .. }));
+            assert_ne!(trap, check_removed, "{f}");
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+        (orig, m)
+    }
+
+    #[test]
+    fn enumerated_walk_preserves_cursor_and_first_hit_across_wrap() {
+        for s in 0..=3 {
+            let mut src = ENUMERATE.replace("iconst.i64 8", &format!("iconst.i64 {}", 1 << s))
+                .replace("iconst.i64 3", &format!("iconst.i64 {s}"));
+            if s == 0 {
+                src = src.replace("iadd base, bytes", "iadd len, base");
+            }
+            if s % 2 == 0 {
+                src = src.replace("icmp eq ptr, end", "icmp ne end, ptr")
+                    .replace("brif done, block4, block2", "brif done, block2, block4");
+            }
+            let (orig, m) = walk(&src, true, true);
+            let period = 1u64.wrapping_shl(64 - s);
+            for base in [0, 3, -7, i64::MAX] {
+                for len in [0, 1, 2, 17, period, period + 5] {
+                    let args = [Val::i64(base), Val::i64(len as i64), Val::i64(1)];
+                    let eval = |m: &Module| Interpreter::new(m).call("walk", &args).unwrap();
+                    assert_eq!(eval(&orig), eval(&m), "shift={s} base={base} len={len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enumerated_walk_keeps_an_independent_bounds_check() {
+        let src = ENUMERATE.replace("icmp ult i, len", "icmp ult i, other");
+        let (orig, m) = walk(&src, true, false);
+        for module in [&orig, &m] {
+            let args = [Val::i64(7), Val::i64(3), Val::i64(2)];
+            assert!(Interpreter::new(module).call("walk", &args).is_err());
+        }
+    }
+
+    #[test]
+    fn enumerated_walk_requires_lockstep_and_a_guarded_backedge() {
+        for (from, to) in [
+            ("iadd base, bytes", "iadd other, bytes"),
+            ("block1(base, zero, zero)", "block1(base, other, zero)"),
+            ("iconst.i64 8", "iconst.i64 4"),
+            ("iconst.i64 1", "iconst.i64 2"),
+            ("icmp eq ptr", "icmp ult ptr"),
+            ("brif done, block4, block2", "brif done, block2, block4"),
+            ("brif done, block4, block2", "brif done, block3, block2"),
+            ("jump block1(p2, i2, s2)", "brif other, block1(p2, i2, s2), block1(p2, i, s2)"),
+        ] {
+            walk(&ENUMERATE.replace(from, to), false, false);
+        }
+    }
+
+    #[test]
+    fn enumerated_walk_entered_through_a_catch_edge_is_kept() {
+        // Review case: the header is the catch target of an `invoke`, so a
+        // trip count placed before the preheader's terminator is undefined on
+        // that edge. The walk must stay as it is and keep its behaviour.
+        let src = format!(
+            "unwind\ndecl @__forge_test_throw(i64) import\n{}",
+            ENUMERATE
+                .replace("  jump block1(base, zero, zero)", "  call @__forge_test_throw(base)\n  invoke block6, catch block1(base, zero, zero)")
+                .trim_end()
+                .trim_end_matches('}')
+        ) + "block6:\n  return zero\n}";
+        let (orig, m) = walk(&src, false, false);
+        for len in [0i64, 1, 2, 5] {
+            let args = [Val::i64(7), Val::i64(len), Val::i64(len)];
+            let eval = |m: &Module| format!("{:?}", Interpreter::new(m).call("walk", &args));
+            assert_eq!(eval(&orig), eval(&m), "len={len}");
+        }
+    }
 
     const ROUND_ROBIN: &str = r#"
 func @rr(i64, i64, i64) -> i64 export {
