@@ -1073,6 +1073,10 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
         }
 
         // Everything verified! Perform the rewrite:
+        // The merged exit is hot if either twin was (as in `tailmerge`).
+        if let Some(t) = exit_twin {
+            f.blocks[exit_h.block.index()].cold &= f.blocks[t.index()].cold;
+        }
         // 0. The exit takes the header params it uses as params of its own
         //    (passed by `h`; a twin exit from `cmp_b` goes away with it).
         let exit_h = if exit_vals.is_empty() {
@@ -1473,6 +1477,19 @@ block8:
             }
             assert!(bad.is_none(), "{}\n{ir}", bad.unwrap());
         }
+    }
+
+    // A cold flag exit merged with a hot compare exit is hot: the merged
+    // block is the loop's normal exit.
+    #[test]
+    fn simplify_inclusive_range_loop_twin_merge_clears_cold() {
+        let src = twin_exit_src("  return acc", "  return acc").replace("block7:\n", "block7: cold\n");
+        assert_eq!(src.matches(": cold").count(), 2, "{src}");
+        let (fired, m, bad) = twin_exit_case(&src, false);
+        let id = m.decls.func_by_name("f").unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(fired && bad.is_none(), "{bad:?}\n{ir}");
+        assert_eq!(ir.matches(": cold").count(), 1, "only the panic block stays cold:\n{ir}");
     }
 
     // Lean: `need_same_exit`. Exits that differ keep the loop as it is;
