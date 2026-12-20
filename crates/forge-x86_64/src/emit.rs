@@ -792,6 +792,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
         }
     }
+    // Every code offset in this emitter is a `u32` and every displacement an
+    // `i32`: a function past 2 GiB would have had offsets narrowed above, so
+    // refuse it here rather than emit wrong addresses.
+    if ec.code.len() > i32::MAX as usize {
+        return err("function too large: code exceeds 2 GiB");
+    }
     if !frame.funclet
         && let Some(fid) = decls.func_by_name(&f.name)
     {
@@ -2449,7 +2455,7 @@ fn fold_trivial_jumps(
             if !(-128..=127).contains(&new_disp) {
                 // `WIDEN_MAX_CODE` keeps every widened rel32 in reach after
                 // `align_loops` padding (`wave26` `widen_fits_after_padding`).
-                if pins.is_none() || j.kind != FixKind::Jmp32 || j_end - j_start != 5 || code_len >= WIDEN_MAX_CODE {
+                if pins.is_none() || j.kind != FixKind::Jmp32 || j_end - j_start != 5 || ec.code.len() >= WIDEN_MAX_CODE as usize {
                     continue;
                 }
                 widen = true;
