@@ -34,7 +34,7 @@ extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
-#[cfg(windows)]
+#[cfg(any(windows, forge_elf_std))]
 extern crate rustc_fs_util;
 extern crate rustc_hir;
 extern crate rustc_index;
@@ -96,6 +96,13 @@ pub(crate) use rustc_attr_ir::NativeLibKind;
 pub(crate) type InitSession = EarlySession;
 #[cfg(not(forge_rustc_1_100))]
 pub(crate) type InitSession = Session;
+
+#[cfg(forge_elf_std)]
+mod elf_std;
+
+#[cfg(all(test, forge_elf_std))]
+#[path = "../build/elf_std.rs"]
+mod elf_std_plan;
 
 pub struct ForgeCodegenBackend {
     #[cfg(not(forge_rustc_1_100))]
@@ -452,6 +459,8 @@ impl CodegenBackend for ForgeCodegenBackend {
             Err(e) => sess.dcx().fatal(e),
         }
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
+        #[cfg(forge_elf_std)]
+        let _relaxed = elf_std::link_inputs(sess, &mut crate_info);
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
         let wasm_outputs = wasm_shrink_targets(sess, &crate_info, outputs);
