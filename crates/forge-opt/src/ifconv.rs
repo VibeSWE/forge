@@ -514,6 +514,72 @@ pub(crate) fn run_in(f: &mut Function, blocks: &BitSet) -> bool {
     changed
 }
 
+/// Unwraps zero-extensions and constant additive offsets (`x - lo` / `x + k`)
+/// to recover the underlying value being range-tested by a compare.
+fn unwrap_range_tested(f: &Function, mut v: Value) -> Value {
+    for _ in 0..4 {
+        v = f.resolve(v);
+        match f.value_inst_data(v) {
+            Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => v = arg,
+            Some(&InstData::Binary { op: BinaryOp::Isub | BinaryOp::Iadd, args: [a, b] })
+                if iconst_of(f, b).is_some() =>
+            {
+                v = a;
+            }
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] })
+                if iconst_of(f, a).is_some() =>
+            {
+                v = b;
+            }
+            _ => break,
+        }
+    }
+    f.resolve(v)
+}
+
+/// Whether `h` is the `default` target of a non-empty `Switch` whose selector
+/// matches the value range-tested by `cond` against a constant (e.g. a byte
+/// classifier's `0x00..=0x1f` fallback arm). Keeping `h`'s `brif` intact
+/// avoids speculating the cold fallback arm onto the common default path and
+/// lets downstream switch lowering + range-threading bypass `h` entirely.
+fn is_switch_default_range_test(
+    f: &Function,
+    h: Block,
+    cond: Value,
+    cache: &mut Option<FxHashMap<Block, SmallVec<[Value; 2]>>>,
+) -> bool {
+    let Some(&InstData::Icmp { args: [a, b], .. }) = f.value_inst_data(f.resolve(cond)) else {
+        return false;
+    };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let tested = if iconst_of(f, b).is_some() {
+        unwrap_range_tested(f, a)
+    } else if iconst_of(f, a).is_some() {
+        unwrap_range_tested(f, b)
+    } else {
+        return false;
+    };
+    let map = cache.get_or_insert_with(|| {
+        let mut m: FxHashMap<Block, SmallVec<[Value; 2]>> = FxHashMap::default();
+        for &blk in &f.layout {
+            if let Some(t) = f.terminator(blk)
+                && let InstData::Switch { arg, table } = *f.inst(t)
+            {
+                let sw = &f.switches[table.index()];
+                if !sw.cases.is_empty() {
+                    let v = unwrap_range_tested(f, arg);
+                    let entry = m.entry(sw.default.block).or_default();
+                    if !entry.contains(&v) {
+                        entry.push(v);
+                    }
+                }
+            }
+        }
+        m
+    });
+    map.get(&h).is_some_and(|vals| vals.contains(&tested))
+}
+
 fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let mut npreds = vec![0u32; f.blocks.len()];
@@ -526,6 +592,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
     let mut an: Option<Analyses> = None;
     let mut uses_cache: Option<Vec<u32>> = None;
     let mut loop_blocks: Option<Option<BitSet>> = None;
+    let mut sw_defaults: Option<FxHashMap<Block, SmallVec<[Value; 2]>>> = None;
     for bi in 0..f.layout.len() {
         let h = f.layout[bi];
         if only.is_some_and(|s| !s.contains(h.index())) {
@@ -577,6 +644,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
             an = None;
             uses_cache = None;
             loop_blocks = None;
+            sw_defaults = None;
             continue;
         }
         if tb == entry || eb == entry {
@@ -637,6 +705,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
             an = None;
             uses_cache = None;
             loop_blocks = None;
+            sw_defaults = None;
             continue;
         }
         let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
@@ -653,6 +722,29 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         };
         if join == h || join == entry {
             continue;
+        }
+        // Profitability: do not speculate a triangle's side arm when one side
+        // is an empty bypass and either (a) `h` is a switch-default range check
+        // on the switch selector (keeping the `brif` lets switch lowering +
+        // range-threading bypass `h` on the fast path), or (b) `h` is outside
+        // any loop and the side arm performs overflow/saturating arithmetic
+        // (`uadd_overflow + select`, 3+ insns + flag chain). Inside a loop,
+        // non-switch-default saturating triangles still if-convert so
+        // vectorization and straight-line `select` chains are preserved.
+        if let Some(side) = match (t_side, e_side) {
+            (Some((s, _, _)), None) | (None, Some((s, _, _))) => Some(s),
+            _ => None,
+        } {
+            if is_switch_default_range_test(f, h, cond, &mut sw_defaults) {
+                continue;
+            }
+            let has_overflow = f
+                .block_insts(side)
+                .iter()
+                .any(|&i| matches!(f.inst(i), InstData::Overflow { .. }));
+            if has_overflow && !is_in_loop(f, h, &mut loop_blocks) {
+                continue;
+            }
         }
         // Pre-check operand counts and vector-select constraints before mutating IR.
         let targs_preview = match t_side {
@@ -764,6 +856,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         an = None;
         uses_cache = None;
         loop_blocks = None;
+        sw_defaults = None;
     }
     if changed {
         remove_unreachable_blocks(f);
@@ -1478,5 +1571,164 @@ block6:
         forge_ir::verify::verify_module(&m2).unwrap();
         let f2 = m2.bodies[0].as_mut().unwrap();
         assert!(!ifconv(f2), "float loop diamond exceeding weighted fdiv cap must not flatten");
+    }
+
+    #[test]
+    fn triangle_with_overflow_arm_is_not_speculated() {
+        let ir = r#"
+func @f(i8, i64) -> i64 export {
+block0(b: i8, acc: i64):
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block1, block2(acc)
+block1:
+  k5 = iconst.i64 5
+  s, ov = uadd_overflow acc, k5
+  max = iconst.i64 -1
+  sat = select ov, max, s
+  jump block2(sat)
+block2(out: i64):
+  return out
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(!ifconv(f), "overflow/saturating_add triangle arm must not be speculated");
+    }
+
+    #[test]
+    fn switch_default_range_test_triangle_is_not_speculated() {
+        let ir = r#"
+func @f(i8, i64) -> i64 export {
+block0(b: i8, acc: i64):
+  switch b, block2 [34: block1, 92: block1]
+block1:
+  k1 = iconst.i64 1
+  r1 = iadd acc, k1
+  jump block4(r1)
+block2:
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block3, block4(acc)
+block3:
+  k5 = iconst.i64 5
+  r5 = iadd acc, k5
+  jump block4(r5)
+block4(out: i64):
+  return out
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(
+            !ifconv(f),
+            "switch-default range-check triangle must stay a branch so range threading can bypass it"
+        );
+
+        // Positive control: an ordinary non-switch, non-overflow triangle still flattens.
+        let plain = r#"
+func @g(i8, i64) -> i64 export {
+block0(b: i8, acc: i64):
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block1, block2(acc)
+block1:
+  k5 = iconst.i64 5
+  r5 = iadd acc, k5
+  jump block2(r5)
+block2(out: i64):
+  return out
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(plain).unwrap();
+        forge_ir::verify::verify_module(&m2).unwrap();
+        assert!(ifconv(m2.bodies[0].as_mut().unwrap()));
+    }
+
+    #[test]
+    fn in_loop_saturating_add_triangle_is_still_speculated() {
+        // Inside a loop, a plain `if p { acc = acc.saturating_add(x) }` triangle
+        // (not a switch-default range test) must still if-convert so the loop
+        // body stays branchless and vectorizable.
+        let ir = r#"
+func @sat_loop(i64, i64, i64) -> i64 export {
+block0(n: i64, step: i64, init: i64):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block5(acc)
+block2:
+  one = iconst.i64 1
+  bit = band i, one
+  c = icmp ne bit, z
+  brif c, block3, block4(acc)
+block3:
+  s, ov = uadd_overflow acc, step
+  max = iconst.i64 -1
+  sat = select ov, max, s
+  jump block4(sat)
+block4(next_acc: i64):
+  ni = iadd i, one
+  jump block1(ni, next_acc)
+block5(out: i64):
+  return out
+}
+"#;
+        let orig = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("sat_loop").unwrap();
+        assert!(
+            ifconv(m.bodies[id.index()].as_mut().unwrap()),
+            "in-loop saturating_add triangle should still speculate to select"
+        );
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Only the loop header branch remains; the inner saturating_add became select.
+        assert_eq!(text.matches("brif ").count(), 1, "{text}");
+        for (n, step, init) in [(0u64, 5, 10), (5, 7, 0), (4, 10, u64::MAX - 12)] {
+            let args = [Val::u64(n), Val::u64(step), Val::u64(init)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Meanwhile, an in-loop switch-default range check with a saturating_add
+        // arm (the JSON byte-classifier shape) is still preserved as a branch.
+        let sw_loop = r#"
+func @sw_sat_loop(i64, i8, i64) -> i64 export {
+block0(n: i64, b: i8, init: i64):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block6(acc)
+block2:
+  switch b, block3 [34: block5(acc), 92: block5(acc)]
+block3:
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block4, block5(acc)
+block4:
+  k5 = iconst.i64 5
+  s, ov = uadd_overflow acc, k5
+  max = iconst.i64 -1
+  sat = select ov, max, s
+  jump block5(sat)
+block5(next_acc: i64):
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, next_acc)
+block6(out: i64):
+  return out
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(sw_loop).unwrap();
+        forge_ir::verify::verify_module(&m2).unwrap();
+        assert!(
+            !ifconv(m2.bodies[0].as_mut().unwrap()),
+            "in-loop switch-default range check must not speculate its saturating_add arm"
+        );
     }
 }

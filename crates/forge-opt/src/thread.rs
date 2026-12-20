@@ -1286,8 +1286,324 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
     }
 }
 
+/// An exact subset of `0..=max` represented as a circular inclusive interval
+/// modulo `max + 1` (a power of two `<= 2^64`).
+///
+/// Verified in `wave28_json_range_threading.lean` (`RangeSet`, `range_mem`,
+/// `range_of_icmp_iff`, `range_of_shifted_ule_iff`, `range_decide_sound`,
+/// `range_intersect_sound`, `range_lift_uext_sound`, `range_restrict_uext_sound`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RangeSet {
+    Empty,
+    Full,
+    /// Proper non-empty circular arc `[lo, hi]` mod `(max + 1)`:
+    /// `lo <= max`, `hi <= max`, and `((hi.wrapping_sub(lo)) & max) < max`.
+    Arc { lo: u128, hi: u128 },
+}
+
+impl RangeSet {
+    fn from_icmp(cc: IntCC, k: u128, max: u128) -> Self {
+        let k = k & max;
+        let sign = if cc.is_signed() { (max >> 1) + 1 } else { 0 };
+        let ks = k ^ sign;
+        match cc {
+            IntCC::Eq => {
+                if max == 0 {
+                    Self::Full
+                } else {
+                    Self::Arc { lo: k, hi: k }
+                }
+            }
+            IntCC::Ne => {
+                if max == 0 {
+                    Self::Empty
+                } else {
+                    Self::Arc {
+                        lo: k.wrapping_add(1) & max,
+                        hi: k.wrapping_sub(1) & max,
+                    }
+                }
+            }
+            IntCC::Ult | IntCC::Slt => {
+                if ks == 0 {
+                    Self::Empty
+                } else {
+                    Self::Arc { lo: sign, hi: (ks - 1) ^ sign }
+                }
+            }
+            IntCC::Ule | IntCC::Sle => {
+                if ks == max {
+                    Self::Full
+                } else {
+                    Self::Arc { lo: sign, hi: k }
+                }
+            }
+            IntCC::Ugt | IntCC::Sgt => {
+                if ks == max {
+                    Self::Empty
+                } else {
+                    Self::Arc { lo: (ks + 1) ^ sign, hi: max ^ sign }
+                }
+            }
+            IntCC::Uge | IntCC::Sge => {
+                if ks == 0 {
+                    Self::Full
+                } else {
+                    Self::Arc { lo: k, hi: max ^ sign }
+                }
+            }
+        }
+    }
+
+    fn from_shifted_ule(lo: u128, span: u128, max: u128) -> Self {
+        let lo = lo & max;
+        let span = span & max;
+        if span == max {
+            Self::Full
+        } else {
+            Self::Arc { lo, hi: lo.wrapping_add(span) & max }
+        }
+    }
+
+    fn from_shifted_unsigned(cc: IntCC, lo: u128, k: u128, max: u128) -> Option<Self> {
+        let k = k & max;
+        match cc {
+            IntCC::Ule => Some(Self::from_shifted_ule(lo, k, max)),
+            IntCC::Ult => Some(if k == 0 {
+                Self::Empty
+            } else {
+                Self::from_shifted_ule(lo, k - 1, max)
+            }),
+            IntCC::Ugt => Some(Self::from_shifted_ule(lo, k, max).complement(max)),
+            IntCC::Uge => Some(if k == 0 {
+                Self::Full
+            } else {
+                Self::from_shifted_ule(lo, k - 1, max).complement(max)
+            }),
+            _ => None,
+        }
+    }
+
+    fn complement(self, max: u128) -> Self {
+        match self {
+            Self::Empty => Self::Full,
+            Self::Full => Self::Empty,
+            Self::Arc { lo, hi } => Self::Arc {
+                lo: hi.wrapping_add(1) & max,
+                hi: lo.wrapping_sub(1) & max,
+            },
+        }
+    }
+
+    fn overlaps(self, other: Self, max: u128) -> bool {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => false,
+            (Self::Full, _) | (_, Self::Full) => true,
+            (Self::Arc { lo: a, hi: b }, Self::Arc { lo: c, hi: d }) => {
+                (c.wrapping_sub(a) & max) <= (b.wrapping_sub(a) & max)
+                    || (a.wrapping_sub(c) & max) <= (d.wrapping_sub(c) & max)
+            }
+        }
+    }
+
+    fn decide(known: Self, query: Self, max: u128) -> Option<bool> {
+        if known == Self::Empty {
+            return None;
+        }
+        if !known.overlaps(query, max) {
+            Some(false)
+        } else if !known.overlaps(query.complement(max), max) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Sound over-approximation of `self ∩ other` (exact whenever the
+    /// intersection is empty or a single circular arc).
+    fn intersect(self, other: Self, max: u128) -> Self {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
+            (Self::Full, r) | (r, Self::Full) => r,
+            (Self::Arc { lo: a, hi: b }, Self::Arc { lo: c, hi: d }) => {
+                let len1 = b.wrapping_sub(a) & max;
+                let len2 = d.wrapping_sub(c) & max;
+                let c_in_1 = (c.wrapping_sub(a) & max) <= len1;
+                let d_in_1 = (d.wrapping_sub(a) & max) <= len1;
+                let a_in_2 = (a.wrapping_sub(c) & max) <= len2;
+                let b_in_2 = (b.wrapping_sub(c) & max) <= len2;
+                if !c_in_1 && !a_in_2 {
+                    Self::Empty
+                } else if c_in_1 && d_in_1 && a_in_2 && b_in_2 {
+                    // Two-component intersection: keep the tighter arc.
+                    if len1 <= len2 { self } else { other }
+                } else if c_in_1 && d_in_1 {
+                    other
+                } else if a_in_2 && b_in_2 {
+                    self
+                } else if c_in_1 && b_in_2 {
+                    Self::Arc { lo: c, hi: b }
+                } else if a_in_2 && d_in_1 {
+                    Self::Arc { lo: a, hi: d }
+                } else if len1 <= len2 {
+                    self
+                } else {
+                    other
+                }
+            }
+        }
+    }
+
+    /// Lifts a range on a narrow unsigned value (`0..=max_n`) across `uext`
+    /// into a wider type (`0..=max_w`, `max_n < max_w`).
+    fn lift_uext(self, max_n: u128, max_w: u128) -> Self {
+        debug_assert!(max_n < max_w);
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Full => Self::Arc { lo: 0, hi: max_n },
+            Self::Arc { lo, hi } => {
+                if lo <= hi {
+                    Self::Arc { lo, hi }
+                } else {
+                    Self::Arc { lo: 0, hi: max_n }
+                }
+            }
+        }
+    }
+
+    /// Restricts a range known on `uext(x)` (`0..=max_w`) back down to the
+    /// narrow source `x` (`0..=max_n`, `max_n < max_w`).
+    fn restrict_uext(self, max_n: u128, max_w: u128) -> Self {
+        debug_assert!(max_n < max_w);
+        let narrow_dom = Self::Arc { lo: 0, hi: max_n };
+        match self.intersect(narrow_dom, max_w) {
+            Self::Empty => Self::Empty,
+            Self::Arc { lo, hi } if lo <= hi && hi <= max_n => {
+                if lo == 0 && hi == max_n {
+                    Self::Full
+                } else {
+                    Self::Arc { lo, hi }
+                }
+            }
+            _ => Self::Full,
+        }
+    }
+}
+
+/// If `v` is `x - lo` or `x + (-lo)` with constant `lo` of integer type `<= 64`,
+/// returns `(x, lo_masked, inst)`.
+fn shifted_base(f: &Function, v: Value) -> Option<(Value, u128, Inst)> {
+    let i = f.value_inst(v)?;
+    let ty = f.value_type(v);
+    if !ty.is_int() || ty.bits() > 64 {
+        return None;
+    }
+    let m = mask(ty, u128::MAX);
+    match *f.inst(i) {
+        InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => {
+            let (_, k) = iconst_of(f, c)?;
+            Some((f.resolve(x), k & m, i))
+        }
+        InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
+            if let Some((_, k)) = iconst_of(f, b) {
+                Some((f.resolve(a), 0u128.wrapping_sub(k) & m, i))
+            } else if let Some((_, k)) = iconst_of(f, a) {
+                Some((f.resolve(b), 0u128.wrapping_sub(k) & m, i))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `wide` is obtained from `narrow` by 1..=4 `uext` instructions.
+fn is_uext_of(f: &Function, mut wide: Value, narrow: Value) -> bool {
+    for _ in 0..4 {
+        let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(wide) else {
+            return false;
+        };
+        wide = f.resolve(arg);
+        if wide == narrow {
+            return true;
+        }
+    }
+    false
+}
+
+/// Adapts a range `kr` known on `(kv, kty)` to `(qv, qty)` if they are equal
+/// or (for unsigned/equality facts) related by `uext` in either direction.
+fn adapt_range_for(
+    f: &Function,
+    kv: Value,
+    kty: Type,
+    kr: RangeSet,
+    uext_ok: bool,
+    qv: Value,
+    qty: Type,
+) -> Option<RangeSet> {
+    if !kty.is_int() || kty.bits() > 64 || !qty.is_int() || qty.bits() > 64 {
+        return None;
+    }
+    if kv == qv {
+        return (kty == qty).then_some(kr);
+    }
+    if !uext_ok {
+        return None;
+    }
+    if kty.bits() < qty.bits() && is_uext_of(f, qv, kv) {
+        return Some(kr.lift_uext(mask(kty, u128::MAX), mask(qty, u128::MAX)));
+    }
+    if qty.bits() < kty.bits() && is_uext_of(f, kv, qv) {
+        return Some(kr.restrict_uext(mask(qty, u128::MAX), mask(kty, u128::MAX)));
+    }
+    None
+}
+
+/// Extracts up to two `(val, ty, RangeSet, uext_ok)` facts implied by
+/// `guard == truth`: the direct operand range, plus the unshifted base range
+/// when `guard` is an unsigned order compare of `(x - lo)` against a constant.
+fn range_facts_from_brif(f: &Function, guard: Value, truth: bool) -> SmallVec<[(Value, Type, RangeSet, bool); 2]> {
+    let mut out: SmallVec<[(Value, Type, RangeSet, bool); 2]> = SmallVec::new();
+    let guard = f.resolve(guard);
+    if let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(guard) {
+        let (a, b) = (f.resolve(a), f.resolve(b));
+        let eff_cc = if truth { cc } else { cc.inverse() };
+        let pair = if let Some((ty, k)) = iconst_of(f, b) {
+            Some((a, ty, eff_cc, k))
+        } else if let Some((ty, k)) = iconst_of(f, a) {
+            Some((b, ty, eff_cc.swap(), k))
+        } else {
+            None
+        };
+        if let Some((v, ty, norm_cc, k)) = pair
+            && ty.is_int()
+            && ty.bits() <= 64
+        {
+            let m = mask(ty, u128::MAX);
+            let uext_ok = !norm_cc.is_signed();
+            out.push((v, ty, RangeSet::from_icmp(norm_cc, k, m), uext_ok));
+            if let Some((base, lo, _)) = shifted_base(f, v)
+                && let Some(sr) = RangeSet::from_shifted_unsigned(norm_cc, lo, k, m)
+            {
+                out.push((base, ty, sr, true));
+            }
+        }
+    } else {
+        let ty = f.value_type(guard);
+        if ty.is_int() && ty.bits() <= 64 {
+            let m = mask(ty, u128::MAX);
+            let cc = if truth { IntCC::Ne } else { IntCC::Eq };
+            out.push((guard, ty, RangeSet::from_icmp(cc, 0, m), true));
+        }
+    }
+    out
+}
+
 /// Threading on dominating branch and switch facts (equalities, inequalities,
-/// range bounds, and repeated condition tests).
+/// range bounds, shifted unsigned ranges, and repeated condition tests).
+///
+/// Verified in `wave28_json_range_threading.lean` (`range_thread_batch_refines`).
 ///
 /// ```text
 /// t1: (len == 2 known)  ... jump b      t1: ... jump t        (2 == 2)
@@ -1298,16 +1614,20 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
 /// before each arm; after an arm's content compare fails, the length is
 /// known, so the next length test is decided on that edge. Consecutive
 /// `if c == '<' && ...` checks also thread the `c != '<'` edge directly
-/// past the second test. A block `b` qualifies when it holds only an
-/// optional `icmp` (and constants) feeding its `brif`, has no params, and
-/// its local results are not used outside `b` nor forwarded as target args.
+/// past the second test. Range-split byte classifiers (`b > 0x22` then
+/// `b <= 0x1f` or `(b - lo) ule span`) thread directly past redundant checks.
+/// A block `b` qualifies when it holds only an optional `icmp` (with optional
+/// local shifted-range `isub`/`iadd` and constants) feeding its `brif`, has no
+/// params, and its local results are not used outside `b` nor forwarded as
+/// target args.
 pub fn eq_thread(f: &mut Function) -> bool {
     // Moving operand-free constants leaves the use blocks of every value unchanged.
     let mut use_block = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().use_block)).unwrap_or_default();
     sink_constants(f, &mut use_block);
     let nb = f.blocks.len();
     let entry = f.entry_block();
-    // Qualifying blocks: no params; only an optional `icmp` (and constants)
+    // Qualifying blocks: no params; only an optional `icmp` (plus optional
+    // local `isub`/`iadd` for shifted unsigned range checks and constants)
     // feeding `brif cond`, nothing defined here used elsewhere.
     // Check before building DomTree: most functions have no qualifying block.
     let mut q: Vec<Option<(Value, EdgeTest, BlockCall, BlockCall)>> = Vec::new();
@@ -1324,27 +1644,53 @@ pub fn eq_thread(f: &mut Function) -> bool {
         let cond = f.resolve(cond);
         let defined_here = |v: Value| f.value_inst(f.resolve(v)).is_some_and(|i| ins.contains(&i));
         let ci = f.value_inst(cond).filter(|i| ins.contains(i));
-        if !ins.iter().all(|&i| i == t || Some(i) == ci || matches!(f.inst(i), InstData::Iconst { .. })) {
-            continue;
-        }
+        let mut sub_i: Option<Inst> = None;
         let test = if let Some(i) = f.value_inst(cond)
             && let InstData::Icmp { cc, args: [a, c] } = *f.inst(i)
         {
-            if !matches!(cc, IntCC::Eq | IntCC::Ne) && ci.is_some() {
+            let (a, c) = (f.resolve(a), f.resolve(c));
+            let cmp_ty = f.value_type(a);
+            if !cmp_ty.is_int() || cmp_ty.bits() > 64 {
                 continue;
             }
-            let (a, c) = (f.resolve(a), f.resolve(c));
-            let test = EdgeTest::compare(f, cc, a, c);
-            match test {
-                EdgeTest::Constant(_, x, _) if defined_here(x) => continue,
+            let base_test = EdgeTest::compare(f, cc, a, c);
+            match base_test {
+                EdgeTest::Constant(norm_cc, x, k) if defined_here(x) => {
+                    // Allow a local shifted unsigned range check `(base - lo) ule/ult/ugt/uge k`.
+                    let Some((base, lo, si)) = shifted_base(f, x) else { continue };
+                    if !ins.contains(&si) || defined_here(base) {
+                        continue;
+                    }
+                    let Some(r) = RangeSet::from_shifted_unsigned(norm_cc, lo, k, mask(cmp_ty, u128::MAX)) else {
+                        continue;
+                    };
+                    sub_i = Some(si);
+                    EdgeTest::Range(base, cmp_ty, r)
+                }
+                EdgeTest::Constant(norm_cc, x, k) => {
+                    if let Some((base, lo, _)) = shifted_base(f, x)
+                        && !defined_here(base)
+                        && let Some(r) = RangeSet::from_shifted_unsigned(norm_cc, lo, k, mask(cmp_ty, u128::MAX))
+                    {
+                        EdgeTest::Range(base, cmp_ty, r)
+                    } else {
+                        EdgeTest::Constant(norm_cc, x, k)
+                    }
+                }
                 EdgeTest::Pair(_, x, y) if defined_here(x) || defined_here(y) => continue,
-                _ => test,
+                other => other,
             }
         } else if ci.is_some() {
             continue;
         } else {
             EdgeTest::Constant(IntCC::Ne, cond, 0)
         };
+        if !ins
+            .iter()
+            .all(|&i| i == t || Some(i) == ci || Some(i) == sub_i || matches!(f.inst(i), InstData::Iconst { .. }))
+        {
+            continue;
+        }
         // Definitions in this block must be local to the test. In particular,
         // bypassing the block cannot forward its own results as edge arguments.
         if f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|&v| defined_here(v)) {
@@ -1372,12 +1718,15 @@ pub fn eq_thread(f: &mut Function) -> bool {
     #[derive(Clone, Copy)]
     enum DomFact {
         Brif(Value, bool),
-        EqConst(Value, u128),
+        EqConst(Value, Type, u128),
     }
     // Branch or switch fact established on entry to each single-pred block.
     let mut fact: Vec<Option<DomFact>> = vec![None; nb];
     for &b in &f.layout {
         let [p] = cfg.preds(b) else { continue };
+        if *p == b {
+            continue;
+        }
         let Some(t) = f.terminator(*p) else { continue };
         match *f.inst(t) {
             InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
@@ -1385,10 +1734,15 @@ pub fn eq_thread(f: &mut Function) -> bool {
             }
             InstData::Switch { arg, table } => {
                 let sw = &f.switches[table.index()];
-                if sw.default.block != b {
+                let arg = f.resolve(arg);
+                let ty = f.value_type(arg);
+                if ty.is_int() && ty.bits() <= 64 && sw.default.block != b {
                     let mut hits = sw.cases.iter().filter(|(_, bc)| bc.block == b);
-                    if let Some(&(k, _)) = hits.next() && hits.next().is_none() {
-                        fact[b.index()] = Some(DomFact::EqConst(f.resolve(arg), mask(f.value_type(arg), k as u128)));
+                    if let Some(&(k, _)) = hits.next()
+                        && hits.next().is_none()
+                        && k <= ty.mask()
+                    {
+                        fact[b.index()] = Some(DomFact::EqConst(arg, ty, k as u128));
                     }
                 }
             }
@@ -1409,12 +1763,58 @@ pub fn eq_thread(f: &mut Function) -> bool {
                 let sw = &f.switches[table.index()];
                 let &(k, _) = sw.cases.get(e)?;
                 let arg = f.resolve(arg);
-                test.under_eq_const(f, arg, mask(f.value_type(arg), k as u128))
+                let ty = f.value_type(arg);
+                if !ty.is_int() || ty.bits() > 64 || k > ty.mask() {
+                    return None;
+                }
+                test.under_eq_const(f, arg, k as u128)
             }
             _ => None,
         }
     };
-    let eval_dom_facts = |p: Block, cond: Value, test: EdgeTest| -> Option<bool> {
+    let eval_combined = |p: Block, pt: Inst, e: usize, cond: Value, test: EdgeTest| -> Option<bool> {
+        if let Some(r) = eval_edge_fact(pt, e, cond, test) {
+            return Some(r);
+        }
+        let qrange = test.as_range(f);
+        let mut acc = RangeSet::Full;
+        if let Some((qv, qty, qr)) = qrange {
+            let qmax = mask(qty, u128::MAX);
+            match *f.inst(pt) {
+                InstData::Brif { cond: guard, .. } => {
+                    for (kv, kty, kr, uok) in range_facts_from_brif(f, guard, e == 0) {
+                        if let Some(ar) = adapt_range_for(f, kv, kty, kr, uok, qv, qty) {
+                            acc = acc.intersect(ar, qmax);
+                        }
+                    }
+                }
+                InstData::Switch { arg, table } => {
+                    let sw = &f.switches[table.index()];
+                    let arg = f.resolve(arg);
+                    let ty = f.value_type(arg);
+                    if let Some(&(k, _)) = sw.cases.get(e)
+                        && ty.is_int()
+                        && ty.bits() <= 64
+                        && k <= ty.mask()
+                        && let Some(ar) = adapt_range_for(
+                            f,
+                            arg,
+                            ty,
+                            RangeSet::from_icmp(IntCC::Eq, k as u128, mask(ty, u128::MAX)),
+                            true,
+                            qv,
+                            qty,
+                        )
+                    {
+                        acc = acc.intersect(ar, qmax);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(res) = RangeSet::decide(acc, qr, qmax) {
+                return Some(res);
+            }
+        }
         let mut d = Some(p);
         let mut n = 0;
         while let Some(cur) = d {
@@ -1423,10 +1823,41 @@ pub fn eq_thread(f: &mut Function) -> bool {
                     DomFact::Brif(guard, truth) => {
                         if guard == cond { Some(truth) } else { test.under(f, guard, truth) }
                     }
-                    DomFact::EqConst(v, k) => test.under_eq_const(f, v, k),
+                    DomFact::EqConst(v, _, k) => test.under_eq_const(f, v, k),
                 };
                 if r.is_some() {
                     return r;
+                }
+                if let Some((qv, qty, qr)) = qrange {
+                    let qmax = mask(qty, u128::MAX);
+                    match df {
+                        DomFact::Brif(guard, truth) => {
+                            for (kv, kty, kr, uok) in range_facts_from_brif(f, guard, truth) {
+                                if let Some(ar) = adapt_range_for(f, kv, kty, kr, uok, qv, qty) {
+                                    acc = acc.intersect(ar, qmax);
+                                }
+                            }
+                        }
+                        DomFact::EqConst(v, ty, k) => {
+                            if let Some(ar) = adapt_range_for(
+                                f,
+                                v,
+                                ty,
+                                RangeSet::from_icmp(IntCC::Eq, k, mask(ty, u128::MAX)),
+                                true,
+                                qv,
+                                qty,
+                            ) {
+                                acc = acc.intersect(ar, qmax);
+                            }
+                        }
+                    }
+                    if acc == RangeSet::Empty {
+                        return None;
+                    }
+                    if let Some(res) = RangeSet::decide(acc, qr, qmax) {
+                        return Some(res);
+                    }
                 }
             }
             n += 1;
@@ -1458,18 +1889,19 @@ pub fn eq_thread(f: &mut Function) -> bool {
                     continue;
                 }
                 let (cond0, test0, t0, e0) = q[b.index()].unwrap();
-                let Some(mut outcome) = eval_edge_fact(pt, e, cond0, test0).or_else(|| eval_dom_facts(p, cond0, test0)) else {
+                let Some(mut outcome) = eval_combined(p, pt, e, cond0, test0) else {
                     continue;
                 };
                 let mut dest = if outcome { t0 } else { e0 };
-                let mut cur = b;
+                let mut visited: SmallVec<[Block; 8]> = SmallVec::new();
+                visited.push(b);
                 let mut steps = 1;
-                while dest.args.is_empty() && dest.block != b && dest.block != cur && steps < 64 {
+                while dest.args.is_empty() && !visited.contains(&dest.block) && steps < 64 {
                     let Some((cond_n, test_n, tn, en)) = q[dest.block.index()] else { break };
-                    let Some(next_out) = eval_edge_fact(pt, e, cond_n, test_n).or_else(|| eval_dom_facts(p, cond_n, test_n)) else {
+                    let Some(next_out) = eval_combined(p, pt, e, cond_n, test_n) else {
                         break;
                     };
-                    cur = dest.block;
+                    visited.push(dest.block);
                     outcome = next_out;
                     dest = if outcome { tn } else { en };
                     steps += 1;
@@ -1800,6 +2232,7 @@ fn uext_source(f: &Function, mut v: Value) -> Value {
 enum EdgeTest {
     Pair(IntCC, Value, Value),
     Constant(IntCC, Value, u128),
+    Range(Value, Type, RangeSet),
 }
 
 impl EdgeTest {
@@ -1813,7 +2246,30 @@ impl EdgeTest {
         }
     }
 
+    fn as_range(self, f: &Function) -> Option<(Value, Type, RangeSet)> {
+        match self {
+            Self::Range(v, ty, r) => Some((v, ty, r)),
+            Self::Constant(cc, v, k) => {
+                let ty = f.value_type(v);
+                (ty.is_int() && ty.bits() <= 64)
+                    .then(|| (v, ty, RangeSet::from_icmp(cc, k, mask(ty, u128::MAX))))
+            }
+            Self::Pair(..) => None,
+        }
+    }
+
     fn under_eq_const(self, f: &Function, x: Value, k: u128) -> Option<bool> {
+        if let Some((qv, qty, qr)) = self.as_range(f) {
+            let xty = f.value_type(x);
+            if xty.is_int() && xty.bits() <= 64 {
+                let kr = RangeSet::from_icmp(IntCC::Eq, k, mask(xty, u128::MAX));
+                if let Some(ar) = adapt_range_for(f, x, xty, kr, true, qv, qty)
+                    && let Some(res) = RangeSet::decide(ar, qr, mask(qty, u128::MAX))
+                {
+                    return Some(res);
+                }
+            }
+        }
         let EdgeTest::Constant(q, v, bound) = self else { return None };
         if v == x {
             return crate::cse::compare_under_constant(f.value_type(v), (IntCC::Eq, k), (q, bound));
@@ -1826,8 +2282,18 @@ impl EdgeTest {
     }
 
     fn under(self, f: &Function, guard: Value, truth: bool) -> Option<bool> {
-        use EdgeTest::{Constant, Pair};
+        use EdgeTest::{Constant, Pair, Range};
         use crate::cse::{compare_under_constant, compare_under_relation};
+        if let Some((qv, qty, qr)) = self.as_range(f) {
+            let qmax = mask(qty, u128::MAX);
+            for (kv, kty, kr, uok) in range_facts_from_brif(f, guard, truth) {
+                if let Some(ar) = adapt_range_for(f, kv, kty, kr, uok, qv, qty)
+                    && let Some(res) = RangeSet::decide(ar, qr, qmax)
+                {
+                    return Some(res);
+                }
+            }
+        }
         if let Constant(q, v, bound) = self
             && v == guard
         {
@@ -1871,7 +2337,7 @@ impl EdgeTest {
                 }
                 None
             }
-            _ => None,
+            Pair(..) | Range(..) => None,
         }
     }
 }
@@ -1919,7 +2385,11 @@ fn thread_from_guard(
             let sw = &f.switches[table.index()];
             let &(k, _) = sw.cases.get(e as usize)?;
             let arg = f.resolve(arg);
-            query.under_eq_const(f, arg, mask(f.value_type(arg), k as u128)).map(|t| usize::from(!t))
+            let ty = f.value_type(arg);
+            if !ty.is_int() || ty.bits() > 64 || k > ty.mask() {
+                return None;
+            }
+            query.under_eq_const(f, arg, k as u128).map(|t| usize::from(!t))
         }
         _ => None,
     };
@@ -2483,32 +2953,7 @@ fn clone_body_value(f: &mut Function, body: &[Inst], x: Block, v: Value, clones:
     nv
 }
 
-pub(crate) fn clone_lists(f: &mut Function, i: Inst) {
-    match *f.inst(i) {
-        InstData::Call { callee, args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::Call { callee, args };
-        }
-        InstData::CallIndirect { sig, callee, args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::CallIndirect { sig, callee, args };
-        }
-        InstData::Return { args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::Return { args };
-        }
-        _ => {
-            for e in 0..num_edges(f, i) {
-                let bc = edge(f, i, e);
-                let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-                edge_mut(f, i, e).args = f.make_list(&v);
-            }
-        }
-    }
-}
+pub(crate) use crate::util::clone_lists;
 
 const MAX_DUP_ROUNDS: usize = 8;
 const MAX_DUP_REGION_INSTS: usize = 16;
@@ -3793,6 +4238,668 @@ block3:
                 let args = [Val::new(Type::I32, nr as u32 as u128), Val::new(Type::I32, w as u128)];
                 check_refines(&run_outcome(&pos_sext, id4, &args, 100), &run_outcome(&m4, id4, &args, 100)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn eq_thread_range_threads_json_escape_loop_past_ctrl_check() {
+        use forge_interp::{check_refines, run_outcome};
+        // Models the lowered `json_escaped_str_bytes` loop:
+        // `b >u 34` goes to `hi_blk` (`b != 92 -> block_def | hit`), where
+        // `block_def` tests `b <=u 31 -> add 5 | latch`. Range threading must
+        // route `hi_blk`'s `b != 92` edge directly to `latch`!
+        let src = r#"
+func @scan(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  done = icmp uge i, n
+  brif done, block9, block2
+block2:
+  raw = iadd i, seed
+  b = trunc.i8 raw
+  k34 = iconst.i8 34
+  gt34 = icmp ugt b, k34
+  brif gt34, block3, block4
+block3:
+  k92 = iconst.i8 92
+  ne92 = icmp ne b, k92
+  brif ne92, block6, block5
+block4:
+  k10 = iconst.i8 10
+  eq10 = icmp eq b, k10
+  brif eq10, block5, block6
+block5:
+  one = iconst.i64 1
+  acc1 = iadd acc, one
+  jump block8(acc1)
+block6:
+  k31 = iconst.i8 31
+  le31 = icmp ule b, k31
+  brif le31, block7, block8(acc)
+block7:
+  five = iconst.i64 5
+  acc5 = iadd acc, five
+  jump block8(acc5)
+block8(next_acc: i64):
+  step = iconst.i64 1
+  ni = iadd i, step
+  jump block1(ni, next_acc)
+block9:
+  return acc
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("scan").unwrap();
+        assert!(eq_thread(opt.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        let ir = forge_ir::print::function_to_string(opt.body(id).unwrap(), Some(&opt.decls));
+        // `block3` (hi_blk) must thread `ne92` straight to `block8` (latch) instead of `block6` (default)!
+        let hi_sec = ir.split("block3:").nth(1).unwrap().split("block4:").next().unwrap();
+        assert!(!hi_sec.contains("block6"), "block3 should bypass block6:\n{ir}");
+        for seed in [0i64, 8, 28, 34, 90, 125, 240] {
+            let args = [Val::i64(20), Val::i64(seed)];
+            check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&opt, id, &args, 5000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn eq_thread_shifted_range_dom_intersection_and_uext() {
+        use forge_interp::{check_refines, run_outcome};
+        // 1. Shifted unsigned range `(x - 32) <=u 94` decides `x <=u 31` (false).
+        let shifted = r#"
+func @shifted(i8) -> i64 export {
+block0(x: i8):
+  k32 = iconst.i8 32
+  d = isub x, k32
+  k94 = iconst.i8 94
+  in_print = icmp ule d, k94
+  brif in_print, block1, block5
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  is_ctrl = icmp ule x, k31
+  brif is_ctrl, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v1 = iconst.i64 1
+  return v1
+block5:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let orig1 = parse_module(shifted).unwrap();
+        let mut opt1 = orig1.clone();
+        let id1 = opt1.decls.func_by_name("shifted").unwrap();
+        assert!(eq_thread(opt1.bodies[id1.index()].as_mut().unwrap()));
+        verify_module(&opt1).unwrap();
+        for b in 0..=255u64 {
+            let args = [Val::new(Type::I8, b.into())];
+            check_refines(&run_outcome(&orig1, id1, &args, 100), &run_outcome(&opt1, id1, &args, 100)).unwrap();
+        }
+
+        // 2. Dominator-chain intersection: `x >=u 32` then `x <=u 126` decides `(x - 32) <=u 94` (true).
+        let inter = r#"
+func @inter(i8) -> i64 export {
+block0(x: i8):
+  k32 = iconst.i8 32
+  c1 = icmp uge x, k32
+  brif c1, block1, block6
+block1:
+  k126 = iconst.i8 126
+  c2 = icmp ule x, k126
+  brif c2, block2, block6
+block2:
+  jump block3
+block3:
+  k32b = iconst.i8 32
+  d = isub x, k32b
+  k94 = iconst.i8 94
+  c3 = icmp ule d, k94
+  brif c3, block5, block4
+block4:
+  v5 = iconst.i64 5
+  return v5
+block5:
+  v1 = iconst.i64 1
+  return v1
+block6:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let orig2 = parse_module(inter).unwrap();
+        let mut opt2 = orig2.clone();
+        let id2 = opt2.decls.func_by_name("inter").unwrap();
+        assert!(eq_thread(opt2.bodies[id2.index()].as_mut().unwrap()));
+        verify_module(&opt2).unwrap();
+        for b in 0..=255u64 {
+            let args = [Val::new(Type::I8, b.into())];
+            check_refines(&run_outcome(&orig2, id2, &args, 100), &run_outcome(&opt2, id2, &args, 100)).unwrap();
+        }
+
+        // 3a. Narrow-to-wide unsigned `uext`: `b: i8 >u 34` decides `uext.i32(b) <=u 31` (false).
+        let uext_nw = r#"
+func @uext_nw(i8) -> i64 export {
+block0(b: i8):
+  w = uext.i32 b
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block1, block5
+block1:
+  jump block2
+block2:
+  k31 = iconst.i32 31
+  c2 = icmp ule w, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v1 = iconst.i64 1
+  return v1
+block5:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let orig3 = parse_module(uext_nw).unwrap();
+        let mut opt3 = orig3.clone();
+        let id3 = opt3.decls.func_by_name("uext_nw").unwrap();
+        assert!(eq_thread(opt3.bodies[id3.index()].as_mut().unwrap()));
+        verify_module(&opt3).unwrap();
+        for b in 0..=255u64 {
+            let args = [Val::new(Type::I8, b.into())];
+            check_refines(&run_outcome(&orig3, id3, &args, 100), &run_outcome(&opt3, id3, &args, 100)).unwrap();
+        }
+
+        // 3b. Wide-to-narrow unsigned `uext`: `uext.i32(b) >u 34` decides `b <=u 31` (false)
+        //     via `RangeSet::restrict_uext`.
+        let uext_wn = r#"
+func @uext_wn(i8) -> i64 export {
+block0(b: i8):
+  w = uext.i32 b
+  k34 = iconst.i32 34
+  c1 = icmp ugt w, k34
+  brif c1, block1, block5
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v1 = iconst.i64 1
+  return v1
+block5:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let orig4 = parse_module(uext_wn).unwrap();
+        let mut opt4 = orig4.clone();
+        let id4 = opt4.decls.func_by_name("uext_wn").unwrap();
+        assert!(eq_thread(opt4.bodies[id4.index()].as_mut().unwrap()));
+        verify_module(&opt4).unwrap();
+        for b in 0..=255u64 {
+            let args = [Val::new(Type::I8, b.into())];
+            check_refines(&run_outcome(&orig4, id4, &args, 100), &run_outcome(&opt4, id4, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn eq_thread_shared_switch_table_does_not_corrupt_sibling_switch() {
+        use forge_interp::{check_refines, run_outcome};
+        // Two switches (on `x` and `y`) share a single `SwitchRef` with case `50: block3`.
+        // `block3` tests `x ule 31` and returns 1 or 0. Threading the `x` switch edge
+        // must copy-on-write its SwitchData so the `y` switch still visits `block3`
+        // and returns 1 when `y = 50, x = 5`.
+        let src = r#"
+func @f(i8, i8, i8) -> i64 export {
+block0(flag: i8, x: i8, y: i8):
+  brif flag, block1, block2
+block1:
+  switch x, block5 [50: block3]
+block2:
+  switch y, block5 [50: block3]
+block3:
+  k31 = iconst.i8 31
+  c = icmp ule x, k31
+  brif c, block4, block5
+block4:
+  v1 = iconst.i64 1
+  return v1
+block5:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sws: Vec<Inst> =
+                f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(*f.inst(i), InstData::Switch { .. })).collect();
+            assert_eq!(sws.len(), 2);
+            let InstData::Switch { table, .. } = *f.inst(sws[0]) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sws[1]) else { unreachable!() };
+            f.insts[sws[1].index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(eq_thread(opt.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        // Specific counterexample input: flag=0 (y path), x=5, y=50 -> MUST return 1!
+        let cex_args = [Val::new(Type::I8, 0), Val::new(Type::I8, 5), Val::new(Type::I8, 50)];
+        let got_orig = run_outcome(&orig, id, &cex_args, 100);
+        let got_opt = run_outcome(&opt, id, &cex_args, 100);
+        check_refines(&got_orig, &got_opt).unwrap();
+        for flag in [0u128, 1] {
+            for x in [0u128, 5, 31, 32, 50, 200] {
+                for y in [0u128, 5, 50, 200] {
+                    let args = [Val::new(Type::I8, flag), Val::new(Type::I8, x), Val::new(Type::I8, y)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eq_thread_range_negative_guards() {
+        // Positive baseline with the exact `block0 -> block1 -> block2` shape so
+        // every negative case below isolates a single guard (non-vacuous control).
+        let baseline = r#"
+func @f(i8) -> i64 export {
+block0(b: i8):
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block1, block4
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v0 = iconst.i64 0
+  return v0
+}"#;
+        let mut mb = parse_module(baseline).unwrap();
+        verify_module(&mb).unwrap();
+        let bid = mb.decls.func_by_name("f").unwrap();
+        assert!(eq_thread(mb.bodies[bid.index()].as_mut().unwrap()), "baseline must thread");
+
+        // Every negative case corresponds 1-to-1 to a guard proved necessary in
+        // `wave28_json_range_threading.lean` (§4 counterexamples).
+        let cases: &[(&str, &str)] = &[
+            (
+                "non_dominating_compare",
+                r#"
+func @f(i8, i8) -> i64 export {
+block0(b: i8, flag: i8):
+  brif flag, block1, block2
+block1:
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block3, block6
+block2:
+  jump block3
+block3:
+  jump block4
+block4:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block5, block6
+block5:
+  v5 = iconst.i64 5
+  return v5
+block6:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "multi_pred_loop_header_fact",
+                r#"
+func @f(i8, i64) -> i64 export {
+block0(b0: i8, n: i64):
+  k34 = iconst.i8 34
+  c0 = icmp ugt b0, k34
+  brif c0, block1(b0, n), block6
+block1(b: i8, k: i64):
+  z = iconst.i64 0
+  done = icmp eq k, z
+  brif done, block3, block2
+block2:
+  five = iconst.i8 5
+  one = iconst.i64 1
+  nk = isub k, one
+  jump block1(five, nk)
+block3:
+  jump block4
+block4:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block5, block6
+block5:
+  v5 = iconst.i64 5
+  return v5
+block6:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "signed_vs_unsigned_compare",
+                r#"
+func @f(i8) -> i64 export {
+block0(b: i8):
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block1, block4
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp sle b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "signed_fact_across_uext",
+                r#"
+func @f(i8) -> i64 export {
+block0(b: i8):
+  w = uext.i32 b
+  z8 = iconst.i8 0
+  c1 = icmp slt b, z8
+  brif c1, block1, block4
+block1:
+  jump block2
+block2:
+  z32 = iconst.i32 0
+  c2 = icmp slt w, z32
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "trunc_drops_unsigned_bound",
+                r#"
+func @f(i32) -> i64 export {
+block0(x: i32):
+  t = trunc.i8 x
+  k34 = iconst.i32 34
+  c1 = icmp ugt x, k34
+  brif c1, block1, block4
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp ule t, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "side_effect_in_bypassed_block",
+                r#"
+func @f(i8, ptr) -> i64 export {
+block0(b: i8, p: ptr):
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block1, block4
+block1:
+  jump block2
+block2:
+  k99 = iconst.i8 99
+  store.i8 k99, p
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "escaping_def_in_bypassed_block",
+                r#"
+func @f(i8) -> i64 export {
+block0(b: i8):
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block1, block5
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  w = uext.i64 c2
+  return w
+block5:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+            (
+                "invoke_unwind_edge",
+                r#"unwind
+func @may_throw() local {
+block0:
+  return
+}
+func @f(i8) -> i64 export {
+block0(b: i8):
+  k34 = iconst.i8 34
+  c1 = icmp ugt b, k34
+  brif c1, block1, block4
+block1:
+  call @may_throw()
+  invoke block4, unwind block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v0 = iconst.i64 0
+  return v0
+}"#,
+            ),
+        ];
+
+        for &(name, ir) in cases {
+            let mut m = parse_module(ir).unwrap_or_else(|e| panic!("{name}: parse error: {e}"));
+            verify_module(&m).unwrap_or_else(|e| panic!("{name}: verify error: {e}"));
+            let id = m.decls.func_by_name("f").unwrap();
+            assert!(
+                !eq_thread(m.bodies[id.index()].as_mut().unwrap()),
+                "negative guard `{name}` must prevent eq_thread from firing"
+            );
+        }
+    }
+
+    #[test]
+    fn param_thread_shared_switch_table_preserves_sibling_switch() {
+        let src = r#"
+func @f(i8, i8, i32) -> i64 export {
+block0(flag: i8, x: i8, y: i32):
+  w = uext.i32 x
+  brif flag, block1, block2
+block1:
+  switch w, block5 [50: block3(x)]
+block2:
+  switch y, block5 [50: block3(x)]
+block3(v: i8):
+  k31 = iconst.i8 31
+  c = icmp ule v, k31
+  brif c, block4, block5
+block4:
+  one = iconst.i64 1
+  return one
+block5:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+        // Exact counterexample input: flag=0, x=5, y=50 must return 1 (not 0).
+        for (flag, x, y) in [(0i8, 5i8, 50i32), (1, 50, 0), (1, 5, 50), (0, 50, 50), (0, 5, 1)] {
+            let args = [Val::i8(flag), Val::i8(x), Val::i32(y)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("flag={flag} x={x} y={y}: {e}"));
+        }
+    }
+
+    #[test]
+    fn dup_correlated_join_shared_switch_table_preserves_false_arm() {
+        let src = r#"
+func @f(i8, i32, i32, i64) -> i64 export {
+block0(x: i8, s1: i32, s2: i32, ptr: i64):
+  w = uext.i32 x
+  k34w = iconst.i32 34
+  h = icmp ugt w, k34w
+  k34 = iconst.i8 34
+  q = icmp ugt x, k34
+  brif h, block1, block2
+block1:
+  switch s1, block5 [50: block3]
+block2:
+  switch s2, block5 [50: block3]
+block3:
+  seven = iconst.i64 7
+  store seven, ptr
+  brif q, block4, block5
+block4:
+  one = iconst.i64 1
+  return one
+block5:
+  zero = iconst.i64 0
+  return zero
+}
+func @drive(i8, i32, i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i8, s1: i32, s2: i32):
+  p = stack_addr ss0
+  r = call @f(x, s1, s2, p)
+  return r
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let fid = orig.decls.func_by_name("f").unwrap();
+        let did = orig.decls.func_by_name("drive").unwrap();
+        {
+            let f = orig.bodies[fid.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(dup_correlated_join(opt.bodies[fid.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        // Exact counterexample input: x=5, s2=50 must return 0 (not 1).
+        for (x, s1, s2) in [(5i8, 0i32, 50i32), (50, 50, 0), (50, 1, 50), (5, 50, 1)] {
+            let args = [Val::i8(x), Val::i32(s1), Val::i32(s2)];
+            check_refines(&run_outcome(&orig, did, &args, 100), &run_outcome(&opt, did, &args, 100))
+                .unwrap_or_else(|e| panic!("x={x} s1={s1} s2={s2}: {e}"));
+        }
+    }
+
+    #[test]
+    fn branch_thread_shared_switch_table_preserves_opposite_outcomes() {
+        let src = r#"
+func @f(i8, i32, i32) -> i64 export {
+block0(cond: i8, s1: i32, s2: i32):
+  brif cond, block1, block2
+block1:
+  switch s1, block5 [50: block3]
+block2:
+  switch s2, block5 [50: block3]
+block3:
+  brif cond, block4, block5
+block4:
+  one = iconst.i64 1
+  return one
+block5:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(fact_thread(opt.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        for (cond, s1, s2) in [(1i8, 50i32, 0i32), (0, 0, 50), (1, 1, 50), (0, 50, 1)] {
+            let args = [Val::i8(cond), Val::i32(s1), Val::i32(s2)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("cond={cond} s1={s1} s2={s2}: {e}"));
         }
     }
 }

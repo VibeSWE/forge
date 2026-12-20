@@ -2309,7 +2309,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             }
             Act::Keep
         }
-        InstData::Switch { arg, table } => simplify_switch(c, arg, table),
+        InstData::Switch { arg, table } => simplify_switch(c, inst, arg, table),
         InstData::Splat { .. }
         | InstData::ExtractLane { .. }
         | InstData::InsertLane { .. }
@@ -2798,7 +2798,7 @@ pub(crate) fn guarded_switch(f: &Function, arg: Value, table: SwitchRef) -> Opti
     None
 }
 
-fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
+fn simplify_switch(c: &mut Cx, inst: Inst, arg: Value, table: SwitchRef) -> Act {
     let dest_for = |c: &Cx, k: u128| -> BlockCall {
         let t = &c.f.switches[table.index()];
         t.cases.iter().find(|(v, _)| *v as u128 == k).map_or(t.default, |(_, bc)| *bc)
@@ -2818,7 +2818,10 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
     }
     if let Some(InstData::Unary { op: UnaryOp::Uext, arg: y, .. }) = c.def(arg) {
         let m = mask(c.ty(y), u128::MAX);
-        c.f.switches[table.index()].cases.retain(|(v, _)| (*v as u128) <= m);
+        if c.f.switches[table.index()].cases.iter().any(|&(v, _)| (v as u128) > m) {
+            crate::util::switch_mut(c.f, inst).cases.retain(|(v, _)| (*v as u128) <= m);
+        }
+        let InstData::Switch { table, .. } = *c.f.inst(inst) else { unreachable!() };
         return Act::Rewrite(InstData::Switch { arg: y, table });
     }
     Act::Keep
