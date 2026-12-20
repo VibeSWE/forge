@@ -1,3 +1,7 @@
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[path = "build/elf_std.rs"]
+mod elf_std;
+
 #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
 #[path = "build/windows_std.rs"]
 mod windows_std;
@@ -17,6 +21,12 @@ fn rustc_minor_version() -> Option<(u32, u32)> {
 }
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(forge_elf_std)");
+    println!("cargo::rerun-if-changed=build/elf_std.rs");
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu") && elf_std::prepare().is_some() {
+        println!("cargo::rustc-cfg=forge_elf_std");
+    }
     println!("cargo::rustc-check-cfg=cfg(forge_sectioned_std)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_100)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_102)");

@@ -36,3 +36,12 @@ backend = ["dep:forge", "dep:forge-wasm"]
 [target.'cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))'.build-dependencies]
 object = { workspace = true, features = ["read_core", "archive", "unaligned"] }
 ar_archive_writer = "0.5"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.build-dependencies]
+blake3 = "1"
+object = { workspace = true, features = ["read_core", "archive", "unaligned"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder"] }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder"] }
+object = { workspace = true, features = ["unaligned"] }
