@@ -142,15 +142,15 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed | vectorized | search_vectorized
 }
 
-/// Whether `f`'s declaration enables AVX2 (directly, via `vaes`, or via any AVX-512 feature).
+/// Match the AVX2 implications in `forge_x86_64::X86Features::from_names`.
+/// A bare `avx512cd`, for example, doesn't even enable YMM registers there.
+/// See Wave28Vec.feature_agreement and Wave28Vec.needs_avx2.
 fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
     !f.ptr_32
         && cx.decls.func_by_name(&f.name).is_some_and(|id| {
-            cx.decls
-                .func(id)
-                .target_features()
-                .iter()
-                .any(|t| matches!(t.as_str(), "avx2" | "vaes") || t.starts_with("avx512"))
+            cx.decls.func(id).target_features().iter().any(|t| {
+                matches!(t.as_str(), "avx2" | "vaes" | "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512vbmi")
+            })
         })
 }
 

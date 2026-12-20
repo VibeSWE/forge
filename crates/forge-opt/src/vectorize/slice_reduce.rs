@@ -583,6 +583,20 @@ block0(n: i64):
     }
 
     #[test]
+    fn reverse_requires_backend_avx2() {
+        let src = source(REVERSE, 1);
+        // AVX512CD alone is ignored by X86Features::from_names. Even a
+        // dead v256 value would cause VecRegs::of to reject this function.
+        let (_, m) = optimize(&src.replace("\"avx2\"", "\"avx512cd\""), false);
+        let f = m.bodies[0].as_ref().unwrap();
+        assert_eq!(f.vector_widths(), (false, false));
+        assert!(f.values.iter().all(|v| !v.ty.is_vector()), "{f}");
+        for name in ["avx2", "vaes", "avx512f", "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "avx512vbmi"] {
+            optimize(&src.replace("avx2", name), true);
+        }
+    }
+
+    #[test]
     fn reject_unsafe_neighbors() {
         for bad in [
             source(REVERSE, 1).replace(" target_features \"avx2\"", ""),
