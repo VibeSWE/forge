@@ -17264,3 +17264,545 @@ fn alwaysinline_member_of_cycle_still_inlines() {
     assert_not(&b, "call @a");
     assert_has(&b, "imul");
 }
+
+// ------------------------------------------- Wave 28: null-tested slot addresses
+
+/// `Peekable<ChunksExact>`'s shape after inlining: the slot holds the
+/// iterator (`[8]` remaining, `[16]` chunk size); `peek().is_none()` merges
+/// `&self.peeked` (`ss0+8`) with null in a param that only `brif` reads.
+/// `{carrier_use}` runs on the param's (`v12`) non-null path and defines the
+/// next accumulator `v19`.
+fn null_tested_slot_src(carrier_use: &str, addr: &str) -> String {
+    format!(
+        r#"
+func @f(i64) -> i64 export {{
+  ss0 = slot 24 align 8
+block0(v0: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 0
+  store v3, v2
+  store v0, v2+8
+  v4 = iconst.i64 4
+  store v4, v2+16
+  jump block1(v3)
+block1(v5: i64):
+  v6 = load.i64 v2+8
+  v7 = load.i64 v2+16
+  v8 = icmp uge v6, v7
+  brif v8, block2, block3
+block2:
+  v9 = isub v6, v7
+  store v9, v2+8
+  v10 = {addr}
+  v11 = icmp uge v9, v7
+  brif v11, block4(v10), block4(v3)
+block4(v12: i64):
+  v13 = iadd v5, v7
+  brif v12, block5, block6
+block5:
+{carrier_use}
+  jump block1(v19)
+block6:
+  v14 = iconst.i64 1000
+  v15 = iadd v13, v14
+  return v15
+block3:
+  return v5
+}}
+"#
+    )
+}
+
+/// The param is also read as an address.
+const LOAD_USE: &str = "  v20 = load.i64 v12\n  v19 = iadd v13, v20";
+/// The param is also compared with a value that is not zero.
+const CMP_USE: &str = "  v20 = icmp eq v12, v13\n  v21 = uext.i64 v20\n  v19 = iadd v13, v21";
+/// No other use of the param.
+const NO_USE: &str = "  v19 = iadd v13, v3";
+
+fn null_tested_runs() -> Vec<(&'static str, Vec<Val>)> {
+    [0i64, 3, 4, 8, 10, 17].iter().map(|&n| ("f", vec![Val::i64(n)])).collect()
+}
+
+#[test]
+fn sroa_promotes_a_slot_whose_address_is_only_null_tested() {
+    let src = null_tested_slot_src(NO_USE, "stack_addr ss0+8");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load"), 0, "{t}");
+    assert_eq!(count(&t, "store"), 0, "{t}");
+}
+
+#[test]
+fn sroa_promotes_a_slot_compared_with_null_or_selected_for_a_test() {
+    // `icmp ne addr, 0` and a `select` whose result only `brif` reads.
+    let carrier = "  v20 = icmp ne v10, v3\n  v21 = uext.i64 v20\n  v19 = iadd v13, v21";
+    let src = null_tested_slot_src(carrier, "stack_addr ss0+8");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_eq!(count(&text(&m, "f"), "load"), 0, "{}", text(&m, "f"));
+    let src = null_selected_slot_src(NO_USE);
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_eq!(count(&text(&m, "f"), "load"), 0, "{}", text(&m, "f"));
+}
+
+#[test]
+fn sroa_keeps_a_slot_whose_null_tested_address_is_also_loaded() {
+    // The param is also a load address: the slot escapes through it.
+    let src = null_tested_slot_src(LOAD_USE, "stack_addr ss0+8");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    assert!(count(&t, "load") >= 2, "{t}");
+}
+
+#[test]
+fn sroa_keeps_a_slot_whose_address_is_compared_with_another_value() {
+    // Only a comparison with the constant zero is a null test.
+    let src = null_tested_slot_src(NO_USE, "stack_addr ss0+8").replace(
+        "  v11 = icmp uge v9, v7\n  brif v11, block4(v10), block4(v3)",
+        "  v11 = icmp ne v10, v9\n  v40 = uext.i64 v11\n  brif v11, block4(v40), block4(v3)",
+    );
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    assert!(count(&t, "load") >= 1, "{t}");
+}
+
+/// The `select` variant of the shape: the merged address is a select result
+/// that `brif` reads; `{carrier_use}` may read it too.
+fn null_selected_slot_src(carrier_use: &str) -> String {
+    null_tested_slot_src(carrier_use, "stack_addr ss0+8")
+        .replace("  brif v11, block4(v10), block4(v3)", "  v30 = select v11, v10, v3\n  jump block4(v3)")
+        .replace("  brif v12, block5, block6", "  brif v30, block5, block6")
+}
+
+#[test]
+fn sroa_keeps_a_slot_whose_selected_address_is_also_loaded() {
+    // The select result is also a load address: the slot escapes through it.
+    let src = null_selected_slot_src("  v20 = load.i64 v30\n  v19 = iadd v13, v20");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    assert!(count(&t, "load") >= 2, "{t}");
+}
+
+#[test]
+fn instcombine_gives_one_to_a_truth_only_param_for_a_stack_address() {
+    let src = null_tested_slot_src(NO_USE, "stack_addr ss0+8");
+    let m = passes(&src, &["instcombine", "dce"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_not(&text(&m, "f"), "ss0+8");
+    // Then the whole iterator is promoted.
+    let m = passes(&src, &["instcombine", "sroa", "dce"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_eq!(count(&text(&m, "f"), "stack_addr"), 0, "{}", text(&m, "f"));
+}
+
+#[test]
+fn instcombine_keeps_the_address_of_a_param_read_for_more_than_truth() {
+    // Read as an address, or compared with something other than zero.
+    for carrier in [LOAD_USE, CMP_USE] {
+        let src = null_tested_slot_src(carrier, "stack_addr ss0+8");
+        let m = passes(&src, &["instcombine", "dce"]);
+        check_runs(&src, &m, &null_tested_runs());
+        assert_has(&text(&m, "f"), "ss0+8");
+    }
+}
+
+#[test]
+fn instcombine_keeps_a_selected_stack_address_read_for_more_than_truth() {
+    let src = null_selected_slot_src("  v20 = load.i64 v30\n  v19 = iadd v13, v20");
+    let m = passes(&src, &["instcombine", "dce"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_has(&text(&m, "f"), "ss0+8");
+    // Read only by `brif`, it becomes `1`.
+    let src = null_selected_slot_src(NO_USE);
+    let m = passes(&src, &["instcombine", "dce"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_not(&text(&m, "f"), "ss0+8");
+}
+
+#[test]
+fn instcombine_keeps_a_stack_address_past_its_slot() {
+    // Only addresses from a slot's start to one past its end are known
+    // never to be null.
+    let src = null_tested_slot_src(NO_USE, "stack_addr ss0+32");
+    let m = passes(&src, &["instcombine", "dce"]);
+    assert_has(&text(&m, "f"), "ss0+32");
+    let src = null_tested_slot_src(NO_USE, "stack_addr ss0-8");
+    let m = passes(&src, &["instcombine", "dce"]);
+    assert_has(&text(&m, "f"), "ss0-8");
+}
+
+fn select_null_src(other: &str, cc: &str) -> String {
+    format!(
+        r#"
+func @g(i8) -> i8 export {{
+  ss0 = slot 16 align 8
+  ss1 = slot 8 align 8
+block0(v0: i8):
+  v2 = stack_addr ss0+8
+  v3 = iconst.i64 0
+  v9 = iconst.i64 {other}
+  v4 = select v0, v2, v9
+  v6 = stack_addr ss1
+  store v4, v6
+  v5 = icmp {cc} v4, v3
+  return v5
+}}
+"#
+    )
+}
+
+#[test]
+fn instcombine_folds_a_null_test_of_a_select_of_a_stack_address() {
+    for cc in ["eq", "ne"] {
+        let src = select_null_src("0", cc);
+        let m = passes(&src, &["instcombine"]);
+        check_runs(&src, &m, &[("g", vec![Val::i8(0)]), ("g", vec![Val::i8(1)]), ("g", vec![Val::i8(2)])]);
+        let t = text(&m, "g");
+        // The test reads the condition, not the select.
+        assert_not(&t, &format!("icmp {cc} v4"));
+    }
+}
+
+#[test]
+fn instcombine_keeps_a_null_test_of_a_select_with_a_nonzero_arm() {
+    // `c ? addr : 7` is never null: not `c != 0`.
+    for cc in ["eq", "ne"] {
+        let src = select_null_src("7", cc);
+        let m = passes(&src, &["instcombine"]);
+        check_runs(&src, &m, &[("g", vec![Val::i8(0)]), ("g", vec![Val::i8(1)])]);
+        assert_not(&text(&m, "g"), "icmp ne v0");
+        assert_not(&text(&m, "g"), "icmp eq v0");
+    }
+}
+
+#[test]
+fn instcombine_selects_on_a_stack_address_take_the_first_arm() {
+    let src = r#"
+func @h(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0+16
+  v3 = select v2, v0, v1
+  return v3
+}
+"#;
+    let m = passes(src, &["instcombine"]);
+    check_runs(src, &m, &[("h", vec![Val::i64(3), Val::i64(4)])]);
+    assert_not(&text(&m, "h"), "select");
+}
+
+/// A peeked `(ptr, len)` pair: `block7` gets `(1000, 4)` or `(0, 0)` and
+/// passes it on to `block1`, whose `brif` on the pointer enters `block2`
+/// with the length. `{edge}` replaces the `(0, 0)` edge.
+fn implied_pair_src(edge: &str) -> String {
+    format!(
+        r#"
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 4
+  v3 = iconst.i64 1000
+  v5 = iconst.i64 5
+  jump block6(v1, v0)
+block6(v50: i64, v51: i64):
+  v52 = icmp uge v51, v2
+  brif v52, block7(v3, v2, v51), {edge}
+block7(v70: i64, v71: i64, v72: i64):
+  jump block1(v70, v71, v72, v50)
+block1(v10: i64, v11: i64, v12: i64, v13: i64):
+  brif v10, block2(v10, v11, v13), block4(v13)
+block2(v20: i64, v21: i64, v22: i64):
+  v23 = icmp ugt v21, v12
+  brif v23, block5, block3
+block5:
+  v30 = iconst.i64 77
+  return v30
+block3:
+  v24 = iadd v22, v21
+  v26 = isub v12, v21
+  v27 = icmp ult v26, v51
+  brif v27, block6(v24, v26), block4(v24)
+block4(v40: i64):
+  return v40
+}}
+"#
+    )
+}
+
+/// The edge arguments `(then, else)` of the `brif` on the first param of
+/// the block that holds it.
+fn brif_on_first_param_args(t: &str) -> (Vec<String>, Vec<String>) {
+    let args = |e: &str| -> Vec<String> {
+        e.split_once('(').map_or(Vec::new(), |(_, r)| r.trim_end_matches(')').split(", ").map(str::to_string).collect())
+    };
+    let mut first = String::new();
+    for l in t.lines() {
+        if l.starts_with("block") {
+            first = l.split_once('(').and_then(|(_, r)| r.split(':').next()).unwrap_or("").to_string();
+        } else if let Some(rest) = l.trim_start().strip_prefix("brif ")
+            && let Some((c, edges)) = rest.split_once(", ")
+            && !first.is_empty()
+            && c == first
+        {
+            let (te, ee) = edges.split_once("), ").map_or((edges, ""), |(a, b)| (a, b));
+            return (args(&format!("{te})")), args(ee));
+        }
+    }
+    panic!("no brif on a first param in:\n{t}");
+}
+
+fn defined_by_iconst(t: &str, v: &str) -> bool {
+    t.lines().any(|l| l.trim_start().starts_with(&format!("{v} = iconst")))
+}
+
+#[test]
+fn instcombine_passes_the_implied_length_of_a_peeked_chunk() {
+    // `v10 != 0` implies `v11 == 4`, through `block7`'s pair.
+    let src = implied_pair_src("block7(v1, v1, v51)");
+    let m = passes(&src, &["instcombine"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    let (then_args, _) = brif_on_first_param_args(&t);
+    assert!(defined_by_iconst(&t, &then_args[1]), "{t}");
+}
+
+#[test]
+fn instcombine_keeps_a_length_some_edge_does_not_imply() {
+    // One edge passes a non-null pointer with the length 5.
+    let src = implied_pair_src("block7(v3, v5, v51)");
+    let m = passes(&src, &["instcombine"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    let (then_args, _) = brif_on_first_param_args(&t);
+    assert!(!defined_by_iconst(&t, &then_args[1]), "{t}");
+}
+
+#[test]
+fn instcombine_keeps_an_implied_length_off_the_non_null_edge() {
+    // The null edge of the test learns nothing: `v11` reaches `block4`.
+    let src = implied_pair_src("block7(v1, v1, v51)")
+        .replace("brif v10, block2(v10, v11, v13), block4(v13)", "brif v10, block2(v10, v11, v13), block4(v11)");
+    let m = passes(&src, &["instcombine"]);
+    check_runs(&src, &m, &null_tested_runs());
+    let t = text(&m, "f");
+    let (then_args, else_args) = brif_on_first_param_args(&t);
+    assert!(defined_by_iconst(&t, &then_args[1]), "{t}");
+    assert!(!defined_by_iconst(&t, &else_args[0]), "{t}");
+}
+
+#[test]
+fn instcombine_keeps_a_length_implied_with_another_constant() {
+    // `block2` gets `(1000, 6)` or `block1`'s pair, whose length is 4.
+    let src = r#"
+func @g(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 4
+  v6 = iconst.i64 6
+  v3 = iconst.i64 1000
+  v4 = icmp uge v0, v2
+  brif v4, block1(v3, v2), block1(v1, v1)
+block1(v10: i64, v11: i64):
+  v5 = icmp ugt v0, v6
+  brif v5, block2(v3, v6), block2(v10, v11)
+block2(v20: i64, v21: i64):
+  brif v20, block3(v21), block4
+block3(v30: i64):
+  return v30
+block4:
+  return v1
+}
+"#;
+    let m = passes(src, &["instcombine"]);
+    let runs: Vec<(&str, Vec<Val>)> = [0i64, 3, 5, 9].iter().map(|&n| ("g", vec![Val::i64(n)])).collect();
+    check_runs(src, &m, &runs);
+    let t = text(&m, "g");
+    let (then_args, _) = brif_on_first_param_args(&t);
+    assert!(!defined_by_iconst(&t, &then_args[0]), "{t}");
+}
+
+/// An escaping 16-byte slot, then an 8-byte slot `ss1` whose declared
+/// alignment (32) places it 16 bytes further out: `ss1+{off}` is compared
+/// with null and the result added to what `ss1` holds.
+fn null_tested_aligned_slot_src(off: &str) -> String {
+    format!(
+        r#"
+func @f(i64) -> i64 export {{
+  ss0 = slot 16 align 16
+  ss1 = slot 8 align 32
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v1, v1
+  v2 = stack_addr ss1
+  store v0, v2
+  v3 = iconst.i64 {off}
+  v4 = iadd v2, v3
+  v5 = iconst.i64 0
+  v6 = icmp eq v4, v5
+  v7 = uext.i64 v6
+  v8 = load.i64 v2
+  v9 = iadd v8, v7
+  return v9
+}}
+"#
+    )
+}
+
+fn aligned_slot_runs() -> Vec<(&'static str, Vec<Val>)> {
+    [0i64, 5, -3].iter().map(|&n| ("f", vec![Val::i64(n)])).collect()
+}
+
+#[test]
+fn sroa_keeps_a_slot_null_tested_past_its_bounds() {
+    // `ss1 - 0x2_0000_0010` is null exactly where the interpreter puts
+    // `ss1` once its alignment drops to 16: promoting the slot (and relaxing
+    // its alignment) would change the test. The same for any offset outside
+    // `0..=8`.
+    for off in ["-8589934608", "-8", "9"] {
+        let src = null_tested_aligned_slot_src(off);
+        let m = passes(&src, &["sroa"]);
+        check_runs(&src, &m, &aligned_slot_runs());
+        let t = text(&m, "f");
+        assert_has(&t, "slot 8 align 32");
+        assert!(count(&t, "load") >= 1, "{off}: {t}");
+    }
+}
+
+#[test]
+fn sroa_relaxes_the_alignment_of_a_slot_null_tested_in_bounds() {
+    // `ss1+0` and one past its end are nonzero wherever `ss1` lands.
+    for off in ["0", "8"] {
+        let src = null_tested_aligned_slot_src(off);
+        let m = passes(&src, &["sroa"]);
+        check_runs(&src, &m, &aligned_slot_runs());
+        let t = text(&m, "f");
+        assert_has(&t, "slot 8 align 16");
+        assert_eq!(count(&t, "load"), 0, "{off}: {t}");
+    }
+}
+
+/// `select_null_src` with the stack address `addr` and the arms in the
+/// order `arms` gives (`v2` the address, `v9` the constant).
+fn select_null_src_at(addr: &str, arms: &str, cc: &str) -> String {
+    select_null_src("0", cc)
+        .replace("v2 = stack_addr ss0+8", &format!("v2 = {addr}"))
+        .replace("v4 = select v0, v2, v9", &format!("v4 = select v0, {arms}"))
+}
+
+#[test]
+fn instcombine_keeps_a_null_test_of_a_select_of_an_address_past_its_slot() {
+    for addr in ["stack_addr ss0+32", "stack_addr ss0-8"] {
+        for arms in ["v2, v9", "v9, v2"] {
+            for cc in ["eq", "ne"] {
+                let src = select_null_src_at(addr, arms, cc);
+                let m = passes(&src, &["instcombine"]);
+                check_runs(&src, &m, &[("g", vec![Val::i8(0)]), ("g", vec![Val::i8(1)])]);
+                let t = text(&m, "g");
+                assert_not(&t, "icmp ne v0");
+                assert_not(&t, "icmp eq v0");
+                assert_has(&t, &format!("icmp {cc}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn instcombine_folds_a_null_test_of_a_select_with_the_address_second() {
+    // `c ? 0 : addr` is null exactly when `c` is nonzero.
+    for cc in ["eq", "ne"] {
+        let src = select_null_src_at("stack_addr ss0+8", "v9, v2", cc);
+        let m = passes(&src, &["instcombine"]);
+        check_runs(&src, &m, &[("g", vec![Val::i8(0)]), ("g", vec![Val::i8(1)]), ("g", vec![Val::i8(2)])]);
+        assert_not(&text(&m, "g"), &format!("icmp {cc} v4"));
+    }
+}
+
+#[test]
+fn instcombine_keeps_a_length_a_switch_edge_does_not_imply() {
+    // `block7` gets `(0, 0)`, `(1000, 4)` or, on a `switch` edge, `(1000, 5)`.
+    let src = implied_pair_src("block7(v1, v1, v51)").replace(
+        "  v52 = icmp uge v51, v2\n  brif v52, block7(v3, v2, v51), block7(v1, v1, v51)",
+        "  v53 = iconst.i64 3\n  v52 = urem v51, v53\n  switch v52, block7(v1, v1, v51) [1: block7(v3, v2, v51), 2: block7(v3, v5, v51)]",
+    );
+    assert!(src.contains("switch v52"), "{src}");
+    let m = passes(&src, &["instcombine"]);
+    let runs: Vec<(&str, Vec<Val>)> = [0i64, 2, 4, 5, 8, 11, 17, 23].iter().map(|&n| ("f", vec![Val::i64(n)])).collect();
+    check_runs(&src, &m, &runs);
+    let t = text(&m, "f");
+    let (then_args, _) = brif_on_first_param_args(&t);
+    assert!(!defined_by_iconst(&t, &then_args[1]), "{t}");
+    // The same edges with the length 4 everywhere: the switch edge supports it.
+    let src4 = src.replace("2: block7(v3, v5, v51)", "2: block7(v3, v2, v51)");
+    let m = passes(&src4, &["instcombine"]);
+    check_runs(&src4, &m, &runs);
+    let t = text(&m, "f");
+    let (then_args, _) = brif_on_first_param_args(&t);
+    assert!(defined_by_iconst(&t, &then_args[1]), "{t}");
+}
+
+#[test]
+fn null_tested_address_forwarded_by_a_switch_stays() {
+    // `v12` is tested by `brif`, and also forwarded on a `switch` edge to a
+    // param that is loaded through: neither pass may treat it as a test only.
+    let carrier = "  v41 = icmp eq v13, v3\n  switch v41, block8(v12) [0: block8(v12)]\nblock8(v42: i64):\n  v43 = load.i64 v42\n  v19 = iadd v13, v43";
+    let src = null_tested_slot_src(carrier, "stack_addr ss0+8");
+    let m = passes(&src, &["instcombine", "dce"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert_has(&text(&m, "f"), "ss0+8");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &null_tested_runs());
+    assert!(count(&text(&m, "f"), "load") >= 2, "{}", text(&m, "f"));
+}
+
+/// A 100-byte struct of 25 `i32` fields built in `ss0`, then copied (not in
+/// a loop) into `ss1`, which a volatile store keeps in memory.
+fn struct_copy_src() -> String {
+    let mut body = String::new();
+    for k in 0..25 {
+        body += &format!(
+            "  v{} = iconst.i32 {}\n  v{} = iadd v0, v{}\n  store v{}, v2+{}\n",
+            100 + k,
+            3 * k + 1,
+            200 + k,
+            100 + k,
+            200 + k,
+            4 * k
+        );
+    }
+    format!(
+        r#"
+func @f(i32) -> i32 export {{
+  ss0 = slot 100 align 4
+  ss1 = slot 112 align 8
+block0(v0: i32):
+  v1 = stack_addr ss1
+  store volatile v0, v1
+  v2 = stack_addr ss0
+{body}  v3 = iconst.i64 8
+  v4 = iadd v1, v3
+  v5 = iconst.i64 100
+  memcpy v4, v2, v5
+  v6 = load.i32 v1+56
+  v7 = load.i32 v1+104
+  v8 = iadd v6, v7
+  return v8
+}}
+"#
+    )
+}
+
+#[test]
+fn sroa_keeps_a_copy_of_a_struct_with_many_fields_out_of_a_loop() {
+    // Splitting the copy would give 25 `i32` pieces in place of a few wide
+    // moves, inside a loop or not.
+    let src = struct_copy_src();
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &[("f", vec![Val::i32(0)]), ("f", vec![Val::i32(-7)]), ("f", vec![Val::i32(1000)])]);
+    assert_has(&text(&m, "f"), "memcpy");
+}

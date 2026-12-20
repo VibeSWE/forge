@@ -234,6 +234,28 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
     let entry = rpo.first().copied().unwrap_or(Block::INVALID);
     let mut has_der = false;
     let mut order = 0u32;
+    // Values with a use other than a truthiness position (see
+    // `for_each_non_truth_arg`), computed when a slot address first flows
+    // into a block param or a select arm.
+    let mut non_truth: Option<BitSet> = None;
+    let truth_only = |non_truth: &mut Option<BitSet>, v: Value| -> bool {
+        let nt = non_truth.get_or_insert_with(|| {
+            let mut nt = BitSet::new(f.values.len());
+            for &b in rpo {
+                for &i in f.block_insts(b) {
+                    crate::util::for_each_non_truth_arg(f, i, |v| {
+                        nt.insert(f.resolve(v).index());
+                    });
+                }
+            }
+            nt
+        });
+        f.resolve(v) == v && !nt.contains(v.index())
+    };
+    // `v` is not a slot address, or one whose truth no slot placement
+    // changes (`in_slot_bounds`): the only kind a truth test may read
+    // without the slot escaping.
+    let truth_addr = |a: &Analysis, v: Value| a.derived_of::<RESOLVED>(f, v).is_none_or(|(s, o)| in_slot_bounds(f, s, o));
     for &b in rpo {
         let insts = f.block_insts(b);
         for (idx, &i) in insts.iter().enumerate() {
@@ -404,6 +426,26 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                     }
                 }
                 InstData::Unary { arg, .. } => bad(&mut a, arg),
+                // A slot address `0 <= off <= size` into its slot, compared
+                // with null, tested by `brif` or `select`, or merged into a
+                // block param or select result that is itself only tested so,
+                // reads no memory and leaves the address nowhere else: it is
+                // nonzero wherever the slot lands (the alignment relaxation
+                // below may move it), so every test sees what it saw before
+                // promotion (Lean `sroa_truth_sim`, `sroa_frame_sim`;
+                // `sroa_needs_bound`, `sroa_needs_no_store`, `sroa_needs_no_call`,
+                // `sroa_needs_no_opq`, `sroa_needs_truth_only_carrier` and
+                // `sroa_needs_truth_position` show why each other use still
+                // escapes).
+                InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] }
+                    if [x, y].into_iter().any(|v| iconst_of(f, f.resolve(v)).is_some_and(|(_, k)| k == 0)) =>
+                {
+                    for v in [x, y] {
+                        if !truth_addr(&a, v) {
+                            bad(&mut a, v);
+                        }
+                    }
+                }
                 InstData::Binary { args: [x, y], .. }
                 | InstData::Icmp { args: [x, y], .. }
                 | InstData::Fcmp { args: [x, y], .. } => {
@@ -411,9 +453,37 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                     bad(&mut a, y);
                 }
                 InstData::Select { cond, args: [x, y] } => {
-                    bad(&mut a, cond);
-                    bad(&mut a, x);
-                    bad(&mut a, y);
+                    if !truth_addr(&a, cond) {
+                        bad(&mut a, cond);
+                    }
+                    let r = f.first_result(i);
+                    for v in [x, y] {
+                        if a.derived_of::<RESOLVED>(f, v).is_some() && !(truth_addr(&a, v) && truth_only(&mut non_truth, r)) {
+                            bad(&mut a, v);
+                        }
+                    }
+                }
+                InstData::Brif { .. } | InstData::Jump { .. } | InstData::Switch { .. } => {
+                    match *f.inst(i) {
+                        InstData::Switch { arg, .. } => bad(&mut a, arg),
+                        InstData::Brif { cond, .. } if !truth_addr(&a, cond) => bad(&mut a, cond),
+                        _ => {}
+                    }
+                    let mut esc: SmallVec<[StackSlot; 2]> = SmallVec::new();
+                    f.for_each_dest(i, |bc| {
+                        let ps = f.block_params(bc.block);
+                        for (k, &v) in f.list(bc.args).iter().enumerate() {
+                            if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v)
+                                && !(truth_addr(&a, v)
+                                    && ps.get(k).is_some_and(|&p| bc.block != entry && truth_only(&mut non_truth, p)))
+                            {
+                                esc.push(s);
+                            }
+                        }
+                    });
+                    for s in esc {
+                        a.slots[s.index()].escape(b);
+                    }
                 }
                 _ => f.for_each_arg(i, |v| {
                     if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
@@ -509,9 +579,12 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 let len_u64 = k as u64;
                 if len_u64 <= MAX_MEMOP_EXPAND {
                     // A large (> 64 B) scalar-only slot with > 8 distinct fields
-                    // copied to/from external memory inside a loop would expand
-                    // vector memcpy into scalar loads/stores and turn all fields
-                    // into loop-carried GPR phis that spill heavily.
+                    // copied to/from external memory would expand a vector
+                    // memcpy into scalar loads/stores whose fields stay live
+                    // (loop-carried GPR phis inside a loop, spills outside
+                    // one): a 100-byte struct pushed into a `Vec` became 25
+                    // spilled `i32` pieces instead of three `ymm` moves. Keep
+                    // such copies, inside a loop or not.
                     if len_u64 > 64
                         && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
                         && !a.v256_slots.contains(si)
@@ -521,13 +594,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                             a.derived_of::<RESOLVED>(f, v)
                                 .is_some_and(|(ds, _)| !a.slots[ds.index()].bad)
                         });
-                        if !both_promotable
-                            && loops
-                                .get_or_insert_with(|| crate::util::analyses_loops(f))
-                                .li()
-                                .block_loop[mb.index()]
-                                .is_some()
-                        {
+                        if !both_promotable {
                             let mut offs: SmallVec<[i64; 16]> = SmallVec::new();
                             for acc in &su.accesses {
                                 if !offs.contains(&acc.off) {
@@ -975,6 +1042,9 @@ fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     // Local slots seen only through ordinary loads, stores and fixed-size
     // byte copies need at most the alignment of the widest native load.
     // Keep the declared alignment wherever the address itself is observable.
+    // A private slot's address reaches at most null tests, and only at
+    // offsets `0..=size` (`truth_addr` in `analyze_inner`), which no
+    // placement turns into null (Lean `sroa_frame_sim`).
     let mut relaxed = false;
     for (slot, uses) in f.slots.iter_mut().zip(&an.slots) {
         let max_align = match uses.accesses.iter().map(|x| x.ty.bytes()).max() {

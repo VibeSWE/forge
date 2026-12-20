@@ -350,6 +350,60 @@ pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
     go(f, decls, v, 0)
 }
 
+/// `0 <= off <= size(slot)`: the address `off` bytes into `slot` lies between
+/// the start of the slot and one past its end. A slot lies inside the frame,
+/// which neither starts at address 0 nor wraps around the address space, so
+/// such an address is nonzero wherever the frame and the slot are placed
+/// (Lean `stackAddr_ne_zero`, `W28SroaPromote.saOK`;
+/// `stackAddr_out_of_range_can_be_null` and
+/// `W28SroaPromote.sroa_needs_bound` show why the bound is needed: past it,
+/// a null test can depend on where the slot lands).
+pub fn in_slot_bounds(f: &Function, slot: StackSlot, off: i64) -> bool {
+    u32::try_from(off).is_ok_and(|off| f.slots.get(slot.index()).is_some_and(|s| off <= s.size))
+}
+
+/// A stack address that is never null: `stack_addr ss+off` with
+/// `0 <= off <= size(ss)` ([`in_slot_bounds`]).
+pub fn nonnull_stack_addr(f: &Function, v: Value) -> bool {
+    match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::StackAddr { slot, offset }) => in_slot_bounds(f, slot, i64::from(offset)),
+        _ => false,
+    }
+}
+
+/// Calls `g` for every operand of `inst` that is read for more than its
+/// truthiness (`!= 0`). The truthiness positions are a `brif` condition, a
+/// `select` condition, and the operand an `icmp eq`/`icmp ne` compares with
+/// the constant zero (Lean `rhsOK`/`termOK` in `wave28_sroa_select_null_escape`):
+/// replacing an operand there by any value of the same truthiness leaves
+/// what the instruction does unchanged (Lean `evalOp_truth`, `inst_rel`).
+/// Operands are passed unresolved.
+pub fn for_each_non_truth_arg(f: &Function, inst: Inst, mut g: impl FnMut(Value)) {
+    match *f.inst(inst) {
+        InstData::Brif { then_dest, else_dest, .. } => {
+            for &v in f.list(then_dest.args).iter().chain(f.list(else_dest.args)) {
+                g(v);
+            }
+        }
+        InstData::Select { args: [x, y], .. } => {
+            g(x);
+            g(y);
+        }
+        InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
+            let zero = |v: Value| iconst_of(f, f.resolve(v)).is_some_and(|(_, k)| k == 0);
+            if zero(y) {
+                g(y);
+            } else if zero(x) {
+                g(x);
+            } else {
+                g(x);
+                g(y);
+            }
+        }
+        _ => f.for_each_arg(inst, g),
+    }
+}
+
 /// If `v` is an integer constant, its type and (masked) bits.
 #[inline(always)]
 pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {

@@ -400,6 +400,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let has_call_indirect = std::cell::Cell::new(false);
     // A symbol's address is passed to a block parameter.
     let has_symbol_edge = std::cell::Cell::new(false);
+    // A never-null stack address is passed to a block parameter or is a
+    // select arm (see `fold_truth_stack_args`).
+    let has_stack_truth_cand = std::cell::Cell::new(false);
+    // A `brif` tests a param of a block with a second param (see
+    // `fold_implied_params`).
+    let has_implied_cand = std::cell::Cell::new(false);
     // A left shift could feed the shared-shift distribution prepass.
     let has_shift = std::cell::Cell::new(false);
 
@@ -430,6 +436,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                 sc.uses[v.index()] += 1;
                 if check_pre && !has_symbol_edge.get() && matches!(f.value_inst_data(v), Some(InstData::SymbolAddr { .. })) {
                     has_symbol_edge.set(true);
+                }
+                if check_pre && !has_stack_truth_cand.get() && nonnull_stack_addr(f, v) {
+                    has_stack_truth_cand.set(true);
                 }
             }};
         }
@@ -491,6 +500,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         bump!(b2);
                     }
                     InstData::Select { cond, args: [a, b2] } => {
+                        if check_pre && !has_stack_truth_cand.get() && (nonnull_stack_addr(f, a) || nonnull_stack_addr(f, b2)) {
+                            has_stack_truth_cand.set(true);
+                        }
                         bump!(cond);
                         bump!(a);
                         bump!(b2);
@@ -523,6 +535,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         }
                     }
                     InstData::Brif { cond, then_dest, else_dest } => {
+                        if check_pre && !has_implied_cand.get() && implied_test_of(f, cond).is_some() {
+                            has_implied_cand.set(true);
+                        }
                         bump!(cond);
                         for &v in f.list(then_dest.args) {
                             bump_edge!(v);
@@ -588,6 +603,12 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         pre_changed = true;
     }
     if has_non_entry_int_param && fold_ord_params(f) {
+        pre_changed = true;
+    }
+    if has_stack_truth_cand.get() && fold_truth_stack_args(f) {
+        pre_changed = true;
+    }
+    if has_implied_cand.get() && fold_implied_params(f) {
         pre_changed = true;
     }
     if has_non_entry_int_param && has_bor && simplify_dead_param_bitfields(f) {
@@ -1211,6 +1232,360 @@ fn narrow_float_loads(f: &mut Function) -> bool {
     }
     resolve_aliases(f);
     true
+}
+
+/// Block params and select results that are only tested for truthiness
+/// (every use is a truthiness position of [`for_each_non_truth_arg`]) get
+/// `1` in place of a never-null stack address ([`nonnull_stack_addr`]).
+/// `chunks.peek().is_none()` merges `&self.peeked`, an address inside the
+/// `Peekable`'s slot, with null in a param that only a `brif` reads: that
+/// edge is the only use that keeps `sroa` from promoting the iterator (its
+/// `chunk_size` stays in memory and its tag checks stay in the loop).
+/// Lean: `truthArgs_sim` (any CFG, back edges and several predecessors
+/// included; select arms in `inst_rel`); `truthArgs_needs_truth_only` and
+/// `truthArgs_needs_nonnull` show why each guard is needed.
+fn fold_truth_stack_args(f: &mut Function) -> bool {
+    let mut non_truth = BitSet::new(f.values.len());
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            for_each_non_truth_arg(f, i, |v| {
+                non_truth.insert(f.resolve(v).index());
+            });
+        }
+    }
+    // A value read only through truthiness positions (an aliased one is read
+    // through its target instead: leave it alone).
+    let truth_only = |f: &Function, v: Value| f.resolve(v) == v && !non_truth.contains(v.index());
+    let entry = f.entry_block();
+    let mut plan: Vec<(Block, Inst)> = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let hit = match *f.inst(i) {
+                InstData::Select { args: [x, y], .. } => {
+                    (nonnull_stack_addr(f, x) || nonnull_stack_addr(f, y)) && truth_only(f, f.first_result(i))
+                }
+                // Not `switch`: its table may be shared by several terminators.
+                InstData::Jump { .. } | InstData::Brif { .. } => {
+                    let mut hit = false;
+                    f.for_each_dest(i, |bc| {
+                        if Some(bc.block) == entry {
+                            return;
+                        }
+                        let ps = f.block_params(bc.block);
+                        for (k, &a) in f.list(bc.args).iter().enumerate() {
+                            hit |= nonnull_stack_addr(f, a) && ps.get(k).is_some_and(|&p| truth_only(f, p));
+                        }
+                    });
+                    hit
+                }
+                _ => false,
+            };
+            if hit {
+                plan.push((b, i));
+            }
+        }
+    }
+    if plan.is_empty() {
+        return false;
+    }
+    for (b, i) in plan {
+        let mut one: Option<(Type, Value)> = None;
+        let mut new_insts: SmallVec<[Inst; 1]> = SmallVec::new();
+        let mut one_of = |f: &mut Function, ty: Type| -> Option<Value> {
+            if let Some((t, v)) = one
+                && t == ty
+            {
+                return Some(v);
+            }
+            let (ci, cv) = make_const(f, ty, 1)?;
+            new_insts.push(ci);
+            one = Some((ty, cv));
+            Some(cv)
+        };
+        match *f.inst(i) {
+            InstData::Select { cond, args: [x, y] } => {
+                let ty = f.value_type(x);
+                let mut arm = |f: &mut Function, v: Value| if nonnull_stack_addr(f, v) { one_of(f, ty).unwrap_or(v) } else { v };
+                let (x2, y2) = (arm(f, x), arm(f, y));
+                *f.inst_mut(i) = InstData::Select { cond, args: [x2, y2] };
+            }
+            // Never a `switch` (see the plan above): `for_each_dest_mut`
+            // would write into a table other terminators may share.
+            InstData::Jump { .. } | InstData::Brif { .. } => {
+                let mut dests: SmallVec<[(Block, ValueList); 2]> = SmallVec::new();
+                f.for_each_dest(i, |bc| dests.push((bc.block, bc.args)));
+                let mut lists: SmallVec<[Option<ValueList>; 2]> = SmallVec::new();
+                for (db, args) in dests {
+                    if Some(db) == entry {
+                        lists.push(None);
+                        continue;
+                    }
+                    let mut vals: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(args));
+                    let mut changed = false;
+                    for (k, v) in vals.iter_mut().enumerate() {
+                        let p = f.block_params(db).get(k).copied();
+                        if nonnull_stack_addr(f, *v)
+                            && p.is_some_and(|p| truth_only(f, p))
+                            && let Some(c) = one_of(f, f.value_type(*v))
+                        {
+                            *v = c;
+                            changed = true;
+                        }
+                    }
+                    lists.push(changed.then(|| f.make_list(&vals)));
+                }
+                let mut idx = 0;
+                f.for_each_dest_mut(i, |bc| {
+                    if let Some(Some(l)) = lists.get(idx) {
+                        bc.args = *l;
+                    }
+                    idx += 1;
+                });
+            }
+            _ => unreachable!("fold_truth_stack_args plans only selects, jumps and brifs"),
+        }
+        let insts = &mut f.blocks[b.index()].insts;
+        let at = insts.iter().position(|&x| x == i).unwrap_or(insts.len());
+        insts.splice(at..at, new_insts);
+    }
+    true
+}
+
+/// Most params of a block whose pairs [`fold_implied_params`] considers.
+const IMPLIED_MAX_PARAMS: usize = 8;
+
+/// `cond`, a `brif` condition, as `(block, index)` of a param of a non-entry
+/// block with `2..=IMPLIED_MAX_PARAMS` params: where [`fold_implied_params`]
+/// may pass a constant on the edge taken when it is nonzero.
+fn implied_test_of(f: &Function, cond: Value) -> Option<(Block, usize)> {
+    match f.value_def(f.resolve(cond)) {
+        ValueDef::Param(b, i) if Some(b) != f.entry_block() && (2..=IMPLIED_MAX_PARAMS).contains(&f.block_params(b).len()) => {
+            Some((b, usize::from(i)))
+        }
+        _ => None,
+    }
+}
+
+/// `p != 0` implies `q == k`, for two params `p` and `q` of one block
+/// (indexes `i`, `j`).
+#[derive(Clone, Copy)]
+struct Implied {
+    b: Block,
+    i: usize,
+    j: usize,
+    ty: Type,
+    k: u128,
+    live: bool,
+}
+
+/// Two params `p`, `q` of one block such that every edge into the block
+/// passes the constant 0 for `p`, or the constant `k` for `q`, or two params
+/// of one block that already satisfy `p' != 0 => q' == k`: then `p != 0`
+/// implies `q == k` wherever both are visible (a block's params are bound
+/// together and never reassigned; the largest such set of pairs is kept, so
+/// loop-carried pairs qualify). On the edge a `brif p` takes when `p` is
+/// nonzero, `q` is passed as `k`.
+///
+/// `Peekable<ChunksExact>` keeps the peeked `Option<&[T]>` as such a pair:
+/// its pointer is null exactly when nothing was peeked, and every chunk is
+/// `chunk_size` long, so once the loop knows the chunk's length its bounds
+/// and null checks fold away.
+///
+/// Lean: `implied_sim` (any CFG, back edges included); `implied_needs_edge_guard`,
+/// `implied_needs_then_edge` and `implied_needs_same_k` show why each guard is
+/// needed.
+fn fold_implied_params(f: &mut Function) -> bool {
+    const MAX_PARAMS: usize = IMPLIED_MAX_PARAMS;
+    const MAX_FACTS: usize = 256;
+    let Some(entry) = f.entry_block() else { return false };
+    let param_of = |f: &Function, v: Value| match f.value_def(f.resolve(v)) {
+        ValueDef::Param(b, i) if b != entry => Some((b, usize::from(i))),
+        _ => None,
+    };
+    // Only where a `brif` tests a param of a block with a second param.
+    let tested = |f: &Function, b: Block| match f.terminator(b).map(|t| f.inst(t)) {
+        Some(&InstData::Brif { cond, .. }) => implied_test_of(f, cond),
+        _ => None,
+    };
+    if !f.layout.iter().any(|&b| tested(f, b).is_some()) {
+        return false;
+    }
+    let mut incoming: Vec<SmallVec<[ValueList; 2]>> = vec![SmallVec::new(); f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| incoming[bc.block.index()].push(bc.args));
+        }
+    }
+    let zero = |f: &Function, v: Value| iconst_of(f, f.resolve(v)).is_some_and(|(_, c)| c == 0);
+    // Candidate pairs: unaliased params, `q` an integer, `p` 0 on some edge
+    // or passed a candidate pair on some edge.
+    let shape_ok = |f: &Function, b: Block| {
+        let ps = f.block_params(b);
+        b != entry
+            && (2..=MAX_PARAMS).contains(&ps.len())
+            && !incoming[b.index()].is_empty()
+            && incoming[b.index()].iter().all(|&l| f.list(l).len() == ps.len())
+    };
+    let pair_ok = |f: &Function, b: Block, i: usize, j: usize| {
+        let ps = f.block_params(b);
+        i != j && f.resolve(ps[i]) == ps[i] && f.resolve(ps[j]) == ps[j] && f.value_type(ps[j]).is_int()
+    };
+    let mut facts: Vec<Implied> = Vec::new();
+    // `(block, i, j)` -> index into `facts`.
+    let mut index: FxHashMap<(Block, usize, usize), usize> = FxHashMap::default();
+    'seed: for &b in &f.layout {
+        if !shape_ok(f, b) {
+            continue;
+        }
+        let n = f.block_params(b).len();
+        for i in 0..n {
+            if !incoming[b.index()].iter().any(|&l| zero(f, f.list(l)[i])) {
+                continue;
+            }
+            for j in 0..n {
+                if pair_ok(f, b, i, j) {
+                    if facts.len() == MAX_FACTS {
+                        break 'seed;
+                    }
+                    index.insert((b, i, j), facts.len());
+                    facts.push(Implied { b, i, j, ty: f.value_type(f.block_params(b)[j]), k: 0, live: false });
+                }
+            }
+        }
+    }
+    // A pair passed on to another block's params.
+    for _ in 0..MAX_PARAMS {
+        let mut grew = false;
+        'grow: for &b in &f.layout {
+            if !shape_ok(f, b) {
+                continue;
+            }
+            let n = f.block_params(b).len();
+            for &l in &incoming[b.index()] {
+                for i in 0..n {
+                    for j in 0..n {
+                        if !pair_ok(f, b, i, j) || index.contains_key(&(b, i, j)) {
+                            continue;
+                        }
+                        if let (Some((b2, i2)), Some((b3, j2))) = (param_of(f, f.list(l)[i]), param_of(f, f.list(l)[j]))
+                            && b2 == b3
+                            && index.contains_key(&(b2, i2, j2))
+                        {
+                            if facts.len() == MAX_FACTS {
+                                break 'grow;
+                            }
+                            index.insert((b, i, j), facts.len());
+                            facts.push(Implied { b, i, j, ty: f.value_type(f.block_params(b)[j]), k: 0, live: false });
+                            grew = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let find = |b: Block, i: usize, j: usize| index.get(&(b, i, j)).copied();
+    // `k` of each pair: a constant `q` on an edge where `p` is not 0, or
+    // the `k` of the pair the edge passes.
+    for _ in 0..facts.len() + 1 {
+        let mut grew = false;
+        for n in 0..facts.len() {
+            if facts[n].live {
+                continue;
+            }
+            let Implied { b, i, j, ty, .. } = facts[n];
+            let Some(&l) = incoming[b.index()].iter().find(|&&l| !zero(f, f.list(l)[i])) else {
+                continue;
+            };
+            let (a, c) = (f.list(l)[i], f.list(l)[j]);
+            let k = match iconst_of(f, f.resolve(c)) {
+                Some((t, k)) if t == ty => Some(k),
+                Some(_) => None,
+                None => match (param_of(f, a), param_of(f, c)) {
+                    (Some((b2, i2)), Some((b3, j2))) if b2 == b3 => {
+                        find(b2, i2, j2).filter(|&m| facts[m].live && facts[m].ty == ty).map(|m| facts[m].k)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(k) = k {
+                facts[n].k = k;
+                facts[n].live = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // Keep only pairs every edge supports (the largest such set).
+    loop {
+        let mut dropped = false;
+        for n in 0..facts.len() {
+            let x = facts[n];
+            if !x.live {
+                continue;
+            }
+            let ok = incoming[x.b.index()].iter().all(|&l| {
+                let (a, c) = (f.list(l)[x.i], f.list(l)[x.j]);
+                zero(f, a)
+                    || iconst_of(f, f.resolve(c)) == Some((x.ty, x.k))
+                    || match (param_of(f, a), param_of(f, c)) {
+                        (Some((b2, i2)), Some((b3, j2))) if b2 == b3 => find(b2, i2, j2)
+                            .is_some_and(|m| facts[m].live && facts[m].ty == x.ty && facts[m].k == x.k),
+                        _ => false,
+                    }
+            });
+            if !ok {
+                facts[n].live = false;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            break;
+        }
+    }
+    if !facts.iter().any(|x| x.live) {
+        return false;
+    }
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let bb = f.layout[bi];
+        let Some(t) = f.terminator(bb) else { continue };
+        let InstData::Brif { cond, then_dest, .. } = *f.inst(t) else { continue };
+        let Some((b, i)) = param_of(f, cond) else { continue };
+        let ps = f.block_params(b);
+        let qs: SmallVec<[(Value, Type, u128); 2]> =
+            facts.iter().filter(|x| x.live && x.b == b && x.i == i).map(|x| (ps[x.j], x.ty, x.k)).collect();
+        if qs.is_empty() {
+            continue;
+        }
+        let mut vals: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(then_dest.args));
+        let mut new_insts: SmallVec<[Inst; 2]> = SmallVec::new();
+        for v in vals.iter_mut() {
+            let r = f.resolve(*v);
+            if let Some(&(_, ty, k)) = qs.iter().find(|&&(q, _, _)| q == r)
+                && let Some((ci, cv)) = make_const(f, ty, k)
+            {
+                new_insts.push(ci);
+                *v = cv;
+            }
+        }
+        if new_insts.is_empty() {
+            continue;
+        }
+        let l = f.make_list(&vals);
+        if let InstData::Brif { then_dest, .. } = f.inst_mut(t) {
+            then_dest.args = l;
+        }
+        let insts = &mut f.blocks[bb.index()].insts;
+        let at = insts.iter().position(|&x| x == t).unwrap_or(insts.len());
+        insts.splice(at..at, new_insts);
+        changed = true;
+    }
+    changed
 }
 
 /// Most tests of one param that [`fold_ord_params`] turns into params of
@@ -4619,6 +4994,33 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
     }
+    // `(c ? addr : 0) != 0` is `c != 0` and `(c ? 0 : addr) != 0` is
+    // `c == 0` for a never-null stack address, `==` the inverse: the
+    // `Option<&T>` of `Peekable::peek` tested by `is_none` (Lean
+    // `fold_icmp_select_stack_correct`; the arm that is not the address must
+    // be the constant zero, `fold_icmp_select_needs_zero_arm`).
+    if matches!(cc, IntCC::Eq | IntCC::Ne)
+        && cb == Some(0)
+        && let Some(InstData::Select { cond, args: [x, y] }) = c.def(c.f.resolve(a))
+    {
+        let addr_when = if nonnull_stack_addr(c.f, x) && c.ic(y) == Some(0) {
+            Some(true)
+        } else if c.ic(x) == Some(0) && nonnull_stack_addr(c.f, y) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(when) = addr_when {
+            // The result is `cond != 0` exactly when `!=` meets the address arm
+            // on `cond` being true, or `==` meets it on `cond` being false.
+            let ne = (cc == IntCC::Ne) == when;
+            if ne && c.ty(cond) == Type::I8 && is_bool(c.f, cond) {
+                return Act::Replace(cond);
+            }
+            let Some(z) = c.konst(c.ty(cond), 0) else { return Act::Keep };
+            return Act::Rewrite(InstData::Icmp { cc: if ne { IntCC::Ne } else { IntCC::Eq }, args: [cond, z] });
+        }
+    }
     // (x & C) == C  =>  x >= C (and != becomes <) when C is a mask of the
     // high bits: every bit of C sits above every bit outside it, so x has
     // all of the bits of C set exactly when x is at least C. NaN-boxing tag
@@ -5639,6 +6041,10 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     let ty = c.ty(a);
     if let Some(k) = c.ic(cond) {
         return Act::Replace(if k != 0 { a } else { b });
+    }
+    // A never-null stack address is true (Lean `fold_select_stack_cond_correct`).
+    if nonnull_stack_addr(c.f, cond) {
+        return Act::Replace(a);
     }
     if a == b {
         return Act::Replace(a);
