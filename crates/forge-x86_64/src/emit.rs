@@ -2247,6 +2247,12 @@ fn emit_once(
         &ec.dead_inst,
         &ec.dirty_upper,
     )?;
+    // Offsets recorded while emitting are `u32` and narrowed displacements
+    // `i32`; relaxation and folding only shrink the code afterwards, so the
+    // size has to be bounded here, before they run (and again in `finish`).
+    if em.code.len() > i32::MAX as usize {
+        return err("function too large: code exceeds 2 GiB");
+    }
     Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
 }
 

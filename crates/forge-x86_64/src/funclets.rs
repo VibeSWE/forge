@@ -198,6 +198,11 @@ pub(crate) fn assemble(
     let cxx = CxxFuncInfo { unwind_map, try_blocks, ip_to_state, unwind_help: parent.unwind_help as i32 };
     let debug_frame_base = pieces[0].0.debug_frame_base;
     let debug_slots = pieces[0].0.debug_slots.clone();
+    // The pieces and entry stubs above use `u32` offsets and wrapping `i32`
+    // displacements; both are exact only below 2 GiB of combined code.
+    if code.len() > i32::MAX as usize {
+        return err("function too large: code exceeds 2 GiB");
+    }
     Ok(CompiledFunction {
         code,
         relocs,
