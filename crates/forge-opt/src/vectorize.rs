@@ -79,6 +79,8 @@ use crate::alias::{AliasInfo, Base, loc};
 use crate::unroll::strip_nonnull;
 use crate::util::*;
 
+mod slice_reduce;
+
 /// Largest loop body (header + body instructions) considered.
 const MAX_BODY: usize = 96;
 /// Most runtime overlap checks per loop.
@@ -264,6 +266,9 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
         if let Some(plan) = analyze(f, &cfg, &chain, target) {
             counted |= constant_trips(f, &plan);
             transform(f, &plan);
+            changed = true;
+            cfg = Cfg::compute(f);
+        } else if target.avx2 && target.wide_uf && slice_reduce::try_vectorize(f, &cfg, &chain) {
             changed = true;
             cfg = Cfg::compute(f);
         }
