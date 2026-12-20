@@ -1060,6 +1060,7 @@ fn forward_dead_copies(
                 | MInst::TlsAddr { .. }
                 | MInst::Asm { .. }
                 | MInst::MemInline { .. }
+                | MInst::MemCopy256 { .. }
                 | MInst::Jump { .. }
                 | MInst::CondBr { .. }
                 | MInst::CmpBr3 { .. }
@@ -1246,7 +1247,7 @@ fn forward_dead_copies(
                     if matches!(mj, MInst::Mov { rd, rm } if rd == rm) {
                         continue;
                     }
-                    if matches!(mj, MInst::Asm { .. } | MInst::MemInline { .. }) {
+                    if matches!(mj, MInst::Asm { .. } | MInst::MemInline { .. } | MInst::MemCopy256 { .. }) {
                         break;
                     }
                     let mut reads = false;
@@ -1340,6 +1341,7 @@ fn forward_dead_edit_copies(
                 | MInst::TlsAddr { .. }
                 | MInst::Asm { .. }
                 | MInst::MemInline { .. }
+                | MInst::MemCopy256 { .. }
                 | MInst::Jump { .. }
                 | MInst::CondBr { .. }
                 | MInst::CmpBr3 { .. }
@@ -1378,7 +1380,7 @@ fn forward_dead_edit_copies(
             if matches!(mj, MInst::Mov { rd, rm } if rd == rm) {
                 continue;
             }
-            if matches!(mj, MInst::Asm { .. } | MInst::MemInline { .. }) {
+            if matches!(mj, MInst::Asm { .. } | MInst::MemInline { .. } | MInst::MemCopy256 { .. }) {
                 return false;
             }
             let mut reads = false;
@@ -4397,6 +4399,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
         any |= narrow_ext_tests(lc, &infos, uses, dead);
         any |= merge_const_stores(lc, &infos, dead);
         any |= merge_zero_stores(lc, &infos, dead);
+        any |= merge_zero_stores_v256(lc, &infos, dead);
     }
     lc.call_infos = infos;
     if !any {
@@ -4846,6 +4849,123 @@ fn merge_zero_stores(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -
     any
 }
 
+/// Under AVX (`lc.avx && !lc.has_volatile`), merges two adjacent 16-byte stores
+/// (`StoreOp::V128`) of block-local zero registers (defined by `VConst [0,0]` or
+/// `VConst256 [0;4]` with no intervening call) into a single 32-byte `StoreOp::V256`
+/// (`wave27_memory_avx_memops_and_copies.lean` §2 `T2_1_merge_zero_stores_v256_sound`,
+/// `C2_1`, `C2_2`, `C2_3`). Under `-Oz` (`lc.min_size`), fires only if the function
+/// already uses wide vectors (`lc.ymm || lc.zmm`) so it never introduces `vzeroupper`.
+fn merge_zero_stores_v256(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -> bool {
+    const WINDOW: usize = 16;
+    if !lc.avx || lc.has_volatile || (lc.min_size && !lc.ymm && !lc.zmm) {
+        return false;
+    }
+    let store_width = |op: StoreOp| -> Option<i64> {
+        match op {
+            StoreOp::V256 => Some(32),
+            StoreOp::V128 => Some(16),
+            StoreOp::F64 => Some(8),
+            StoreOp::F32 => Some(4),
+            _ => None,
+        }
+    };
+    let update_zeros = |mi: &MInst, zeros: &mut smallvec::SmallVec<[u32; 4]>| {
+        let mut copy = *mi;
+        copy.visit_operands(infos, &mut |r, k| {
+            if k != OperandKind::Use
+                && let Some(v) = r.as_vreg()
+            {
+                zeros.retain(|z| *z != v.0);
+            }
+        });
+        match *mi {
+            MInst::VConst { rd, bits: [0, 0] } | MInst::VConst256 { rd, bits: [0, 0, 0, 0] } => {
+                if let Some(v) = rd.as_vreg()
+                    && !zeros.contains(&v.0)
+                {
+                    zeros.push(v.0);
+                }
+            }
+            _ => {}
+        }
+    };
+    let mut any = false;
+    for bi in 0..lc.mblocks.len() {
+        let (start, end) = (lc.mblocks[bi].start as usize, lc.mblocks[bi].end as usize);
+        let mut local_zeros: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+        for i in start..end {
+            if dead[i] {
+                continue;
+            }
+            let mi = lc.insts[i];
+            if mi.clobbers(infos).is_some() {
+                local_zeros.clear();
+                continue;
+            }
+            if let MInst::Store { op: StoreOp::V128, rs, mem } = mi
+                && rs.as_vreg().is_some_and(|v| local_zeros.contains(&v.0))
+                && let Some((base, disp)) = split_amode(mem)
+            {
+                let apart = |m: AMode, size: i64| {
+                    split_amode(m).is_some_and(|(b, d)| b == base && (d + size <= disp || disp + 16 <= d))
+                };
+                let mut mid_zeros = local_zeros.clone();
+                let mut found: Option<(usize, Reg, AMode)> = None;
+                for j in (i + 1)..end.min(i + 1 + WINDOW) {
+                    if dead[j] {
+                        continue;
+                    }
+                    let mut mj = lc.insts[j];
+                    if mj.clobbers(infos).is_some() {
+                        break;
+                    }
+                    match mj {
+                        // The partner must already be zero before the first store and
+                        // still be zero here (T2_1 requires `z2` zero before store 1;
+                        // review P3: a partner zeroed between the stores is refused).
+                        MInst::Store { op: StoreOp::V128, rs: rs2, mem: mem2 }
+                            if rs2.as_vreg().is_some_and(|v| local_zeros.contains(&v.0) && mid_zeros.contains(&v.0))
+                                && split_amode(mem2).is_some_and(|(b, d)| b == base && (d == disp + 16 || d + 16 == disp)) =>
+                        {
+                            let low = if split_amode(mem2).is_some_and(|(_, d)| d < disp) { mem2 } else { mem };
+                            found = Some((j, rs2, low));
+                            break;
+                        }
+                        MInst::StoreImm { sz, mem: m2, .. } if apart(m2, sz.bytes().into()) => {}
+                        MInst::Store { op: op2, rs: rs2, mem: m2 }
+                            if rs2.as_vreg().is_some_and(|v| mid_zeros.contains(&v.0))
+                                && store_width(op2).is_some_and(|w| apart(m2, w)) => {}
+                        _ if is_pure_def(&mj) => {
+                            let mut redefines = false;
+                            mj.visit_operands(infos, &mut |r, k| {
+                                redefines |= k != OperandKind::Use
+                                    && match base {
+                                        AMode::Base { base, .. } => *r == base,
+                                        AMode::Index { base, index, .. } => *r == base || *r == index,
+                                        _ => false,
+                                    };
+                            });
+                            if redefines {
+                                break;
+                            }
+                            update_zeros(&mj, &mut mid_zeros);
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some((j, rs2, low)) = found {
+                    dead[i] = true;
+                    lc.insts[j] = MInst::Store { op: StoreOp::V256, rs: rs2, mem: low };
+                    any = true;
+                    continue;
+                }
+            }
+            update_zeros(&mi, &mut local_zeros);
+        }
+    }
+    any
+}
+
 fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     out.clear();
     match *mi {
@@ -5083,9 +5203,34 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
     }
 }
 
+/// Calls `f(slot, off)` for every stack-slot access performed by `mi`
+/// (up to two for `MInst::MemCopy256`).
+fn for_each_slot_access(mi: &MInst, mut f: impl FnMut(u32, i32)) {
+    match *mi {
+        MInst::MemCopy256 { dst, src } => {
+            for mem in [dst, src] {
+                if let AMode::Slot { slot, off } | AMode::SlotIndex { slot, off, .. } = mem {
+                    f(slot, off);
+                }
+            }
+        }
+        _ => {
+            if let Some((slot, off)) = slot_access_of(mi) {
+                f(slot, off);
+            }
+        }
+    }
+}
+
 /// The stack slot an instruction addresses, if any.
 pub(crate) fn slot_of(mi: &MInst) -> Option<u32> {
-    slot_access_of(mi).map(|(slot, _)| slot)
+    let mut first = None;
+    for_each_slot_access(mi, |slot, _| {
+        if first.is_none() {
+            first = Some(slot);
+        }
+    });
+    first
 }
 
 /// Frame layout, from the final rsp up: outgoing arguments, the spill
@@ -5166,11 +5311,11 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let mut scount = vec![0u32; slots.len()];
     if !fast {
         for mi in &lc.insts {
-            if let Some(sl) = slot_of(mi)
-                && let Some(c) = scount.get_mut(sl as usize)
-            {
-                *c += 1;
-            }
+            for_each_slot_access(mi, |sl, _| {
+                if let Some(c) = scount.get_mut(sl as usize) {
+                    *c += 1;
+                }
+            });
         }
     }
     // Items: (accesses, size, align, spill group start or slot / slot group).
@@ -5461,11 +5606,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             }
         }
         for mi in &lc.insts {
-            if let Some((slot, disp)) = slot_access_of(mi) {
+            let mut oob = false;
+            for_each_slot_access(mi, |slot, disp| {
                 let target = ec.slot_off[slot as usize] as i64 + i64::from(disp);
                 if !can_address(target) {
-                    return Err(too_big());
+                    oob = true;
                 }
+            });
+            if oob {
+                return Err(too_big());
             }
         }
     }
@@ -5482,7 +5631,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             || lc.has_v256_call_ret
             || lc.has_v512_call_ret
             || edit_uses_ymm_any
-            || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm)));
+            || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm, lc.avx, lc.avx2, lc.min_size)));
     let depth = locals + 8 * saved.len() as u64;
     if depth > X86_FRAME_MAX {
         fp_bias = 0;
@@ -5501,9 +5650,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         };
         let mut gain: u64 = spill_off.iter().zip(&ucount).map(|(&off, &n)| saving(off as i64) * u64::from(n)).sum();
         for mi in &lc.insts {
-            if let Some((slot, off)) = slot_access_of(mi) {
+            for_each_slot_access(mi, |slot, off| {
                 gain += saving(ec.slot_off[slot as usize] as i64 + i64::from(off));
-            }
+            });
         }
         if gain > overhead {
             fp_bias = bias;
@@ -7679,7 +7828,16 @@ fn emit_body(
                 em.emit_inst(&mi, next, &plan.pre_forward, &lc.jt_targets, flags_live)?;
                 em.update_zero_after_inst(&mi);
                 if track_dirty {
-                    em.dirty_upper = step_dirty_upper(em.dirty_upper, &mi, em.infos, wide, em.frame.win64);
+                    em.dirty_upper = step_dirty_upper(
+                        em.dirty_upper,
+                        &mi,
+                        em.infos,
+                        wide,
+                        em.frame.avx,
+                        em.frame.avx2,
+                        em.min_size,
+                        em.frame.win64,
+                    );
                 }
             }
             while pek < pb.edits.len() {
@@ -8258,7 +8416,16 @@ fn emit_body(
                 em.update_zero_after_inst(&mi);
             }
             if track_dirty {
-                em.dirty_upper = step_dirty_upper(em.dirty_upper, &mi, em.infos, wide, em.frame.win64);
+                em.dirty_upper = step_dirty_upper(
+                    em.dirty_upper,
+                    &mi,
+                    em.infos,
+                    wide,
+                    em.frame.avx,
+                    em.frame.avx2,
+                    em.min_size,
+                    em.frame.win64,
+                );
             }
             if em.frame.win64 && matches!(mi, MInst::Call { .. } | MInst::CallInd { .. } | MInst::CallIndMem { .. }) {
                 // The Windows unwinder classifies a caller by its return PC.
@@ -8676,7 +8843,8 @@ fn compute_zero_xmms_in(
 }
 
 /// Abstract 1-bit `dirty_upper` transfer function (`agent_03_x86_frames.lean` §3).
-fn step_dirty_upper(dirty: bool, mi: &MInst, infos: &[CallInfo], wide: bool, win64: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn step_dirty_upper(dirty: bool, mi: &MInst, infos: &[CallInfo], wide: bool, avx: bool, avx2: bool, min_size: bool, win64: bool) -> bool {
     match *mi {
         MInst::Call { info, .. } | MInst::CallInd { info, .. } | MInst::CallIndMem { info, .. } => {
             let ci = &infos[info as usize];
@@ -8691,7 +8859,7 @@ fn step_dirty_upper(dirty: bool, mi: &MInst, infos: &[CallInfo], wide: bool, win
                 dirty
             }
         }
-        _ => dirty || inst_uses_ymm(mi, wide),
+        _ => dirty || inst_uses_ymm(mi, wide, avx, avx2, min_size),
     }
 }
 
@@ -8735,7 +8903,16 @@ fn compute_dirty_upper(lc: &LowerCtx, ec: &mut EmitCtx, frame: &Frame) {
                 if dead_inst.get(i as usize).copied().unwrap_or(false) {
                     continue;
                 }
-                dirty = step_dirty_upper(dirty, &lc.insts[i as usize], &lc.call_infos, wide, frame.win64);
+                dirty = step_dirty_upper(
+                    dirty,
+                    &lc.insts[i as usize],
+                    &lc.call_infos,
+                    wide,
+                    frame.avx,
+                    frame.avx2,
+                    lc.min_size,
+                    frame.win64,
+                );
             }
             if !dirty || mb.end <= mb.start {
                 continue;
@@ -8778,12 +8955,13 @@ fn compute_dirty_upper(lc: &LowerCtx, ec: &mut EmitCtx, frame: &Frame) {
 /// True when `mi` emits at least one `L=1` (256-bit) VEX instruction or
 /// a 512-bit `EVEX` one: either leaves the upper state dirty. `wide`: the
 /// function's vector moves are 256 or 512 bits.
-fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
+fn inst_uses_ymm(mi: &MInst, wide: bool, avx: bool, avx2: bool, min_size: bool) -> bool {
     match *mi {
         MInst::Load { op: LoadOp::V256 | LoadOp::V512, .. }
         | MInst::LoadSymbol { op: LoadOp::V256 | LoadOp::V512, .. }
         | MInst::LoadTable { op: LoadOp::V256 | LoadOp::V512, .. }
         | MInst::Store { op: StoreOp::V256 | StoreOp::V512, .. }
+        | MInst::MemCopy256 { .. }
         | MInst::VConst512 { .. }
         | MInst::EvexCmpVec { .. }
         | MInst::VConcat { .. }
@@ -8823,20 +9001,23 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::EvexMaskLoad { ll, .. }
         | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
-        // `mem_inline` copies/zeroes through `ymm` / `zmm` in such a function.
-        MInst::MemInline { kind: MemKind::Copy | MemKind::SetZero, len, .. } => wide && len >= 32,
+        // `mem_inline` copies/zeroes through `ymm` / `zmm` when wide or AVX (not `-Oz`)
+        // is enabled, and broadcasts non-zero `Set` through `ymm` when AVX2 (not `-Oz`) is enabled.
+        MInst::MemInline { kind: MemKind::Copy | MemKind::SetZero, len, .. } => ((avx && !min_size) || wide) && len >= 32,
+        MInst::MemInline { kind: MemKind::Set, len, .. } => avx2 && !min_size && len >= 32,
         _ => false,
     }
 }
 
-/// The bytes one move of an inline copy takes: the widest vector the
-/// function already holds in registers (`ymm`, `zmm`: it uses `v256` or
-/// `v512` values), so the copy brings in no wider register state.
-/// `FORGE_NO_V512` keeps `zmm` to what the IR asked for.
-pub(crate) fn copy_chunk(ymm: bool, zmm: bool) -> u32 {
+/// The bytes one move of an inline copy/zero takes, sized by enabled target
+/// features (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_4_memCopyChunk_legal`):
+/// 64B when `zmm && !no_v512()`, 32B when `ymm || zmm || (avx && !min_size)`
+/// (keeping `-Oz` unchanged on non-YMM functions so no `vzeroupper` is introduced),
+/// else 16B.
+pub(crate) fn mem_copy_chunk(avx: bool, ymm: bool, zmm: bool, min_size: bool) -> u32 {
     if zmm && !crate::no_v512() {
         64
-    } else if ymm || zmm {
+    } else if ymm || zmm || (avx && !min_size) {
         32
     } else {
         16
@@ -10795,6 +10976,13 @@ impl Emitter<'_> {
                     self.zero_xmms &= !(1u16 << self.frame.xscratch);
                 }
             }
+            MInst::MemCopy256 { .. } => {
+                let x = self.frame.xscratch;
+                self.zero_xmms &= !(1u16 << x);
+                self.zero_hi64_xmms &= !(1u16 << x);
+                self.zero_hi128_xmms &= !(1u16 << x);
+                self.clear_vec_eq(x);
+            }
             MInst::U64ToF { rd, .. } => {
                 let saved_zero_xmms = self.zero_xmms;
                 let saved_hi64 = self.zero_hi64_xmms;
@@ -12090,7 +12278,14 @@ impl Emitter<'_> {
     }
     fn vconst(&mut self, rd: u8, bits: [u64; 2]) {
         if bits == [0, 0] {
-            if peepholes() && (self.zero_xmms & (1u16 << rd)) != 0 {
+            // In AVX functions that use YMM (`needs_vzeroupper`), a Win64 callee-saved
+            // XMM may keep its low 128 bits zero across a call while its upper 128 bits
+            // are clobbered; require `zero_hi128_xmms` before eliding `vxorps`
+            // (`wave27_memory_avx_memops_and_copies.lean` §2 `C2_3`).
+            if peepholes()
+                && (self.zero_xmms & (1u16 << rd)) != 0
+                && (!self.frame.avx || !self.frame.needs_vzeroupper || (self.zero_hi128_xmms & (1u16 << rd)) != 0)
+            {
                 return;
             }
             // One byte shorter than `pxor`, and a zeroing idiom like it.
@@ -12132,7 +12327,10 @@ impl Emitter<'_> {
     }
     fn vconst256(&mut self, rd: u8, bits: [u64; 4]) {
         if bits == [0, 0, 0, 0] {
-            if peepholes() && (self.zero_xmms & (1u16 << rd)) != 0 {
+            if peepholes()
+                && (self.zero_xmms & (1u16 << rd)) != 0
+                && (self.zero_hi128_xmms & (1u16 << rd)) != 0
+            {
                 return;
             }
             // VEX.128 vxorps zeroes the full 256-bit YMM register.
@@ -14507,6 +14705,15 @@ impl Emitter<'_> {
                 self.mem_inline(MemKind::SetZero, h(dst), 0, len as i32);
             }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
+            MInst::MemCopy256 { dst, src } => {
+                assert!(self.frame.avx, "MemCopy256 requires AVX");
+                self.xscratch_mask = None;
+                let x = self.frame.xscratch;
+                let ms = self.amode(src);
+                let md = self.amode(dst);
+                self.vmovups256_ld(x, ms);
+                self.vmovups256_st(x, md);
+            }
             MInst::RepMovsb => {
                 self.b(0xF3);
                 self.b(0xA4);
@@ -14969,7 +15176,7 @@ impl Emitter<'_> {
                         me.sse_m(sse::MOVUPS_ST, x, d(off));
                     }
                 };
-                let widest = copy_chunk(self.frame.ymm, self.frame.zmm) as i32;
+                let widest = mem_copy_chunk(self.frame.avx, self.frame.ymm, self.frame.zmm, self.min_size) as i32;
                 let mut off = 0;
                 for w in [64, 32, 16] {
                     while w <= widest && len - off >= w {
@@ -15024,6 +15231,23 @@ impl Emitter<'_> {
                 }
             }
             MemKind::Set => {
+                // AVX2 32-byte non-zero memset (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_2b`, `T1_3`):
+                // `src` holds `byte * 0x0101_0101_0101_0101`; broadcast to all 4 qwords of `ymm(xscratch)`.
+                // Skipped under `-Oz` (`min_size`) to avoid introducing `vzeroupper`.
+                if self.frame.avx2 && !self.min_size && len >= 32 {
+                    let x = self.frame.xscratch;
+                    self.movdq_to_xmm(true, x, src);
+                    enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, false, true, 0x59, x, 0, x);
+                    let mut off = 0;
+                    while len - off >= 32 {
+                        self.vmovups256_st(x, d(off));
+                        off += 32;
+                    }
+                    if off < len {
+                        self.vmovups256_st(x, d(len - 32));
+                    }
+                    return;
+                }
                 if len >= 16 {
                     self.movdq_to_xmm(true, self.frame.xscratch, src);
                     self.sse(sse::PUNPCKLQDQ, self.frame.xscratch, self.frame.xscratch);
@@ -15056,7 +15280,7 @@ impl Emitter<'_> {
                 // Zero `xscratch` directly (zeroes full XMM/YMM/ZMM width under AVX/AVX-512)
                 // and emit widest vector stores + overlapping tail (`wave4_memops_and_opts.lean` §2).
                 let x = self.frame.xscratch;
-                let widest = copy_chunk(self.frame.ymm, self.frame.zmm) as i32;
+                let widest = mem_copy_chunk(self.frame.avx, self.frame.ymm, self.frame.zmm, self.min_size) as i32;
                 if widest == 64 && len >= 64 {
                     self.vconst512(x, [0; 8]);
                 } else {
@@ -19974,6 +20198,126 @@ block0:
         ];
         elide_redundant_spill_stores(&lc, &mut edits_diff);
         assert_eq!(edits_diff.len(), 2, "different-slot spill copy must NOT be elided: {edits_diff:?}");
+    }
+
+    #[test]
+    fn wave27_merge_zero_stores_v256_and_guards() {
+        let base = Reg::vreg(forge_codegen::VReg(0));
+        let z = Reg::vreg(forge_codegen::VReg(1));
+        let make_lc = |avx: bool, has_volatile: bool, insts: Vec<MInst>| -> LowerCtx {
+            let mut lc = LowerCtx::default();
+            lc.avx = avx;
+            lc.has_volatile = has_volatile;
+            lc.vreg_class = vec![RegClass::Int, RegClass::Vector];
+            let end = insts.len() as u32;
+            lc.insts = insts;
+            lc.mblocks.push(MBlock { end, ..MBlock::default() });
+            lc
+        };
+        let st128 = |d: i32| MInst::Store { op: StoreOp::V128, rs: z, mem: AMode::Base { base, disp: d } };
+        let vzero = MInst::VConst { rd: z, bits: [0, 0] };
+
+        // Positive (T2_1): adjacent descending V128 zero stores past a disjoint StoreImm merge to V256.
+        let mut lc = make_lc(
+            true,
+            false,
+            vec![
+                vzero,
+                st128(16),
+                MInst::StoreImm { sz: Sz::Q, imm: 7, mem: AMode::Base { base, disp: 32 } },
+                st128(0),
+            ],
+        );
+        let mut dead = vec![false; lc.insts.len()];
+        assert!(merge_zero_stores_v256(&mut lc, &[], &mut dead));
+        assert!(dead[1]);
+        assert!(matches!(
+            lc.insts[3],
+            MInst::Store { op: StoreOp::V256, rs, mem: AMode::Base { base: b, disp: 0 } } if rs == z && b == base
+        ));
+        assert!(inst_uses_ymm(&lc.insts[3], false, true, true, false));
+
+        // Negative (C2_1): aliasing StoreImm between V128 zero stores blocks merge.
+        let mut lc_alias = make_lc(
+            true,
+            false,
+            vec![vzero, st128(0), MInst::StoreImm { sz: Sz::B, imm: 7, mem: AMode::Base { base, disp: 0 } }, st128(16)],
+        );
+        let mut dead_a = vec![false; lc_alias.insts.len()];
+        assert!(!merge_zero_stores_v256(&mut lc_alias, &[], &mut dead_a));
+
+        // Negative (C2_2): base-register redefinition between V128 zero stores blocks merge.
+        let mut lc_redef = make_lc(
+            true,
+            false,
+            vec![vzero, st128(0), MInst::MovImm { sz: Sz::Q, rd: base, value: 64 }, st128(16)],
+        );
+        let mut dead_r = vec![false; lc_redef.insts.len()];
+        assert!(!merge_zero_stores_v256(&mut lc_redef, &[], &mut dead_r));
+
+        // Negative (C2_3): intervening call clobbering upper YMM blocks merge.
+        let mut lc_call = make_lc(
+            true,
+            false,
+            vec![
+                vzero,
+                st128(0),
+                MInst::Call { target: forge_codegen::RelocTarget::Func(forge_ir::FuncId(0)), info: 0 },
+                st128(16),
+            ],
+        );
+        let infos = [CallInfo::default()];
+        let mut dead_c = vec![false; lc_call.insts.len()];
+        assert!(!merge_zero_stores_v256(&mut lc_call, &infos, &mut dead_c));
+
+        // Negative: has_volatile or !avx blocks merge.
+        let mut lc_vol = make_lc(true, true, vec![vzero, st128(0), st128(16)]);
+        let mut dead_v = vec![false; lc_vol.insts.len()];
+        assert!(!merge_zero_stores_v256(&mut lc_vol, &[], &mut dead_v));
+        let mut lc_noavx = make_lc(false, false, vec![vzero, st128(0), st128(16)]);
+        let mut dead_n = vec![false; lc_noavx.insts.len()];
+        assert!(!merge_zero_stores_v256(&mut lc_noavx, &[], &mut dead_n));
+    }
+
+    #[test]
+    fn wave27_encode_memcopy256_and_avx2_memset() {
+        let rr = Reg::preg;
+        // MemCopy256 emits 2x VEX.256 vmovups (load 0x10 + store 0x11) through ymm15.
+        let copy = MInst::MemCopy256 {
+            dst: AMode::Base { base: rr(RDI), disp: 0 },
+            src: AMode::Base { base: rr(RSI), disp: 0 },
+        };
+        let bytes = encode_inst_avx(&copy, false, true, false).unwrap();
+        assert_eq!(&bytes[..2], &[0xC5, 0x7C], "expected 2-byte VEX.256 prefix on vmovups ymm15 load: {bytes:02x?}");
+        assert_eq!(bytes[2], 0x10);
+        assert!(bytes.windows(2).any(|w| w == [0x7C, 0x11]), "expected vmovups ymm15 store: {bytes:02x?}");
+
+        // AVX2 MemInline::Set (64B) emits vpbroadcastq ymm15, xmm15 (0x59) + 2x 32B vmovups stores (T1_2b, T1_3).
+        let set64 = MInst::MemInline { kind: MemKind::Set, dst: rr(RDI), src: rr(RSI), len: 64 };
+        let sbytes = encode_inst_avx(&set64, false, true, false).unwrap();
+        assert!(
+            sbytes.windows(4).any(|w| w[0] == 0xC4 && w[2] == 0x7D && w[3] == 0x59),
+            "expected vpbroadcastq ymm15, xmm15: {sbytes:02x?}"
+        );
+        let st256_cnt = sbytes.windows(3).filter(|w| w == &[0xC5, 0x7C, 0x11]).count();
+        assert_eq!(st256_cnt, 2, "64B AVX2 memset should emit 2x 32B stores: {sbytes:02x?}");
+
+        // AVX MemInline::SetZero (64B) even with ymm=false emits 2x 32B stores (T1_2).
+        let z64 = MInst::MemInline { kind: MemKind::SetZero, dst: rr(RDI), src: rr(RAX), len: 64 };
+        let zbytes = encode_inst_avx(&z64, false, false, false).unwrap();
+        let z_cnt = zbytes.windows(3).filter(|w| w == &[0xC5, 0x7C, 0x11]).count();
+        assert_eq!(z_cnt, 2, "64B AVX SetZero should emit 2x 32B stores: {zbytes:02x?}");
+
+        // Under `-Oz` (`min_size = true`) on a non-YMM function, AVX memops stay 16B and do not dirty YMM.
+        assert_eq!(mem_copy_chunk(true, false, false, true), 16);
+        assert_eq!(mem_copy_chunk(true, true, false, true), 32);
+        let c32 = MInst::MemInline { kind: MemKind::Copy, dst: rr(RDI), src: rr(RSI), len: 32 };
+        let s32 = MInst::MemInline { kind: MemKind::Set, dst: rr(RDI), src: rr(RSI), len: 32 };
+        let z32 = MInst::MemInline { kind: MemKind::SetZero, dst: rr(RDI), src: rr(RAX), len: 32 };
+        assert!(!inst_uses_ymm(&c32, false, true, true, true));
+        assert!(!inst_uses_ymm(&s32, false, true, true, true));
+        assert!(!inst_uses_ymm(&z32, false, true, true, true));
+        assert!(inst_uses_ymm(&c32, true, true, true, true));
     }
 
 }

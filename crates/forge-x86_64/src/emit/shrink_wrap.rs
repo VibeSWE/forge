@@ -177,6 +177,13 @@ fn rewrite_pre_inst(
                 return false;
             }
         }
+        MInst::MemCopy256 { dst, src } => {
+            if !rewrite_amode(dst, callee_saved, alias, deferred_only)
+                || !rewrite_amode(src, callee_saved, alias, deferred_only)
+            {
+                return false;
+            }
+        }
         MInst::Ret { info }
             if infos[*info as usize].uses.iter().any(|p| is_forbidden_reg(p, callee_saved) || deferred_only.contains(p)) =>
         {
@@ -620,6 +627,12 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             {
                 return false;
             }
+            MInst::MemCopy256 { dst, src }
+                if matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
+                    || matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)) =>
+            {
+                return false;
+            }
             _ => {}
         }
         let mut bad = false;
@@ -733,6 +746,12 @@ pub(super) fn plan(
                 | MInst::AtomicRmwLoop { mem, .. }
                 | MInst::Prefetch { mem, .. }
                     if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::Spill(_)) =>
+                {
+                    return None;
+                }
+                MInst::MemCopy256 { dst, src }
+                    if matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
+                        || matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)) =>
                 {
                     return None;
                 }
@@ -1604,6 +1623,72 @@ mod tests {
             matches!(ret_pb.insts.last(), Some(&(_, MInst::Jump { target: 2 }))),
             "expected explicit Jump to fallthrough target 2, got {:?}",
             ret_pb.insts
+        );
+    }
+
+    #[test]
+    fn memcopy256_frame_operand_never_runs_before_prologue() {
+        let rax = Reg::preg(regs::RAX);
+        let rdi = Reg::preg(regs::RDI);
+        let rsi = Reg::preg(regs::RSI);
+        // Entry: `if p == null { return 0; }`.
+        // Block 1: copies 32 B from `*p` into stack slot 0, then `if x == 0 { return 1; }`.
+        // Block 1 writes to `AMode::Slot { slot: 0, off: 0 }`, so it MUST NOT become a
+        // pre-prologue guard block (before `sub rsp`), or the 32 B store corrupts the caller's frame.
+        let entry = [
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let copy_block = [
+            MInst::MemCopy256 {
+                dst: AMode::Slot { slot: 0, off: 0 },
+                src: AMode::Base { base: rdi, disp: 0 },
+            },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 3, not_taken: 4 },
+        ];
+        let early_ret0 = [MInst::MovImm { sz: Sz::Q, rd: rax, value: 0 }, MInst::Ret { info: 0 }];
+        let early_ret1 = [MInst::MovImm { sz: Sz::Q, rd: rax, value: 1 }, MInst::Ret { info: 0 }];
+        let body = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) =
+            build_lc(&[(0, &entry), (1, &copy_block), (2, &early_ret0), (3, &early_ret1), (4, &body)]);
+        let frame = test_frame();
+
+        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("entry guard must still shrink-wrap so block placement is checked");
+        let pre_ids: Vec<u32> = p.pre_blocks.iter().map(|pb| lc.mblocks[pb.orig_li].id).collect();
+        let post_ids: Vec<u32> = p.post_blocks.iter().map(|&li| lc.mblocks[li].id).collect();
+        assert!(
+            !pre_ids.contains(&1),
+            "block 1 with frame-addressed MemCopy256 must not be placed in pre_blocks: pre={pre_ids:?}, post={post_ids:?}"
+        );
+        assert_eq!(post_ids.first(), Some(&1), "block 1 must start post_blocks after prologue: post={post_ids:?}");
+        for pb in &p.pre_blocks {
+            for &(_, mi) in &pb.insts {
+                if let MInst::MemCopy256 { dst, src } = mi {
+                    assert!(
+                        !matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
+                            && !matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)),
+                        "frame-addressed MemCopy256 leaked into pre_blocks: {mi:?}"
+                    );
+                }
+            }
+        }
+
+        // Entry block with `InArg`-addressed MemCopy256 must also decline shrink-wrapping.
+        let entry_inarg = [
+            MInst::MemCopy256 {
+                dst: AMode::Base { base: rdi, disp: 0 },
+                src: AMode::InArg { off: 0 },
+            },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
+        ];
+        let ret_inarg = [MInst::MovImm { sz: Sz::Q, rd: rax, value: 0 }, MInst::Ret { info: 0 }];
+        let body_inarg = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc2, fwd2, live2) = build_lc(&[(0, &entry_inarg), (1, &ret_inarg), (2, &body_inarg)]);
+        assert!(
+            plan(&lc2, &frame, &fwd2, &[], &[], &live2).is_none(),
+            "entry block with InArg-addressed MemCopy256 must decline shrink-wrapping"
         );
     }
 }

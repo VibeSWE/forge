@@ -602,10 +602,20 @@ fn root_of(root: &[u32], v: Value) -> Option<Value> {
 }
 
 /// True when `lower_memop` lowers this constant-length `MemOp` directly to
-/// `MInst::Load`/`MInst::Store` using folded `AMode` operands.
-pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64, min_size: bool) -> bool {
+/// `MInst::Load`/`MInst::Store` or `MInst::MemCopy256` using folded `AMode` operands
+/// (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_1`, `T1_4`).
+pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64, min_size: bool, cold_or_opt_size: bool) -> bool {
     match kind {
-        MemOpKind::Copy => len > 0 && len <= if min_size { 32 } else { 8 * chunk },
+        MemOpKind::Copy => {
+            let cap = if min_size {
+                32
+            } else if cold_or_opt_size {
+                128
+            } else {
+                8 * chunk
+            };
+            len > 0 && len <= cap
+        }
         MemOpKind::Move => (16..=if min_size { 32 } else { 64 }).contains(&len),
         MemOpKind::Set => false,
     }
@@ -929,7 +939,7 @@ impl<'a> Lower<'a> {
                 .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name)),
             _ => false,
         };
-        let memop_chunk = u64::from(crate::emit::copy_chunk(c.ymm, c.zmm));
+        let memop_chunk = u64::from(crate::emit::mem_copy_chunk(c.avx, c.ymm, c.zmm, c.min_size));
         let const_val = |v: Value| -> Option<u64> {
             let k = root_of(&c.const_root, v)?;
             let InstData::Iconst { imm, .. } = *f.value_inst_data(k)? else { return None };
@@ -1017,7 +1027,9 @@ impl<'a> Lower<'a> {
                         c.other_uses[a.index()] -= 1;
                     }
                 } else if let InstData::MemOp { kind, args: [dst, src, len] } = *d
-                    && const_val(len).is_some_and(|n| memop_uses_amode(kind, n, memop_chunk, c.min_size))
+                    && const_val(len).is_some_and(|n| {
+                        memop_uses_amode(kind, n, memop_chunk, c.min_size, f.blocks[b.index()].cold || c.opt_size)
+                    })
                 {
                     for addr in [dst, src] {
                         let a = f.resolve(addr);

@@ -603,8 +603,10 @@ impl<'a> Lower<'a> {
         let load = |me: &Self, v: Value| -> Option<(Inst, Type, Value, i32)> {
             let i = f.value_inst(v)?;
             match *f.inst(i) {
-                InstData::Load { ty: ty @ (Type::I64 | Type::F64), flags, addr, offset }
-                    if !flags.contains(MemFlags::VOLATILE)
+                InstData::Load { ty, flags, addr, offset }
+                    if (matches!(ty, Type::I64 | Type::F64)
+                        || (ty == Type::V128 && me.c.avx && !me.c.min_size))
+                        && !flags.contains(MemFlags::VOLATILE)
                         && me.c.uses[v.index()] == 1
                         && me.c.inst_block[i.index()] == me.cur_block
                         && !me.c.fused[i.index()]
@@ -622,7 +624,8 @@ impl<'a> Lower<'a> {
             match (a, b) {
                 // Distinct IR stack slots may be colored to the same frame
                 // memory when their live ranges do not overlap, so never treat
-                // `(Slot(s1), Slot(s2))` as disjoint here.
+                // `(Slot(s1), Slot(s2))` or non-param `(Slot(s), Reg(v))` as
+                // disjoint (`wave27_memory_avx_memops_and_copies.lean` §3 `C3_2`).
                 (CopyBase::Slot(_), CopyBase::Reg(v)) | (CopyBase::Reg(v), CopyBase::Slot(_)) => {
                     matches!(f.value_def(v), ValueDef::Param(pb, _) if Some(pb) == entry)
                 }
@@ -641,18 +644,19 @@ impl<'a> Lower<'a> {
         };
         let Some((v_last, d, o)) = store(self, last) else { return false };
         let Some((l2, ty2, la2, lo2)) = load(self, v_last) else { return false };
+        let elem_bytes = i64::from(ty2.bytes());
         let (dst, o2) = self.copy_addr(d, o);
         let (src, lo2) = self.copy_addr(la2, lo2);
         // Address arithmetic and lifetime markers between stores emit no code
         // and do not advance `inst_color`, so skipping them here is sound
         // (and `disjoint_bases` never assumes distinct stack slots do not
         // share colored frame memory). Never skip an access, a call or a barrier.
-        let mut prev = insts[..k].iter().rev().take(96).copied().filter(|&i| !matches!(f.inst(i),
+        let prev = insts[..k].iter().rev().take(96).copied().filter(|&i| !matches!(f.inst(i),
             InstData::StackAddr { .. } | InstData::Iconst { .. } | InstData::Lifetime { .. }
             | InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. }));
-        let pair = |a: i32, b: i32, c: i32, d: i32| {
+        let pair_step = |step: i64, a: i32, b: i32, c: i32, d: i32| {
             let delta = i64::from(c) - i64::from(a);
-            delta.abs() == 8 && i64::from(d) - i64::from(b) == delta
+            delta.abs() == step && i64::from(d) - i64::from(b) == delta
         };
         #[derive(Clone, Copy)]
         struct CopyItem {
@@ -667,6 +671,9 @@ impl<'a> Lower<'a> {
         for si in prev.clone().take(15) {
             let Some((v, sd, so)) = store(self, si) else { break };
             let Some((li, lty, ls, lo)) = load(self, v) else { break };
+            if i64::from(lty.bytes()) != elem_bytes {
+                break;
+            }
             let (db, so) = self.copy_addr(sd, so);
             let (sb, lo) = self.copy_addr(ls, lo);
             if db != dst || sb != src {
@@ -675,13 +682,13 @@ impl<'a> Lower<'a> {
             run.push(CopyItem { st: si, ld: li, ty: lty, dst_off: so, src_off: lo });
         }
         run.reverse();
-        let slot_has_narrow_store = |me: &Self, slot: u32, lo_off: i32| -> bool {
+        let slot_has_narrow_store = |me: &Self, slot: u32, lo_off: i32, width: i64| -> bool {
             let Some(&m) = me.c.slot_narrow_mask.get(slot as usize) else { return false };
             if m == 0 {
                 return false;
             }
             let lo = i64::from(lo_off);
-            let hi = lo + 16;
+            let hi = lo + width;
             if (lo < 0 || hi > 63 * 8) && (m & (1u64 << 63)) != 0 {
                 return true;
             }
@@ -698,17 +705,15 @@ impl<'a> Lower<'a> {
             }
             false
         };
-        // Refuse to widen two 8-byte loads into a 16-byte `movups` when a
-        // preceding narrower (<= 8B) store to the same base overlaps
-        // `[src + lo_off .. +16)` (earlier in this block, or in another block
-        // to the same stack slot), preventing Zen 4 store-to-load forwarding
-        // stalls without disabling pairing after unrelated narrow stores.
-        let has_narrow_store_hazard = |me: &Self, lo_off: i32, ld1: Inst, ld2: Inst| -> bool {
+        // Refuse to widen loads into a `width`-byte (16 or 32) vector load when
+        // a preceding narrower (`< width`) store to the same base overlaps
+        // `[src + lo_off .. +width)`, preventing STLF stalls.
+        let has_narrow_store_hazard = |me: &Self, lo_off: i32, width: i64, ld1: Inst, ld2: Inst| -> bool {
             let Some(p1) = insts[..=k].iter().rposition(|&i| i == ld1) else { return true };
             let Some(p2) = insts[..=k].iter().rposition(|&i| i == ld2) else { return true };
             let min_ld_pos = p1.min(p2);
             let l0 = i64::from(lo_off);
-            let l1 = l0 + 16;
+            let l1 = l0 + width;
             for &prev_inst in insts[..min_ld_pos].iter().rev().take(256) {
                 match *f.inst(prev_inst) {
                     InstData::Call { .. }
@@ -723,7 +728,7 @@ impl<'a> Lower<'a> {
                         }
                         let s0 = i64::from(soff);
                         let s1 = s0 + sbytes;
-                        if sbytes >= 16 {
+                        if sbytes >= width {
                             if s0 <= l0 && s1 >= l1 {
                                 return false;
                             }
@@ -738,7 +743,7 @@ impl<'a> Lower<'a> {
                     | InstData::AtomicRmw { value, addr, .. }
                     | InstData::AtomicCas { replacement: value, addr, .. } => {
                         let sbytes = i64::from(f.value_type(value).bytes());
-                        if sbytes < 16 {
+                        if sbytes < width {
                             let (sb, soff) = me.copy_addr(f.resolve(addr), 0);
                             if sb != src {
                                 continue;
@@ -761,13 +766,14 @@ impl<'a> Lower<'a> {
                         }
                         let s0 = i64::from(soff);
                         let s1 = s0.saturating_add(n as i64);
-                        if n >= 16 && n % 16 == 0 {
+                        if n >= width as u64 && n % (width as u64) == 0 {
                             if s0 <= l0 && s1 >= l1 {
                                 return false;
                             }
                             continue;
                         }
-                        if n >= 16
+                        if width == 16
+                            && n >= 16
                             && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
                             && matches!(n % 16, 1 | 2 | 4 | 8)
                         {
@@ -789,7 +795,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if let CopyBase::Slot(slot) = src
-                && slot_has_narrow_store(me, slot, lo_off)
+                && slot_has_narrow_store(me, slot, lo_off, width)
             {
                 return true;
             }
@@ -800,10 +806,10 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             while i < run.len() {
                 if i + 1 < run.len()
-                    && pair(run[i].dst_off, run[i].src_off, run[i + 1].dst_off, run[i + 1].src_off)
+                    && pair_step(elem_bytes, run[i].dst_off, run[i].src_off, run[i + 1].dst_off, run[i + 1].src_off)
                 {
                     let (low, high) = if run[i].dst_off < run[i + 1].dst_off { (i, i + 1) } else { (i + 1, i) };
-                    if !has_narrow_store_hazard(me, run[low].src_off, run[low].ld, run[high].ld) {
+                    if !has_narrow_store_hazard(me, run[low].src_off, elem_bytes * 2, run[low].ld, run[high].ld) {
                         out.push((low, Some(high)));
                         i += 2;
                         continue;
@@ -813,6 +819,67 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             out
+        };
+        let address = |i: Inst| match *f.inst(i) {
+            InstData::Store { addr, offset, .. } | InstData::Load { addr, offset, .. } => (addr, i64::from(offset)),
+            _ => unreachable!(),
+        };
+        let emit_interleaved = |me: &mut Self, run: &[CopyItem], groups: &[(usize, Option<usize>)], can_widen_32: bool| {
+            let mut g = 0;
+            while g < groups.len() {
+                let (i, high) = groups[g];
+                if elem_bytes == 16 && high.is_some() {
+                    // Two contiguous 16B copies -> one 32B AVX `MemCopy256`
+                    // (`wave27_memory_avx_memops_and_copies.lean` §3 `T3_2_run_pair_widen_sound`, `T3_3_pair_copy_32B_sound`).
+                    let (la, loff) = address(run[i].ld);
+                    let lmem = me.amode(la, loff, run[i].ld);
+                    let (sa, soff) = address(run[i].st);
+                    let smem = me.amode(sa, soff, run[i].st);
+                    me.emit(MInst::MemCopy256 { dst: smem, src: lmem });
+                    g += 1;
+                    continue;
+                }
+                if elem_bytes == 8
+                    && can_widen_32
+                    && high.is_some()
+                    && g + 1 < groups.len()
+                    && groups[g + 1].1.is_some()
+                {
+                    let i2 = groups[g + 1].0;
+                    if pair_step(16, run[i].dst_off, run[i].src_off, run[i2].dst_off, run[i2].src_off) {
+                        let (lo_i, hi_i) = if run[i].dst_off < run[i2].dst_off { (i, i2) } else { (i2, i) };
+                        let safe_32 = (src != dst || run[lo_i].dst_off.abs_diff(run[lo_i].src_off) >= 32)
+                            && !has_narrow_store_hazard(me, run[lo_i].src_off, 32, run[lo_i].ld, run[hi_i].ld);
+                        if safe_32 {
+                            // Two adjacent 16B pairs (4x8B) -> one 32B AVX `MemCopy256`
+                            // (`wave27_memory_avx_memops_and_copies.lean` §3 `T3_2_run_pair_widen_sound`, `T3_3_pair_copy_32B_sound`).
+                            me.consume(address(run[hi_i].st).0);
+                            me.consume(address(run[hi_i].ld).0);
+                            let (la, loff) = address(run[lo_i].ld);
+                            let lmem = me.amode(la, loff, run[lo_i].ld);
+                            let (sa, soff) = address(run[lo_i].st);
+                            let smem = me.amode(sa, soff, run[lo_i].st);
+                            me.emit(MInst::MemCopy256 { dst: smem, src: lmem });
+                            g += 2;
+                            continue;
+                        }
+                    }
+                }
+                let (lop, sop, reg) = if high.is_some() {
+                    (LoadOp::V128, StoreOp::V128, me.new_vec())
+                } else {
+                    let ty = run[i].ty;
+                    let r = if matches!(ty, Type::F64 | Type::V128) { me.new_vec() } else { me.new_int() };
+                    (load_op(ty), store_op(ty), r)
+                };
+                let (la, loff) = address(run[i].ld);
+                let lmem = me.amode(la, loff, run[i].ld);
+                me.emit(MInst::Load { op: lop, rd: reg, mem: lmem });
+                let (sa, soff) = address(run[i].st);
+                let smem = me.amode(sa, soff, run[i].st);
+                me.emit(MInst::Store { op: sop, rs: reg, mem: smem });
+                g += 1;
+            }
         };
         if run.len() >= 2 {
             // Check whether every load in `run` can safely sink to `run[0].st`:
@@ -861,7 +928,7 @@ impl<'a> Lower<'a> {
                         let s1 = s0 + sbytes;
                         if run.iter().all(|r| {
                             let l0 = i64::from(r.src_off);
-                            s1 <= l0 || l0 + 8 <= s0
+                            s1 <= l0 || l0 + elem_bytes <= s0
                         }) {
                             continue;
                         }
@@ -874,29 +941,25 @@ impl<'a> Lower<'a> {
             while run.len() >= 2 && !loads_sinkable(self, &run) {
                 run.remove(0);
             }
+            // Interleave load/store pairs when source and destination are
+            // provably disjoint so only one vector register is live at a time.
+            let interleave = disjoint_bases(src, dst)
+                || (src == dst
+                    && run.iter().all(|r1| {
+                        let d0 = i64::from(r1.dst_off);
+                        run.iter().all(|r2| {
+                            let l0 = i64::from(r2.src_off);
+                            d0 + elem_bytes <= l0 || l0 + elem_bytes <= d0
+                        })
+                    }));
             let groups = pairs(self, &run);
-            if groups.iter().any(|g| g.1.is_some()) {
+            if groups.iter().any(|g| g.1.is_some()) && (elem_bytes == 8 || interleave) {
                 for r in &run {
                     self.fuse(r.ld);
                 }
                 for r in &run[..run.len() - 1] {
                     self.c.fused[r.st.index()] = true;
                 }
-                let address = |i: Inst| match *f.inst(i) {
-                    InstData::Store { addr, offset, .. } | InstData::Load { addr, offset, .. } => (addr, i64::from(offset)),
-                    _ => unreachable!(),
-                };
-                // Interleave load/store pairs when source and destination are
-                // provably disjoint so only one xmm register is live at a time.
-                let interleave = disjoint_bases(src, dst)
-                    || (src == dst
-                        && run.iter().all(|r1| {
-                            let d0 = i64::from(r1.dst_off);
-                            run.iter().all(|r2| {
-                                let l0 = i64::from(r2.src_off);
-                                d0 + 8 <= l0 || l0 + 8 <= d0
-                            })
-                        }));
                 for &(_, high) in &groups {
                     if let Some(h) = high {
                         self.consume(address(run[h].st).0);
@@ -904,21 +967,8 @@ impl<'a> Lower<'a> {
                     }
                 }
                 if interleave {
-                    for &(i, high) in &groups {
-                        let (lop, sop, reg) = if high.is_some() {
-                            (LoadOp::V128, StoreOp::V128, self.new_vec())
-                        } else {
-                            let ty = run[i].ty;
-                            let r = if ty == Type::F64 { self.new_vec() } else { self.new_int() };
-                            (load_op(ty), store_op(ty), r)
-                        };
-                        let (la, loff) = address(run[i].ld);
-                        let lmem = self.amode(la, loff, run[i].ld);
-                        self.emit(MInst::Load { op: lop, rd: reg, mem: lmem });
-                        let (sa, soff) = address(run[i].st);
-                        let smem = self.amode(sa, soff, run[i].st);
-                        self.emit(MInst::Store { op: sop, rs: reg, mem: smem });
-                    }
+                    let can_widen_32 = self.c.avx && !self.c.min_size;
+                    emit_interleaved(self, &run, &groups, can_widen_32);
                 } else {
                     let mut regs: SmallVec<[Reg; 8]> = SmallVec::new();
                     for &(i, high) in &groups {
@@ -944,28 +994,34 @@ impl<'a> Lower<'a> {
                 return true;
             }
         }
-        // Alternating: load, store `s1`, load (right before `last`), `last`.
-        if prev.next() != Some(l2) {
+        // Alternating: load `l1`, store `s1`, load `l2` (right before `last`), `last`.
+        // Merges 2x8B -> V128 or (under AVX, not `-Oz`) 2x16B -> `MemCopy256`
+        // (`wave27_memory_avx_memops_and_copies.lean` §3 `T3_1_pair_copy_2w_sound`, `C3_1`, `C3_2`).
+        let mut prev_alt = prev;
+        if prev_alt.next() != Some(l2) {
             return false;
         }
-        let Some(s1) = prev.next() else { return false };
+        let Some(s1) = prev_alt.next() else { return false };
         let Some((v1, a1, o1)) = store(self, s1) else { return false };
-        let Some((l1, _, la1, lo1)) = load(self, v1) else { return false };
+        let Some((l1, lty1, la1, lo1)) = load(self, v1) else { return false };
+        if i64::from(lty1.bytes()) != elem_bytes {
+            return false;
+        }
         let (db, do1) = self.copy_addr(a1, o1);
         let (sb, so1) = self.copy_addr(la1, lo1);
-        if db != dst || sb != src || !pair(do1, so1, o2, lo2) {
+        if db != dst || sb != src || !pair_step(elem_bytes, do1, so1, o2, lo2) {
             return false;
         }
         // The second load moves above the first store.
         if color(self, l1) + 1 != color(self, s1) || color(self, l2) != color(self, s1) {
             return false;
         }
-        let disjoint = (src == dst && lo2.abs_diff(do1) >= 8) || disjoint_bases(src, dst);
+        let disjoint = (src == dst && lo2.abs_diff(do1) >= elem_bytes as u32) || disjoint_bases(src, dst);
         if !disjoint {
             return false;
         }
         let low_src_off = if do1 < o2 { so1 } else { lo2 };
-        if has_narrow_store_hazard(self, low_src_off, l1, l2) {
+        if has_narrow_store_hazard(self, low_src_off, elem_bytes * 2, l1, l2) {
             return false;
         }
         self.fuse(l1);
@@ -973,12 +1029,16 @@ impl<'a> Lower<'a> {
         self.c.fused[s1.index()] = true;
         self.consume(la2);
         self.consume(d);
-        let x = self.new_vec();
-        let delta = if do1 < o2 { 0 } else { -8 };
+        let delta = if do1 < o2 { 0 } else { -elem_bytes };
         let lm = self.amode(la1, i64::from(lo1) + delta, l1);
-        self.emit(MInst::Load { op: LoadOp::V128, rd: x, mem: lm });
         let sm = self.amode(a1, i64::from(o1) + delta, s1);
-        self.emit(MInst::Store { op: StoreOp::V128, rs: x, mem: sm });
+        if elem_bytes == 16 {
+            self.emit(MInst::MemCopy256 { dst: sm, src: lm });
+        } else {
+            let x = self.new_vec();
+            self.emit(MInst::Load { op: LoadOp::V128, rd: x, mem: lm });
+            self.emit(MInst::Store { op: StoreOp::V128, rs: x, mem: sm });
+        }
         true
     }
 
@@ -5088,14 +5148,14 @@ impl<'a> Lower<'a> {
 
     fn lower_memop(&mut self, inst: Inst, kind: MemOpKind, args: [Value; 3]) -> R<()> {
         let [dst, src, len] = args;
-        let chunk = u64::from(crate::emit::copy_chunk(self.c.ymm, self.c.zmm));
-        // Inline `memcpy` (up to 8 * chunk bytes) and `memmove` (16..=64 bytes):
-        // fold base/index/displacement addressing via `amode`, and emit a
-        // non-overlapping scalar tail for power-of-two remainders (e.g. 8-byte
-        // `mov` tails for 24, 40, and 56-byte copies instead of overlapping
-        // 16-byte `movups`, which cause STLF stalls on Zen 4).
+        let chunk = u64::from(crate::emit::mem_copy_chunk(self.c.avx, self.c.ymm, self.c.zmm, self.c.min_size));
+        let cold = self.f.blocks.get(self.cur_block as usize).is_some_and(|b| b.cold) || self.c.opt_size;
+        // Inline `memcpy` (up to 8 * chunk bytes hot, 128B cold/-Os, 32B -Oz) and
+        // `memmove` (16..=64 bytes): fold base/index/displacement addressing via `amode`,
+        // and emit a non-overlapping scalar tail for power-of-two remainders
+        // (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_1`, `T1_4`, `C1_1`).
         if let Some(n) = self.iconst(len)
-            && super::memop_uses_amode(kind, n, chunk, self.c.min_size)
+            && super::memop_uses_amode(kind, n, chunk, self.c.min_size, cold)
         {
             self.consume(len);
             let n = n as i32;
@@ -5173,9 +5233,17 @@ impl<'a> Lower<'a> {
                 }
             } else {
                 for &(off, w) in &chunks {
-                    let (lop, sop, reg) = chunk_ops(self, w);
-                    self.emit(MInst::Load { op: lop, rd: reg, mem: offset_amode(smem, off).unwrap() });
-                    self.emit(MInst::Store { op: sop, rs: reg, mem: offset_amode(dmem, off).unwrap() });
+                    if w == 32 && !self.c.ymm && !self.c.zmm {
+                        // Non-YMM function with AVX: copy via `Frame::xscratch` so regalloc keeps 16B spills.
+                        self.emit(MInst::MemCopy256 {
+                            dst: offset_amode(dmem, off).unwrap(),
+                            src: offset_amode(smem, off).unwrap(),
+                        });
+                    } else {
+                        let (lop, sop, reg) = chunk_ops(self, w);
+                        self.emit(MInst::Load { op: lop, rd: reg, mem: offset_amode(smem, off).unwrap() });
+                        self.emit(MInst::Store { op: sop, rs: reg, mem: offset_amode(dmem, off).unwrap() });
+                    }
                 }
             }
             return Ok(());
@@ -5220,11 +5288,24 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // Remaining inline cases: 0-byte copies, <=15-byte memmove, and memset.
+        // Remaining inline cases: 0-byte copies, <=15-byte memmove, and memset
+        // (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_2`, `T1_2b`, `T1_3`).
+        let copy_cap = if self.c.min_size { 32 } else if cold { 128 } else { 8 * chunk };
+        let set_cap = if self.c.min_size {
+            32
+        } else if cold {
+            128
+        } else if self.iconst(src) == Some(0) {
+            8 * chunk
+        } else if self.c.avx2 {
+            256
+        } else {
+            128
+        };
         let inline = match (kind, self.iconst(len)) {
             (MemOpKind::Move, Some(n)) => n <= 16 && n != 3,
-            (MemOpKind::Copy, Some(n)) => n <= if self.c.min_size { 32 } else { 8 * chunk },
-            (MemOpKind::Set, Some(n)) => n <= if self.c.min_size { 32 } else { 128 },
+            (MemOpKind::Copy, Some(n)) => n <= copy_cap,
+            (MemOpKind::Set, Some(n)) => n <= set_cap,
             _ => false,
         };
         if inline {
@@ -7900,6 +7981,226 @@ block5:
         assert!(
             !sw128_insts.iter().any(|mi| matches!(mi, MInst::CmpImm { imm: 128, .. })),
             "switch_test must not emit CmpImm 128 for Below(128): {sw128_insts:?}"
+        );
+    }
+
+    #[test]
+    fn wave27_avx_inline_memops_size_and_memcopy256() {
+        let lower_with = |ir: &str, features: crate::X86Features| -> Vec<MInst> {
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_ref().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            c.set_features(features, false, false);
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c.insts
+        };
+        let avx2 = crate::X86Features { avx: true, avx2: true, ..Default::default() };
+        let sse2 = crate::X86Features::default();
+
+        // 256B memcpy under AVX (non-YMM function) -> 8x MemCopy256, no LibCall (T1_1, T1_4).
+        let copy256 = r#"
+func @c256(ptr, ptr) export {
+block0(dst: ptr, src: ptr):
+  n = iconst.i64 256
+  memcpy dst, src, n
+  return
+}
+"#;
+        let insts_avx = lower_with(copy256, avx2);
+        let mc256 = insts_avx.iter().filter(|i| matches!(i, MInst::MemCopy256 { .. })).count();
+        assert_eq!(mc256, 8, "256B memcpy under AVX should emit 8x MemCopy256: {insts_avx:?}");
+        assert!(!insts_avx.iter().any(|i| matches!(i, MInst::Call { .. })), "should not call libc memcpy: {insts_avx:?}");
+
+        // Under SSE2, 256B memcpy stays a libc Call (T1_4).
+        let insts_sse = lower_with(copy256, sse2);
+        assert!(insts_sse.iter().any(|i| matches!(i, MInst::Call { .. })), "SSE2 256B memcpy should call libc: {insts_sse:?}");
+        assert!(!insts_sse.iter().any(|i| matches!(i, MInst::MemCopy256 { .. })));
+
+        // Overlapping memmove (48B) must NEVER emit MemCopy256 (C1_1).
+        let move48 = r#"
+func @m48(ptr, ptr) export {
+block0(dst: ptr, src: ptr):
+  n = iconst.i64 48
+  memmove dst, src, n
+  return
+}
+"#;
+        let mv_avx = lower_with(move48, avx2);
+        assert!(!mv_avx.iter().any(|i| matches!(i, MInst::MemCopy256 { .. })), "memmove must not emit forward MemCopy256: {mv_avx:?}");
+
+        // 256B memset(0) and memset(0x5a) under AVX2 -> MemInline (T1_2, T1_2b, T1_3).
+        let set256 = r#"
+func @s256(ptr) export {
+block0(dst: ptr):
+  z = iconst.i8 0
+  v = iconst.i8 90
+  n = iconst.i64 256
+  memset dst, z, n
+  memset dst, v, n
+  return
+}
+"#;
+        let set_avx = lower_with(set256, avx2);
+        assert!(set_avx.iter().any(|i| matches!(i, MInst::MemInline { kind: MemKind::SetZero, len: 256, .. })), "{set_avx:?}");
+        assert!(set_avx.iter().any(|i| matches!(i, MInst::MemInline { kind: MemKind::Set, len: 256, .. })), "{set_avx:?}");
+        assert!(!set_avx.iter().any(|i| matches!(i, MInst::Call { .. })), "{set_avx:?}");
+
+        // Under `-Oz` (`min_size = true`) on a non-YMM function, 32B memcpy stays 16B (no MemCopy256).
+        let copy32 = r#"
+func @c32(ptr, ptr) export {
+block0(dst: ptr, src: ptr):
+  n = iconst.i64 32
+  memcpy dst, src, n
+  return
+}
+"#;
+        let mut m32 = forge_ir::parse::parse_module(copy32).unwrap();
+        forge_ir::verify::verify_module(&m32).unwrap();
+        m32.bodies[0].as_mut().unwrap().opt_size = forge_ir::OptSize::MinSize;
+        let mut c_oz = super::super::LowerCtx::default();
+        c_oz.set_features(avx2, false, false);
+        Lower { f: m32.bodies[0].as_ref().unwrap(), decls: &m32.decls, c: &mut c_oz, darwin: false, cur_block: 0, cur_pos: 0 }
+            .run()
+            .unwrap();
+        assert!(
+            !c_oz.insts.iter().any(|i| matches!(i, MInst::MemCopy256 { .. })),
+            "-Oz non-YMM 32B memcpy must not emit MemCopy256: {:?}",
+            c_oz.insts
+        );
+    }
+
+    #[test]
+    fn wave27_pair_copy_32b_widening_and_guards() {
+        let lower_avx = |ir: &str| -> Vec<MInst> {
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_ref().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            c.set_features(crate::X86Features { avx: true, avx2: true, ..Default::default() }, false, false);
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c.insts
+        };
+
+        // 1. Non-alternating 4x8B run from entry Param to stack slot widens to 1x MemCopy256 (T3_2, T3_3).
+        let run4x8 = r#"
+func @run4x8(ptr, ptr) export {
+  ss0 = slot 32 align 8
+block0(in_p: ptr, out_p: ptr):
+  s = stack_addr ss0
+  a0 = load.i64 in_p
+  a1 = load.i64 in_p+8
+  a2 = load.i64 in_p+16
+  a3 = load.i64 in_p+24
+  store a0, s
+  store a1, s+8
+  store a2, s+16
+  store a3, s+24
+  n32 = iconst.i64 32
+  memcpy out_p, s, n32
+  return
+}
+"#;
+        let insts = lower_avx(run4x8);
+        assert!(
+            insts.iter().any(|i| matches!(
+                i,
+                MInst::MemCopy256 {
+                    dst: AMode::Slot { slot: 0, off: 0 },
+                    ..
+                }
+            )),
+            "disjoint 4x8B run should widen to MemCopy256: {insts:?}"
+        );
+
+        // 2. Alternating 2x16B copy from entry Param to stack slot widens to 1x MemCopy256 (T3_1).
+        let alt2x16 = r#"
+func @alt2x16(ptr, ptr) export {
+  ss0 = slot 32 align 16
+block0(in_p: ptr, out_p: ptr):
+  s = stack_addr ss0
+  v0 = load.v128 in_p
+  store v0, s
+  v1 = load.v128 in_p+16
+  store v1, s+16
+  n32 = iconst.i64 32
+  memcpy out_p, s, n32
+  return
+}
+"#;
+        let insts_v128 = lower_avx(alt2x16);
+        assert!(
+            insts_v128.iter().any(|i| matches!(
+                i,
+                MInst::MemCopy256 {
+                    dst: AMode::Slot { slot: 0, off: 0 },
+                    ..
+                }
+            )),
+            "disjoint alternating 2x16B copy should widen to MemCopy256: {insts_v128:?}"
+        );
+
+        // 3. Distinct stack slots (Slot, Slot) in alternating copy do NOT pair (slot coloring safety, C3_2).
+        let alt_slots = r#"
+func @alt_slots(ptr, ptr) export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(in_p: ptr, out_p: ptr):
+  n32 = iconst.i64 32
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  memcpy p0, in_p, n32
+  a0 = load.i64 p0
+  store a0, p1
+  a1 = load.i64 p0+8
+  store a1, p1+8
+  memcpy out_p, p1, n32
+  return
+}
+"#;
+        let insts_ss = lower_avx(alt_slots);
+        assert!(
+            !insts_ss.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, mem: AMode::Slot { slot: 1, .. }, .. })),
+            "distinct stack slots must not pair in alternating path: {insts_ss:?}"
+        );
+
+        // 4. Non-entry-param pointer + stack slot (Slot, Reg) must NOT assume disjointness (slot coloring safety).
+        let loaded_ptr = r#"
+func @loaded_ptr(ptr, ptr) export {
+  ss0 = slot 16 align 8
+block0(pp: ptr, out_p: ptr):
+  p = load.i64 pp
+  s = stack_addr ss0
+  a0 = load.i64 p
+  store a0, s
+  a1 = load.i64 p+8
+  store a1, s+8
+  n16 = iconst.i64 16
+  memcpy out_p, s, n16
+  return
+}
+"#;
+        let insts_lp = lower_avx(loaded_ptr);
+        assert!(
+            !insts_lp.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, mem: AMode::Slot { slot: 0, .. }, .. })),
+            "non-param pointer + slot must not pair: {insts_lp:?}"
+        );
+
+        // 5. Overlapping alternating 2x16B copy (dst = src + 16) must NOT widen (C3_1).
+        let ov_2x16 = r#"
+func @ov_2x16(ptr) export {
+block0(p: ptr):
+  v0 = load.v128 p
+  store v0, p+16
+  v1 = load.v128 p+16
+  store v1, p+32
+  return
+}
+"#;
+        let insts_ov = lower_avx(ov_2x16);
+        assert!(
+            !insts_ov.iter().any(|i| matches!(i, MInst::MemCopy256 { .. })),
+            "overlapping 2x16B copy must not widen to MemCopy256: {insts_ov:?}"
         );
     }
 }
