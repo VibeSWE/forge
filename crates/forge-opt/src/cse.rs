@@ -237,21 +237,52 @@ pub(crate) fn compute_acyclic_umax(
                         valid.fill(false);
                         break;
                     };
-                    // Extract an edge-specific upper bound from a `brif` predecessor when
-                    // the two targets differ.
-                    let brif_cmp = match *f.inst(t) {
-                        InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
-                            let cond = f.resolve(cond);
-                            f.value_inst_data(cond).and_then(|d| match *d {
-                                InstData::Icmp { cc, args: [x, y] } => {
-                                    let eff_cc = if then_dest.block == b { cc } else { cc.inverse() };
-                                    Some((eff_cc, f.resolve(x), f.resolve(y)))
-                                }
-                                _ => None,
-                            })
+                    // Collect edge-specific upper-bound guards along the unique-predecessor
+                    // chain dominating `p -> b` (bounded depth <= 4; Lean Wave 30 T9–T11).
+                    let mut edge_cmps: SmallVec<[(IntCC, Value, Value); 4]> = SmallVec::new();
+                    let mut edge_zeros: SmallVec<[Value; 4]> = SmallVec::new();
+                    let mut walk_src = p;
+                    let mut walk_dst = b;
+                    let mut seen_walk: SmallVec<[Block; 5]> = SmallVec::new();
+                    seen_walk.push(b);
+                    for _ in 0..4 {
+                        if seen_walk.contains(&walk_src) {
+                            break;
                         }
-                        _ => None,
-                    };
+                        seen_walk.push(walk_src);
+                        let Some(wt) = f.terminator(walk_src) else { break };
+                        match *f.inst(wt) {
+                            InstData::Brif { cond, then_dest, else_dest } => {
+                                if then_dest.block != else_dest.block
+                                    && ((then_dest.block == walk_dst) ^ (else_dest.block == walk_dst))
+                                {
+                                    let on_then = then_dest.block == walk_dst;
+                                    let cond = f.resolve(cond);
+                                    if let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) {
+                                        let eff_cc = if on_then { cc } else { cc.inverse() };
+                                        edge_cmps.push((eff_cc, f.resolve(x), f.resolve(y)));
+                                    } else if !on_then {
+                                        edge_zeros.push(cond);
+                                    }
+                                }
+                            }
+                            InstData::Jump { .. } => {}
+                            _ => break,
+                        }
+                        if Some(walk_src) == entry {
+                            break;
+                        }
+                        let wpreds = cfg.preds(walk_src);
+                        if wpreds.len() != 1 {
+                            break;
+                        }
+                        let up = wpreds[0];
+                        if !visited.contains(up.index()) {
+                            break;
+                        }
+                        walk_dst = walk_src;
+                        walk_src = up;
+                    }
                     f.for_each_dest(t, |bc| {
                         if bc.block != b {
                             return;
@@ -266,7 +297,10 @@ pub(crate) fn compute_acyclic_umax(
                             let ty = f.value_type(params[k]);
                             let full = mask(ty, u128::MAX);
                             let mut bound = get(out, a);
-                            if let Some((cc, x, y)) = brif_cmp {
+                            if edge_zeros.contains(&a) {
+                                bound = 0;
+                            }
+                            for &(cc, x, y) in &edge_cmps {
                                 let clamp = |lhs: Value, c: IntCC, rhs: Value, bnd: u128| -> u128 {
                                     if lhs != a {
                                         return bnd;
@@ -334,6 +368,7 @@ pub(crate) fn compute_acyclic_umax(
                             | BinaryOp::Bor
                             | BinaryOp::Bxor
                             | BinaryOp::Iadd
+                            | BinaryOp::Isub
                             | BinaryOp::Smax,
                         ..
                     }
@@ -426,6 +461,11 @@ pub(crate) fn compute_acyclic_umax(
                             ma.checked_add(get(out, b_arg)).filter(|&s| s <= full).unwrap_or(full)
                         }
                     }
+                    // Wave 30.2 (Lean T8): `a = c ∧ umax(b) <= c ==> 0 <= c - b <= c` (no wrap).
+                    BinaryOp::Isub => match iconst_of(f, a) {
+                        Some((_, c)) if get(out, b_arg) <= c => c,
+                        _ => full,
+                    },
                     BinaryOp::Smax => {
                         let smax = crate::fold::signed_max_bits(ty);
                         let ma = get(out, a);
@@ -472,6 +512,7 @@ struct State<'a> {
     fact_conditions: u64,
     rel_bloom: u64,
     const_rel_bloom: u64,
+    singleton_bloom: u64,
     upper_bloom: u64,
     /// Known truth of condition values.
     facts: FxHashMap<Value, (bool, Block)>,
@@ -592,13 +633,97 @@ impl State<'_> {
         }
     }
     fn add_const_rel(&mut self, cc: IntCC, v: Value, k: u128, at: Block) {
-        self.const_rel_bloom |= condition_bit(v);
+        let bit = condition_bit(v);
+        self.const_rel_bloom |= bit;
+        if cc == IntCC::Eq {
+            self.singleton_bloom |= bit;
+        }
         let dt = self.dt;
         let facts = self.const_rel.entry(v).or_default();
         facts.retain(|(_, _, blk)| *blk == at || dt.is_none_or(|d| d.dominates(*blk, at)));
         if facts.len() < 4 && !facts.iter().any(|&(old_cc, old_k, _)| (old_cc, old_k) == (cc, k)) {
             facts.push((cc, k, at));
         }
+        // Unsigned `< 1` and `<= 0` are exact singleton `== 0`.
+        if (cc == IntCC::Ult && k == 1) || (cc == IntCC::Ule && k == 0) {
+            self.singleton_bloom |= bit;
+            let facts = self.const_rel.entry(v).or_default();
+            if facts.len() < 4 && !facts.iter().any(|&(old_cc, old_k, _)| (old_cc, old_k) == (IntCC::Eq, 0)) {
+                facts.push((IntCC::Eq, 0, at));
+            }
+        }
+    }
+    /// Returns a dominating exact constant `k` known for `v` at `cur` (Lean Wave 30 T18).
+    #[inline]
+    fn singleton_const(&self, v: Value, cur: Block) -> Option<u128> {
+        let bit = condition_bit(v);
+        if self.singleton_bloom & bit == 0 {
+            return None;
+        }
+        self.const_rel.get(&v)?.iter().find_map(|&(cc, k, blk)| {
+            (cc == IntCC::Eq && self.dominates(blk, cur)).then_some(k)
+        })
+    }
+    /// Tightest known unsigned upper bound for `v` valid at `cur`, combining
+    /// global SSA `umax` with dominating `const_rel` facts (`Eq`/`Ule`/`Ult`).
+    fn umax_at(&self, f: &Function, v: Value, cur: Block) -> Option<u128> {
+        let v = f.resolve(v);
+        let ty = f.value_type(v);
+        if !ty.is_int() {
+            return None;
+        }
+        let max = mask(ty, u128::MAX);
+        let mut best = self.tight_umax(f, v);
+        let bit = condition_bit(v);
+        if self.const_rel_bloom & bit != 0
+            && let Some(facts) = self.const_rel.get(&v)
+        {
+            for &(cc, k, blk) in facts {
+                if !self.dominates(blk, cur) {
+                    continue;
+                }
+                let hi = match cc {
+                    IntCC::Eq | IntCC::Ule => Some(k),
+                    IntCC::Ult => k.checked_sub(1),
+                    _ => None,
+                };
+                if let Some(hi) = hi
+                    && hi < max
+                {
+                    best = Some(best.map_or(hi, |cur_hi| cur_hi.min(hi)));
+                }
+            }
+        }
+        best
+    }
+    /// Wave 30.2 (Lean T13–T16): Narrow non-underflowing `(c - x) cc k` when `umax(x) <= c`.
+    fn record_sub_const_cmp(&mut self, f: &Function, cc: IntCC, sub_val: Value, k: u128, at: Block) {
+        if cc.is_signed() {
+            return;
+        }
+        let sub_val = f.resolve(sub_val);
+        let Some(&InstData::Binary { op: BinaryOp::Isub, args: [ca, xv] }) = f.value_inst_data(sub_val) else {
+            return;
+        };
+        let Some((ty, c)) = iconst_of(f, ca) else { return };
+        if !ty.is_int() || k > c {
+            return;
+        }
+        let xv = f.resolve(xv);
+        if !self.umax_at(f, xv, at).is_some_and(|m| m <= c) {
+            return;
+        }
+        let t = c - k;
+        let mapped_cc = match cc {
+            IntCC::Eq => IntCC::Eq,
+            IntCC::Ne => IntCC::Ne,
+            IntCC::Ult => IntCC::Ugt,
+            IntCC::Ule => IntCC::Uge,
+            IntCC::Ugt => IntCC::Ult,
+            IntCC::Uge => IntCC::Ule,
+            _ => return,
+        };
+        self.add_const_rel(mapped_cc, xv, t, at);
     }
     fn query_constant(&self, f: &Function, cc: IntCC, x: Value, k: u128, cur: Block) -> Option<bool> {
         let max = mask(f.value_type(x), u128::MAX);
@@ -877,8 +1002,21 @@ impl State<'_> {
             }
         };
         match (ka, kb) {
-            (None, Some((_, k))) => record_constant(cc, x, a, k),
-            (Some((_, k)), None) => record_constant(cc.swap(), y, b, k),
+            (None, Some((_, k))) => {
+                record_constant(cc, x, a, k);
+                self.record_sub_const_cmp(f, cc, x, k, at);
+                if a != x && !cc.is_signed() && k <= mask(f.value_type(a), u128::MAX) {
+                    self.record_sub_const_cmp(f, cc, a, k, at);
+                }
+            }
+            (Some((_, k)), None) => {
+                let sw = cc.swap();
+                record_constant(sw, y, b, k);
+                self.record_sub_const_cmp(f, sw, y, k, at);
+                if b != y && !sw.is_signed() && k <= mask(f.value_type(b), u128::MAX) {
+                    self.record_sub_const_cmp(f, sw, b, k, at);
+                }
+            }
             _ => {}
         }
         // The upper endpoint of a strict unsigned comparison is nonzero.
@@ -983,6 +1121,22 @@ impl State<'_> {
                     self.record_cmp(f, IntCC::Ule, f.resolve(args[1]), result, at);
                 } else {
                     self.record_cmp(f, IntCC::Ule, result, a, at);
+                }
+            }
+            // Wave 30.2 (Lean T16): direct `brif (c - x)` under non-underflow `umax(x) <= c`:
+            // true (`c - x != 0`) => `x <u c` (and `x == 0` when `c == 1`); false => `x == c`.
+            Some(InstData::Binary { op: BinaryOp::Isub, args: [ca, xv] }) => {
+                if let Some((ty, c)) = iconst_of(f, ca)
+                    && ty.is_int()
+                {
+                    let xv = f.resolve(xv);
+                    if self.umax_at(f, xv, at).is_some_and(|m| m <= c) {
+                        if truth {
+                            self.add_const_rel(IntCC::Ult, xv, c, at);
+                        } else {
+                            self.add_const_rel(IntCC::Eq, xv, c, at);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1621,6 +1775,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             fact_conditions: 0,
             rel_bloom: 0,
             const_rel_bloom: 0,
+            singleton_bloom: 0,
             upper_bloom: 0,
             facts: tables.facts,
             rel: tables.rel,
@@ -1803,6 +1958,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         fact_conditions: 0,
         rel_bloom: 0,
         const_rel_bloom: 0,
+        singleton_bloom: 0,
         upper_bloom: 0,
         facts: tables.facts,
         rel: tables.rel,
@@ -3294,6 +3450,9 @@ fn process_block(
                 if *alias_bloom != 0 {
                     resolve_args_bloom(f, inst, *alias_bloom);
                 }
+                // Branch-local substitution must not mutate a pooled `ValueList`
+                // or `SwitchData` shared with a sibling path.
+                unshare_inst_lists(f, inst);
                 f.map_args(inst, |v| subst.iter().find(|&&(o, _)| o == v).map_or(v, |&(_, n)| n));
                 if !*has_const_alias && subst.iter().any(|&(_, n)| const_of(f, n).is_some()) {
                     *has_const_alias = true;
@@ -3302,7 +3461,99 @@ fn process_block(
                 changed = true;
             }
         }
+        // Wave 30.2 (Lean T18): Scoped dominating singleton constant substitution on
+        // fixed-operand instructions (NEVER global aliasing, NEVER mutating shared ValueLists,
+        // NEVER touching Invoke adjacency).
+        if st.singleton_bloom != 0
+            && matches!(
+                d,
+                InstData::Binary { .. }
+                    | InstData::Unary { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Select { .. }
+                    | InstData::Load { .. }
+                    | InstData::Store { .. }
+            )
+        {
+            let mut csubst: SmallVec<[(Value, Value); 2]> = SmallVec::new();
+            let sb = st.singleton_bloom;
+            let mut cands: SmallVec<[(Value, Type, u128); 2]> = SmallVec::new();
+            f.for_each_arg(inst, |v| {
+                let v = f.resolve(v);
+                if sb & condition_bit(v) != 0
+                    && iconst_of(f, v).is_none()
+                    && !cands.iter().any(|&(o, _, _)| o == v)
+                    && let Some(k) = st.singleton_const(v, b)
+                {
+                    let ty = f.value_type(v);
+                    if ty.is_int() {
+                        cands.push((v, ty, k));
+                    }
+                }
+            });
+            for (v, ty, k) in cands {
+                if let Some((ci, cv)) = make_const(f, ty, k) {
+                    ensure_out!(idx);
+                    out.push(ci);
+                    csubst.push((v, cv));
+                }
+            }
+            if !csubst.is_empty() {
+                if *alias_bloom != 0 {
+                    resolve_args_bloom(f, inst, *alias_bloom);
+                }
+                f.map_args(inst, |v| csubst.iter().find(|&&(o, _)| o == v).map_or(v, |&(_, n)| n));
+                *has_const_alias = true;
+                d = *f.inst(inst);
+                changed = true;
+            }
+        }
         if d.is_pure() {
+            // Wave 30.2 (Lean T12): `Band(v, k) -> v` when `umax(v) = m` and `k` covers
+            // every bit up to `bitCover(m)`; plus `Isub(v, v) -> 0` exposed immediately after.
+            if let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = d
+                && f.value_type(x).is_int()
+            {
+                let mut folded_to: Option<Value> = None;
+                for (v, kv) in [(x, y), (y, x)] {
+                    if let Some((ty, k)) = iconst_of(f, kv)
+                        && let Some(m) = st.umax_at(f, v, b)
+                    {
+                        let full = mask(ty, u128::MAX);
+                        let cover = if m == 0 { 0 } else { (u128::MAX >> m.leading_zeros()) & full };
+                        if (k & cover) == cover {
+                            folded_to = Some(f.resolve(v));
+                            break;
+                        }
+                    }
+                }
+                if let Some(rep) = folded_to {
+                    ensure_out!(idx);
+                    let r = f.first_result(inst);
+                    f.replace_uses(r, rep);
+                    *alias_bloom |= 1u64 << (r.0 & 63);
+                    if !*has_const_alias && const_of(f, rep).is_some() {
+                        *has_const_alias = true;
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+            if let InstData::Binary { op: BinaryOp::Isub, args: [x, y] } = d
+                && x == y
+                && let ty = f.value_type(x)
+                && ty.is_int()
+                && let Some((ci, cv)) = make_const(f, ty, 0)
+            {
+                ensure_out!(idx);
+                out.push(ci);
+                let r = f.first_result(inst);
+                f.replace_uses(r, cv);
+                *alias_bloom |= 1u64 << (r.0 & 63);
+                *has_const_alias = true;
+                changed = true;
+                continue;
+            }
             // An operation on what the facts made constants is its value
             // (`!locked` under the branch that knows `locked`): no later
             // pass of the late pipeline would fold it.
@@ -6466,5 +6717,336 @@ block0(a: f32, b: f32):
         assert!(!f2.layout_insts().any(|(_, i)| matches!(*f2.inst(i), InstData::Load { .. })), "{f2:?}");
         let args2 = [Val::f32(-0.0), Val::f32(f32::from_bits(0x7fc0_1234))];
         forge_interp::check_refines(&run_outcome(&orig2, id2, &args2, 100), &run_outcome(&m2, id2, &args2, 100)).unwrap();
+    }
+
+    #[test]
+    fn wave30_umax_isub_bitcover_siphash_tail_and_negative_guards() {
+        use forge_interp::{Val, run_outcome};
+
+        // 1. Positive (SipHash tail + bit-cover + `Isub(v, v) -> 0`):
+        //    Structural IR checks (not string-based) verify both `Band` and `Isub(v, v)` disappear.
+        let siphash_tail = r#"
+func @f(i64) -> i64 export {
+block0(rem: i64):
+  c8 = iconst.i64 8
+  ok = icmp ult rem, c8
+  brif ok, block1, block4
+block1:
+  c7 = iconst.i64 7
+  rm = band rem, c7
+  need = isub c8, rm
+  c1 = iconst.i64 1
+  enough = icmp ule need, c1
+  brif enough, block2, block3
+block2:
+  z = isub rem, rem
+  ret_hi = iadd rm, z
+  return ret_hi
+block3:
+  left = isub c1, need
+  return left
+block4:
+  z0 = iconst.i64 0
+  return z0
+}
+"#;
+        let orig = forge_ir::parse::parse_module(siphash_tail).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f_opt = m.body(id).unwrap();
+        assert!(
+            !f_opt.layout_insts().any(|(_, i)| matches!(*f_opt.inst(i), InstData::Binary { op: BinaryOp::Band, .. })),
+            "rem & 7 should collapse via bit-cover"
+        );
+        assert!(
+            !f_opt.layout_insts().any(|(_, i)| matches!(*f_opt.inst(i), InstData::Binary { op: BinaryOp::Isub, args: [a, b] } if a == b)),
+            "isub(v, v) should fold to 0"
+        );
+        for x in 0..16i64 {
+            forge_interp::check_refines(&run_outcome(&orig, id, &[Val::i64(x)], 200), &run_outcome(&m, id, &[Val::i64(x)], 200)).unwrap();
+        }
+
+        // 2. Positive (all 6 unsigned `(c - x) cc k` predicates individually driving branches
+        //    and folding downstream redundant comparisons, plus `brif (c - x)` and `k > c` boundary).
+        let preds = [
+            ("eq", "eq", "eq", 5i64),
+            ("ne", "ne", "ne", 5i64),
+            ("ult", "ult", "ugt", 5i64),
+            ("ule", "ule", "uge", 5i64),
+            ("ugt", "ugt", "ult", 5i64),
+            ("uge", "uge", "ule", 5i64),
+        ];
+        for &(name, sub_cc, x_cc, expected_t) in &preds {
+            let src = format!(r#"
+func @sub_{name}(i64) -> i64 export {{
+block0(x: i64):
+  c8 = iconst.i64 8
+  ok = icmp ule x, c8
+  brif ok, block1, block3
+block1:
+  d = isub c8, x
+  c3 = iconst.i64 3
+  p = icmp {sub_cc} d, c3
+  brif p, block2, block3
+block2:
+  ct = iconst.i64 {expected_t}
+  q = icmp {x_cc} x, ct
+  r = uext.i64 q
+  return r
+block3:
+  z = iconst.i64 99
+  return z
+}}
+"#);
+            let orig_p = forge_ir::parse::parse_module(&src).unwrap();
+            let mut mp = orig_p.clone();
+            let idp = mp.decls.func_by_name(&format!("sub_{name}")).unwrap();
+            let cxp = PassCtx { decls: &mp.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(cse(mp.bodies[idp.index()].as_mut().unwrap(), &cxp));
+            forge_ir::verify::verify_module(&mp).unwrap();
+            let fp = mp.body(idp).unwrap();
+            let b2_icmps = fp.blocks[2].insts.iter().filter(|&&i| matches!(*fp.inst(i), InstData::Icmp { .. })).count();
+            assert_eq!(b2_icmps, 0, "sub_{name} must fold implied comparison in block2");
+            for x in 0..12i64 {
+                forge_interp::check_refines(&run_outcome(&orig_p, idp, &[Val::i64(x)], 200), &run_outcome(&mp, idp, &[Val::i64(x)], 200)).unwrap();
+            }
+        }
+
+        // 2b. Direct `brif (c - x)` under `x <= c` folds `x < c` on true branch and `x == c` on false branch.
+        let brif_sub_src = r#"
+func @brif_sub(i64) -> i64 export {
+block0(x: i64):
+  c8 = iconst.i64 8
+  ok = icmp ule x, c8
+  brif ok, block1, block4
+block1:
+  d = isub c8, x
+  brif d, block2, block3
+block2:
+  lt8 = icmp ult x, c8
+  r2 = uext.i64 lt8
+  return r2
+block3:
+  eq8 = icmp eq x, c8
+  r3 = uext.i64 eq8
+  return r3
+block4:
+  z = iconst.i64 7
+  return z
+}
+"#;
+        let orig_bs = forge_ir::parse::parse_module(brif_sub_src).unwrap();
+        let mut mbs = orig_bs.clone();
+        let idbs = mbs.decls.func_by_name("brif_sub").unwrap();
+        let cxbs = PassCtx { decls: &mbs.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(mbs.bodies[idbs.index()].as_mut().unwrap(), &cxbs));
+        forge_ir::verify::verify_module(&mbs).unwrap();
+        let fbs = mbs.body(idbs).unwrap();
+        assert!(!fbs.blocks[2].insts.iter().any(|&i| matches!(*fbs.inst(i), InstData::Icmp { .. })));
+        assert!(!fbs.blocks[3].insts.iter().any(|&i| matches!(*fbs.inst(i), InstData::Icmp { .. })));
+        for x in 0..12i64 {
+            forge_interp::check_refines(&run_outcome(&orig_bs, idbs, &[Val::i64(x)], 200), &run_outcome(&mbs, idbs, &[Val::i64(x)], 200)).unwrap();
+        }
+
+        // 2c. Explicit `k > c` boundary on `(c - x) cc k` (`c = 8, k = 10`):
+        //     `record_sub_const_cmp` must NOT underflow `c - k`, while `query_constant`
+        //     still preserves exact semantics (`8 - x <= 8 < 10`).
+        let k_gt_c_src = r#"
+func @sub_k_gt_c(i64) -> i64 export {
+block0(x: i64):
+  c8 = iconst.i64 8
+  ok = icmp ule x, c8
+  brif ok, block1, block4
+block1:
+  d = isub c8, x
+  c10 = iconst.i64 10
+  gt = icmp ugt d, c10
+  brif gt, block2, block3
+block2:
+  r2 = iconst.i64 111
+  return r2
+block3:
+  le = icmp ule d, c10
+  r3 = uext.i64 le
+  return r3
+block4:
+  z = iconst.i64 99
+  return z
+}
+"#;
+        let orig_kgt = forge_ir::parse::parse_module(k_gt_c_src).unwrap();
+        let mut mkgt = orig_kgt.clone();
+        let idkgt = mkgt.decls.func_by_name("sub_k_gt_c").unwrap();
+        let cxkgt = PassCtx { decls: &mkgt.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = cse(mkgt.bodies[idkgt.index()].as_mut().unwrap(), &cxkgt);
+        forge_ir::verify::verify_module(&mkgt).unwrap();
+        for x in 0..14i64 {
+            forge_interp::check_refines(&run_outcome(&orig_kgt, idkgt, &[Val::i64(x)], 200), &run_outcome(&mkgt, idkgt, &[Val::i64(x)], 200)).unwrap();
+        }
+
+        // 3. Positive (scoped dominating singleton substitution: true branch folds `x + 5 -> 10`, sibling keeps `iadd`).
+        let singleton_src = r#"
+func @h(i64) -> i64 export {
+block0(x: i64):
+  c5 = iconst.i64 5
+  eq5 = icmp eq x, c5
+  brif eq5, block1, block2
+block1:
+  a = iadd x, c5
+  return a
+block2:
+  b = iadd x, c5
+  return b
+}
+"#;
+        let orig3 = forge_ir::parse::parse_module(singleton_src).unwrap();
+        let mut m3 = orig3.clone();
+        let id3 = m3.decls.func_by_name("h").unwrap();
+        let cx3 = PassCtx { decls: &m3.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(m3.bodies[id3.index()].as_mut().unwrap(), &cx3));
+        forge_ir::verify::verify_module(&m3).unwrap();
+        let f3 = m3.body(id3).unwrap();
+        assert!(!f3.blocks[1].insts.iter().any(|&i| matches!(*f3.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })));
+        assert!(f3.blocks[2].insts.iter().any(|&i| matches!(*f3.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })));
+        for x in 0..10i64 {
+            forge_interp::check_refines(&run_outcome(&orig3, id3, &[Val::i64(x)], 100), &run_outcome(&m3, id3, &[Val::i64(x)], 100)).unwrap();
+        }
+
+        // 4. Positive (`m = 0` bit-cover and `i128` bit-cover).
+        let zero_and_i128_src = r#"
+func @m0_i128(i32) -> i128 export {
+block0(x: i32):
+  z = iconst.i32 0
+  zm = band x, z
+  zm2 = band zm, z
+  w = uext.i128 x
+  mask32 = iconst.i128 4294967295
+  wm = band w, mask32
+  z128 = uext.i128 zm2
+  res = bor wm, z128
+  return res
+}
+"#;
+        let orig_zi = forge_ir::parse::parse_module(zero_and_i128_src).unwrap();
+        let mut mzi = orig_zi.clone();
+        let idzi = mzi.decls.func_by_name("m0_i128").unwrap();
+        let cxzi = PassCtx { decls: &mzi.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(mzi.bodies[idzi.index()].as_mut().unwrap(), &cxzi));
+        forge_ir::verify::verify_module(&mzi).unwrap();
+        let fzi = mzi.body(idzi).unwrap();
+        let i128_bands = fzi.layout_insts().filter(|&(_, i)| {
+            matches!(*fzi.inst(i), InstData::Binary { op: BinaryOp::Band, args: [a, _] } if fzi.value_type(a) == Type::I128)
+        }).count();
+        assert_eq!(i128_bands, 0, "i128 mask32 covering uext.i128(i32) must collapse");
+        for x in [0i32, 1, -1, i32::MAX, i32::MIN] {
+            forge_interp::check_refines(&run_outcome(&orig_zi, idzi, &[Val::i32(x)], 100), &run_outcome(&mzi, idzi, &[Val::i32(x)], 100)).unwrap();
+        }
+
+        // 5. Negative (Astra 6 non-constant-left `Isub` underflow with globally bounded SSA operands):
+        //    `a = x & 7` (global umax = 7), `b = y & 7` (global umax = 7), `d = a - b`, `r = d & 15`.
+        //    `compute_acyclic_umax` MUST NOT bound `d` because `0 - 1` wraps to `u64::MAX`.
+        let neg_isub = r#"
+func @neg_global(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  c7 = iconst.i64 7
+  a = band x, c7
+  b = band y, c7
+  d = isub a, b
+  c15 = iconst.i64 15
+  r = band d, c15
+  return r
+}
+"#;
+        let orig4 = forge_ir::parse::parse_module(neg_isub).unwrap();
+        let mut m4 = orig4.clone();
+        let id4 = m4.decls.func_by_name("neg_global").unwrap();
+        let cx4 = PassCtx { decls: &m4.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = cse(m4.bodies[id4.index()].as_mut().unwrap(), &cx4);
+        forge_ir::verify::verify_module(&m4).unwrap();
+        let f4 = m4.body(id4).unwrap();
+        let band_cnt = f4.layout_insts().filter(|&(_, i)| matches!(*f4.inst(i), InstData::Binary { op: BinaryOp::Band, .. })).count();
+        assert_eq!(band_cnt, 3, "non-const-left isub must keep outer band:\n{}", forge_ir::print::function_to_string(f4, None));
+        forge_interp::check_refines(
+            &run_outcome(&orig4, id4, &[Val::i64(0), Val::i64(1)], 100),
+            &run_outcome(&m4, id4, &[Val::i64(0), Val::i64(1)], 100),
+        ).unwrap();
+
+        // 6. Negative (join bypasses guard, WITH non-entry block params so `compute_acyclic_umax`
+        //    actually runs the unique-predecessor walk): `block2(p)` merges an unguarded edge from
+        //    `block0` and a guarded edge (`x < 8`) from `block1`, then jumps to `block4(p)`.
+        //    The unique-pred walk MUST stop at `block2` and keep `band p, 7` intact.
+        let neg_join = r#"
+func @neg_join(i64, i64) -> i64 export {
+block0(x: i64, c: i64):
+  c8 = iconst.i64 8
+  brif c, block1, block2(x)
+block1:
+  ok = icmp ult x, c8
+  brif ok, block2(x), block3
+block2(p: i64):
+  jump block4(p)
+block4(q: i64):
+  c7 = iconst.i64 7
+  r = band q, c7
+  return r
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let orig_j = forge_ir::parse::parse_module(neg_join).unwrap();
+        let mut mj = orig_j.clone();
+        let idj = mj.decls.func_by_name("neg_join").unwrap();
+        let cxj = PassCtx { decls: &mj.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = cse(mj.bodies[idj.index()].as_mut().unwrap(), &cxj);
+        forge_ir::verify::verify_module(&mj).unwrap();
+        assert!(mj.body(idj).unwrap().layout_insts().any(|(_, i)| matches!(*mj.body(idj).unwrap().inst(i), InstData::Binary { op: BinaryOp::Band, .. })));
+        forge_interp::check_refines(
+            &run_outcome(&orig_j, idj, &[Val::i64(15), Val::i64(0)], 100),
+            &run_outcome(&mj, idj, &[Val::i64(15), Val::i64(0)], 100),
+        ).unwrap();
+
+        // 7. P0-1 regression (Astra 6 shared `ValueList` under branch-local select substitution
+        //    exposed by Wave 30 `Band` elimination): two `Return` blocks explicitly share ONE
+        //    pooled `ValueList` handle `[s]`; branch-local substitution MUST unshare before writing.
+        let shared_ret_src = r#"
+func @shared_sel(i64, i64, i64, i64) -> i64 export {
+block0(x: i64, y: i64, a: i64, b: i64):
+  p = icmp ult x, y
+  c1 = iconst.i8 1
+  d = band p, c1
+  s = select d, a, b
+  brif p, block1, block2
+block1:
+  return s
+block2:
+  return s
+}
+"#;
+        let mut orig_sr = forge_ir::parse::parse_module(shared_ret_src).unwrap();
+        let idsr = orig_sr.decls.func_by_name("shared_sel").unwrap();
+        {
+            let f = orig_sr.bodies[idsr.index()].as_mut().unwrap();
+            let r1 = f.blocks[1].insts[0];
+            let r2 = f.blocks[2].insts[0];
+            if let InstData::Return { args } = f.insts[r1.index()] {
+                // Force both returns to share the exact same pooled `ValueList` handle.
+                f.insts[r2.index()] = InstData::Return { args };
+            }
+        }
+        let mut msr = orig_sr.clone();
+        let cxsr = PassCtx { decls: &msr.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(msr.bodies[idsr.index()].as_mut().unwrap(), &cxsr));
+        forge_ir::verify::verify_module(&msr).unwrap();
+        // Both branches must return their own arm (`a` when `x < y`, `b` when `x >= y`).
+        for &(x, y, a, b) in &[(1, 5, 111, 222), (5, 1, 111, 222), (3, 3, 111, 222)] {
+            forge_interp::check_refines(
+                &run_outcome(&orig_sr, idsr, &[Val::i64(x), Val::i64(y), Val::i64(a), Val::i64(b)], 100),
+                &run_outcome(&msr, idsr, &[Val::i64(x), Val::i64(y), Val::i64(a), Val::i64(b)], 100),
+            ).unwrap();
+        }
     }
 }

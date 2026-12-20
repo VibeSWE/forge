@@ -47,6 +47,16 @@ const MAX_COST: usize = 8;
 /// Instructions of the kept part that the rest comes back to, and that both
 /// halves therefore hold.
 const MAX_SHARED: usize = 0;
+/// Wave 30.4 Tier A: tiny acyclic shared return tail (`keep ∩ rest` successor-closed).
+const MAX_ACYCLIC_TAIL_SHARED: usize = 10;
+const MAX_ACYCLIC_TAIL_COST: usize = 18;
+/// Wave 30.4 Tier B: all-cold multi-exit acyclic cold-recovery tail (e.g.
+/// `String::write_char` / UTF-8 / varint / buffer encoders whose slow exits
+/// are all `#[cold]` grow/panic blocks). Duplicated code lives strictly inside
+/// the cold `.slow` outline.
+const MAX_COLD_TAIL_WAYS: usize = 8;
+const MAX_COLD_TAIL_SHARED: usize = 96;
+const MAX_COLD_TAIL_COST: usize = 128;
 /// What a split may cost: [`MAX_COST`] and [`MAX_SHARED`].
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
@@ -152,6 +162,10 @@ struct Plan {
     home: Vec<Block>,
     /// Instructions both halves hold, instructions kept, cold targets.
     shape: (usize, usize, usize),
+    /// Whether every outlined target is cold (marks `.slow` cold).
+    all_cold: bool,
+    /// Shared blocks (`keep ∩ rest`) duplicated into both halves (for PGO count partitioning).
+    shared_blocks: Vec<Block>,
 }
 
 /// A value any block can compute again: a constant or an address.
@@ -313,28 +327,23 @@ fn is_sret_copy_value(f: &Function, entry: Block, v: Value) -> bool {
 }
 
 /// Whether `rest` contains a cycle (a loop in the outlined body).
+/// Caches each frame's successor list once to guarantee `O(V + E)` time even
+/// on large `Switch` terminators.
 fn rest_has_cycle(f: &Function, rest: &BitSet) -> bool {
     let n = f.blocks.len();
     // 0 = unvisited, 1 = on DFS stack, 2 = finished
     let mut state = vec![0u8; n];
-    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, smallvec::SmallVec<[Block; 2]>, usize)> = Vec::new();
     for start in rest.iter() {
         if state[start] != 0 {
             continue;
         }
         state[start] = 1;
-        stack.push((start, 0));
-        while let Some((b, si)) = stack.last_mut() {
-            let b = *b;
-            let mut next_succ = None;
-            for (idx, s) in f.successors(Block::new(b)).into_iter().enumerate() {
-                if idx == *si {
-                    next_succ = Some(s.index());
-                    *si += 1;
-                    break;
-                }
-            }
-            if let Some(s) = next_succ {
+        stack.push((start, f.successors(Block::new(start)), 0));
+        while let Some((b, succs, si)) = stack.last_mut() {
+            if *si < succs.len() {
+                let s = succs[*si].index();
+                *si += 1;
                 if !rest.contains(s) {
                     continue;
                 }
@@ -342,17 +351,56 @@ fn rest_has_cycle(f: &Function, rest: &BitSet) -> bool {
                     1 => return true,
                     0 => {
                         state[s] = 1;
-                        stack.push((s, 0));
+                        stack.push((s, f.successors(Block::new(s)), 0));
                     }
                     _ => {}
                 }
             } else {
-                state[b] = 2;
+                state[*b] = 2;
                 stack.pop();
             }
         }
     }
     false
+}
+
+/// Whether `keep ∩ rest` is a strictly acyclic, successor-closed return tail
+/// and `keep` itself is acyclic (Wave 30.4, Lean `T25` / `T29`).
+///
+/// Specifically:
+/// * `keep` contains no cycle (`!rest_has_cycle(f, keep)`),
+/// * every block `b ∈ keep ∩ rest` has every successor also in `keep ∩ rest`
+///   (so execution never re-enters `rest \ keep` from the shared tail, preventing
+///   mixed `keep <-> rest` loops), and has a valid `Return` / branch terminator
+///   (never `Trap` or `Invoke`, which cannot be in `keep` anyway).
+fn shared_tail_valid(f: &Function, keep: &BitSet, rest: &BitSet) -> bool {
+    if rest_has_cycle(f, keep) {
+        return false;
+    }
+    let mut any_shared = false;
+    for b in keep.iter() {
+        if !rest.contains(b) {
+            continue;
+        }
+        any_shared = true;
+        let blk = Block::new(b);
+        let Some(term) = f.terminator(blk) else {
+            return false;
+        };
+        if !matches!(
+            f.inst(term),
+            InstData::Return { .. } | InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }
+        ) {
+            return false;
+        }
+        for s in f.successors(blk) {
+            let si = s.index();
+            if !(keep.contains(si) && rest.contains(si)) {
+                return false;
+            }
+        }
+    }
+    any_shared
 }
 
 /// Reject splitting functions whose outlined `rest` is non-cold and whose kept
@@ -361,7 +409,15 @@ fn rest_has_cycle(f: &Function, rest: &BitSet) -> bool {
 /// the common body into a distant `.slow` symbol hurts iTLB and adds a tail
 /// call on the hot path, while machine-level shrink-wrapping already avoids
 /// the prologue/epilogue on the early return in place.
-fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: &BitSet, rest: &BitSet, targets: &[Block]) -> bool {
+fn is_trivial_early_exit(
+    f: &Function,
+    decls: &ModuleDecls,
+    entry: Block,
+    keep: &BitSet,
+    rest: &BitSet,
+    targets: &[Block],
+    inspect_shared_tail: bool,
+) -> bool {
     if targets.iter().all(|&t| target_is_cold(f, decls, t)) {
         return false;
     }
@@ -426,7 +482,7 @@ fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: 
     let is_entry_param = |v: Value| derives_from_entry_param(f, entry, v, 6);
     let mut has_trivial_store = false;
     for b in keep.iter() {
-        if reaches_rest.contains(b) || rest.contains(b) {
+        if reaches_rest.contains(b) || (!inspect_shared_tail && rest.contains(b)) {
             continue;
         }
         for &i in f.block_insts(Block::new(b)) {
@@ -532,7 +588,12 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
             }
         }
     }
-    if ways == 0 || 3 * ways > budget.cost {
+    let max_allowed_ways_cost = if budget.cost >= MAX_COST {
+        budget.cost.max(MAX_COLD_TAIL_COST)
+    } else {
+        budget.cost
+    };
+    if ways == 0 || 3 * ways > max_allowed_ways_cost {
         return Err(if ways == 0 { "nothing needs a frame" } else { "costs too much" });
     }
     let targets: Vec<Block> = f.layout.iter().copied().filter(|b| rest.contains(b.index())).collect();
@@ -545,7 +606,23 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
         }
     }
     let shared = keep.iter().filter(|&b| rest.contains(b)).map(|b| f.blocks[b].insts.len()).sum::<usize>();
-    if shared + 3 * targets.len() > budget.cost || shared > budget.shared {
+    let all_cold = targets.iter().all(|&t| target_is_cold(f, decls, t));
+    let within_base = shared + 3 * targets.len() <= budget.cost && shared <= budget.shared;
+    let sw_applies = shrink_wrap_applies(f, shrink_wrap);
+    let acyclic_tail_split = !within_base
+        && budget.cost >= MAX_COST
+        && shared > 0
+        && shared_tail_valid(f, &keep, &rest)
+        && ((shared <= MAX_ACYCLIC_TAIL_SHARED
+            && shared + 3 * targets.len() <= MAX_ACYCLIC_TAIL_COST
+            && (targets.len() >= 2 || !sw_applies))
+            || (all_cold
+                && targets.len() >= 2
+                && targets.len() <= MAX_COLD_TAIL_WAYS
+                && shared <= MAX_COLD_TAIL_SHARED
+                && shared + 3 * targets.len() <= MAX_COLD_TAIL_COST
+                && !rest_has_cycle(f, &rest)));
+    if !within_base && !acyclic_tail_split {
         return Err("costs too much");
     }
     // The rest must be what needs the frame; a function whose calls are all
@@ -553,7 +630,7 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     if !rest.iter().any(|b| bad.contains(b) || f.blocks[b].insts.iter().any(|&i| needs_frame(f, i))) {
         return Err("nothing needs a frame");
     }
-    if shrink_wrap_applies(f, shrink_wrap) && is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets) {
+    if sw_applies && is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets, acyclic_tail_split) {
         return Err("trivial early exit");
     }
     let shape = (shared, keep.iter().map(|b| f.blocks[b].insts.len()).sum::<usize>(), targets.iter().filter(|t| f.blocks[t.index()].cold).count());
@@ -734,7 +811,8 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
             *j = renum[*j];
         }
     }
-    Ok(Plan { targets, rest, params, live, xfer, remat: again, home, shape })
+    let shared_blocks: Vec<Block> = keep.iter().filter(|&b| rest.contains(b)).map(Block::new).collect();
+    Ok(Plan { targets, rest, params, live, xfer, remat: again, home, shape, all_cold, shared_blocks })
 }
 
 fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
@@ -859,6 +937,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                 new.splice(at..at, prep);
             }
             if !subst.is_empty() {
+                unshare_inst_lists(&mut g, i);
                 g.map_args(i, |a| subst.iter().find(|l| l.0 == a).map_or(a, |l| l.1));
             }
             new.push(i);
@@ -1106,20 +1185,47 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         }
         let (mut g, slots) = slow_half(&f, &p, &name);
         if f.pgo_entry_count.is_some() {
-            let slow_cnt: u64 = p
-                .targets
-                .iter()
-                .map(|&t| f.pgo_block_counts.get(t.index()).copied().unwrap_or(0))
-                .fold(0u64, u64::saturating_add);
-            g.pgo_entry_count = Some(slow_cnt);
-            if slow_cnt == 0 {
-                g.pgo_block_counts = vec![0; g.blocks.len()];
+            let mut has_unknown = false;
+            let mut slow_cnt: u64 = 0;
+            for &t in &p.targets {
+                let c = f.pgo_block_counts.get(t.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                if c == crate::pgo::PGO_COUNT_UNKNOWN {
+                    has_unknown = true;
+                } else {
+                    slow_cnt = slow_cnt.saturating_add(c).min(crate::pgo::PGO_COUNT_MAX);
+                }
+            }
+            if has_unknown {
+                g.pgo_entry_count = None;
+                g.pgo_block_counts.clear();
+            } else {
+                g.pgo_entry_count = Some(slow_cnt);
+                if slow_cnt == 0 {
+                    g.pgo_block_counts = vec![0; g.blocks.len()];
+                } else {
+                    // Partition shared-tail block counts between fast and slow
+                    // halves so neither copy double-counts total executions.
+                    for &sb in &p.shared_blocks {
+                        let bi = sb.index();
+                        if let Some(&c) = f.pgo_block_counts.get(bi)
+                            && c != crate::pgo::PGO_COUNT_UNKNOWN
+                        {
+                            if let Some(gc) = g.pgo_block_counts.get_mut(bi) {
+                                *gc = c.min(slow_cnt);
+                            }
+                            f.pgo_block_counts[bi] = c.saturating_sub(slow_cnt);
+                        }
+                    }
+                }
             }
         }
         let slow = m.declare_func(&name, g.sig.clone(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;
         m.decls.funcs[slow.index()].target_features = target_features;
+        if p.all_cold {
+            m.decls.funcs[slow.index()].cold = true;
+        }
         // Debug info: the slow half is code of the function it was split
         // from (its instructions keep their locations): a line table for
         // it too, under its own symbol.
@@ -1357,5 +1463,299 @@ block4:
         let mut m = forge_ir::parse::parse_module(src).unwrap();
         let _ = run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true);
         assert!(m.decls.func_by_name("format_like.slow").is_none(), "trivial const-store early exit must not banish main body to .slow");
+    }
+
+    #[test]
+    fn wave30_acyclic_shared_tail_unshare_and_pgo_sentinel() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // 1. Positive (Tier B ONLY: `shared = 13 > MAX_ACYCLIC_TAIL_SHARED (10)` and
+        //    `shared + 3*2 = 19 > MAX_ACYCLIC_TAIL_COST (18)`, all-cold targets with real
+        //    `@grow` body so interpreter checks BOTH fast AND slow paths).
+        let write_char_like = r#"
+func @grow(i64, i64) -> i64 local cold {
+block0(buf: i64, need: i64):
+  r = iadd buf, need
+  return r
+}
+func @write_like(i64, i64, i64) -> i64 export {
+block0(buf: i64, c: i64, cap: i64):
+  c128 = iconst.i64 128
+  is_ascii = icmp ult c, c128
+  brif is_ascii, block1, block2
+block1:
+  c1 = iconst.i64 1
+  ok1 = icmp uge cap, c1
+  brif ok1, block5(c1), block3
+block2:
+  c2 = iconst.i64 2
+  ok2 = icmp uge cap, c2
+  brif ok2, block5(c2), block4
+block3: cold
+  _g1 = call @grow(buf, c1)
+  jump block5(c1)
+block4: cold
+  _g2 = call @grow(buf, c2)
+  jump block5(c2)
+block5(n: i64):
+  k1 = iconst.i64 1
+  k2 = iconst.i64 3
+  k3 = iconst.i64 7
+  k4 = iconst.i64 15
+  t0 = iadd buf, n
+  t1 = bxor t0, c
+  t2 = iadd t1, k1
+  t3 = bxor t2, k2
+  t4 = iadd t3, k3
+  t5 = bxor t4, k4
+  t6 = iadd t5, n
+  res = iadd t6, buf
+  return res
+}
+"#;
+        let orig = forge_ir::parse::parse_module(write_char_like).unwrap();
+        let fid = orig.decls.func_by_name("write_like").unwrap();
+        assert!(orig.body(fid).unwrap().blocks.iter().any(|b| b.insts.len() > MAX_ACYCLIC_TAIL_SHARED), "must exceed Tier A shared cap");
+
+        // 1a. PGO near-max clamping at `PGO_COUNT_MAX` (never `PGO_COUNT_UNKNOWN`).
+        let mut m = orig.clone();
+        {
+            let f = m.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![1000u64; f.blocks.len()];
+            let mut cold_idx = 0usize;
+            for bi in 0..f.blocks.len() {
+                if f.blocks[bi].cold {
+                    counts[bi] = if cold_idx == 0 { crate::pgo::PGO_COUNT_MAX - 2 } else { 10 };
+                    cold_idx += 1;
+                }
+            }
+            assert_eq!(cold_idx, 2);
+            f.pgo_block_counts = counts;
+        }
+        assert!(run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let slow_id = m.decls.func_by_name("write_like.slow").unwrap();
+        assert!(m.decls.func(slow_id).cold, "all-cold .slow outline must be marked cold");
+        assert_eq!(m.body(slow_id).unwrap().pgo_entry_count, Some(crate::pgo::PGO_COUNT_MAX));
+        // Verify interpreter equivalence on BOTH fast paths (`cap >= 2`) AND slow paths (`cap = 0`)!
+        for &(buf, ch, cap) in &[(10, 65, 4), (10, 200, 4), (10, 65, 0), (10, 200, 0), (10, 200, 1)] {
+            check_refines(
+                &run_outcome(&orig, fid, &[Val::i64(buf), Val::i64(ch), Val::i64(cap)], 200),
+                &run_outcome(&m, fid, &[Val::i64(buf), Val::i64(ch), Val::i64(cap)], 200),
+            ).unwrap();
+        }
+
+        // 1b. PGO `PGO_COUNT_UNKNOWN` target clears BOTH `pgo_entry_count` AND `pgo_block_counts`.
+        let mut m_unk = orig.clone();
+        {
+            let f = m_unk.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![1000u64; f.blocks.len()];
+            let mut cold_idx = 0usize;
+            for bi in 0..f.blocks.len() {
+                if f.blocks[bi].cold {
+                    counts[bi] = if cold_idx == 0 { crate::pgo::PGO_COUNT_UNKNOWN } else { 5 };
+                    cold_idx += 1;
+                }
+            }
+            f.pgo_block_counts = counts;
+        }
+        assert!(run_with(&mut m_unk, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true));
+        let unk_slow = m_unk.decls.func_by_name("write_like.slow").unwrap();
+        assert_eq!(m_unk.body(unk_slow).unwrap().pgo_entry_count, None);
+        assert!(m_unk.body(unk_slow).unwrap().pgo_block_counts.is_empty());
+
+        // 1c. Missing `pgo_block_counts` entries treat missing target as unknown (not `Some(0)`),
+        //     whereas genuinely known all-zero target counts preserve `Some(0)` and zeroed counts.
+        let mut m_miss = orig.clone();
+        {
+            let f = m_miss.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            f.pgo_block_counts = vec![1000]; // missing target indices
+        }
+        assert!(run_with(&mut m_miss, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true));
+        let miss_slow = m_miss.decls.func_by_name("write_like.slow").unwrap();
+        assert_eq!(m_miss.body(miss_slow).unwrap().pgo_entry_count, None);
+        assert!(m_miss.body(miss_slow).unwrap().pgo_block_counts.is_empty());
+
+        let mut m_zero = orig.clone();
+        {
+            let f = m_zero.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![1000u64; f.blocks.len()];
+            for bi in 0..f.blocks.len() {
+                if f.blocks[bi].cold {
+                    counts[bi] = 0;
+                }
+            }
+            f.pgo_block_counts = counts;
+        }
+        assert!(run_with(&mut m_zero, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true));
+        let zero_slow = m_zero.decls.func_by_name("write_like.slow").unwrap();
+        assert_eq!(m_zero.body(zero_slow).unwrap().pgo_entry_count, Some(0));
+        assert!(m_zero.body(zero_slow).unwrap().pgo_block_counts.iter().all(|&c| c == 0));
+
+        // 1d. Positive known slow count partitions shared-tail PGO counts without double-counting:
+        //     shared tail (1000) with slow total (10) -> fast half gets 990, slow half gets 10.
+        let mut m_part = orig.clone();
+        {
+            let f = m_part.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![1000u64; f.blocks.len()];
+            for bi in 0..f.blocks.len() {
+                if f.blocks[bi].cold {
+                    counts[bi] = 5;
+                }
+            }
+            f.pgo_block_counts = counts;
+        }
+        assert!(run_with(&mut m_part, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true));
+        let part_slow = m_part.decls.func_by_name("write_like.slow").unwrap();
+        assert_eq!(m_part.body(part_slow).unwrap().pgo_entry_count, Some(10));
+        let fast_f = m_part.body(fid).unwrap();
+        let fast_ret_cnt = fast_f.layout.iter().find_map(|&b| {
+            let is_shared_ret = matches!(fast_f.terminator(b).map(|t| fast_f.inst(t)), Some(InstData::Return { .. }))
+                && !fast_f.block_insts(b).iter().any(|&i| matches!(*fast_f.inst(i), InstData::Call { .. }));
+            is_shared_ret.then(|| fast_f.pgo_block_counts.get(b.index()).copied()).flatten()
+        });
+        assert_eq!(fast_ret_cnt, Some(990), "fast half shared tail must subtract slow_cnt (1000 - 10 = 990)");
+        let slow_ret_cnt = m_part.body(part_slow).unwrap().layout.iter().find_map(|&b| {
+            matches!(m_part.body(part_slow).unwrap().terminator(b).map(|t| m_part.body(part_slow).unwrap().inst(t)), Some(InstData::Return { .. }))
+                .then(|| m_part.body(part_slow).unwrap().pgo_block_counts.get(b.index()).copied())
+                .flatten()
+        });
+        assert_eq!(slow_ret_cnt, Some(10), "slow half shared tail must clamp to slow_cnt (10)");
+
+        // 2. Negative (Tier B cyclic `rest`): all-cold targets with >10 shared insns and a loop
+        //    in `rest` MUST be rejected by `!rest_has_cycle`.
+        let cyclic_rest_tier_b = r#"
+decl @grow(i64) -> i64 import cold
+func @cyc_rest(i64, i64, i64) -> i64 export {
+block0(buf: i64, c: i64, cap: i64):
+  brif c, block1, block2
+block1:
+  brif cap, block6, block3
+block2:
+  brif cap, block6, block4
+block3: cold
+  _g1 = call @grow(buf)
+  jump block5(cap)
+block4: cold
+  _g2 = call @grow(c)
+  jump block5(cap)
+block5(k: i64):
+  c1 = iconst.i64 1
+  nk = isub k, c1
+  brif nk, block5(nk), block6
+block6:
+  k1 = iconst.i64 1
+  k2 = iconst.i64 2
+  k3 = iconst.i64 3
+  k4 = iconst.i64 4
+  t0 = iadd buf, k1
+  t1 = iadd t0, k2
+  t2 = iadd t1, k3
+  t3 = iadd t2, k4
+  t4 = iadd t3, c
+  t5 = iadd t4, cap
+  return t5
+}
+"#;
+        let mut mcr = forge_ir::parse::parse_module(cyclic_rest_tier_b).unwrap();
+        assert!(!run_with(&mut mcr, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true), "Tier B must reject cyclic rest");
+
+        // 3. Negative (mixed `keep <-> rest` cycle): shared block jumps back into `rest` -> rejected.
+        let mixed_cycle = r#"
+decl @grow(i64) -> i64 import cold
+func @cyc(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif x, block1, block2
+block1:
+  brif y, block4, block3
+block2: cold
+  r = call @grow(x)
+  jump block1
+block3: cold
+  r2 = call @grow(y)
+  jump block1
+block4:
+  return x
+}
+"#;
+        let mut mc = forge_ir::parse::parse_module(mixed_cycle).unwrap();
+        assert!(!run_with(&mut mc, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true), "mixed keep/rest cycle must not split");
+
+        // 4. Genuine slot-backed reload hazard in `slow_half` (shared `ValueList` AND shared `SwitchRef`):
+        //    `block3` uses `(a, v)` -> `a` at param 0, `v` placed in new param 2;
+        //    `block4` uses `(b, v)` -> `a` is dead here, so `v` reuses dead param 0 -> DIFFERENT param
+        //    positions across targets -> `slow_half` MUST allocate a stack slot for `v` and emit
+        //    block-local reloads in `block3` and `block4`! Both blocks share a `ValueList` AND a
+        //    `SwitchRef` referencing `v`; `unshare_inst_lists` must prevent cross-block SSA leaks.
+        let shared_slot_src = r#"
+func @work(i64) -> i64 local cold {
+block0(x: i64):
+  return x
+}
+func @shared_vl(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  v = iadd a, b
+  brif a, block1, block2
+block1:
+  brif b, block5(v), block3
+block2:
+  brif v, block5(v), block4
+block3: cold
+  w1 = call @work(v)
+  s1 = iadd a, w1
+  switch s1, block5(v) [0: block5(v)]
+block4: cold
+  w2 = call @work(v)
+  s2 = iadd b, w2
+  switch s2, block5(v) [0: block5(v)]
+block5(r: i64):
+  return r
+}
+"#;
+        let mut ms = forge_ir::parse::parse_module(shared_slot_src).unwrap();
+        let sid = ms.decls.func_by_name("shared_vl").unwrap();
+        {
+            let f = ms.bodies[sid.index()].as_mut().unwrap();
+            // Locate the two cold target blocks (`block3` and `block4`) dynamically.
+            let cold_blks: Vec<usize> = (0..f.blocks.len()).filter(|&bi| f.blocks[bi].cold).collect();
+            assert_eq!(cold_blks.len(), 2);
+            let (b3, b4) = (cold_blks[0], cold_blks[1]);
+            // Share ONE `ValueList` between the two `@work(v)` calls.
+            let c3 = f.blocks[b3].insts[0];
+            let c4 = f.blocks[b4].insts[0];
+            if let (InstData::Call { args: shared_args, .. }, InstData::Call { callee: callee4, .. }) =
+                (f.insts[c3.index()], f.insts[c4.index()])
+            {
+                f.insts[c4.index()] = InstData::Call { callee: callee4, args: shared_args };
+            }
+            // Share ONE `SwitchRef` between the two `switch` terminators.
+            let sw3 = *f.blocks[b3].insts.last().unwrap();
+            let sw4 = *f.blocks[b4].insts.last().unwrap();
+            if let (InstData::Switch { table: shared_tbl, .. }, InstData::Switch { arg: arg4, .. }) =
+                (f.insts[sw3.index()], f.insts[sw4.index()])
+            {
+                f.insts[sw4.index()] = InstData::Switch { arg: arg4, table: shared_tbl };
+            }
+        }
+        // Directly verify `plan` + `slow_half` actually takes the slot-backed reload path (`slots == true`)!
+        let p_check = plan(ms.body(sid).unwrap(), &ms.decls, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true).expect("shared_vl must plan");
+        let (slow_fn, used_slots) = slow_half(ms.body(sid).unwrap(), &p_check, "shared_vl.slow");
+        assert!(used_slots, "v must be placed in different param positions across targets to force slot-backed reloads");
+        forge_ir::verify::verify_function(&slow_fn, Some(&ms.decls)).unwrap();
+        // Now run the full pass and verify module + interpreter equivalence across fast & slow paths.
+        let orig_ms = ms.clone();
+        assert!(run_with(&mut ms, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true));
+        forge_ir::verify::verify_module(&ms).unwrap();
+        for &(a, b) in &[(1, 1), (1, 0), (0, 1), (0, 0)] {
+            check_refines(
+                &run_outcome(&orig_ms, sid, &[Val::i64(a), Val::i64(b)], 200),
+                &run_outcome(&ms, sid, &[Val::i64(a), Val::i64(b)], 200),
+            ).unwrap();
+        }
     }
 }
