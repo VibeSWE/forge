@@ -1454,13 +1454,26 @@ impl<'a> Lower<'a> {
         };
         let rx = self.reg(x);
         let ry = if two { self.reg(y) } else { rx };
+        let x_zero = self.vconst_bits(x) == Some(0);
+        let y_zero = two && self.vconst_bits(y) == Some(0);
         // Lane-level patterns, widest lanes first.
         for lg in (0..4u8).rev() {
             let es = 1usize << lg;
             let n = 16 / es;
+            let nn = n as u8;
             let mut l = [0u8; 16];
             let mut ok = true;
             for j in 0..n {
+                // Any combination of bytes from a known-zero operand yields a
+                // zero lane (Lean 4 Wave 27 T24–T28).
+                if x_zero && (0..es).all(|t| idx[j * es + t] < 16) {
+                    l[j] = 0;
+                    continue;
+                }
+                if y_zero && (0..es).all(|t| idx[j * es + t] >= 16) {
+                    l[j] = nn;
+                    continue;
+                }
                 let k = idx[j * es] as usize;
                 if !k.is_multiple_of(es) || (0..es).any(|t| idx[j * es + t] as usize != k + t) {
                     ok = false;
@@ -1472,21 +1485,26 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let l = &l[..n];
-            let nn = n as u8;
+            let lane_eq = |k: u8, exp: u8| {
+                k == exp || (x_zero && k < nn && exp < nn) || (y_zero && k >= nn && exp >= nn)
+            };
             let src = |k: u8| if k < nn { rx } else { ry };
             // identity / move
             for (p, r) in [(0u8, rx), (nn, ry)] {
-                if (p == 0 || two) && l.iter().enumerate().all(|(i, &k)| k == p + i as u8) {
+                if (p == 0 || two) && l.iter().enumerate().all(|(i, &k)| lane_eq(k, p + i as u8)) {
                     self.emit(MInst::VMov { rd, rn: r });
                     return;
                 }
             }
             // dup lane
-            if l.iter().all(|&k| k == l[0]) {
+            if l.iter().all(|&k| lane_eq(k, l[0])) {
                 self.emit(MInst::VecDupElem { size: lg, rd, rn: src(l[0]), lane: l[0] % nn, scalar: false });
                 return;
             }
-            // zip / uzp / trn (operands in either order)
+            // zip / uzp / trn (operands in either order; zero-operand lanes are
+            // interchangeable per Lean 4 Wave 27 T24–T28, turning zero-extend
+            // widening shuffles like `WIDEN_LOW_U32`/`WIDEN_HIGH_U32` into
+            // single-cycle `zip1`/`zip2` instead of `tbl` + 16B literal load).
             let cands: &[(u8, u8, Reg, Reg)] = if two { &[(0, nn, rx, ry), (nn, 0, ry, rx)] } else { &[(0, 0, rx, rx)] };
             let h = nn / 2;
             for &(p, q, r1, r2) in cands {
@@ -1499,7 +1517,7 @@ impl<'a> Lower<'a> {
                     (VecOp3::Trn2, &|i| if i % 2 == 0 { p + i + 1 } else { q + i }),
                 ];
                 for (op, pat) in pats {
-                    if l.iter().enumerate().all(|(i, &k)| k == pat(i as u8)) {
+                    if l.iter().enumerate().all(|(i, &k)| lane_eq(k, pat(i as u8))) {
                         self.emit(MInst::VecRRR { op, size: lg, rd, rn: r1, rm: r2 });
                         return;
                     }
