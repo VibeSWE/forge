@@ -1822,6 +1822,281 @@ fn fold_ordering_tests(f: &mut Function) -> bool {
     true
 }
 
+/// Emits a branch chain starting at a newly created block testing `clusters`
+/// (each `(lo, hi, dest)` with `lo <= hi <= ty.mask()`) against `arg`,
+/// sending non-matching values to `default`. Uses `ne` / `ugt` with the miss
+/// path as `then_dest` so layout prefers fallthrough on the fast path.
+fn emit_outlier_chain(
+    f: &mut Function,
+    after: Block,
+    cold: bool,
+    arg: Value,
+    ty: Type,
+    clusters: &[(u64, u64, BlockCall)],
+    default: BlockCall,
+) -> (Block, Block) {
+    debug_assert!(!clusters.is_empty());
+    let first = f.create_block();
+    f.blocks[first.index()].cold = cold;
+    let mut cur = first;
+    let mut insert_after = after;
+    for (k, &(lo, hi, dest)) in clusters.iter().enumerate() {
+        let at = f.layout.iter().position(|&x| x == insert_after).unwrap();
+        f.layout.insert(at + 1, cur);
+        insert_after = cur;
+
+        let cond = if lo == hi {
+            let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+            f.append_inst(cur, ci);
+            let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [arg, cv] }, Type::I8);
+            f.append_inst(cur, qi);
+            qv
+        } else {
+            let sv = if lo == 0 {
+                arg
+            } else {
+                let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+                f.append_inst(cur, ci);
+                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
+                f.append_inst(cur, si);
+                sv
+            };
+            let (ki, kv) = make_const(f, ty, (hi - lo) as u128).unwrap();
+            f.append_inst(cur, ki);
+            let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ugt, args: [sv, kv] }, Type::I8);
+            f.append_inst(cur, qi);
+            qv
+        };
+
+        let hit_args: Vec<Value> = f.list(dest.args).to_vec();
+        let hit = f.block_call(dest.block, &hit_args);
+        let (miss, next) = if k + 1 < clusters.len() {
+            let nb = f.create_block();
+            f.blocks[nb.index()].cold = cold;
+            (f.block_call(nb, &[]), Some(nb))
+        } else {
+            let dargs: Vec<Value> = f.list(default.args).to_vec();
+            (f.block_call(default.block, &dargs), None)
+        };
+        let br = f.make_inst(InstData::Brif { cond, then_dest: miss, else_dest: hit }, &[]);
+        f.append_inst(cur, br);
+        if let Some(nb) = next {
+            cur = nb;
+        }
+    }
+    (first, insert_after)
+}
+
+/// Replaces terminator `t` of `b` by a range-split bitmask test with 1..=2
+/// high outlier clusters (`x > max_lo` or shifted `(x - base) > top`):
+/// ```text
+/// b:   d = x - base ; brif (d ugt top), hi_blk, tb
+/// hi:  <1..=2 outlier cluster tests -> hit, else miss>
+/// tb:  brif ((set >> d) & 1), hit, miss
+/// ```
+/// Verified in `wave28_json_range_threading.lean` (`switch_bitmask_outliers_sound`).
+#[allow(clippy::too_many_arguments)]
+fn bit_test_with_outliers(
+    f: &mut Function,
+    b: Block,
+    t: Inst,
+    x: Value,
+    base: u64,
+    top: u64,
+    set: u64,
+    hit: BlockCall,
+    hi_clusters: &[(u64, u64, BlockCall)],
+    miss: BlockCall,
+    word32: bool,
+) {
+    let ty = f.value_type(x);
+    let cold = f.blocks[b.index()].cold;
+    let mut new: Vec<Inst> = Vec::new();
+    let d = if base == 0 {
+        x
+    } else {
+        let (ci, cv) = make_const(f, ty, base as u128).unwrap();
+        let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, cv] }, ty);
+        new.extend([ci, si]);
+        sv
+    };
+    let (ki, kv) = make_const(f, ty, top as u128).unwrap();
+    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ugt, args: [d, kv] }, Type::I8);
+    new.extend([ki, qi]);
+
+    let (hi_first, hi_last) = emit_outlier_chain(f, b, cold, x, ty, hi_clusters, miss);
+    let tb = f.create_block();
+    f.blocks[tb.index()].cold = cold;
+    let hi_call = f.block_call(hi_first, &[]);
+    let tb_call = f.block_call(tb, &[]);
+    let br = f.make_inst(InstData::Brif { cond: qv, then_dest: hi_call, else_dest: tb_call }, &[]);
+    let p = f.block_insts(b).iter().position(|&i| i == t).unwrap();
+    f.blocks[b.index()].insts.splice(p..p + 1, new.into_iter().chain(std::iter::once(br)));
+
+    let wty = if word32 && top < 32 && ty != Type::I64 { Type::I32 } else { Type::I64 };
+    let d64 = if ty == wty {
+        d
+    } else {
+        let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: wty, arg: d }, wty);
+        f.append_inst(tb, i);
+        v
+    };
+    let (si, word) = make_const(f, wty, (set & wty.mask()) as u128).unwrap();
+    let (hi_i, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [word, d64] }, wty);
+    let (oi, ov) = make_const(f, wty, 1).unwrap();
+    let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, wty);
+    for i in [si, hi_i, oi, bi] {
+        f.append_inst(tb, i);
+    }
+    let hitv: Vec<Value> = f.list(hit.args).to_vec();
+    let missv: Vec<Value> = f.list(miss.args).to_vec();
+    let hc = f.block_call(hit.block, &hitv);
+    let mc = f.block_call(miss.block, &missv);
+    let br2 = f.make_inst(InstData::Brif { cond: bv, then_dest: hc, else_dest: mc }, &[]);
+    f.append_inst(tb, br2);
+    let at = f.layout.iter().position(|&blk| blk == hi_last).unwrap();
+    f.layout.insert(at + 1, tb);
+}
+
+/// If `def_blk` is a pure branch-only block performing an unsigned threshold
+/// test on `arg` (or `uext(arg)`) against a constant `k < ty.mask()` (e.g.
+/// `b <= 0x1f`, `b < 0x20`, `b > 0x1f`, `b >= 0x20`), returns `k` such that
+/// `arg > k` decides `def_blk`'s branch.
+fn default_upper_bound_test(f: &Function, sw_blk: Block, def_blk: Block, arg: Value) -> Option<u64> {
+    if def_blk == sw_blk || !f.block_params(def_blk).is_empty() {
+        return None;
+    }
+    let arg = f.resolve(arg);
+    let ty = f.value_type(arg);
+    let ins = f.block_insts(def_blk);
+    let &t = ins.last()?;
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
+    if then_dest.block == else_dest.block {
+        return None;
+    }
+    let cond = f.resolve(cond);
+    let ci = f.value_inst(cond).filter(|i| ins.contains(i));
+    if !ins.iter().all(|&i| i == t || Some(i) == ci || matches!(f.inst(i), InstData::Iconst { .. })) {
+        return None;
+    }
+    let InstData::Icmp { cc, args: [a, b] } = *f.value_inst_data(cond)? else { return None };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let (v, norm_cc, c) = if let Some((_, k)) = iconst_of(f, b) {
+        (a, cc, k)
+    } else if let Some((_, k)) = iconst_of(f, a) {
+        (b, cc.swap(), k)
+    } else {
+        return None;
+    };
+    // Match `arg` directly or through unsigned zero-extensions.
+    let mut vs = v;
+    for _ in 0..4 {
+        if vs == arg {
+            break;
+        }
+        let Some(&InstData::Unary { op: UnaryOp::Uext, arg: inner, .. }) = f.value_inst_data(vs) else {
+            return None;
+        };
+        vs = f.resolve(inner);
+    }
+    if vs != arg {
+        return None;
+    }
+    let k = match norm_cc {
+        IntCC::Ule | IntCC::Ugt => u64::try_from(c).ok()?,
+        IntCC::Ult | IntCC::Uge => u64::try_from(c.checked_sub(1)?).ok()?,
+        _ => return None,
+    };
+    (k < ty.mask()).then_some(k)
+}
+
+/// Replaces terminator `t` of `b` by a range partition at `split` (`arg > split`):
+/// ```text
+/// b:  brif (arg ugt split), hi_dest, lo_blk
+/// hi: <0..=2 outlier cluster tests -> dest, else default>
+/// lo: switch arg, default [lo_cases]  (or direct brif for 1 cluster)
+/// ```
+/// Verified in `wave28_json_range_threading.lean` (`switch_range_partition_sound`).
+#[allow(clippy::too_many_arguments)]
+fn split_switch_on_upper_bound(
+    f: &mut Function,
+    b: Block,
+    t: Inst,
+    arg: Value,
+    ty: Type,
+    split: u64,
+    lo_cases: Vec<(u64, BlockCall)>,
+    lo_clusters: &[(u64, u64, BlockCall)],
+    hi_clusters: &[(u64, u64, BlockCall)],
+    default: BlockCall,
+) {
+    let cold = f.blocks[b.index()].cold;
+    let (ki, kv) = make_const(f, ty, split as u128).unwrap();
+    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ugt, args: [arg, kv] }, Type::I8);
+
+    let (hi_dest, insert_after) = if hi_clusters.is_empty() {
+        let dargs: Vec<Value> = f.list(default.args).to_vec();
+        (f.block_call(default.block, &dargs), b)
+    } else {
+        let (hi_first, hi_last) = emit_outlier_chain(f, b, cold, arg, ty, hi_clusters, default);
+        (f.block_call(hi_first, &[]), hi_last)
+    };
+
+    let lo_blk = f.create_block();
+    f.blocks[lo_blk.index()].cold = cold;
+    if lo_clusters.len() == 1 {
+        let (lo, hi, dest) = lo_clusters[0];
+        let cond = if lo == hi {
+            let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+            f.append_inst(lo_blk, ci);
+            let (ci2, qv2) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);
+            f.append_inst(lo_blk, ci2);
+            qv2
+        } else {
+            let sv = if lo == 0 {
+                arg
+            } else {
+                let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+                f.append_inst(lo_blk, ci);
+                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
+                f.append_inst(lo_blk, si);
+                sv
+            };
+            let (ci2, kv2) = make_const(f, ty, (hi - lo) as u128).unwrap();
+            f.append_inst(lo_blk, ci2);
+            let (ci3, qv2) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [sv, kv2] }, Type::I8);
+            f.append_inst(lo_blk, ci3);
+            qv2
+        };
+        let hit_args: Vec<Value> = f.list(dest.args).to_vec();
+        let hit = f.block_call(dest.block, &hit_args);
+        let dargs: Vec<Value> = f.list(default.args).to_vec();
+        let def = f.block_call(default.block, &dargs);
+        let br_lo = f.make_inst(InstData::Brif { cond, then_dest: hit, else_dest: def }, &[]);
+        f.append_inst(lo_blk, br_lo);
+    } else {
+        let dargs: Vec<Value> = f.list(default.args).to_vec();
+        let def = f.block_call(default.block, &dargs);
+        let new_cases: Vec<(u64, BlockCall)> = lo_cases
+            .into_iter()
+            .map(|(k, bc)| {
+                let a: Vec<Value> = f.list(bc.args).to_vec();
+                (k, f.block_call(bc.block, &a))
+            })
+            .collect();
+        let table = f.create_switch(SwitchData { cases: new_cases, default: def });
+        let sw = f.make_inst(InstData::Switch { arg, table }, &[]);
+        f.append_inst(lo_blk, sw);
+    }
+
+    let lo_call = f.block_call(lo_blk, &[]);
+    let br = f.make_inst(InstData::Brif { cond: qv, then_dest: hi_dest, else_dest: lo_call }, &[]);
+    let p = f.block_insts(b).iter().position(|&i| i == t).unwrap();
+    f.blocks[b.index()].insts.splice(p..p + 1, [ki, qi, br]);
+    let at = f.layout.iter().position(|&blk| blk == insert_after).unwrap();
+    f.layout.insert(at + 1, lo_blk);
+}
+
 /// A `switch` whose cases form at most 3 clusters (runs of consecutive
 /// values with the same destination) becomes a chain of `brif`s: `x == k`
 /// or `(x - lo) ule (hi - lo)` per cluster, then the default. A jump table
@@ -1867,22 +2142,21 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
         let data = f.switches[table.index()].clone();
-        // (A switch of fewer cases is a compare tree in the backend, as
-        // good as branches, unless it tests a three-way comparison: its
-        // branches then compare the operands.)
-        if data.cases.len() < 4 && crate::instcombine::ord3(f, arg, 0).is_none() {
-            continue;
-        }
         let ty = f.value_type(arg);
         if !ty.is_int() || ty.bits() > 64 {
             continue;
         }
-        let mut cases = data.cases.clone();
         // Case values are compared against the selector's bit pattern
-        // zero-extended to u64 ([`SwitchData`]): one past the selector's
-        // width can never match, and the tests below would fold it into the
-        // type (`2^32 + 1` of an i32 selector is not `1`).
-        cases.retain(|c| c.0 <= ty.mask());
+        // zero-extended to u64 ([`SwitchData`]): drop keys wider than `ty`,
+        // and deduplicate shadowed keys preserving first-match-wins semantics.
+        // Verified in `wave28_json_range_threading.lean` (`switch_dedup_sound`).
+        let mut seen_keys = rustc_hash::FxHashSet::default();
+        let mut cases: Vec<(u64, BlockCall)> = Vec::with_capacity(data.cases.len());
+        for &(k, bc) in &data.cases {
+            if k <= ty.mask() && seen_keys.insert(k) {
+                cases.push((k, bc));
+            }
+        }
         if cases.is_empty() {
             continue;
         }
@@ -1895,7 +2169,11 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
                 _ => clusters.push((v, v, bc)),
             }
         }
-        if clusters.len() >= 2 && clusters.iter().all(|c| same(f, &c.2, &clusters[0].2)) {
+        let is_ord3 = crate::instcombine::ord3(f, arg, 0).is_some();
+        if data.cases.len() >= 4
+            && clusters.len() >= 2
+            && clusters.iter().all(|c| same(f, &c.2, &clusters[0].2))
+        {
             // One destination for scattered small values (JSON whitespace:
             // 9, 10, 13, 32): a range check and a bit test. Values above
             // the largest member leave after one compare.
@@ -1911,6 +2189,97 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
                 changed = true;
                 continue;
             }
+            // Same-destination set fitting in a 64-bit word plus 1..=2 high
+            // outlier clusters (e.g. JSON/string escapes `{8..10,12..13,34}`
+            // + `{92}`): one range split `arg > max_lo`, bitmask on the low
+            // side, and 1..=2 direct compares on the high side (proving
+            // `arg > max_lo` for downstream range-threading).
+            let mut outlier_plan = None;
+            for hi_n in 1..=2usize {
+                if clusters.len() < hi_n + 2 {
+                    break;
+                }
+                let lo_c = &clusters[..clusters.len() - hi_n];
+                let hi_c = &clusters[clusters.len() - hi_n..];
+                let min_lo = lo_c[0].0;
+                let max_lo = lo_c[lo_c.len() - 1].1;
+                let base_lo = if max_lo < 64 { 0 } else { min_lo };
+                if max_lo < ty.mask() && max_lo - base_lo < 64 {
+                    outlier_plan = Some((base_lo, max_lo, lo_c, hi_c));
+                    break;
+                }
+            }
+            if let Some((base_lo, max_lo, lo_c, hi_c)) = outlier_plan {
+                let mut set = 0u64;
+                for &(lo, hi, _) in lo_c {
+                    for v in lo..=hi {
+                        set |= 1u64 << (v - base_lo);
+                    }
+                }
+                bit_test_with_outliers(
+                    f,
+                    b,
+                    t,
+                    arg,
+                    base_lo,
+                    max_lo - base_lo,
+                    set,
+                    clusters[0].2,
+                    hi_c,
+                    data.default,
+                    cx.decls.ptr_32,
+                );
+                changed = true;
+                continue;
+            }
+        }
+        // Correlated default range-check split: when `default` immediately
+        // performs an unsigned threshold test on `arg` (e.g. `b <= 0x1f` in
+        // byte scanners/encoders), partition the switch at `split >= k_bound`
+        // leaving 0..=2 clusters above `split`. The `arg > split` path then
+        // threads straight past `default` in `eq_thread`.
+        if f.opt_size == OptSize::None
+            && !cx.decls.ptr_32
+            && !is_ord3
+            && data.default.args.is_empty()
+            && let Some(k_bound) = default_upper_bound_test(f, b, data.default.block, arg)
+        {
+            let first_above = clusters.iter().position(|c| c.1 > k_bound);
+            let plan = match first_above {
+                None => Some((k_bound, clusters.len())),
+                Some(idx) => {
+                    let rem = clusters.len() - idx;
+                    if rem == 1 && idx >= 1 && clusters[idx].0 > k_bound {
+                        Some((k_bound, idx))
+                    } else if (2..=3).contains(&rem) && clusters[idx].1 < ty.mask() {
+                        Some((clusters[idx].1, idx + 1))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((split, lo_n)) = plan {
+                let lo_c = &clusters[..lo_n];
+                let hi_c = &clusters[lo_n..];
+                if !lo_c.is_empty()
+                    && hi_c.len() <= 2
+                    && hi_c.len() < clusters.len()
+                    && split >= k_bound
+                    && split < ty.mask()
+                {
+                    let lo_cases: Vec<(u64, BlockCall)> =
+                        cases.iter().copied().filter(|&(k, _)| k <= split).collect();
+                    split_switch_on_upper_bound(f, b, t, arg, ty, split, lo_cases, lo_c, hi_c, data.default);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        // (A switch of fewer cases is a compare tree in the backend, as
+        // good as branches, unless it tests a three-way comparison: its
+        // branches then compare the operands.)
+        if data.cases.len() < 4 && !is_ord3 {
+            continue;
         }
         if clusters.len() > 3 {
             continue;
@@ -2116,5 +2485,105 @@ block_def:
                 assert_eq!(got[0].as_u64(), u64::from(hits.contains(&(x as u64))), "selector {x}");
             }
         }
+    }
+
+    #[test]
+    fn bitmask_with_high_outliers_lowers_and_matches_all_bytes() {
+        for keys in [
+            &[8u64, 9, 10, 12, 13, 34, 92][..],
+            &[8, 9, 10, 12, 13, 34, 92, 127][..],
+            &[8, 9, 10, 12, 13, 34, 92, 93, 127][..],
+            &[65, 66, 70, 80, 200][..],
+        ] {
+            let (m, changed) = classify(Type::I8, keys, false);
+            assert!(changed, "expected bitmask+outliers lowering for {keys:?}");
+            let f = m.bodies[0].as_ref().unwrap();
+            assert!(
+                !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })),
+                "switch should be eliminated for {keys:?}"
+            );
+            let mut vm = Interpreter::new(&m);
+            for b in 0..=255u64 {
+                let got = vm.call("class", &[Val::new(Type::I8, b.into())]).unwrap();
+                assert_eq!(got[0].as_u64(), u64::from(keys.contains(&b)), "byte {b} for {keys:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn correlated_default_range_split_lowers_and_preserves_all_bytes() {
+        // Multi-destination JSON escape switch (write_escaped_str shape) with default `b <= 31`.
+        let multi = r#"
+func @esc(i8) -> i32 export {
+block0(b: i8):
+  switch b, block8 [8: block1, 9: block2, 10: block3, 12: block4, 13: block5, 34: block6, 92: block7]
+block1:
+  r8 = iconst.i32 108
+  return r8
+block2:
+  r9 = iconst.i32 109
+  return r9
+block3:
+  r10 = iconst.i32 110
+  return r10
+block4:
+  r12 = iconst.i32 112
+  return r12
+block5:
+  r13 = iconst.i32 113
+  return r13
+block6:
+  r34 = iconst.i32 134
+  return r34
+block7:
+  r92 = iconst.i32 192
+  return r92
+block8:
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block9, block10
+block9:
+  rc = iconst.i32 500
+  return rc
+block10:
+  rp = iconst.i32 0
+  return rp
+}
+"#;
+        let orig = forge_ir::parse::parse_module(multi).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(switch_to_branches(
+            f,
+            &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None }
+        ));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.bodies[0].as_ref().unwrap(), Some(&m.decls));
+        assert!(ir.contains("icmp ugt"), "expected upper-bound range split:\n{ir}");
+        let mut ovm = Interpreter::new(&orig);
+        let mut nvm = Interpreter::new(&m);
+        for b in 0..=255u64 {
+            let arg = [Val::new(Type::I8, b.into())];
+            assert_eq!(ovm.call("esc", &arg).unwrap(), nvm.call("esc", &arg).unwrap(), "byte {b}");
+        }
+
+        // Negative: signed default compare (`sle`) must NOT trigger correlated unsigned range split
+        // on a 7-case multi-destination switch (7 distinct clusters -> stays a switch).
+        let signed_def = multi.replace("icmp ule b, k31", "icmp sle b, k31");
+        let mut ms = forge_ir::parse::parse_module(&signed_def).unwrap();
+        let fs = ms.bodies[0].as_mut().unwrap();
+        assert!(!switch_to_branches(
+            fs,
+            &PassCtx { decls: &ms.decls, level: crate::OptLevel::O3, attrs: None }
+        ));
+
+        // Negative: OptSize::Size must NOT trigger correlated split.
+        let mut mz = orig.clone();
+        mz.bodies[0].as_mut().unwrap().opt_size = OptSize::Size;
+        assert!(!switch_to_branches(
+            mz.bodies[0].as_mut().unwrap(),
+            &PassCtx { decls: &mz.decls, level: crate::OptLevel::O3, attrs: None }
+        ));
     }
 }
