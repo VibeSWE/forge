@@ -4735,3 +4735,110 @@ block0(x: i64, _y: i64):
         &[(&cf_uext, Run::Values(u_cases)), (&cf_sext, Run::Values(s_cases))],
     );
 }
+
+/// Wave 27 `isel`: hardware execution + byte-pattern checks for:
+/// - W27.1: `to_ascii_lowercase` carry-mask shift fusion (`cmp b, 0x1a; sbb r, r; and r, 0x20`)
+///   and boundary guards (`u8 <= 255`, `u64 <= i32::MAX`).
+/// - W27.3: multi-step `setcc` zero-first hoisting on signed 3-way compare (`setg; sets; sub`)
+///   with 0 `movzx`.
+#[test]
+fn wave27_isel_setcc_carry_mask_and_hoist_hardware_exact() {
+    // 1. ASCII lowercase: `b | (((b.wrapping_sub(65) <= 25) as u8) << 5)`.
+    let ir_ascii = r#"
+func @ascii_lower(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  b = trunc.i8 x
+  c65 = iconst.i8 65
+  d = isub b, c65
+  c25 = iconst.i8 25
+  is_up = icmp ule d, c25
+  ext = uext.i32 is_up
+  k5 = iconst.i32 5
+  sh = ishl ext, k5
+  b32 = uext.i32 b
+  r32 = bor b32, sh
+  out = uext.i64 r32
+  return out
+}
+"#;
+    let cf_ascii = compile(ir_ascii);
+    assert_eq!(
+        count(&cf_ascii.code, &[0x0f, 0x96]),
+        0,
+        "W27.1a should replace setbe+movzx+shl with cmp+sbb+and: {:02x?}",
+        cf_ascii.code
+    );
+    assert_eq!(
+        movzx(&cf_ascii),
+        1,
+        "only the initial uext of input b may emit movzx (0 from setbe): {:02x?}",
+        cf_ascii.code
+    );
+
+    // 2. Boundary guard (`w27_1_cex_q64_i32_max`): `(x <= 0x7fff_ffff) << 5` must stay exact.
+    let ir_imax = r#"
+func @ule_i32_max(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  k = iconst.i64 2147483647
+  c = icmp ule x, k
+  e = uext.i64 c
+  s = iconst.i64 5
+  out = ishl e, s
+  return out
+}
+"#;
+    let cf_imax = compile(ir_imax);
+
+    // 3. Signed 3-way compare `(x > 0) - (x < 0)`: W27.3 hoists BOTH xors (0 movzx!).
+    let ir_cmp3 = r#"
+func @signum_i64(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  z = iconst.i64 0
+  gt = icmp sgt x, z
+  lt = icmp slt x, z
+  g32 = uext.i32 gt
+  l32 = uext.i32 lt
+  d = isub g32, l32
+  out = sext.i64 d
+  return out
+}
+"#;
+    let cf_cmp3 = compile(ir_cmp3);
+    assert_eq!(
+        movzx(&cf_cmp3),
+        0,
+        "W27.3 multi-setcc hoist should eliminate ALL movzx on signed 3-way compare: {:02x?}",
+        cf_cmp3.code
+    );
+
+    let ascii_cases: Vec<(u64, u64, u64)> = (0u64..=255)
+        .map(|v| {
+            let b = v as u8;
+            let want = u64::from(b.to_ascii_lowercase());
+            (v | 0xdead_be00, 0, want)
+        })
+        .collect();
+    let imax_cases = vec![
+        (0u64, 0, 32),
+        (0x7fff_fffe, 0, 32),
+        (0x7fff_ffff, 0, 32),
+        (0x8000_0000, 0, 0),
+        (0xffff_ffff_8000_0000, 0, 0),
+        (u64::MAX, 0, 0),
+    ];
+    let cmp3_cases = vec![
+        (i64::MIN as u64, 0, (-1i64) as u64),
+        ((-1i64) as u64, 0, (-1i64) as u64),
+        (0u64, 0, 0),
+        (1u64, 0, 1),
+        (i64::MAX as u64, 0, 1),
+    ];
+    run(
+        "wave27-isel",
+        &[
+            (&cf_ascii, Run::Values(ascii_cases)),
+            (&cf_imax, Run::Values(imax_cases)),
+            (&cf_cmp3, Run::Values(cmp3_cases)),
+        ],
+    );
+}
