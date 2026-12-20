@@ -21277,6 +21277,16 @@ block0:
             has_bytes(&neg, &movzx_eax_al),
             "W27.3 must NOT hoist xor over a setcc destination with a cached constant: {neg:02x?}"
         );
+
+        // R11 cache: repeated 64-bit stores of one immediate materialize it once in R11
+        // (`mov r11d, 256`). The store after the compare must reuse R11, hoist or not.
+        let r11 = emit_block(vec![store, cmp, store, setcc, MInst::Ret { info: 0 }]);
+        let mov_r11d_256 = [0x41, 0xbb, 0x00, 0x01, 0x00, 0x00];
+        let store_r11 = [0x4c, 0x89, 0x1a]; // mov [rdx], r11
+        let count = |pat: &[u8]| r11.windows(pat.len()).filter(|w| *w == pat).count();
+        assert!(has_bytes(&r11, &xor_eax), "cache-free RAX must still hoist with R11 cached: {r11:02x?}");
+        assert_eq!(count(&mov_r11d_256), 1, "R11 is materialized once: {r11:02x?}");
+        assert_eq!(count(&store_r11), 2, "the hoist must keep R11's cached constant: {r11:02x?}");
     }
 
     #[test]
