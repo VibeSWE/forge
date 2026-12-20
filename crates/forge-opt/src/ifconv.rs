@@ -724,20 +724,25 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
             continue;
         }
         // Profitability: do not speculate a triangle's side arm when one side
-        // is an empty bypass and either (a) the side arm performs overflow/
-        // saturating arithmetic (`uadd_overflow + select`, 3+ insns + flag
-        // chain), or (b) `h` is a switch-default range check on the switch
-        // selector (keeping the `brif` lets switch lowering + range-threading
-        // bypass `h` on the fast path). Correctness is unaffected.
+        // is an empty bypass and either (a) `h` is a switch-default range check
+        // on the switch selector (keeping the `brif` lets switch lowering +
+        // range-threading bypass `h` on the fast path), or (b) `h` is outside
+        // any loop and the side arm performs overflow/saturating arithmetic
+        // (`uadd_overflow + select`, 3+ insns + flag chain). Inside a loop,
+        // non-switch-default saturating triangles still if-convert so
+        // vectorization and straight-line `select` chains are preserved.
         if let Some(side) = match (t_side, e_side) {
             (Some((s, _, _)), None) | (None, Some((s, _, _))) => Some(s),
             _ => None,
         } {
+            if is_switch_default_range_test(f, h, cond, &mut sw_defaults) {
+                continue;
+            }
             let has_overflow = f
                 .block_insts(side)
                 .iter()
                 .any(|&i| matches!(f.inst(i), InstData::Overflow { .. }));
-            if has_overflow || is_switch_default_range_test(f, h, cond, &mut sw_defaults) {
+            if has_overflow && !is_in_loop(f, h, &mut loop_blocks) {
                 continue;
             }
         }
@@ -851,6 +856,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         an = None;
         uses_cache = None;
         loop_blocks = None;
+        sw_defaults = None;
     }
     if changed {
         remove_unreachable_blocks(f);
@@ -1639,5 +1645,90 @@ block2(out: i64):
         let mut m2 = forge_ir::parse::parse_module(plain).unwrap();
         forge_ir::verify::verify_module(&m2).unwrap();
         assert!(ifconv(m2.bodies[0].as_mut().unwrap()));
+    }
+
+    #[test]
+    fn in_loop_saturating_add_triangle_is_still_speculated() {
+        // Inside a loop, a plain `if p { acc = acc.saturating_add(x) }` triangle
+        // (not a switch-default range test) must still if-convert so the loop
+        // body stays branchless and vectorizable.
+        let ir = r#"
+func @sat_loop(i64, i64, i64) -> i64 export {
+block0(n: i64, step: i64, init: i64):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block5(acc)
+block2:
+  one = iconst.i64 1
+  bit = band i, one
+  c = icmp ne bit, z
+  brif c, block3, block4(acc)
+block3:
+  s, ov = uadd_overflow acc, step
+  max = iconst.i64 -1
+  sat = select ov, max, s
+  jump block4(sat)
+block4(next_acc: i64):
+  ni = iadd i, one
+  jump block1(ni, next_acc)
+block5(out: i64):
+  return out
+}
+"#;
+        let orig = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("sat_loop").unwrap();
+        assert!(
+            ifconv(m.bodies[id.index()].as_mut().unwrap()),
+            "in-loop saturating_add triangle should still speculate to select"
+        );
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Only the loop header branch remains; the inner saturating_add became select.
+        assert_eq!(text.matches("brif ").count(), 1, "{text}");
+        for (n, step, init) in [(0u64, 5, 10), (5, 7, 0), (4, 10, u64::MAX - 12)] {
+            let args = [Val::u64(n), Val::u64(step), Val::u64(init)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Meanwhile, an in-loop switch-default range check with a saturating_add
+        // arm (the JSON byte-classifier shape) is still preserved as a branch.
+        let sw_loop = r#"
+func @sw_sat_loop(i64, i8, i64) -> i64 export {
+block0(n: i64, b: i8, init: i64):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block6(acc)
+block2:
+  switch b, block3 [34: block5(acc), 92: block5(acc)]
+block3:
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block4, block5(acc)
+block4:
+  k5 = iconst.i64 5
+  s, ov = uadd_overflow acc, k5
+  max = iconst.i64 -1
+  sat = select ov, max, s
+  jump block5(sat)
+block5(next_acc: i64):
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, next_acc)
+block6(out: i64):
+  return out
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(sw_loop).unwrap();
+        forge_ir::verify::verify_module(&m2).unwrap();
+        assert!(
+            !ifconv(m2.bodies[0].as_mut().unwrap()),
+            "in-loop switch-default range check must not speculate its saturating_add arm"
+        );
     }
 }

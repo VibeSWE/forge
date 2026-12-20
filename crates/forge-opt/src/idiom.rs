@@ -1894,7 +1894,8 @@ fn emit_outlier_chain(
 /// hi:  <1..=2 outlier cluster tests -> hit, else miss>
 /// tb:  brif ((set >> d) & 1), hit, miss
 /// ```
-/// Verified in `wave28_json_range_threading.lean` (`switch_bitmask_outliers_sound`).
+/// Verified in `wave28_json_range_threading.lean` (`switch_bitmask_outliers_sound`,
+/// `switch_bitmask_outliers_word_sound`, `outlier_cluster_hit_iff`).
 #[allow(clippy::too_many_arguments)]
 fn bit_test_with_outliers(
     f: &mut Function,
@@ -2010,13 +2011,70 @@ fn default_upper_bound_test(f: &Function, sw_blk: Block, def_blk: Block, arg: Va
     (k < ty.mask()).then_some(k)
 }
 
+/// Whether every predecessor of `b` enters via a `brif` edge that already
+/// guarantees `arg <= split` (unsigned). Prevents `split_switch_on_upper_bound`
+/// from re-splitting a switch whose block is already guarded by `arg <= split`
+/// (e.g. keeping the `None` and `rem == 1` plans idempotent across runs).
+fn all_preds_bound_above(f: &Function, b: Block, arg: Value, split: u64) -> bool {
+    if f.entry_block() == Some(b) {
+        return false;
+    }
+    let arg = f.resolve(arg);
+    let mut any_pred = false;
+    for &p in &f.layout {
+        let Some(t) = f.terminator(p) else { continue };
+        let mut hits = 0u32;
+        f.for_each_dest(t, |bc| {
+            if bc.block == b {
+                hits += 1;
+            }
+        });
+        if hits == 0 {
+            continue;
+        }
+        any_pred = true;
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else {
+            return false;
+        };
+        if hits != 1 || then_dest.block == else_dest.block {
+            return false;
+        }
+        let truth = then_dest.block == b;
+        let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond)) else {
+            return false;
+        };
+        let eff_cc = if truth { cc } else { cc.inverse() };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let (v, norm_cc, c) = if let Some((_, k)) = iconst_of(f, y) {
+            (x, eff_cc, k)
+        } else if let Some((_, k)) = iconst_of(f, x) {
+            (y, eff_cc.swap(), k)
+        } else {
+            return false;
+        };
+        if v != arg {
+            return false;
+        }
+        let bound = match norm_cc {
+            IntCC::Ule => u64::try_from(c).ok(),
+            IntCC::Ult => c.checked_sub(1).and_then(|d| u64::try_from(d).ok()),
+            _ => None,
+        };
+        if !bound.is_some_and(|k| k <= split) {
+            return false;
+        }
+    }
+    any_pred
+}
+
 /// Replaces terminator `t` of `b` by a range partition at `split` (`arg > split`):
 /// ```text
 /// b:  brif (arg ugt split), hi_dest, lo_blk
 /// hi: <0..=2 outlier cluster tests -> dest, else default>
 /// lo: switch arg, default [lo_cases]  (or direct brif for 1 cluster)
 /// ```
-/// Verified in `wave28_json_range_threading.lean` (`switch_range_partition_sound`).
+/// Verified in `wave28_json_range_threading.lean` (`switch_range_partition_sound`,
+/// `switch_range_partition_icmp_sound`, `lo_cluster_hit_iff`, `outlier_cluster_hit_iff`).
 #[allow(clippy::too_many_arguments)]
 fn split_switch_on_upper_bound(
     f: &mut Function,
@@ -2191,9 +2249,12 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             }
             // Same-destination set fitting in a 64-bit word plus 1..=2 high
             // outlier clusters (e.g. JSON/string escapes `{8..10,12..13,34}`
-            // + `{92}`): one range split `arg > max_lo`, bitmask on the low
-            // side, and 1..=2 direct compares on the high side (proving
-            // `arg > max_lo` for downstream range-threading).
+            // + `{92}`): one unsigned range split `(arg - base_lo) >u (max_lo - base_lo)`,
+            // bitmask on the in-range side, and 1..=2 direct compares on the
+            // out-of-range side. When `base_lo == 0` the out-of-range side
+            // proves `arg > max_lo`; when `base_lo > 0` it proves only the
+            // circular complement `arg ∉ [base_lo, max_lo]` (tracked via
+            // `RangeSet::from_shifted_unsigned` in `thread.rs`).
             let mut outlier_plan = None;
             for hi_n in 1..=2usize {
                 if clusters.len() < hi_n + 2 {
@@ -2266,6 +2327,7 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
                     && hi_c.len() < clusters.len()
                     && split >= k_bound
                     && split < ty.mask()
+                    && !all_preds_bound_above(f, b, arg, split)
                 {
                     let lo_cases: Vec<(u64, BlockCall)> =
                         cases.iter().copied().filter(|&(k, _)| k <= split).collect();
@@ -2585,5 +2647,215 @@ block10:
             mz.bodies[0].as_mut().unwrap(),
             &PassCtx { decls: &mz.decls, level: crate::OptLevel::O3, attrs: None }
         ));
+    }
+
+    #[test]
+    fn correlated_default_range_split_plans_idempotency_and_single_lo_cluster() {
+        let build_switch = |cases: &[(u64, &str)]| -> String {
+            let list = cases.iter().map(|(k, b)| format!("{k}: {b}")).collect::<Vec<_>>().join(", ");
+            format!(
+                r#"
+func @esc(i8) -> i32 export {{
+block0(b: i8):
+  switch b, block8 [{list}]
+block1:
+  r1 = iconst.i32 101
+  return r1
+block2:
+  r2 = iconst.i32 102
+  return r2
+block3:
+  r3 = iconst.i32 103
+  return r3
+block4:
+  r4 = iconst.i32 104
+  return r4
+block5:
+  r5 = iconst.i32 105
+  return r5
+block8:
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block9, block10
+block9:
+  rc = iconst.i32 500
+  return rc
+block10:
+  rp = iconst.i32 0
+  return rp
+}}
+"#
+            )
+        };
+
+        // 1. `None` plan (all 4 clusters <= 31): splits once and is idempotent on a 2nd run.
+        let src_none = build_switch(&[(1, "block1"), (3, "block2"), (5, "block3"), (7, "block4")]);
+        let orig_none = forge_ir::parse::parse_module(&src_none).unwrap();
+        let mut m_none = orig_none.clone();
+        let cx = PassCtx { decls: &m_none.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m_none.bodies[0].as_mut().unwrap(), &cx));
+        let ir1 = forge_ir::print::function_to_string(m_none.bodies[0].as_ref().unwrap(), Some(&m_none.decls));
+        assert_eq!(ir1.matches("icmp ugt").count(), 1, "{ir1}");
+        assert!(
+            !switch_to_branches(m_none.bodies[0].as_mut().unwrap(), &cx),
+            "None plan must be idempotent on a second run"
+        );
+        forge_ir::verify::verify_module(&m_none).unwrap();
+
+        // 2. `rem == 1` plan (4 clusters <= 31 plus 1 high outlier at 92): idempotent on 2nd run.
+        let src_rem1 = build_switch(&[
+            (1, "block1"),
+            (3, "block2"),
+            (5, "block3"),
+            (7, "block4"),
+            (92, "block5"),
+        ]);
+        let orig_rem1 = forge_ir::parse::parse_module(&src_rem1).unwrap();
+        let mut m_rem1 = orig_rem1.clone();
+        let cx1 = PassCtx { decls: &m_rem1.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m_rem1.bodies[0].as_mut().unwrap(), &cx1));
+        assert!(
+            !switch_to_branches(m_rem1.bodies[0].as_mut().unwrap(), &cx1),
+            "rem==1 low switch must be idempotent on a second run"
+        );
+        forge_ir::verify::verify_module(&m_rem1).unwrap();
+
+        // 3. `rem == 3` plan (1 cluster <= 31 plus 3 above 31: splits at 34 with 2 outliers).
+        let src_rem3 = build_switch(&[(1, "block1"), (34, "block2"), (60, "block3"), (92, "block4")]);
+        let orig_rem3 = forge_ir::parse::parse_module(&src_rem3).unwrap();
+        let mut m_rem3 = orig_rem3.clone();
+        let cx3 = PassCtx { decls: &m_rem3.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m_rem3.bodies[0].as_mut().unwrap(), &cx3));
+        forge_ir::verify::verify_module(&m_rem3).unwrap();
+
+        // 4. Single lower cluster (`lo == hi` and `lo < hi`): low side lowers directly to `brif` (no `switch`).
+        let src_lo_eq = build_switch(&[(10, "block1"), (92, "block2")]);
+        let orig_lo_eq = forge_ir::parse::parse_module(&src_lo_eq).unwrap();
+        let mut m_lo_eq = orig_lo_eq.clone();
+        let cx4 = PassCtx { decls: &m_lo_eq.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m_lo_eq.bodies[0].as_mut().unwrap(), &cx4));
+        assert!(
+            !m_lo_eq.bodies[0].as_ref().unwrap().layout_insts().any(|(_, i)| matches!(m_lo_eq.bodies[0].as_ref().unwrap().inst(i), InstData::Switch { .. })),
+            "single-point lower cluster should emit direct brif"
+        );
+        forge_ir::verify::verify_module(&m_lo_eq).unwrap();
+
+        let src_lo_rng = build_switch(&[(8, "block1"), (9, "block1"), (10, "block1"), (92, "block2")]);
+        let orig_lo_rng = forge_ir::parse::parse_module(&src_lo_rng).unwrap();
+        let mut m_lo_rng = orig_lo_rng.clone();
+        let cx5 = PassCtx { decls: &m_lo_rng.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m_lo_rng.bodies[0].as_mut().unwrap(), &cx5));
+        assert!(
+            !m_lo_rng.bodies[0].as_ref().unwrap().layout_insts().any(|(_, i)| matches!(m_lo_rng.bodies[0].as_ref().unwrap().inst(i), InstData::Switch { .. })),
+            "single-range lower cluster should emit direct isub+ule brif"
+        );
+        forge_ir::verify::verify_module(&m_lo_rng).unwrap();
+
+        // Exhaustively verify all 256 bytes for every plan above.
+        for (name, orig, opt) in [
+            ("none", &orig_none, &m_none),
+            ("rem1", &orig_rem1, &m_rem1),
+            ("rem3", &orig_rem3, &m_rem3),
+            ("lo_eq", &orig_lo_eq, &m_lo_eq),
+            ("lo_rng", &orig_lo_rng, &m_lo_rng),
+        ] {
+            let mut ovm = Interpreter::new(orig);
+            let mut nvm = Interpreter::new(opt);
+            for b in 0..=255u64 {
+                let arg = [Val::new(Type::I8, b.into())];
+                assert_eq!(
+                    ovm.call("esc", &arg).unwrap(),
+                    nvm.call("esc", &arg).unwrap(),
+                    "plan {name} byte {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bitmask_with_high_outliers_handles_i16_i32_top_byte_and_circular_range_threading() {
+        // i8 with top key at 255 (single and range outlier touching ty.mask()).
+        for keys in [
+            &[8u64, 9, 10, 12, 13, 34, 255][..],
+            &[8, 9, 10, 12, 13, 34, 92, 254, 255][..],
+        ] {
+            let (m, changed) = classify(Type::I8, keys, false);
+            assert!(changed, "expected bitmask+outliers for {keys:?}");
+            let mut vm = Interpreter::new(&m);
+            for b in 0..=255u64 {
+                let got = vm.call("class", &[Val::new(Type::I8, b.into())]).unwrap();
+                assert_eq!(got[0].as_u64(), u64::from(keys.contains(&b)), "i8 byte {b} for {keys:?}");
+            }
+        }
+
+        // i16 and i32 selectors (both base_lo == 0 and base_lo > 0, plus high keys).
+        for (ty, keys, probes) in [
+            (
+                Type::I16,
+                &[8u64, 9, 10, 12, 13, 34, 92, 1000][..],
+                &[0u64, 7, 8, 10, 11, 13, 34, 35, 91, 92, 93, 255, 999, 1000, 1001, 0xffff][..],
+            ),
+            (
+                Type::I16,
+                &[100u64, 101, 105, 120, 500, 0xffff][..],
+                &[0u64, 10, 99, 100, 101, 102, 105, 120, 121, 499, 500, 501, 0xfffe, 0xffff][..],
+            ),
+            (
+                Type::I32,
+                &[8u64, 9, 10, 12, 13, 34, 92, 0x1_0000][..],
+                &[0u64, 8, 10, 11, 34, 35, 92, 93, 0xffff, 0x1_0000, 0x1_0001, u32::MAX as u64][..],
+            ),
+            (
+                Type::I32,
+                &[200u64, 201, 210, 240, 1000, u32::MAX as u64][..],
+                &[0u64, 10, 199, 200, 201, 210, 240, 241, 999, 1000, 1001, (u32::MAX - 1) as u64, u32::MAX as u64][..],
+            ),
+        ] {
+            let (m, changed) = classify(ty, keys, false);
+            assert!(changed, "expected bitmask+outliers for {ty} {keys:?}");
+            let f = m.bodies[0].as_ref().unwrap();
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })));
+            let mut vm = Interpreter::new(&m);
+            for &x in probes {
+                let got = vm.call("class", &[Val::new(ty, x.into())]).unwrap();
+                assert_eq!(got[0].as_u64(), u64::from(keys.contains(&x)), "{ty} key {x} for {keys:?}");
+            }
+        }
+
+        // Non-zero base_lo ([65, 66, 70, 80, 200]) followed by `b <= 31` in default:
+        // `(b - 65) ugt 15` proves only the circular range `b ∉ [65, 80]`, so
+        // `b = 10` takes the out-of-range side AND must still satisfy `b <= 31`
+        // after `eq_thread` (never falsely threaded past the `<= 31` test).
+        let src = r#"
+func @circ(i8) -> i32 export {
+block0(b: i8):
+  switch b, block2 [65: block1, 66: block1, 70: block1, 80: block1, 200: block1]
+block1:
+  rh = iconst.i32 1
+  return rh
+block2:
+  k31 = iconst.i8 31
+  c = icmp ule b, k31
+  brif c, block3, block4
+block3:
+  rc = iconst.i32 2
+  return rc
+block4:
+  rp = iconst.i32 0
+  return rp
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m.bodies[0].as_mut().unwrap(), &cx));
+        let _ = crate::thread::run(m.bodies[0].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let mut ovm = Interpreter::new(&orig);
+        let mut nvm = Interpreter::new(&m);
+        for b in 0..=255u64 {
+            let arg = [Val::new(Type::I8, b.into())];
+            assert_eq!(ovm.call("circ", &arg).unwrap(), nvm.call("circ", &arg).unwrap(), "circ byte {b}");
+        }
     }
 }

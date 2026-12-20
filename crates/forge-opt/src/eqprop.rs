@@ -21,6 +21,56 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
+/// Gives `i` private `ValueList`s (and a private `SwitchRef` for `Switch`)
+/// before `resolve_args` / `map_args` rewrites operands in place, so pool
+/// slices or switch tables shared with instructions outside the dominated
+/// region are never mutated.
+fn cow_lists(f: &mut Function, i: Inst) {
+    let clone_bc = |f: &mut Function, bc: BlockCall| {
+        let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
+        f.block_call(bc.block, &v)
+    };
+    match *f.inst(i) {
+        InstData::Call { callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::Call { callee, args };
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::CallIndirect { sig, callee, args };
+        }
+        InstData::Return { args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::Return { args };
+        }
+        InstData::Jump { dest } => {
+            let dest = clone_bc(f, dest);
+            f.insts[i.index()] = InstData::Jump { dest };
+        }
+        InstData::Brif { cond, then_dest, else_dest } => {
+            let then_dest = clone_bc(f, then_dest);
+            let else_dest = clone_bc(f, else_dest);
+            f.insts[i.index()] = InstData::Brif { cond, then_dest, else_dest };
+        }
+        InstData::Invoke { normal, unwind, catch } => {
+            let normal = clone_bc(f, normal);
+            let unwind = clone_bc(f, unwind);
+            f.insts[i.index()] = InstData::Invoke { normal, unwind, catch };
+        }
+        InstData::Switch { arg, table } => {
+            let old = f.switches[table.index()].clone();
+            let cases = old.cases.into_iter().map(|(k, bc)| (k, clone_bc(f, bc))).collect();
+            let default = clone_bc(f, old.default);
+            let new_table = f.create_switch(SwitchData { cases, default });
+            f.insts[i.index()] = InstData::Switch { arg, table: new_table };
+        }
+        _ => {}
+    }
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let a = niche_eq_run(f) | niche_switch_run(f) | value_eq_run(f) | eq_run(f, cx);
     let b = neq_switch_run(f);
@@ -577,6 +627,7 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
                     }
                 }
                 if any_match {
+                    cow_lists(f, i);
                     resolve_args(f, i);
                     f.map_args(i, |v| match sc.replacements.get(&v) {
                         Some(&value) => {
@@ -666,6 +717,7 @@ fn value_eq_run(f: &mut Function) -> bool {
                     _ => false,
                 };
                 if has_from {
+                    cow_lists(f, i);
                     resolve_args(f, i);
                     f.map_args(i, |v| if v == from { changed = true; to } else { v });
                 }
@@ -1137,5 +1189,49 @@ block2:
         let cx_neg = PassCtx { decls: &m_neg.decls, level: OptLevel::O3, attrs: None };
         let changed_neg = run(m_neg.bodies[id_neg.index()].as_mut().unwrap(), &cx_neg);
         assert!(!changed_neg, "underflowing sub, wrapping add, and non-strict ugt must NOT fold:\n{}", m_neg.body(id_neg).unwrap());
+    }
+
+    #[test]
+    fn value_eq_and_const_prop_preserve_shared_value_list() {
+        // Shape: `brif x == y, block1, block2` with `x` higher-numbered than `y`.
+        // `block1` switches on `x` and passes `[x]` via the SAME `ValueList` pool
+        // slice that `block2`'s `return x` uses. For `(y=0, x=5)` the result MUST
+        // stay `5` (copy-on-write must not mutate `block2`'s shared `ValueList`).
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(y: i64, x: i64):
+  eq = icmp eq x, y
+  brif eq, block1, block2
+block1:
+  switch x, block3(x) [1: block3(x)]
+block2:
+  return x
+block3(v: i64):
+  return v
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let ret_i = f.terminator(Block(2)).unwrap();
+            let InstData::Return { args: shared_list } = *f.inst(ret_i) else { unreachable!() };
+            let sw_i = f.terminator(Block(1)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw_i) else { unreachable!() };
+            f.switches[table.index()].default.args = shared_list;
+            f.switches[table.index()].cases[0].1.args = shared_list;
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+        // Exact counterexample input: y=0, x=5 -> MUST return 5 (not 0!).
+        for (y, x) in [(0i64, 5i64), (5, 5), (1, 1), (0, 1), (7, 2)] {
+            let args = [forge_interp::Val::i64(y), forge_interp::Val::i64(x)];
+            let a = forge_interp::run_outcome(&orig, id, &args, 100);
+            let b = forge_interp::run_outcome(&opt, id, &args, 100);
+            forge_interp::check_refines(&a, &b).unwrap();
+        }
     }
 }

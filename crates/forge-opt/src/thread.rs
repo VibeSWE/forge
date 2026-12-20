@@ -1603,7 +1603,7 @@ fn range_facts_from_brif(f: &Function, guard: Value, truth: bool) -> SmallVec<[(
 /// Threading on dominating branch and switch facts (equalities, inequalities,
 /// range bounds, shifted unsigned ranges, and repeated condition tests).
 ///
-/// Verified in `wave28_json_range_threading.lean` (`range_thread_refines`).
+/// Verified in `wave28_json_range_threading.lean` (`range_thread_batch_refines`).
 ///
 /// ```text
 /// t1: (len == 2 known)  ... jump b      t1: ... jump t        (2 == 2)
@@ -1913,7 +1913,29 @@ pub fn eq_thread(f: &mut Function) -> bool {
     if edits.is_empty() {
         return false;
     }
+    // Count SwitchRef users across live terminators so threading a switch edge
+    // never mutates another switch sharing the same SwitchRef (copy-on-write).
+    let mut sw_uses: Vec<u32> = Vec::new();
     for (pt, e, dest) in edits {
+        if let InstData::Switch { arg, table } = *f.inst(pt) {
+            if sw_uses.is_empty() {
+                sw_uses.resize(f.switches.len(), 0);
+                for &blk in &f.layout {
+                    if let Some(t) = f.terminator(blk)
+                        && let InstData::Switch { table: tr, .. } = *f.inst(t)
+                    {
+                        sw_uses[tr.index()] += 1;
+                    }
+                }
+            }
+            if sw_uses[table.index()] > 1 {
+                let cloned = f.switches[table.index()].clone();
+                let new_table = f.create_switch(cloned);
+                f.insts[pt.index()] = InstData::Switch { arg, table: new_table };
+                sw_uses[table.index()] -= 1;
+                sw_uses.push(1);
+            }
+        }
         let vals: SmallVec<[Value; 4]> = f.list(dest.args).iter().copied().collect();
         let bc = f.block_call(dest.block, &vals);
         *edge_mut(f, pt, e) = bc;
@@ -4406,9 +4428,9 @@ block6:
             check_refines(&run_outcome(&orig2, id2, &args, 100), &run_outcome(&opt2, id2, &args, 100)).unwrap();
         }
 
-        // 3. Bidirectional unsigned `uext`: `b: i8 >u 34` decides `uext.i32(b) <=u 31` (false).
-        let uext_bi = r#"
-func @uext_bi(i8) -> i64 export {
+        // 3a. Narrow-to-wide unsigned `uext`: `b: i8 >u 34` decides `uext.i32(b) <=u 31` (false).
+        let uext_nw = r#"
+func @uext_nw(i8) -> i64 export {
 block0(b: i8):
   w = uext.i32 b
   k34 = iconst.i8 34
@@ -4431,14 +4453,107 @@ block5:
   return v0
 }
 "#;
-        let orig3 = parse_module(uext_bi).unwrap();
+        let orig3 = parse_module(uext_nw).unwrap();
         let mut opt3 = orig3.clone();
-        let id3 = opt3.decls.func_by_name("uext_bi").unwrap();
+        let id3 = opt3.decls.func_by_name("uext_nw").unwrap();
         assert!(eq_thread(opt3.bodies[id3.index()].as_mut().unwrap()));
         verify_module(&opt3).unwrap();
         for b in 0..=255u64 {
             let args = [Val::new(Type::I8, b.into())];
             check_refines(&run_outcome(&orig3, id3, &args, 100), &run_outcome(&opt3, id3, &args, 100)).unwrap();
+        }
+
+        // 3b. Wide-to-narrow unsigned `uext`: `uext.i32(b) >u 34` decides `b <=u 31` (false)
+        //     via `RangeSet::restrict_uext`.
+        let uext_wn = r#"
+func @uext_wn(i8) -> i64 export {
+block0(b: i8):
+  w = uext.i32 b
+  k34 = iconst.i32 34
+  c1 = icmp ugt w, k34
+  brif c1, block1, block5
+block1:
+  jump block2
+block2:
+  k31 = iconst.i8 31
+  c2 = icmp ule b, k31
+  brif c2, block3, block4
+block3:
+  v5 = iconst.i64 5
+  return v5
+block4:
+  v1 = iconst.i64 1
+  return v1
+block5:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let orig4 = parse_module(uext_wn).unwrap();
+        let mut opt4 = orig4.clone();
+        let id4 = opt4.decls.func_by_name("uext_wn").unwrap();
+        assert!(eq_thread(opt4.bodies[id4.index()].as_mut().unwrap()));
+        verify_module(&opt4).unwrap();
+        for b in 0..=255u64 {
+            let args = [Val::new(Type::I8, b.into())];
+            check_refines(&run_outcome(&orig4, id4, &args, 100), &run_outcome(&opt4, id4, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn eq_thread_shared_switch_table_does_not_corrupt_sibling_switch() {
+        use forge_interp::{check_refines, run_outcome};
+        // Two switches (on `x` and `y`) share a single `SwitchRef` with case `50: block3`.
+        // `block3` tests `x ule 31` and returns 1 or 0. Threading the `x` switch edge
+        // must copy-on-write its SwitchData so the `y` switch still visits `block3`
+        // and returns 1 when `y = 50, x = 5`.
+        let src = r#"
+func @f(i8, i8, i8) -> i64 export {
+block0(flag: i8, x: i8, y: i8):
+  brif flag, block1, block2
+block1:
+  switch x, block5 [50: block3]
+block2:
+  switch y, block5 [50: block3]
+block3:
+  k31 = iconst.i8 31
+  c = icmp ule x, k31
+  brif c, block4, block5
+block4:
+  v1 = iconst.i64 1
+  return v1
+block5:
+  v0 = iconst.i64 0
+  return v0
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sws: Vec<Inst> =
+                f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(*f.inst(i), InstData::Switch { .. })).collect();
+            assert_eq!(sws.len(), 2);
+            let InstData::Switch { table, .. } = *f.inst(sws[0]) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sws[1]) else { unreachable!() };
+            f.insts[sws[1].index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(eq_thread(opt.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        // Specific counterexample input: flag=0 (y path), x=5, y=50 -> MUST return 1!
+        let cex_args = [Val::new(Type::I8, 0), Val::new(Type::I8, 5), Val::new(Type::I8, 50)];
+        let got_orig = run_outcome(&orig, id, &cex_args, 100);
+        let got_opt = run_outcome(&opt, id, &cex_args, 100);
+        check_refines(&got_orig, &got_opt).unwrap();
+        for flag in [0u128, 1] {
+            for x in [0u128, 5, 31, 32, 50, 200] {
+                for y in [0u128, 5, 50, 200] {
+                    let args = [Val::new(Type::I8, flag), Val::new(Type::I8, x), Val::new(Type::I8, y)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100)).unwrap();
+                }
+            }
         }
     }
 
