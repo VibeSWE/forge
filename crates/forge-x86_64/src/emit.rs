@@ -51,6 +51,7 @@ use crate::regs::*;
 mod backedge_layout;
 mod call_sink;
 mod edge_hoist;
+mod loop_rotate;
 mod shrink_wrap;
 mod tail_merge;
 
@@ -668,6 +669,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         // before their header so they fall through with zero `jmp`.
         if backedge_layout::enabled() && lc.has_emit_order {
             backedge_layout::place(lc, &ec.forward, ec.tails_from);
+        }
+        // Top-tested loops: the header goes behind its jump latch, which
+        // then falls into the test (`wave27_layout_loop_rotation.lean`).
+        if loop_rotate::enabled() && lc.has_emit_order {
+            loop_rotate::rotate(lc, &ec.forward, ec.tails_from, &ec.ra_out.edits);
         }
     }
     // One reverse walk per block, including through long runs of loads and
