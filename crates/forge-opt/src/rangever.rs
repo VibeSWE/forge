@@ -25,33 +25,45 @@
 //!
 //! The loop qualifies when:
 //! * it is an innermost non-cold loop of at most [`MAX_BODY`] instructions
-//!   and [`MAX_BLOCKS`] blocks, with no calls, invokes, landing pads, or
-//!   switches inside the loop body;
+//!   and [`MAX_BLOCKS`] blocks, with no invokes, landing pads, switches, or
+//!   indirect calls inside the loop body, and only pure backend intrinsic
+//!   calls (`is_pure_backend_intrinsic`, such as SSE4.2 `crc32`);
 //! * it has one outside entry edge (not an `invoke`; a `brif` or `switch`
 //!   edge is split into a fresh guard block) and one latch;
 //! * its header ends with its exit test, with one side out of the loop and
-//!   the other in it: `q == e` (or `!=`) for a parameter `q` (or a sum of
-//!   parameters and invariants) that moves by `+/- 2^k` (`k <= MAX_EXIT_SHIFT`)
-//!   each trip, so the body runs for trips `0 .. n` with `n = dist >> k`
-//!   (guarded on `dist` being aligned to `2^k`); or `q < e` (unsigned or
-//!   signed) with a positive step `2^k`, with `q0 <= e` and alignment added
-//!   to the guard;
+//!   the other in it:
+//!   - `NePow2`: `q == e` (or `!=`) for an affine expression `q` moving by
+//!     `+/- 2^k` (`k <= MAX_EXIT_SHIFT`, `k < W`) each trip, running trips
+//!     `0 .. n` with `n = dist >> k` (guarded on alignment unless statically
+//!     aligned via `shift_base` or `always_aligned`); or
+//!   - `Ordered`: any of the 8 ordered comparisons (`<`, `<=`, `>`, `>=`,
+//!     unsigned or signed, ascending or descending) with constant step
+//!     `1 <= s <= MAX_EXIT_STEP`, guarded by the exact no-wrap condition
+//!     (`nowrap_spec`) and either weak start (`v0 <= bound` / `v0 >= bound`,
+//!     for strict unit-step headers) or trip-0 `Enter`;
 //! * every exit edge from a loop block other than the header goes to a
 //!   trap/panic exit (`Trap` or `noreturn` call), so early-exit search loops
 //!   (such as DFA state machines) are never cloned;
 //! * each check is a `brif` of an unsigned `x < len` (any of its four
 //!   spellings) in a block of the loop other than the header, whose failing
-//!   side leaves the loop, with `len` defined before it and `x` a sum of the
-//!   header's parameters and invariants that moves by `+2^k`
-//!   (`k <= MAX_CHECK_SHIFT`) or `-1` each trip, of the test's type;
+//!   side leaves the loop, with `len` defined before it and `x` an affine
+//!   expression of the header's parameters and invariants (of the test's
+//!   width `8 <= W <= 64`) moving by constant forward stride `1 <= a < 2^(W-1)`
+//!   (`CheckStep::Forward(a)`) or `-1` (`CheckStep::BackwardUnit`) each trip
+//!   (with non-pow2 ordered headers additionally requiring `s | a`); checks
+//!   statically implied by an unsigned ordered header (`check_implied_by_header`)
+//!   and smaller constant-`x0` checks subsumed by a larger constant-`x0` check
+//!   with the same `(a, len)` emit no separate runtime guard;
 //! * every value of the loop used after it is either behind the failing side
 //!   of one of those checks (the panic that reports the index, which the copy
 //!   never reaches), or defined in the header and used only in blocks dominated
-//!   by the normal exit (forwarded as block parameters across the exit merge,
-//!   when the loop has a statically known trip count of at least
-//!   [`MIN_LIVE_OUT_TRIPS`]);
+//!   by the normal exit (forwarded as block parameters across the exit merge;
+//!   dynamic and guard-free live-out loops always qualify, while guarded
+//!   constant-trip live-out loops below [`MIN_CONST_LIVE_OUT_TRIPS`] are skipped);
 //! * the loop is not the scalar tail of a SIMD loop or fully-unrolled vector
 //!   body emitted by `loop_vectorize`.
+//!
+//! Proof: `wave28_affine_range_bce.lean` (`range_version_refines`).
 //!
 //! The sums are those of [`crate::carry`] (wrapping, at most 64 bits wide,
 //! with the parameters' steps from what the latch passes them). Only at
