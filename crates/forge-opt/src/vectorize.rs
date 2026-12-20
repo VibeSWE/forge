@@ -1313,7 +1313,8 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
 /// emit only these on wasm32 (`ptr_32`): the backend rejects the rest
 /// (lane shifts, `i8x16` multiply, `i64x2` min/max and unsigned compares,
 /// `copysign`, `round`, 64-bit int/float conversions, unordered compares,
-/// and horizontal reductions other than sums). Non-SIMD-op data is `true`.
+/// and horizontal reductions other than 128-bit sums and unsigned min/max).
+/// Non-SIMD-op data is `true`.
 pub fn wasm_simd_ok(d: &InstData) -> bool {
     use VecShape::*;
     match *d {
@@ -1348,11 +1349,12 @@ pub fn wasm_simd_ok(d: &InstData) -> bool {
         InstData::VFcmp { cc, shape, .. } => {
             shape.is_float() && matches!(cc, FloatCC::Eq | FloatCC::Ne | FloatCC::Lt | FloatCC::Gt | FloatCC::Le | FloatCC::Ge)
         }
-        InstData::VReduce { op, shape, .. } => match op {
-            BinaryOp::Iadd => !shape.is_float(),
-            BinaryOp::Fadd => shape.is_float(),
-            _ => false,
-        },
+        InstData::VReduce { op, shape, .. } => shape.bits() == 128
+            && match op {
+                BinaryOp::Iadd | BinaryOp::Umin | BinaryOp::Umax => !shape.is_float(),
+                BinaryOp::Fadd => shape.is_float(),
+                _ => false,
+            },
         _ => true,
     }
 }
@@ -1428,7 +1430,12 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
                     && wasm_simd_ok(&InstData::VBinary { op: comb, shape, args: [z, z] })
                     && wasm_simd_ok(&InstData::VReduce { op: comb, shape, arg: z })
             }
-            ParamKind::ZeroRed { .. } => false,
+            ParamKind::ZeroRed { val, .. } => {
+                let Some(shape) = VecShape::from_lane(f.value_type(val)) else { return false };
+                let z = Value::INVALID;
+                wasm_simd_ok(&InstData::VBinary { op: BinaryOp::Bor, shape, args: [z, z] })
+                    && wasm_simd_ok(&InstData::VReduce { op: BinaryOp::Umax, shape, arg: z })
+            }
             ParamKind::OrderedFpRed { .. } => true,
             _ => true,
         })
@@ -3653,10 +3660,24 @@ fn analyze_grouped(
 
 // ---------------------------------------------------------------- transform
 
+struct VecRamp {
+    param: Value,
+    init: Value,
+    shape: VecShape,
+    ty: Type,
+    stride: i64,
+    parts: [Option<Value>; MAX_UF],
+}
+
+/// Cap on carried vector induction ramps per vector loop (register-pressure guard).
+const MAX_VEC_RAMPS: usize = 4;
+
 struct Emitter<'p> {
     plan: &'p Plan,
     /// Parts of this vector loop (the plan's, or 1 in the loop after a wide one).
     uf: u32,
+    /// Vector loop header block (for appending carried vector-ramp parameters).
+    vb: Block,
     /// Header params' values in the guard block.
     gparams: Vec<Value>,
     /// Vector loop params for inductions (by header param index).
@@ -3669,6 +3690,8 @@ struct Emitter<'p> {
     uni_v: FxHashMap<Value, Value>,
     /// Hoisted scalars and splats (vector preheader).
     uni_h: FxHashMap<Value, Value>,
+    /// Scalar clones evaluated at vector-preheader entry using `gparams` for `Ind`/`Same`.
+    uni_vph: FxHashMap<Value, Value>,
     splat_h: FxHashMap<Value, Value>,
     /// Per-part vector values.
     vecs: FxHashMap<Value, [Value; MAX_UF]>,
@@ -3682,6 +3705,9 @@ struct Emitter<'p> {
     vconsts256: FxHashMap<(u128, u128), Value>,
     /// Lane-step constants `[0, s, 2s, ..] + part offset`, by (stride bits, ty, part).
     steps: FxHashMap<(i64, Type, u32), Value>,
+    /// Carried vector linear induction ramps in deterministic insertion order (Wave 29.4).
+    ramps: Vec<VecRamp>,
+    ramp_idx: FxHashMap<Value, usize>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -3767,6 +3793,68 @@ impl Emitter<'_> {
         f.result(ni, r as usize)
     }
 
+    /// Clones a pure in-loop affine value `v` into `vph_insts` evaluated at
+    /// iteration 0 of this vector loop (substituting header `Ind`/`Same` params
+    /// with `self.gparams`, which hold the exact incoming entry values for both
+    /// wide and cleanup loops; Lean Wave 29 T22, T26, T28).
+    fn uni_vph_entry(&mut self, f: &mut Function, v: Value) -> Value {
+        let v = f.resolve(v);
+        let h = self.plan.h;
+        match f.values[v.index()].def {
+            ValueDef::Param(b, i) if b == h => {
+                debug_assert!(matches!(self.plan.params[i as usize], ParamKind::Ind { .. } | ParamKind::Same));
+                return self.gparams[i as usize];
+            }
+            ValueDef::Result(i, _) if self.plan.in_loop.contains_key(&i) => {}
+            _ => return v,
+        }
+        if let Some(&r) = self.uni_vph.get(&v) {
+            return r;
+        }
+        let ValueDef::Result(i, r) = f.value_def(v) else { unreachable!() };
+        let d = *f.inst(i);
+        let args = f.inst_args(i);
+        let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni_vph_entry(f, a)).collect();
+        let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
+        let tys: SmallVec<[Type; 2]> = olds.iter().map(|&o| f.value_type(o)).collect();
+        let ni = f.make_inst(d, &tys);
+        let mut k = 0;
+        f.map_args(ni, |_| {
+            k += 1;
+            mapped[k - 1]
+        });
+        self.vph_insts.push(ni);
+        for (n, &o) in olds.iter().enumerate() {
+            self.uni_vph.insert(o, f.result(ni, n));
+        }
+        f.result(ni, r as usize)
+    }
+
+    /// Returns the lane-step constant `[0, s, 2s, ..] + u * VF * s` in `vph_insts`.
+    fn step_const(&mut self, f: &mut Function, shape: VecShape, ty: Type, stride: i64, u: u32) -> Value {
+        let vf = self.plan.vf();
+        let vty = shape.vec_type();
+        let key = (stride, ty, u);
+        if let Some(&c) = self.steps.get(&key) {
+            return c;
+        }
+        let half = shape.half();
+        let half_lanes = half.lanes();
+        let mut lo = 0u128;
+        let mut hi = 0u128;
+        for k in 0..vf {
+            let lane = (stride as i128).wrapping_mul((u * vf + k) as i128) as u128;
+            if k < half_lanes {
+                lo = crate::fold::set_lane(half, lo, k, lane);
+            } else {
+                hi = crate::fold::set_lane(half, hi, k - half_lanes, lane);
+            }
+        }
+        let c = self.vconst_of(f, vty, lo, hi);
+        self.steps.insert(key, c);
+        c
+    }
+
     /// Vector value of `v` for part `u` (in the vector loop).
     fn vec(&mut self, f: &mut Function, v: Value, u: u32) -> Value {
         let v = f.resolve(v);
@@ -3804,34 +3892,53 @@ impl Emitter<'_> {
             self.splat_h.insert(v, s);
             return s;
         }
-        // Lane k of part u = lane0 + (u * VF + k) * stride.
+        // Wave 29.4 (Lean T20–T29): lift full-width pure integer affine `Kind::Uni { stride != 0 }`
+        // into a carried vector linear induction ramp (`vph` init + single vector add per iter),
+        // eliminating per-iteration scalar `imul` + GPR->SIMD `splat` crossings across all 3 ISAs.
+        let vf = self.plan.vf();
+        if stride != 0 && ty.is_int() && shape.lanes() == vf {
+            let ridx = if let Some(&idx) = self.ramp_idx.get(&v) {
+                Some(idx)
+            } else if self.ramps.len() < MAX_VEC_RAMPS
+                && speculatable(f, &self.plan.in_loop, v, &mut FxHashMap::default())
+            {
+                let x0 = self.uni_vph_entry(f, v);
+                let s0 = push(f, &mut self.vph_insts, InstData::Splat { shape, arg: x0 }, vty);
+                let st0 = self.step_const(f, shape, ty, stride, 0);
+                let init = push(f, &mut self.vph_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [s0, st0] }, vty);
+                let param = f.append_block_param(self.vb, vty);
+                let mut parts = [None; MAX_UF];
+                parts[0] = Some(param);
+                let idx = self.ramps.len();
+                self.ramps.push(VecRamp { param, init, shape, ty, stride, parts });
+                self.ramp_idx.insert(v, idx);
+                Some(idx)
+            } else {
+                None
+            };
+            if let Some(idx) = ridx {
+                if let Some(cached) = self.ramps[idx].parts[u as usize] {
+                    return cached;
+                }
+                let param = self.ramps[idx].param;
+                let off_bits = mask(ty, (stride as i128).wrapping_mul((u * vf) as i128) as u128);
+                let val = if off_bits == 0 {
+                    param
+                } else {
+                    let sv = self.vsplat_const(f, shape, off_bits);
+                    push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [param, sv] }, vty)
+                };
+                self.ramps[idx].parts[u as usize] = Some(val);
+                return val;
+            }
+        }
+        // Fallback: lane k of part u = lane0 + (u * VF + k) * stride.
         let x = self.uni(f, v, Ctx::Body);
         let s = push(f, &mut self.vb_insts, InstData::Splat { shape, arg: x }, vty);
         if stride == 0 {
             return s;
         }
-        let vf = self.plan.vf();
-        let key = (stride, ty, u);
-        let st = match self.steps.get(&key) {
-            Some(&c) => c,
-            None => {
-                let half = shape.half();
-                let half_lanes = half.lanes();
-                let mut lo = 0u128;
-                let mut hi = 0u128;
-                for k in 0..vf {
-                    let lane = (stride as i128).wrapping_mul((u * vf + k) as i128) as u128;
-                    if k < half_lanes {
-                        lo = crate::fold::set_lane(half, lo, k, lane);
-                    } else {
-                        hi = crate::fold::set_lane(half, hi, k - half_lanes, lane);
-                    }
-                }
-                let c = self.vconst_of(f, vty, lo, hi);
-                self.steps.insert(key, c);
-                c
-            }
-        };
+        let st = self.step_const(f, shape, ty, stride, u);
         push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [s, st] }, vty)
     }
 
@@ -4742,6 +4849,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let mut em = Emitter {
         plan,
         uf,
+        vb,
         gparams,
         vparams,
         g_insts: Vec::new(),
@@ -4750,6 +4858,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         uni_g: FxHashMap::default(),
         uni_v: FxHashMap::default(),
         uni_h: FxHashMap::default(),
+        uni_vph: FxHashMap::default(),
         splat_h: FxHashMap::default(),
         vecs: FxHashMap::default(),
         stride2_vecs: FxHashMap::default(),
@@ -4757,6 +4866,8 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         vconsts: FxHashMap::default(),
         vconsts256: FxHashMap::default(),
         steps: FxHashMap::default(),
+        ramps: Vec::new(),
+        ramp_idx: FxHashMap::default(),
     };
 
     // ---- guard: trip count, vector iterations, overlap checks.
@@ -5352,6 +5463,24 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             }
             ParamKind::Same => {}
         }
+    }
+    // Wave 29.4 (Lean T23, T25–T27): append carried vector-ramp init/backedge args
+    // in exact deterministic insertion order matching `f.append_block_param(vb, vty)`.
+    // Ramps are loop-private (never placed in `final_args` or scalar exits).
+    for ri in 0..em.ramps.len() {
+        let (param, init, shape, ty, stride) = {
+            let r = &em.ramps[ri];
+            (r.param, r.init, r.shape, r.ty, r.stride)
+        };
+        let step_bits = mask(ty, (stride as i128).wrapping_mul(vw as i128) as u128);
+        let v_next = if step_bits == 0 {
+            param
+        } else {
+            let sv = em.vsplat_const(f, shape, step_bits);
+            push(f, &mut em.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [param, sv] }, shape.vec_type())
+        };
+        init_args.push(init);
+        loop_args.push(v_next);
     }
     let then_dest = f.block_call(vb, &loop_args);
     let else_dest = f.block_call(mid, &[]);
@@ -5951,12 +6080,15 @@ block3:
     fn wasm32_vectorizes_only_what_simd128_lowers() {
         assert!(wasm32_vectorized("iadd", "iadd"));
         assert!(wasm32_vectorized("bxor", "isub"));
-        // No SIMD128 lane shifts in the backend; no min/max reductions.
+        // No SIMD128 lane shifts in the backend; no signed min/max reductions.
         assert!(!wasm32_vectorized("ushr", "iadd"));
         assert!(!wasm32_vectorized("ishl", "iadd"));
         assert!(!wasm32_vectorized("sshr", "iadd"));
+        assert!(!wasm32_vectorized("iadd", "smin"));
         assert!(!wasm32_vectorized("iadd", "smax"));
-        assert!(!wasm32_vectorized("iadd", "umin"));
+        // Wave 29.2: unsigned min/max reductions now lower natively on wasm32 SIMD128.
+        assert!(wasm32_vectorized("iadd", "umin"));
+        assert!(wasm32_vectorized("iadd", "umax"));
     }
 
     #[test]
@@ -9239,10 +9371,13 @@ block3:
             let _ = run(wm.bodies[0].as_mut().unwrap(), &wcx);
             verify_module(&wm).unwrap();
             let wf = wm.bodies[0].as_ref().unwrap();
-            assert!(
-                !wf.layout_insts().any(|(_, i)| matches!(wf.inst(i), InstData::VReduce { .. })),
-                "wasm32 must not emit unsupported VReduce:\n{wf}"
-            );
+            for (_, i) in wf.layout_insts() {
+                assert!(
+                    wasm_simd_ok(wf.inst(i)),
+                    "wasm32 emitted unsupported SIMD op {:?}:\n{wf}",
+                    wf.inst(i)
+                );
+            }
 
             // Check semantics for 0-trip, short, exact-vector, and scalar-tail lengths.
             for n in [0usize, 1, 7, 15, 16, 17, 32, 35, 64, 67] {

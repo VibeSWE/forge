@@ -8022,3 +8022,157 @@ block2(res: i32):
     let loop_pos = compiled3.code.iter().position(|&b| b == 0x03).expect("expected wasm loop");
     assert!(!compiled3.code[loop_pos..].contains(&0x6a), "hoisted i32.add must not sink into loop");
 }
+
+#[test]
+fn wave29_wasm_vreduce_umin_umax_and_all_true_any_true() {
+    let ir = r#"
+ptr32
+wasm_simd
+func @num_umin_i8(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i8x16 v
+  ru = uext.i32 r
+  return ru
+}
+func @num_umax_i8(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umax.i8x16 v
+  ru = uext.i32 r
+  return ru
+}
+func @num_umin_i16(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i16x8 v
+  ru = uext.i32 r
+  return ru
+}
+func @num_umax_i32(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umax.i32x4 v
+  return r
+}
+func @num_umin_i64(i32) -> i64 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i64x2 v
+  return r
+}
+func @num_umax_i64(i32) -> i64 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umax.i64x2 v
+  return r
+}
+func @brif_all_i8(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i8x16 v
+  brif r, block1, block2
+block1:
+  c1 = iconst.i32 1
+  return c1
+block2:
+  c0 = iconst.i32 0
+  return c0
+}
+func @icmp_eq_zero_i8(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i8x16 v
+  z = iconst.i8 0
+  c = icmp eq z, r
+  cu = uext.i32 c
+  return cu
+}
+func @icmp_ne_zero_i64_all(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i64x2 v
+  z = iconst.i64 0
+  c = icmp ne r, z
+  cu = uext.i32 c
+  return cu
+}
+func @icmp_eq_zero_i64_any(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umax.i64x2 v
+  z = iconst.i64 0
+  c = icmp eq r, z
+  cu = uext.i32 c
+  return cu
+}
+func @multi_use_umin(i32) -> i32 export {
+block0(p: i32):
+  v = load.v128 p
+  r = vreduce_umin.i8x16 v
+  ru = uext.i32 r
+  brif r, block1, block2
+block1:
+  c100 = iconst.i32 100
+  out = iadd ru, c100
+  return out
+block2:
+  return ru
+}
+"#;
+    // Verify fused bytecode emits native `i8x16.all_true` (FD 63), `i64x2.all_true` (FD C3 01), `v128.any_true` (FD 53).
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let code_of = |name: &str| {
+        crate::lower::compile_function(&m.decls, m.body(m.decls.func_by_name(name).unwrap()).unwrap())
+            .unwrap()
+            .code
+    };
+    assert!(code_of("brif_all_i8").windows(2).any(|w| w == [0xFD, 0x63]), "expected i8x16.all_true");
+    assert!(code_of("icmp_eq_zero_i8").windows(2).any(|w| w == [0xFD, 0x63]), "expected i8x16.all_true");
+    assert!(code_of("icmp_ne_zero_i64_all").windows(3).any(|w| w == [0xFD, 0xC3, 0x01]), "expected i64x2.all_true");
+    assert!(code_of("icmp_eq_zero_i64_any").windows(2).any(|w| w == [0xFD, 0x53]), "expected v128.any_true");
+
+    // Execute all numerical & fused functions in Node's WebAssembly runtime!
+    run_in_node("wave29-vreduce", ir, r#"
+        const P = 1024 * 40;
+        const mem = new Uint8Array(e.memory.buffer);
+        const setBytes = (arr) => mem.set(new Uint8Array(arr.buffer), P);
+
+        // Numerical u8 min/max (high bit >= 0x80 verifies unsigned comparison!)
+        setBytes(Uint8Array.from([200, 130, 255, 128, 129, 250, 140, 150, 160, 170, 180, 190, 210, 220, 230, 240]));
+        assert.strictEqual(e.num_umin_i8(P), 128);
+        assert.strictEqual(e.num_umax_i8(P), 255);
+        assert.strictEqual(e.brif_all_i8(P), 1);
+        assert.strictEqual(e.icmp_eq_zero_i8(P), 0);
+        assert.strictEqual(e.multi_use_umin(P), 228);
+
+        // Single zero in last lane (lane 15)
+        setBytes(Uint8Array.from([2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0]));
+        assert.strictEqual(e.num_umin_i8(P), 0);
+        assert.strictEqual(e.num_umax_i8(P), 2);
+        assert.strictEqual(e.brif_all_i8(P), 0);
+        assert.strictEqual(e.icmp_eq_zero_i8(P), 1);
+        assert.strictEqual(e.multi_use_umin(P), 0);
+
+        // Numerical u16 / u32 / u64 unsigned boundary checks
+        setBytes(Uint16Array.from([0xFFFF, 0x8001, 0x8000, 0x9000, 0xA000, 0xB000, 0xC000, 0xD000]));
+        assert.strictEqual(e.num_umin_i16(P), 0x8000);
+        setBytes(Uint32Array.from([1, 0x80000000, 5, 0x7FFFFFFF]));
+        assert.strictEqual(e.num_umax_i32(P) >>> 0, 0x80000000);
+
+        setBytes(BigUint64Array.from([0x8000000000000000n, 0xFFFFFFFFFFFFFFFFn]));
+        assert.strictEqual(BigInt.asUintN(64, e.num_umin_i64(P)), 0x8000000000000000n);
+        assert.strictEqual(BigInt.asUintN(64, e.num_umax_i64(P)), 0xFFFFFFFFFFFFFFFFn);
+        assert.strictEqual(e.icmp_ne_zero_i64_all(P), 1);
+        assert.strictEqual(e.icmp_eq_zero_i64_any(P), 0);
+
+        setBytes(BigUint64Array.from([0x8000000000000000n, 0n]));
+        assert.strictEqual(e.icmp_ne_zero_i64_all(P), 0);
+        assert.strictEqual(e.icmp_eq_zero_i64_any(P), 0);
+
+        setBytes(BigUint64Array.from([0n, 0n]));
+        assert.strictEqual(e.icmp_ne_zero_i64_all(P), 0);
+        assert.strictEqual(e.icmp_eq_zero_i64_any(P), 1);
+    "#);
+}

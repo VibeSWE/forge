@@ -85,13 +85,15 @@ enum ValExpr {
     LoadA,
     LoadB,
     Inv(Value),
+    /// Synthesized element-typed zero constant for top-level truthy `brif`/`select` predicates (Wave 29.1).
+    Zero,
     Bin { op: BinaryOp, lhs: Box<ValExpr>, rhs: Box<ValExpr> },
 }
 
 fn val_expr_uses_load(e: &ValExpr) -> bool {
     match e {
         ValExpr::LoadA | ValExpr::LoadB => true,
-        ValExpr::Inv(_) => false,
+        ValExpr::Inv(_) | ValExpr::Zero => false,
         ValExpr::Bin { lhs, rhs, .. } => val_expr_uses_load(lhs) || val_expr_uses_load(rhs),
     }
 }
@@ -389,6 +391,30 @@ fn match_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<PredExpr
         }
         _ => None,
     }
+}
+
+/// Top-level predicate root matcher (Lean Wave 29 T1–T6).
+/// Tries exact boolean [`match_pred_expr`] first; if that fails and `v` is a
+/// load-dependent integer expression of width `mc.elem_ty` (produced when
+/// `instcombine`/`cfg_simplify` folds `icmp ne x, 0; brif` into `brif x`),
+/// synthesizes `PredExpr::Cmp { cc: IntCC::Ne, lhs: expr, rhs: ValExpr::Zero }`.
+///
+/// MUST ONLY be called from semantic predicate roots (`Brif`/`Select` conditions),
+/// NEVER recursively from boolean `Band`/`Bor`/`Bxor`/`Icmp` normalization
+/// (because `(1 & 2) != 0` is false even though `1 != 0 && 2 != 0` is true; T5).
+fn match_top_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<PredExpr> {
+    if let Some(p) = match_pred_expr(mc, v, depth) {
+        return Some(p);
+    }
+    let v = mc.f.resolve(v);
+    if mc.f.value_type(v) != mc.elem_ty {
+        return None;
+    }
+    let expr = match_val_expr(mc, v, 0)?;
+    if !val_expr_uses_load(&expr) {
+        return None;
+    }
+    Some(PredExpr::Cmp { cc: IntCC::Ne, lhs: expr, rhs: ValExpr::Zero })
 }
 
 fn is_bool_pred_val(f: &Function, v: Value) -> bool {
@@ -1632,13 +1658,13 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
         };
         let (pred, found_on_true) = if pred_chain.len() == 1 {
             let (pc, fot) = pred_chain[0];
-            let Some(p) = match_pred_expr(mc, pc, 0) else { continue };
+            let Some(p) = match_top_pred_expr(mc, pc, 0) else { continue };
             (p, fot)
         } else {
             let mut acc: Option<PredExpr> = None;
             let mut ok = true;
             for &(pc, fot) in &pred_chain {
-                let Some(mut p) = match_pred_expr(mc, pc, 0) else {
+                let Some(mut p) = match_top_pred_expr(mc, pc, 0) else {
                     ok = false;
                     break;
                 };
@@ -1795,6 +1821,15 @@ fn emit_val_expr(
         ValExpr::LoadA => vec_load,
         ValExpr::LoadB => vec_load_b.expect("LoadB emitted without second vector load"),
         ValExpr::Inv(v) => emit_splat_val(f, pre_blk, shape, *v, loc_from),
+        ValExpr::Zero => {
+            let (ci, cv) = make_const(f, shape.lane_ty(), 0).unwrap();
+            f.copy_loc(loc_from, ci);
+            f.append_inst(pre_blk, ci);
+            let (si, sv) = make1(f, InstData::Splat { shape, arg: cv }, shape.vec_type());
+            f.copy_loc(loc_from, si);
+            f.append_inst(pre_blk, si);
+            sv
+        }
         ValExpr::Bin { op, lhs, rhs } => {
             let lv = emit_val_expr(f, ec, lhs);
             let rv = emit_val_expr(f, ec, rhs);
@@ -2676,7 +2711,7 @@ fn match_bool01_pred(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<(PredE
     match *mc.f.inst(inst) {
         InstData::Icmp { .. } => Some((match_pred_expr(mc, v, depth)?, true)),
         InstData::Select { cond, args: [t, e] } => {
-            let p = match_pred_expr(mc, cond, depth + 1)?;
+            let p = match_top_pred_expr(mc, cond, depth + 1)?;
             if is_const_one(mc.f, t) && is_const_zero(mc.f, e) {
                 Some((p, true))
             } else if is_const_zero(mc.f, t) && is_const_one(mc.f, e) {
@@ -2729,7 +2764,7 @@ fn match_branchless_count_update(
     match *mc.f.inst(inst) {
         InstData::Select { cond, args: [t, e] } => {
             let (t, e) = (mc.f.resolve(t), mc.f.resolve(e));
-            let p = match_pred_expr(mc, cond, 0)?;
+            let p = match_top_pred_expr(mc, cond, 0)?;
             if is_acc_plus_one(mc.f, t, acc_val, acc_ty) && e == acc_val {
                 Some((p, true))
             } else if t == acc_val && is_acc_plus_one(mc.f, e, acc_val, acc_ty) {
@@ -2760,7 +2795,7 @@ fn match_branchless_count_update(
             let inc_inst = mc.f.value_inst(inc)?;
             match *mc.f.inst(inc_inst) {
                 InstData::Select { cond, args: [t, e] } => {
-                    let p = match_pred_expr(mc, cond, 0)?;
+                    let p = match_top_pred_expr(mc, cond, 0)?;
                     if is_const_one(mc.f, t) && is_const_zero(mc.f, e) {
                         Some((p, true))
                     } else if is_const_zero(mc.f, t) && is_const_one(mc.f, e) {
@@ -3467,13 +3502,13 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                 };
                 let (pred_expr, base_pol) = if chain.len() == 1 {
                     let (cc, pol) = chain[0];
-                    let Some(p) = match_pred_expr(mc, cc, 0) else { continue };
+                    let Some(p) = match_top_pred_expr(mc, cc, 0) else { continue };
                     (p, pol)
                 } else {
                     let mut acc: Option<PredExpr> = None;
                     let mut ok = true;
                     for &(cc, pol) in &chain {
-                        let Some(mut p) = match_pred_expr(mc, cc, 0) else {
+                        let Some(mut p) = match_top_pred_expr(mc, cc, 0) else {
                             ok = false;
                             break;
                         };
@@ -5470,6 +5505,296 @@ block4:
         assert!(
             !run_target(wasm_shift, false, false, false, true).1,
             "Wasm32 SIMD128 must reject vector shift in ValExpr"
+        );
+    }
+
+    #[test]
+    fn wave29_truthy_brif_and_non_bool_guards() {
+        // 1. `bitwise_disjoint_u64`: `v = band xa, xb; brif v, hit, cont` (no explicit `icmp ne v, 0`)
+        //    must vectorize across x86-64 AVX2, AArch64 NEON, and Wasm32 SIMD128 (Lean W29 T1–T4).
+        let disjoint_u64 = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 8 2 3 8
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  s3 = iconst.i64 3
+  off = ishl i, s3
+  pa = iadd a, off
+  xa = load.i64 notrap pa
+  pb = iadd b, off
+  xb = load.i64 notrap pb
+  both = band xa, xb
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif both, block3, block1(i2)
+block3:
+  r0 = iconst.i64 0
+  return r0
+block4:
+  r1 = iconst.i64 1
+  return r1
+}
+"#;
+        let eval_two_u64_slices = |m: &Module, fid: FuncId, a: &[u8], b: &[u8]| -> u64 {
+            let mut interp = forge_interp::Interpreter::new(m);
+            let pa = interp.mem.malloc(a.len().max(1) as u64).unwrap();
+            if !a.is_empty() {
+                interp.mem.slice_mut(pa, a.len() as u64).unwrap().copy_from_slice(a);
+            }
+            let pb = interp.mem.malloc(b.len().max(1) as u64).unwrap();
+            if !b.is_empty() {
+                interp.mem.slice_mut(pb, b.len() as u64).unwrap().copy_from_slice(b);
+            }
+            let args = vec![
+                forge_interp::Val::u64(pa),
+                forge_interp::Val::u64((a.len() / 8) as u64),
+                forge_interp::Val::u64(pb),
+                forge_interp::Val::u64((b.len() / 8) as u64),
+            ];
+            interp.call(fid, &args).unwrap()[0].as_u64()
+        };
+        let orig_u64 = parse_module(disjoint_u64).unwrap();
+        let fid_u64 = orig_u64.decls.func_by_name("f").unwrap();
+        // Note: `run_target` signature is `(src, x86_64, aarch64, avx2, wasm_simd)`.
+        for (lbl, x86, a64, avx2, expect_shape) in [
+            ("x86-sse", true, false, false, VecShape::I64x2),
+            ("x86-avx2", true, false, true, VecShape::I64x4),
+            ("aarch64-neon", false, true, false, VecShape::I64x2),
+        ] {
+            let (opt, ch) = run_target(disjoint_u64, x86, a64, avx2, false);
+            assert!(ch, "{lbl}: bitwise_disjoint_u64 (brif band) must vectorize");
+            let opt_f = opt.body(fid_u64).unwrap();
+            assert!(
+                opt_f.layout.iter().flat_map(|&b| opt_f.block_insts(b)).any(|&i| matches!(
+                    *opt_f.inst(i),
+                    InstData::VIcmp { shape, .. } if shape == expect_shape
+                )),
+                "{lbl}: expected emitted VIcmp with shape {expect_shape:?}"
+            );
+            let mut a_bytes = vec![0u8; 64 * 8];
+            let mut b_bytes = vec![0u8; 64 * 8];
+            for idx in 0..64usize {
+                a_bytes[idx * 8..(idx + 1) * 8].copy_from_slice(&0x5555_5555_5555_5555u64.to_le_bytes());
+                b_bytes[idx * 8..(idx + 1) * 8].copy_from_slice(&0xAAAA_AAAA_AAAA_AAAAu64.to_le_bytes());
+            }
+            assert_eq!(eval_two_u64_slices(&opt, fid_u64, &a_bytes, &b_bytes), 1);
+            for hit_pos in [0usize, 1, 3, 4, 31, 63] {
+                let mut b2 = b_bytes.clone();
+                b2[hit_pos * 8] |= 1;
+                assert_eq!(
+                    eval_two_u64_slices(&opt, fid_u64, &a_bytes, &b2),
+                    eval_two_u64_slices(&orig_u64, fid_u64, &a_bytes, &b2),
+                    "{lbl} hit_pos={hit_pos}"
+                );
+            }
+        }
+        // Wasm32 SIMD128 `I64x2` `!= 0` is legal (`i64x2.ne`).
+        let disjoint_u64_wasm = r#"
+ptr32
+wasm_simd
+func @f(i32, i32, i32, i32) -> i32 export {
+  ro_slices 0 1 8 2 3 8
+block0(a: i32, la: i32, b: i32, lb: i32):
+  n = umin la, lb
+  z = iconst.i32 0
+  jump block1(z)
+block1(i: i32):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  s3 = iconst.i32 3
+  off = ishl i, s3
+  pa = iadd a, off
+  xa = load.i64 notrap pa
+  pb = iadd b, off
+  xb = load.i64 notrap pb
+  both = band xa, xb
+  one = iconst.i32 1
+  i2 = iadd i, one
+  brif both, block3, block1(i2)
+block3:
+  r0 = iconst.i32 0
+  return r0
+block4:
+  r1 = iconst.i32 1
+  return r1
+}
+"#;
+        let (opt_w, ch_w) = run_target(disjoint_u64_wasm, false, false, false, true);
+        assert!(ch_w, "Wasm32 SIMD128 must vectorize bitwise_disjoint_u64 via i64x2.ne");
+        let fid_w = opt_w.decls.func_by_name("f").unwrap();
+        let opt_wf = opt_w.body(fid_w).unwrap();
+        assert!(
+            opt_wf.layout.iter().flat_map(|&b| opt_wf.block_insts(b)).any(|&i| matches!(
+                opt_wf.inst(i),
+                InstData::VIcmp { shape: VecShape::I64x2, .. }
+            )),
+            "Wasm32 must emit I64x2 VIcmp"
+        );
+
+        // 2. Non-boolean `i8` `(a & b)` and `(a ^ b)` MUST NOT decompose into boolean `&&` / `xor`
+        //    (Lean W29 T5: `1 & 2 == 0` even though `1 != 0 && 2 != 0`; `1 ^ 2 == 3 != 0` even though
+        //    `xor (1 != 0) (2 != 0) == false`). Verify BOTH polarities + exact interpreter match!
+        for (op, name) in [("band", "i8_band"), ("bxor", "i8_bxor")] {
+            for inv in [false, true] {
+                let br = if inv { "brif v, block1(i2), block3" } else { "brif v, block3, block1(i2)" };
+                let src = format!(
+                    r#"
+func @f(i64, i64, i64, i64) -> i64 export {{
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  pa = iadd a, i
+  xa = load.i8 notrap pa
+  pb = iadd b, i
+  xb = load.i8 notrap pb
+  v = {op} xa, xb
+  one = iconst.i64 1
+  i2 = iadd i, one
+  {br}
+block3:
+  return i
+block4:
+  return n
+}}
+"#
+                );
+                let orig = parse_module(&src).unwrap();
+                let fid = orig.decls.func_by_name("f").unwrap();
+                let (opt, ch) = run_target(&src, true, false, true, false);
+                assert!(ch, "{name} inv={inv} must vectorize");
+                let mut a_buf = vec![1u8; 64];
+                let mut b_buf = vec![2u8; 64]; // 1 & 2 == 0, 1 ^ 2 == 3 != 0
+                a_buf[37] = 3;
+                b_buf[37] = 3; // 3 & 3 == 3 != 0, 3 ^ 3 == 0
+                assert_eq!(
+                    eval_two_slices_u64(&opt, fid, &a_buf, &b_buf, &[]),
+                    eval_two_slices_u64(&orig, fid, &a_buf, &b_buf, &[]),
+                    "{name} inv={inv} (1,2) / (3,3)"
+                );
+                // Also test swapped (2, 1).
+                assert_eq!(
+                    eval_two_slices_u64(&opt, fid, &b_buf, &a_buf, &[]),
+                    eval_two_slices_u64(&orig, fid, &b_buf, &a_buf, &[]),
+                    "{name} inv={inv} (2,1) / (3,3)"
+                );
+            }
+        }
+
+        // 3. Raw truthy `i8` load (`brif x, found, cont` and inverted) + two-input short-circuit truthy chain.
+        let raw_i8_chain = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block5
+block2:
+  pa = iadd a, i
+  xa = load.i8 notrap pa
+  brif xa, block4(i), block3
+block3:
+  pb = iadd b, i
+  xb = load.i8 notrap pb
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif xb, block4(i), block1(i2)
+block4(res: i64):
+  return res
+block5:
+  return n
+}
+"#;
+        let orig_rc = parse_module(raw_i8_chain).unwrap();
+        let fid_rc = orig_rc.decls.func_by_name("f").unwrap();
+        let (opt_rc, ch_rc) = run_target(raw_i8_chain, true, false, true, false);
+        assert!(ch_rc, "two-input short-circuit raw truthy i8 chain must vectorize");
+        let mut a_rc = vec![0u8; 70];
+        let mut b_rc = vec![0u8; 70];
+        b_rc[43] = 4;
+        assert_eq!(
+            eval_two_slices_u64(&opt_rc, fid_rc, &a_rc, &b_rc, &[]),
+            eval_two_slices_u64(&orig_rc, fid_rc, &a_rc, &b_rc, &[])
+        );
+        a_rc[19] = 2;
+        assert_eq!(
+            eval_two_slices_u64(&opt_rc, fid_rc, &a_rc, &b_rc, &[]),
+            eval_two_slices_u64(&orig_rc, fid_rc, &a_rc, &b_rc, &[])
+        );
+
+        // 4. Negative guard: mixed `Band(i8_cmp, i8_load)` MUST be rejected (not decomposed as boolean &&).
+        let mixed_band = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  k5 = iconst.i8 5
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  pa = iadd a, i
+  xa = load.i8 notrap pa
+  cmp = icmp eq xa, k5
+  pb = iadd b, i
+  xb = load.i8 notrap pb
+  mix = band cmp, xb
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif mix, block3, block1(i2)
+block3:
+  return i
+block4:
+  return n
+}
+"#;
+        assert!(
+            !run_target(mixed_band, true, false, true, false).1,
+            "mixed Band(i8_cmp, i8_load) must be rejected (true_as_i8 & 2 == 0)"
+        );
+
+        // 5. Negative guard: count `acc + uext(load_i8)` where `load_i8` can be `2` MUST be rejected!
+        let bad_uext_count = r#"
+func @f(i64, i64) -> i64 export {
+  ro_slices 0 1 1
+block0(a: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  pa = iadd a, i
+  x = load.i8 notrap pa
+  inc = uext.i64 x
+  acc2 = iadd acc, inc
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        assert!(
+            !run_count_target(bad_uext_count, true, false, true, false).1,
+            "count uext(load_i8) is NOT guaranteed 0/1 and must be rejected"
         );
     }
 }

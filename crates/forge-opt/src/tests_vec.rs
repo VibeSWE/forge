@@ -4579,6 +4579,228 @@ block3:
     assert_eq!(out7.result, Ok(vec![]), "grouped zero-trip (n=0, divisor=0) must return without trapping");
 }
 
+#[test]
+fn wave29_vector_linear_induction_ramps() {
+    // 1. Affine u16 ramp (`(i as u16) * 3 ^ seed`), u8 fill (`(i as u8) * 5 + seed`),
+    //    negative stride (`(0 - (i as u16) * 3) + seed`), and zero modular step
+    //    (`(i as u8) * 4 ^ seed` on AVX2 VF=32 UF=2 -> 256 == 0 mod 256, Lean T20–T27).
+    let ramp_u16 = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i16) local target_features "avx2" {
+  noalias_args 0
+block0(dst: i64, start: i64, end: i64, seed: i16):
+  one = iconst.i64 1
+  c3 = iconst.i16 3
+  jump block1(start)
+block1(i: i64):
+  go = icmp ult i, end
+  brif go, block2, block3
+block2:
+  s1 = iconst.i64 1
+  off = ishl i, s1
+  p = iadd dst, off
+  ti = trunc.i16 i
+  m = imul ti, c3
+  v = bxor m, seed
+  store notrap v, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+func @drive(i64, i64, i16) -> i64 export {
+block0(start: i64, n: i64, seed: i16):
+  end = iadd start, n
+  c2 = iconst.i64 2
+  bytes = imul end, c2
+  c16 = iconst.i64 16
+  alloc_sz = umax bytes, c16
+  buf = call @malloc(alloc_sz)
+  call @kernel(buf, start, end, seed)
+  z = iconst.i64 0
+  one = iconst.i64 1
+  c131 = iconst.i64 131
+  jump block1(start, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, end
+  brif go, block2, block3
+block2:
+  s1 = iconst.i64 1
+  off = ishl i, s1
+  p = iadd buf, off
+  x = load.i16 p
+  xu = uext.i64 x
+  a1 = imul acc, c131
+  a2 = iadd a1, xu
+  ni = iadd i, one
+  jump block1(ni, a2)
+block3:
+  return acc
+}
+"#;
+    for (lbl, x86, feat) in [("x86-avx2", true, " target_features \"avx2\""), ("aarch64", false, "")] {
+        let src = ramp_u16.replace(" target_features \"avx2\"", feat);
+        let (orig, opt, changed) = run_loop_vec_for_target(&src, x86, OptLevel::O3);
+        assert!(changed, "{lbl}: ramp_u16 must vectorize");
+        let kf = format!("{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+        // Carried vector ramp must exist as a vector block parameter (`: v256` or `: v128`).
+        assert!(
+            kf.contains(": v256)") || kf.contains(": v128)"),
+            "{lbl}: expected carried vector ramp block param:\n{kf}"
+        );
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for start in [0i64, 5, 19] {
+            for n in [0i64, 1, 7, 15, 16, 17, 32, 63, 64, 65, 128, 131] {
+                let args = [Val::i64(start), Val::i64(n), Val::i16(0x1357)];
+                check_refines(
+                    &run_outcome(&orig, drv, &args, 500_000),
+                    &run_outcome(&opt, drv, &args, 500_000),
+                )
+                .unwrap_or_else(|e| panic!("{lbl} start={start} n={n}: {e}"));
+            }
+        }
+    }
+
+    // 2. Negative stride & zero modular increment (`i8` with `stride = -8`, VF=32 UF=1 => -256 == 0 mod 256, Lean T25).
+    let ramp_u8_zero_step = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i8) local target_features "avx2" {
+  noalias_args 0
+block0(dst: i64, n: i64, seed: i8):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  cm8 = iconst.i8 -8
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p = iadd dst, i
+  ti = trunc.i8 i
+  m = imul ti, cm8
+  v = bxor m, seed
+  store notrap v, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+func @drive(i64, i8) -> i64 export {
+block0(n: i64, seed: i8):
+  c16 = iconst.i64 16
+  alloc_sz = umax n, c16
+  buf = call @malloc(alloc_sz)
+  call @kernel(buf, n, seed)
+  z = iconst.i64 0
+  one = iconst.i64 1
+  c131 = iconst.i64 131
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p = iadd buf, i
+  x = load.i8 p
+  xu = uext.i64 x
+  a1 = imul acc, c131
+  a2 = iadd a1, xu
+  ni = iadd i, one
+  jump block1(ni, a2)
+block3:
+  return acc
+}
+"#;
+    let (orig_z, opt_z, ch_z) = run_loop_vec_for_target(ramp_u8_zero_step, true, OptLevel::O3);
+    assert!(ch_z, "zero-modular-step u8 negative-stride ramp must vectorize");
+    // Explicitly assert the carried V256 ramp parameter is reused directly unchanged on the backedge
+    // (zero-modular-step path: `-8 * 32 * 1 = -256 ≡ 0 mod 256`, no `VBinary(Iadd)` on that param).
+    let kz = opt_z.body(opt_z.decls.func_by_name("kernel").unwrap()).unwrap();
+    let mut saw_zero_step_reuse = false;
+    for &b in &kz.layout {
+        let params = kz.block_params(b);
+        if let Some((idx, &pv)) = params.iter().enumerate().find(|&(_, &v)| kz.value_type(v) == Type::V256)
+            && let Some(term) = kz.terminator(b)
+        {
+            kz.for_each_dest(term, |bc| {
+                if bc.block == b && kz.list(bc.args).get(idx).map(|&a| kz.resolve(a)) == Some(pv) {
+                    saw_zero_step_reuse = true;
+                }
+            });
+        }
+    }
+    assert!(saw_zero_step_reuse, "zero-modular-step ramp (-8*32 ≡ 0 mod 256) must reuse V256 param directly on backedge");
+    let drv_z = orig_z.decls.func_by_name("drive").unwrap();
+    for n in [0i64, 1, 31, 32, 64, 65, 128, 133] {
+        let args = [Val::i64(n), Val::i8(0x5A)];
+        check_refines(
+            &run_outcome(&orig_z, drv_z, &args, 500_000),
+            &run_outcome(&opt_z, drv_z, &args, 500_000),
+        )
+        .unwrap_or_else(|e| panic!("zero-mod-step n={n}: {e}"));
+    }
+
+    // 3. Trapping dependency (`q = udiv inv_a, inv_d; x = iadd i, q`): MUST NOT hoist `udiv`
+    //    into `vph` when `speculatable` fails, and zero-trip (`n=0, inv_d=0`) must not trap (Lean T28)!
+    let trap_ramp = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64) local target_features "avx2" {
+  noalias_args 0
+block0(dst: i64, n: i64, inv_a: i64, inv_d: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  q = udiv inv_a, inv_d
+  x = iadd i, q
+  tx = trunc.i32 x
+  s2 = iconst.i64 2
+  off = ishl i, s2
+  p = iadd dst, off
+  store notrap tx, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+func @drive(i64, i64, i64) -> i64 export {
+block0(n: i64, a: i64, d: i64):
+  c64 = iconst.i64 64
+  buf = call @malloc(c64)
+  call @kernel(buf, n, a, d)
+  z = iconst.i64 0
+  return z
+}
+"#;
+    let (orig_t, opt_t, ch_t) = run_loop_vec_for_target(trap_ramp, true, OptLevel::O3);
+    assert!(ch_t, "trap_ramp loop must still vectorize via body-side evaluation");
+    // Verify `speculatable` rejects `tx` (which depends on trapping `udiv`) from Wave 29.4
+    // carried vector ramp promotion (zero V128/V256 block params on any loop header), AND
+    // `udiv` is never placed in the unguarded function entry/guard block (runs on n=0).
+    let kt = opt_t.body(opt_t.decls.func_by_name("kernel").unwrap()).unwrap();
+    let entry_b = kt.entry_block().unwrap();
+    assert!(
+        !kt.block_insts(entry_b).iter().any(|&i| matches!(kt.inst(i), InstData::Binary { op: BinaryOp::Udiv, .. })),
+        "trapping udiv must not be placed in unguarded entry block"
+    );
+    for &b in &kt.layout {
+        assert!(
+            !kt.block_params(b).iter().any(|&v| matches!(kt.value_type(v), Type::V128 | Type::V256)),
+            "trapping ramp dependency must prevent carried vector ramp promotion (block {b:?})"
+        );
+    }
+    let drv_t = orig_t.decls.func_by_name("drive").unwrap();
+    let out_t0 = run_outcome(&opt_t, drv_t, &[Val::i64(0), Val::i64(10), Val::i64(0)], 50_000);
+    assert_eq!(out_t0.result, Ok(vec![Val::i64(0)]), "zero-trip (n=0, inv_d=0) must not trap");
+    check_refines(
+        &run_outcome(&orig_t, drv_t, &[Val::i64(16), Val::i64(42), Val::i64(7)], 50_000),
+        &run_outcome(&opt_t, drv_t, &[Val::i64(16), Val::i64(42), Val::i64(7)], 50_000),
+    )
+    .unwrap();
+}
+
 
 
 

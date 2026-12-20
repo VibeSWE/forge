@@ -2896,6 +2896,10 @@ impl<'a> Lower<'a> {
             _ => false,
         };
         let v = match *f.inst(d) {
+            InstData::VReduce { op: BinaryOp::Umin, shape, arg } => {
+                // Early return: `Umin` zero tests must not enter `Umax`/OR-halves continuations.
+                return self.ptest_umin_zero(d, shape, arg);
+            }
             InstData::VReduce { op: BinaryOp::Umax, shape, arg } if !shape.is_float() && vec_ok(self, arg) => {
                 self.fuse(d);
                 arg
