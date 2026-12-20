@@ -567,7 +567,10 @@ fn match_zero_red(f: &Function, p: Value, upd: Value) -> Option<(ZeroRedKind, Va
 enum Kind {
     /// Scalar computed for lane 0; lane `k` = lane 0 + k * stride. `hoist`:
     /// depends only on loop-invariant values (computable before the loop).
-    Uni { stride: i64, hoist: bool },
+    /// `from_trunc`: derived from a narrowing `UnaryOp::Trunc` on a wider
+    /// `Kind::Uni` (modular arithmetic in `rt`; rejected as a physical memory
+    /// address so Wasm32 `trunc32(i64_iv)` can never wrap across 4 GiB, Lean W28 T17).
+    Uni { stride: i64, hoist: bool, from_trunc: bool },
     /// Lane-wise vector value.
     Vec,
     /// Two contiguous i32 loads packed into the low half of a vector.
@@ -803,6 +806,53 @@ impl Plan {
             ty.bytes() * self.group
         }
     }
+
+    /// Canonical widened memory accesses whose addresses are evaluated in the
+    /// entry guard on `ptr_32` (Wasm32) for non-wrapping footprint checks.
+    /// Shared between analysis (`speculatable` verification so zero-trip loops
+    /// cannot hoist trapping address ops like `udiv`) and guard emission.
+    fn wasm_footprint_accesses(&self, f: &Function) -> SmallVec<[Inst; 8]> {
+        let mut out: SmallVec<[Inst; 8]> = SmallVec::new();
+        if let Some(gp) = &self.grouped {
+            for gs in &gp.stores {
+                if !out.contains(&gs.inst0) {
+                    out.push(gs.inst0);
+                }
+            }
+            for e in &gp.exprs {
+                if let &GroupExpr::Load { inst0, .. } = e
+                    && !out.contains(&inst0)
+                {
+                    out.push(inst0);
+                }
+            }
+        } else {
+            for &i in &self.body {
+                match *f.inst(i) {
+                    InstData::Store { .. } => {
+                        if let Some(&(pidx, _)) = self.stride2_store_map.get(&i)
+                            && self.stride2_store_pairs[pidx].even != i
+                        {
+                            continue;
+                        }
+                        out.push(i);
+                    }
+                    InstData::Load { .. } => {
+                        if let Some(&(pidx, _)) = self.stride2_map.get(&i) {
+                            if self.stride2_pairs[pidx].even != i {
+                                continue;
+                            }
+                            out.push(i);
+                        } else if self.kinds.contains_key(&f.first_result(i)) {
+                            out.push(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Exact constant trip count of a single-entry loop with constant start and bound, if known.
@@ -871,12 +921,12 @@ impl Analyzer<'_> {
         }
         let k = match f.values[v.index()].def {
             ValueDef::Param(b, i) if b == self.h => match self.params[i as usize] {
-                ParamKind::Ind { step } => Kind::Uni { stride: step, hoist: false },
-                ParamKind::Same => Kind::Uni { stride: 0, hoist: true },
+                ParamKind::Ind { step } => Kind::Uni { stride: step, hoist: false, from_trunc: false },
+                ParamKind::Same => Kind::Uni { stride: 0, hoist: true, from_trunc: false },
                 ParamKind::Red { .. } | ParamKind::ZeroRed { .. } | ParamKind::OrderedFpRed { .. } => return None,
             },
-            ValueDef::Param(..) => Kind::Uni { stride: 0, hoist: true },
-            ValueDef::Result(i, _) if !self.in_loop.contains_key(&i) => Kind::Uni { stride: 0, hoist: true },
+            ValueDef::Param(..) => Kind::Uni { stride: 0, hoist: true, from_trunc: false },
+            ValueDef::Result(i, _) if !self.in_loop.contains_key(&i) => Kind::Uni { stride: 0, hoist: true, from_trunc: false },
             ValueDef::Result(i, r) => {
                 if r != 0 {
                     return None;
@@ -916,21 +966,26 @@ impl Analyzer<'_> {
     fn cls_inst(&mut self, i: Inst, v: Value, depth: u32) -> Option<Kind> {
         let f = self.f;
         let ty = f.value_type(v);
-        let uni = |s: Option<i64>, h: bool| s.map(|stride| Kind::Uni { stride, hoist: h });
+        let uni = |s: Option<i64>, h: bool, ft: bool| s.map(|stride| Kind::Uni { stride, hoist: h, from_trunc: ft });
         match *f.inst(i) {
-            InstData::Iconst { .. } | InstData::Fconst { .. } => Some(Kind::Uni { stride: 0, hoist: true }),
+            InstData::Iconst { .. } | InstData::Fconst { .. } => Some(Kind::Uni { stride: 0, hoist: true, from_trunc: false }),
             InstData::Binary { op, args: [a, b] } => {
                 let ka = self.cls(a, depth + 1)?;
                 let kb = self.cls(b, depth + 1)?;
-                if let (Kind::Uni { stride: sa, hoist: ha }, Kind::Uni { stride: sb, hoist: hb }) = (ka, kb) {
+                if let (
+                    Kind::Uni { stride: sa, hoist: ha, from_trunc: fa },
+                    Kind::Uni { stride: sb, hoist: hb, from_trunc: fb },
+                ) = (ka, kb)
+                {
                     let both0 = sa == 0 && sb == 0;
+                    let ft = fa || fb;
                     let s = if both0 {
                         Some(0)
                     } else if !ty.is_int() {
                         None
                     } else {
                         let c = |x: Value| iconst_of(f, x).map(|(_, k)| sext(f.value_type(x), k) as i64);
-                        match op {
+                        let raw = match op {
                             BinaryOp::Iadd => sa.checked_add(sb),
                             BinaryOp::Isub => sa.checked_sub(sb),
                             BinaryOp::Imul => match (c(a), c(b)) {
@@ -945,9 +1000,15 @@ impl Analyzer<'_> {
                                 _ => None,
                             },
                             _ => None,
+                        };
+                        // Normalize modular strides on narrow `Trunc`-derived values (Lean W28 T14–T15).
+                        if ft && ty.bits() < 64 {
+                            raw.map(|v| sext(ty, v as u128) as i64)
+                        } else {
+                            raw
                         }
                     };
-                    if let Some(k) = uni(s, ha && hb) {
+                    if let Some(k) = uni(s, ha && hb, ft) {
                         return Some(k);
                     }
                 }
@@ -970,6 +1031,13 @@ impl Analyzer<'_> {
                             return Some(Kind::Mask(w));
                         }
                     }
+                }
+                // Canonical `Mask(w) << k` or `Mask(w) * c` folds directly to `VBinary::Band(mask, c)`
+                // across x86-64, AArch64, and Wasm32 (Lean W28 T20–T22).
+                if match_mask_const_fold(f, &self.kinds, op, ty, a, b).is_some() {
+                    Self::shape(ty)?;
+                    self.record_width(ty)?;
+                    return Some(Kind::Vec);
                 }
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
@@ -1016,18 +1084,25 @@ impl Analyzer<'_> {
                 {
                     return Some(Kind::Vec);
                 }
-                if let Kind::Uni { stride, hoist } = ka {
+                let from = f.value_type(arg);
+                if let Kind::Uni { stride, hoist, from_trunc } = ka {
                     let s = match op {
+                        // Narrowing `Trunc` on a strided integer IV is a modular ring homomorphism
+                        // (`trunc_w(x + k*s) = trunc_w(x) + k*sext_w(s) mod 2^w`, Lean W28 T14–T15),
+                        // keeping `max_w` at the true narrow lane width instead of 64 bits.
+                        UnaryOp::Trunc if from.is_int() && rt.is_int() && rt.bits() < from.bits() && from.bits() <= 64 => {
+                            Some(sext(rt, stride as u128) as i64)
+                        }
                         _ if stride == 0 => Some(0),
                         UnaryOp::Ineg | UnaryOp::Bnot => stride.checked_neg(),
                         UnaryOp::NonNull => Some(stride),
                         _ => None,
                     };
-                    if let Some(k) = uni(s, hoist) {
+                    let ft = from_trunc || op == UnaryOp::Trunc;
+                    if let Some(k) = uni(s, hoist, ft) {
                         return Some(k);
                     }
                 }
-                let from = f.value_type(arg);
                 match op {
                     UnaryOp::NonNull => {}
                     UnaryOp::Bitcast if from.bits() == rt.bits() && (from.is_int() || from.is_float()) && (rt.is_int() || rt.is_float()) && rt.bits() <= 64 => {}
@@ -1054,8 +1129,8 @@ impl Analyzer<'_> {
             InstData::Icmp { args: [a, b], .. } | InstData::Fcmp { args: [a, b], .. } => {
                 let ka = self.cls(a, depth + 1)?;
                 let kb = self.cls(b, depth + 1)?;
-                if let (Kind::Uni { stride: 0, hoist: ha }, Kind::Uni { stride: 0, hoist: hb }) = (ka, kb) {
-                    return Some(Kind::Uni { stride: 0, hoist: ha && hb });
+                if let (Kind::Uni { stride: 0, hoist: ha, .. }, Kind::Uni { stride: 0, hoist: hb, .. }) = (ka, kb) {
+                    return Some(Kind::Uni { stride: 0, hoist: ha && hb, from_trunc: false });
                 }
                 let ot = f.value_type(a);
                 Self::shape(ot)?;
@@ -1068,8 +1143,8 @@ impl Analyzer<'_> {
                 if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
                     let kl = self.cls(lhs, depth + 1)?;
                     let kr = self.cls(rhs, depth + 1)?;
-                    if let (Kind::Uni { stride: 0, hoist: hl }, Kind::Uni { stride: 0, hoist: hr }) = (kl, kr) {
-                        return Some(Kind::Uni { stride: 0, hoist: hl && hr });
+                    if let (Kind::Uni { stride: 0, hoist: hl, .. }, Kind::Uni { stride: 0, hoist: hr, .. }) = (kl, kr) {
+                        return Some(Kind::Uni { stride: 0, hoist: hl && hr, from_trunc: false });
                     }
                     let shape = Self::shape(ty)?;
                     vbinary_ok(BinaryOp::Umax, shape, self.target)?;
@@ -1082,8 +1157,12 @@ impl Analyzer<'_> {
                 let ka = self.cls(a, depth + 1)?;
                 let kb = self.cls(b, depth + 1)?;
                 match (kc, ka, kb) {
-                    (Kind::Uni { stride: 0, hoist: h0 }, Kind::Uni { stride: 0, hoist: h1 }, Kind::Uni { stride: 0, hoist: h2 }) => {
-                        Some(Kind::Uni { stride: 0, hoist: h0 && h1 && h2 })
+                    (
+                        Kind::Uni { stride: 0, hoist: h0, .. },
+                        Kind::Uni { stride: 0, hoist: h1, .. },
+                        Kind::Uni { stride: 0, hoist: h2, .. },
+                    ) => {
+                        Some(Kind::Uni { stride: 0, hoist: h0 && h1 && h2, from_trunc: false })
                     }
                     (Kind::Mask(w), ..) => {
                         // Boolean `&&` / `||` / `!` selects on same-width masks stay `Kind::Mask(w)`.
@@ -1126,13 +1205,18 @@ impl Analyzer<'_> {
                     && lt == Type::I32
                     && self.uext_only_i32.contains_key(&v)
                 {
-                    return (matches!(addr, Kind::Uni { stride: 4, .. }) && offset.checked_add(8).is_some())
+                    return (matches!(addr, Kind::Uni { stride: 4, from_trunc: false, .. })
+                        && offset.checked_add(8).is_some())
                         .then_some(Kind::PackedDwords);
                 }
                 match addr {
-                    Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
-                    Kind::Uni { stride, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => self.rev.push(i),
-                    Kind::Uni { stride, .. } if stride == 2 * lt.bytes() as i64 => self.stride2_loads.push(i),
+                    Kind::Uni { stride, from_trunc: false, .. } if stride == lt.bytes() as i64 => {}
+                    Kind::Uni { stride, from_trunc: false, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => {
+                        self.rev.push(i)
+                    }
+                    Kind::Uni { stride, from_trunc: false, .. } if stride == 2 * lt.bytes() as i64 => {
+                        self.stride2_loads.push(i)
+                    }
                     _ => return None,
                 }
                 self.record_width(lt)?;
@@ -1160,6 +1244,50 @@ fn vector_intcc(f: &Function, cc: IntCC, args: [Value; 2]) -> IntCC {
         }
     } else {
         cc
+    }
+}
+
+/// Matches `(mask_val << k)` or `(mask_val * c)` / `(c * mask_val)` where
+/// `mask_val` is a canonical `Kind::Mask(mw)` with `mw == ty.bits()` (scalar
+/// IR type `I8`) and the other operand is an integer constant. Returns
+/// `(resolved_mask, band_const)` such that `VBinary::Band(raw_mask, splat(band_const))`
+/// equals the scalar op across x86-64, AArch64, and Wasm32 (Lean W28 T20–T22).
+fn match_mask_const_fold(
+    f: &Function,
+    kinds: &FxHashMap<Value, Kind>,
+    op: BinaryOp,
+    ty: Type,
+    a: Value,
+    b: Value,
+) -> Option<(Value, u128)> {
+    if ty != Type::I8 {
+        return None;
+    }
+    let (ra, rb) = (f.resolve(a), f.resolve(b));
+    match op {
+        BinaryOp::Ishl => {
+            if let (Some(&Kind::Mask(mw)), Some((_, k))) = (kinds.get(&ra), iconst_of(f, rb))
+                && mw == ty.bits()
+            {
+                let sh = (k as u32) % ty.bits();
+                return Some((ra, 1u128 << sh));
+            }
+            None
+        }
+        BinaryOp::Imul => {
+            if let (Some(&Kind::Mask(mw)), Some((_, c))) = (kinds.get(&ra), iconst_of(f, rb))
+                && mw == ty.bits()
+            {
+                return Some((ra, mask(ty, c)));
+            }
+            if let (Some((_, c)), Some(&Kind::Mask(mw))) = (iconst_of(f, ra), kinds.get(&rb))
+                && mw == ty.bits()
+            {
+                return Some((rb, mask(ty, c)));
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1269,6 +1397,11 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
             return true;
         }
         let ValueDef::Result(i, _) = f.value_def(v) else { return true };
+        if let InstData::Binary { op, args: [a, b] } = *f.inst(i)
+            && match_mask_const_fold(f, &plan.kinds, op, f.value_type(v), a, b).is_some()
+        {
+            return true;
+        }
         if let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *f.inst(i)
             && matches!(plan.kinds.get(&f.resolve(arg)), Some(Kind::Mask(_) | Kind::PackedDwords))
         {
@@ -1325,7 +1458,10 @@ fn avx2_v256_ok(
         let ValueDef::Result(i, _) = f.value_def(v) else { return true };
         let ty = f.value_type(v);
         match *f.inst(i) {
-            InstData::Binary { op, args: [_, b] } => {
+            InstData::Binary { op, args: [a, b] } => {
+                if match_mask_const_fold(f, kinds, op, ty, a, b).is_some() {
+                    return true;
+                }
                 // Only ops executing at 256-bit (`ty.bits() == max_w`) need 256-bit AVX2 support;
                 // narrower lanes execute in v128 where baseline x86-64/AVX2 handles them.
                 if ty.bits() < max_w {
@@ -2206,7 +2342,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     };
     // The bound must be loop invariant.
     match an.cls(bound, 0)? {
-        Kind::Uni { stride: 0, hoist: true } => {}
+        Kind::Uni { stride: 0, hoist: true, .. } => {}
         _ => return None,
     }
     // Roots: stores, then reductions. If stores advance by a contiguous
@@ -2231,12 +2367,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 Analyzer::shape(ty)?;
                 let b = ty.bytes() as i64;
                 match an.cls(addr, 0)? {
-                    Kind::Uni { stride, .. } if stride == b => {}
-                    Kind::Uni { stride, .. } if stride == 2 * b => {
+                    Kind::Uni { stride, from_trunc: false, .. } if stride == b => {}
+                    Kind::Uni { stride, from_trunc: false, .. } if stride == 2 * b => {
                         non_unit_store = true;
                         stride2_stores.push(i);
                     }
-                    Kind::Uni { stride, .. }
+                    Kind::Uni { stride, from_trunc: false, .. }
                         if stride > 2 * b
                             && stride % b == 0
                             && ((stride / b) as u64).is_power_of_two()
@@ -2742,9 +2878,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     } else {
         1
     };
-    if vec_bits == 256
-        && let Some(t) = const_t
-    {
+    if let Some(t) = const_t {
         while uf > 1 && (vf as u64) * (uf as u64) > t {
             uf /= 2;
         }
@@ -2936,9 +3070,18 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         psadbw_widen,
         x86_64,
     };
-    // wasm32: only what the SIMD128 lowering supports.
-    if f.ptr_32 && !wasm_plan_ok(f, &plan) {
-        return None;
+    // wasm32: only what the SIMD128 lowering supports, and every canonical
+    // widened footprint address must be speculatable (evaluated before K != 0).
+    if f.ptr_32 {
+        for i in plan.wasm_footprint_accesses(f) {
+            let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = *f.inst(i) else { unreachable!() };
+            if !speculatable(f, &after_h, addr, &mut seen) {
+                return None;
+            }
+        }
+        if !wasm_plan_ok(f, &plan) {
+            return None;
+        }
     }
     Some(plan)
 }
@@ -2990,7 +3133,7 @@ fn analyze_grouped(
     };
     // Re-classify bound (guaranteed invariant by caller).
     match an.cls(bound, 0)? {
-        Kind::Uni { stride: 0, hoist: true } => {}
+        Kind::Uni { stride: 0, hoist: true, .. } => {}
         _ => return None,
     }
     type RawStore = (Inst, Type, Value, i32, Value);
@@ -3005,7 +3148,7 @@ fn analyze_grouped(
             let ty = f.value_type(value);
             Analyzer::shape(ty)?;
             let b = ty.bytes() as i64;
-            let Kind::Uni { stride, .. } = an.cls(addr, 0)? else { return None };
+            let Kind::Uni { stride, from_trunc: false, .. } = an.cls(addr, 0)? else { return None };
             if stride <= b || stride % b != 0 {
                 return None;
             }
@@ -3111,7 +3254,7 @@ fn analyze_grouped(
             let mut all_inv = true;
             for &v in &vals {
                 match self.an.cls(v, 0) {
-                    Some(Kind::Uni { stride: 0, hoist: true }) => {}
+                    Some(Kind::Uni { stride: 0, hoist: true, .. }) => {}
                     _ => {
                         all_inv = false;
                         break;
@@ -3138,7 +3281,7 @@ fn analyze_grouped(
                     if lt != ty || flags.contains(MemFlags::VOLATILE) {
                         return None;
                     }
-                    let Kind::Uni { stride: s0, .. } = self.an.cls(a0, 0)? else { return None };
+                    let Kind::Uni { stride: s0, from_trunc: false, .. } = self.an.cls(a0, 0)? else { return None };
                     if s0 != self.stride {
                         return None;
                     }
@@ -3151,7 +3294,7 @@ fn analyze_grouped(
                         if lt1 != ty || f1.contains(MemFlags::VOLATILE) {
                             return None;
                         }
-                        let Kind::Uni { stride: s1, .. } = self.an.cls(a1, 0)? else { return None };
+                        let Kind::Uni { stride: s1, from_trunc: false, .. } = self.an.cls(a1, 0)? else { return None };
                         if s1 != self.stride {
                             return None;
                         }
@@ -3367,9 +3510,7 @@ fn analyze_grouped(
     } else {
         1
     };
-    if vec_bits == 256
-        && let Some(t) = const_t
-    {
+    if let Some(t) = const_t {
         let vf = (vec_bits / w) / g;
         while uf > 1 && (vf as u64) * (uf as u64) > t {
             uf /= 2;
@@ -3496,8 +3637,16 @@ fn analyze_grouped(
         psadbw_widen: false,
         x86_64: false,
     };
-    if f.ptr_32 && !wasm_plan_ok(f, &plan) {
-        return None;
+    if f.ptr_32 {
+        for i in plan.wasm_footprint_accesses(f) {
+            let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = *f.inst(i) else { unreachable!() };
+            if !speculatable(f, &after_h, addr, &mut seen) {
+                return None;
+            }
+        }
+        if !wasm_plan_ok(f, &plan) {
+            return None;
+        }
     }
     Some(plan)
 }
@@ -3638,7 +3787,7 @@ impl Emitter<'_> {
         let shape = self.plan.shape_for(ty);
         let vty = shape.vec_type();
         let (stride, hoist) = match self.plan.kinds.get(&v) {
-            Some(&Kind::Uni { stride, hoist }) => (stride, hoist),
+            Some(&Kind::Uni { stride, hoist, .. }) => (stride, hoist),
             None => (0, true),
             Some(k) => unreachable!("vector value {v} not emitted ({k:?})"),
         };
@@ -4244,6 +4393,11 @@ impl Emitter<'_> {
                             }
                             _ => unreachable!("mask binary without mask operand"),
                         }
+                    } else if let Some((rmask, band_c)) = match_mask_const_fold(f, &self.plan.kinds, op, ty, a, b) {
+                        let shape = self.plan.shape_for(ty);
+                        let raw = self.vecs[&rmask][u as usize];
+                        let cvec = self.vsplat_const(f, shape, band_c);
+                        push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Band, shape, args: [raw, cvec] }, shape.vec_type())
                     } else {
                         let shape = self.plan.shape_for(ty);
                         let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
@@ -4662,20 +4816,30 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
         }
     }
-    if !plan.checks.is_empty() {
+    // Collect all canonical widened memory accesses for Wasm32 non-wrapping footprint
+    // guards (Astra 6 P0-1, Lean W28 T17b). On `ptr_32`, wrapping scalar `i32`
+    // addresses stay in 4 GiB linear memory while a widened `v128.load`/`v128.store`
+    // across `0xffff_ffff -> 0x0000_0000` traps, so EVERY widened Wasm32 access
+    // requires a non-wrapping range even when `plan.checks` is empty (`noalias_args`).
+    // Every returned access was already verified `speculatable` during analysis.
+    let wasm_accesses = if f.ptr_32 { plan.wasm_footprint_accesses(f) } else { SmallVec::new() };
+
+    if !plan.checks.is_empty() || !wasm_accesses.is_empty() {
         // Byte length of each accessed range: K * access_bytes_per_iter (as a
         // pointer-sized integer: i64, or i32 on wasm32).
         let pt = f.ptr_ty();
+        let ptr_max: u128 = if f.ptr_32 { u32::MAX as u128 } else { u64::MAX as u128 };
         let max_bpi = plan
             .checks
             .iter()
             .flat_map(|&(s, a)| [plan.access_bytes_per_iter(f, s), plan.access_bytes_per_iter(f, a)])
+            .chain(wasm_accesses.iter().map(|&i| plan.access_bytes_per_iter(f, i)))
             .max()
             .unwrap_or(1);
         let k64 = if ivt == pt {
             if f.ptr_32 && max_bpi > 1 {
-                // `K << esz` must not wrap the 32-bit pointer type either.
-                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> max_bpi.trailing_zeros()) as u128);
+                // `K << esz` must not wrap the 32-bit Wasm32 pointer type.
+                let lim = konst(f, &mut em.g_insts, ivt, ptr_max >> max_bpi.trailing_zeros());
                 let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
                 guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             }
@@ -4684,8 +4848,8 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: pt, arg: kv }, pt)
         } else {
             // A 64-bit count on a 32-bit target: the byte length must fit
-            // the pointer type, or the overlap tests below would wrap.
-            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> max_bpi.trailing_zeros()) as u128);
+            // the pointer type, or the footprint/overlap tests below would wrap.
+            let lim = konst(f, &mut em.g_insts, ivt, ptr_max >> max_bpi.trailing_zeros());
             let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
             guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: pt, arg: kv }, pt)
@@ -4704,8 +4868,16 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             lens.insert(bpi, v);
             v
         };
-        let mut starts: FxHashMap<Inst, (Value, Value)> = FxHashMap::default();
-        let mut range = |f: &mut Function, em: &mut Emitter, i: Inst| -> (Value, Value) {
+        let max_v = f.ptr_32.then(|| konst(f, &mut em.g_insts, pt, ptr_max));
+        // `(lo, hi, no_wrap)` for each memory access:
+        // On Wasm32 (`ptr_32`), 4 GiB linear memory permits wrapping `i32` scalar addresses:
+        // - Forward: `no_wrap = (MAX - lo) >=u len` guarantees `lo + len <= MAX < 2^32`
+        //   (zero address-space wrap AND exact non-wrapping `[lo, hi)` for overlap checks,
+        //   fixing both Astra 6 P0-1 and P0-2, Lean W28 T17b).
+        // - Reverse: `no_wrap = ((MAX - lo) >=u elem_bytes) && (top >=u len)` guarantees
+        //   `0 <= bot <= top <= MAX < 2^32` without wrap or underflow.
+        let mut starts: FxHashMap<Inst, (Value, Value, Option<Value>)> = FxHashMap::default();
+        let mut range = |f: &mut Function, em: &mut Emitter, i: Inst| -> (Value, Value, Option<Value>) {
             if let Some(&r) = starts.get(&i) {
                 return r;
             }
@@ -4723,22 +4895,53 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             } else {
                 a
             };
-            let (lo, hi) = if plan.rev.contains(&i) {
+            let (lo, hi, no_wrap) = if plan.rev.contains(&i) {
                 // Lane 0 is the top element: [lo + elem_bytes - len, lo + elem_bytes).
                 let wb = konst(f, &mut em.g_insts, pt, ty.bytes() as u128);
                 let top = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, wb] }, pt);
                 let bot = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, len] }, pt);
-                (bot, top)
+                let nw = max_v.map(|mv| {
+                    let avail = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [mv, lo] }, pt);
+                    let top_ok = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Uge, args: [avail, wb] }, Type::I8);
+                    let bot_ok = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Uge, args: [top, len] }, Type::I8);
+                    push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [top_ok, bot_ok] }, Type::I8)
+                });
+                (bot, top, nw)
             } else {
-                (lo, push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, pt))
+                let nw = max_v.map(|mv| {
+                    let avail = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [mv, lo] }, pt);
+                    push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Uge, args: [avail, len] }, Type::I8)
+                });
+                let hi = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, pt);
+                (lo, hi, nw)
             };
-            starts.insert(i, (lo, hi));
-            (lo, hi)
+            starts.insert(i, (lo, hi, no_wrap));
+            (lo, hi, no_wrap)
         };
+        let mut guarded_nw: SmallVec<[Inst; 8]> = SmallVec::new();
+        for &i in &wasm_accesses {
+            let (_, _, nw) = range(f, &mut em, i);
+            if let Some(nw) = nw {
+                guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, nw] }, Type::I8);
+                guarded_nw.push(i);
+            }
+        }
         for &(s, a) in &plan.checks {
-            let (s0, s1) = range(f, &mut em, s);
-            let (a0, a1) = range(f, &mut em, a);
+            let (s0, s1, snw) = range(f, &mut em, s);
+            let (a0, a1, anw) = range(f, &mut em, a);
             let gi = &mut em.g_insts;
+            if let Some(snw) = snw
+                && !guarded_nw.contains(&s)
+            {
+                guard = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [guard, snw] }, Type::I8);
+                guarded_nw.push(s);
+            }
+            if let Some(anw) = anw
+                && !guarded_nw.contains(&a)
+            {
+                guard = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [guard, anw] }, Type::I8);
+                guarded_nw.push(a);
+            }
             let c1 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [s1, a0] }, Type::I8);
             let c2 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [a1, s0] }, Type::I8);
             let ok = push(f, gi, InstData::Binary { op: BinaryOp::Bor, args: [c1, c2] }, Type::I8);

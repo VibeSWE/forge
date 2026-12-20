@@ -626,14 +626,24 @@ fn pgo_xcrate_hot() -> usize {
     })
 }
 
-fn pgo_xcrate_very_hot() -> usize {
-    static V: OnceLock<usize> = OnceLock::new();
+fn pgo_xcrate_very_hot_env() -> Option<usize> {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("FORGE_PGO_XCRATE_VERY_HOT")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(100)
     })
+}
+
+/// Cross-crate inline cost limit for `PgoSite::VeryHot` sites.
+/// Verified in `wave28_two_input_trunc_mask_pgo.lean` §3 (T23–T26):
+/// non-loop, non-O3, size-mode, cold, pad, and explicitly overridden sites
+/// keep the exact baseline limit (`100` or the env override); eligible
+/// `VeryHot` O3 in-loop sites allow up to `160` so hot cross-crate helpers
+/// (e.g. `HashMap::contains_key`, `DefaultHasher::write_str`, `Vec::push_mut`)
+/// can inline into hot loops while preserving all downstream caller-size caps.
+fn pgo_xcrate_very_hot(eligible_in_loop_o3: bool) -> usize {
+    pgo_xcrate_very_hot_env().unwrap_or(if eligible_in_loop_o3 { 160 } else { 100 })
 }
 
 fn pgo_hot_cap() -> usize {
@@ -5840,7 +5850,9 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if !single {
                         let xlimit = if xoverride.is_none() && pgo_site == PgoSite::VeryHot {
-                            pgo_xcrate_very_hot()
+                            let w28_eligible =
+                                lvl_depth != 0 && level >= OptLevel::O3 && caller_size == 0 && !cold && !pad;
+                            pgo_xcrate_very_hot(w28_eligible)
                         } else if xoverride.is_none() && pgo_site == PgoSite::Hot {
                             pgo_xcrate_hot()
                         } else if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
@@ -16328,5 +16340,99 @@ block0(len: i64, n: i64):
         let pl_calls = avx_caller.layout_insts().filter(|&(_, i)| matches!(*avx_caller.inst(i), InstData::Call { callee, .. } if callee == pl_id)).count();
         assert_eq!(cw_calls, 1, "reopened cleanup pad must NOT admit 24.2a FastTail:\n{avx_caller}");
         assert_eq!(pl_calls, 1, "reopened cleanup pad must NOT admit 24.2b LoopLeaf:\n{avx_caller}");
+    }
+
+    #[test]
+    fn wave28_pgo_very_hot_in_loop_xcrate_policy_and_noninterference() {
+        // Policy helper check (when env override is unset): 160 for eligible VeryHot O3 in-loop, 100 otherwise.
+        if pgo_xcrate_very_hot_env().is_none() {
+            assert_eq!(pgo_xcrate_very_hot(true), 160);
+            assert_eq!(pgo_xcrate_very_hot(false), 100);
+        }
+
+        // Build a ~125-cost cross-crate callee (`crate_id = 1`) and callers (`crate_id = 0`)
+        // with VeryHot in-loop vs VeryHot non-loop vs O2 sites: only VeryHot O3 in-loop
+        // admits the cross-crate callee under Wave 28.3 (Lean W28 T23–T26).
+        let mut callee_body = String::from("func @xc_helper(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  c1 = iconst.i64 1\n  c3 = iconst.i64 3\n  c7 = iconst.i64 7\n  v0 = iadd x, y\n");
+        for k in 1..=122 {
+            let prev = k - 1;
+            let op = match k % 3 {
+                0 => format!("  v{k} = bxor v{prev}, c7\n"),
+                1 => format!("  v{k} = iadd v{prev}, c1\n"),
+                _ => format!("  v{k} = imul v{prev}, c3\n"),
+            };
+            callee_body.push_str(&op);
+        }
+        callee_body.push_str("  return v122\n}\n");
+        let src = format!(
+            "{callee_body}
+func @hot_loop_caller(i64, i64) -> i64 export {{
+block0(n: i64, x: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, x)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  r = call @xc_helper(acc, i)
+  i2 = iadd i, one
+  jump block1(i2, r)
+block3:
+  return acc
+}}
+func @hot_nonloop_caller(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  r = call @xc_helper(a, b)
+  return r
+}}
+"
+        );
+        let setup = |src: &str| {
+            let mut m = parse_module(src).unwrap();
+            let hid = m.decls.func_by_name("xc_helper").unwrap();
+            let lid = m.decls.func_by_name("hot_loop_caller").unwrap();
+            let nid = m.decls.func_by_name("hot_nonloop_caller").unwrap();
+            m.decls.home = vec![0; m.decls.funcs.len()];
+            m.decls.home[hid.index()] = 1;
+            if let Some(b) = m.bodies[lid.index()].as_mut() {
+                b.pre_opt = true;
+                b.pgo_entry_count = Some(100);
+                b.pgo_block_counts = vec![100, 100_000, 100_000, 100];
+            }
+            if let Some(b) = m.bodies[nid.index()].as_mut() {
+                b.pre_opt = true;
+                b.pgo_entry_count = Some(100_000);
+                b.pgo_block_counts = vec![100_000];
+            }
+            if let Some(b) = m.bodies[hid.index()].as_mut() {
+                b.pre_opt = true;
+                b.pgo_entry_count = Some(200_000);
+                b.pgo_block_counts = vec![200_000];
+            }
+            (m, hid, lid, nid)
+        };
+
+        let (mut m_o3, hid, lid, nid) = setup(&src);
+        optimize_module_with_inlining(&mut m_o3, OptLevel::O3);
+        verify_module(&m_o3).unwrap();
+        let count_in = |m: &Module, fid: FuncId| {
+            let f = m.body(fid).unwrap();
+            f.layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == hid))
+                .count()
+        };
+        if pgo_xcrate_very_hot_env().is_none() {
+            assert_eq!(count_in(&m_o3, lid), 0, "VeryHot O3 in-loop must inline 125-cost xcrate callee");
+            assert_eq!(count_in(&m_o3, nid), 1, "VeryHot O3 non-loop must keep 100-cost xcrate limit");
+        }
+
+        let (mut m_o2, _, lid2, nid2) = setup(&src);
+        optimize_module_with_inlining(&mut m_o2, OptLevel::O2);
+        verify_module(&m_o2).unwrap();
+        if pgo_xcrate_very_hot_env().is_none() {
+            assert_eq!(count_in(&m_o2, lid2), 1, "O2 must NOT use Wave 28.3 O3-only VeryHot in-loop bump");
+            assert_eq!(count_in(&m_o2, nid2), 1, "O2 non-loop must keep baseline xcrate limit");
+        }
     }
 }

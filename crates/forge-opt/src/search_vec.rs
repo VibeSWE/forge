@@ -82,13 +82,23 @@ impl SearchTarget {
 
 #[derive(Clone, Debug)]
 enum ValExpr {
-    Load,
-    Bin { op: BinaryOp, lhs: Box<ValExpr>, rhs: Value, swapped: bool },
+    LoadA,
+    LoadB,
+    Inv(Value),
+    Bin { op: BinaryOp, lhs: Box<ValExpr>, rhs: Box<ValExpr> },
+}
+
+fn val_expr_uses_load(e: &ValExpr) -> bool {
+    match e {
+        ValExpr::LoadA | ValExpr::LoadB => true,
+        ValExpr::Inv(_) => false,
+        ValExpr::Bin { lhs, rhs, .. } => val_expr_uses_load(lhs) || val_expr_uses_load(rhs),
+    }
 }
 
 #[derive(Clone, Debug)]
 enum PredExpr {
-    Cmp { cc: IntCC, lhs: ValExpr, rhs: Value },
+    Cmp { cc: IntCC, lhs: ValExpr, rhs: ValExpr },
     And(Box<PredExpr>, Box<PredExpr>),
     Or(Box<PredExpr>, Box<PredExpr>),
     Xor(Box<PredExpr>, Box<PredExpr>),
@@ -128,6 +138,18 @@ struct CompanionIv {
     step: i64,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct SecondLoad {
+    inst: Inst,
+    val: Value,
+    flags: MemFlags,
+    /// `Some(base)` for `Index` mode (`base + idx * elem_bytes`); `None` for `Pointer` mode (`comp`).
+    index_base: Option<Value>,
+    /// `Some(true)` = local immutable static rodata; `Some(false)` = call-local `ro_slices`;
+    /// `None` = uncertified (only permitted in full-traversal `run_count` when unconditionally executed).
+    cert_static_rodata: Option<bool>,
+}
+
 struct SearchPlan {
     dir: Direction,
     shape_kind: LoopShape,
@@ -160,12 +182,14 @@ struct SearchPlan {
     load_val: Value,
     load_ty: Type,
     load_flags: MemFlags,
+    /// Optional second lockstep load (`LoadB`) for 2-input SIMD search (Wave 28.1).
+    second: Option<SecondLoad>,
     vec_shape: VecShape,
     pred: PredExpr,
     /// True if `pred == true` branches to `found_exit`; false if `pred == false` does (`all`).
     found_on_true: bool,
     /// Loop-defined values that have direct (non-edge-arg) external uses dominated by `found_exit`.
-    promote_to_found: SmallVec<[Value; 3]>,
+    promote_to_found: SmallVec<[Value; 4]>,
     /// Values in `not_found_exit` edge args (only needed for `BodyLatch` tail check).
     not_found_args: SmallVec<[Value; 4]>,
 }
@@ -235,21 +259,28 @@ fn is_invariant_or_const(f: &Function, iblock: &[Block], loop_blocks: &[Block], 
     is_loop_invariant(f, iblock, loop_blocks, v) || iconst_of(f, v).is_some()
 }
 
-/// Matches a pure arithmetic/bitwise expression over the single loaded element.
+/// Matches a pure arithmetic/bitwise expression over one or two loaded elements
+/// and loop-invariant values (Lean Wave 28 T6a).
 fn match_val_expr(
-    f: &Function,
-    iblock: &[Block],
-    loop_blocks: &[Block],
-    load_val: Value,
-    elem_ty: Type,
+    mc: PredMatchCtx<'_>,
     v: Value,
     depth: u8,
 ) -> Option<ValExpr> {
+    let PredMatchCtx { f, iblock, loop_blocks, load_val, load_b_val, elem_ty, target } = mc;
     let v = f.resolve(v);
     if v == load_val {
-        return Some(ValExpr::Load);
+        return Some(ValExpr::LoadA);
     }
-    if depth >= 4 || f.value_type(v) != elem_ty {
+    if load_b_val.is_some_and(|lb| v == lb) {
+        return Some(ValExpr::LoadB);
+    }
+    if f.value_type(v) != elem_ty {
+        return None;
+    }
+    if is_invariant_or_const(f, iblock, loop_blocks, v) {
+        return Some(ValExpr::Inv(v));
+    }
+    if depth >= 4 {
         return None;
     }
     let inst = f.value_inst(v)?;
@@ -259,21 +290,23 @@ fn match_val_expr(
     let InstData::Binary { op, args: [a, b] } = *f.inst(inst) else {
         return None;
     };
-    if !matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub) {
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let op_ok = match op {
+        BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub => true,
+        // Constant logical shifts are native on x86-64 SSE/AVX2 and AArch64 NEON,
+        // but rejected on Wasm32 SIMD128 (`wasm_simd_ok` rejects `Ishl`/`Ushr`/`Sshr`).
+        BinaryOp::Ishl | BinaryOp::Ushr => !target.wasm_simd && iconst_of(f, b).is_some(),
+        _ => false,
+    };
+    if !op_ok {
         return None;
     }
-    let (a, b) = (f.resolve(a), f.resolve(b));
-    if is_invariant_or_const(f, iblock, loop_blocks, b)
-        && let Some(lhs) = match_val_expr(f, iblock, loop_blocks, load_val, elem_ty, a, depth + 1)
-    {
-        return Some(ValExpr::Bin { op, lhs: Box::new(lhs), rhs: b, swapped: false });
+    let lhs = match_val_expr(mc, a, depth + 1)?;
+    let rhs = match_val_expr(mc, b, depth + 1)?;
+    if !val_expr_uses_load(&lhs) && !val_expr_uses_load(&rhs) {
+        return None;
     }
-    if is_invariant_or_const(f, iblock, loop_blocks, a)
-        && let Some(rhs) = match_val_expr(f, iblock, loop_blocks, load_val, elem_ty, b, depth + 1)
-    {
-        return Some(ValExpr::Bin { op, lhs: Box::new(rhs), rhs: a, swapped: true });
-    }
-    None
+    Some(ValExpr::Bin { op, lhs: Box::new(lhs), rhs: Box::new(rhs) })
 }
 
 #[derive(Copy, Clone)]
@@ -282,13 +315,14 @@ struct PredMatchCtx<'a> {
     iblock: &'a [Block],
     loop_blocks: &'a [Block],
     load_val: Value,
+    load_b_val: Option<Value>,
     elem_ty: Type,
     target: SearchTarget,
 }
 
-/// Matches a pure boolean predicate tree over the single loaded element (Lean T8).
+/// Matches a pure boolean predicate tree over one or two loaded elements (Lean W26 T8, W28 T6b).
 fn match_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<PredExpr> {
-    let PredMatchCtx { f, iblock, loop_blocks, load_val, elem_ty, target } = mc;
+    let PredMatchCtx { f, iblock, loop_blocks, elem_ty, target, .. } = mc;
     if depth >= 8 {
         return None;
     }
@@ -311,21 +345,15 @@ fn match_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<PredExpr
                 let keep = (cc == IntCC::Ne && k == 0) || (cc == IntCC::Eq && k == 1);
                 return Some(if keep { inner } else { PredExpr::Not(Box::new(inner)) });
             }
-            if f.value_type(a) != elem_ty {
+            if f.value_type(a) != elem_ty || f.value_type(b) != elem_ty {
                 return None;
             }
-            let (cc, lhs, rhs) = if is_invariant_or_const(f, iblock, loop_blocks, b)
-                && let Some(e) = match_val_expr(f, iblock, loop_blocks, load_val, elem_ty, a, 0)
-            {
-                (cc, e, b)
-            } else if is_invariant_or_const(f, iblock, loop_blocks, a)
-                && let Some(e) = match_val_expr(f, iblock, loop_blocks, load_val, elem_ty, b, 0)
-            {
-                (swap_cc(cc), e, a)
-            } else {
+            let lhs = match_val_expr(mc, a, 0)?;
+            let rhs = match_val_expr(mc, b, 0)?;
+            if !val_expr_uses_load(&lhs) && !val_expr_uses_load(&rhs) {
                 return None;
-            };
-            // Wasm32 SIMD128 `I64x2` rejects unsigned ordering (Lean T12).
+            }
+            // Wasm32 SIMD128 `I64x2` rejects unsigned ordering (Lean W26 T12).
             if target.wasm_simd
                 && elem_ty == Type::I64
                 && matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge)
@@ -404,32 +432,219 @@ fn match_index_addr(f: &Function, iblock: &[Block], loop_blocks: &[Block], iv: V
     }
 }
 
-/// Checks if `end_val` equals `ptr_base + len_val * elem_bytes` (for pointer IVs).
-fn match_ptr_end(f: &Function, ptr_base: Value, len_val: Value, elem_bytes: u32, end_val: Value) -> bool {
-    let end_val = strip_nonnull(f, end_val);
-    let Some(ei) = f.value_inst(end_val) else { return false };
-    let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.inst(ei) else {
+/// Proves `val <=u target` unconditionally via exact identity, `umin(a, b)`,
+/// or exact unsigned-min `select(a <u|<=u b, a, b)` (Lean Wave 28 T1–T2).
+/// Rejects signed compares, mismatched select arms, and unverified arithmetic.
+fn proved_ule_val(f: &Function, val: Value, target: Value, depth: u8) -> bool {
+    let (val, target) = (strip_nonnull(f, val), strip_nonnull(f, target));
+    if val == target {
+        return true;
+    }
+    if depth >= 4 {
         return false;
+    }
+    let Some(inst) = f.value_inst(val) else { return false };
+    match *f.inst(inst) {
+        InstData::Binary { op: BinaryOp::Umin, args: [a, b] } => {
+            proved_ule_val(f, a, target, depth + 1) || proved_ule_val(f, b, target, depth + 1)
+        }
+        InstData::Select { cond, args: [t_val, f_val] } => {
+            let Some(cinst) = f.value_inst(f.resolve(cond)) else { return false };
+            let InstData::Icmp { cc, args: [ca, cb] } = *f.inst(cinst) else { return false };
+            let (ca, cb) = (strip_nonnull(f, ca), strip_nonnull(f, cb));
+            let (tv, fv) = (strip_nonnull(f, t_val), strip_nonnull(f, f_val));
+            let is_umin = (matches!(cc, IntCC::Ult | IntCC::Ule) && tv == ca && fv == cb)
+                || (matches!(cc, IntCC::Ugt | IntCC::Uge) && tv == cb && fv == ca);
+            is_umin
+                && (proved_ule_val(f, ca, target, depth + 1) || proved_ule_val(f, cb, target, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Element-count representation extracted from `end_val == ptr_base + count * elem_bytes`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PtrElemCount {
+    Dyn(Value),
+    Const(u128),
+}
+
+/// Extracts `count` from `end_val == ptr_base + count * elem_bytes` (unwrapping `NonNull`).
+fn extract_ptr_elem_count(f: &Function, ptr_base: Value, elem_bytes: u32, end_val: Value) -> Option<PtrElemCount> {
+    let ptr_base = strip_nonnull(f, ptr_base);
+    let end_val = strip_nonnull(f, end_val);
+    let ei = f.value_inst(end_val)?;
+    let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.inst(ei) else {
+        return None;
     };
     let (a, b) = (f.resolve(a), f.resolve(b));
-    let is_len_bytes = |v: Value| -> bool {
-        let v = f.resolve(v);
-        if elem_bytes == 1 {
-            return v == len_val;
-        }
-        let Some(si) = f.value_inst(v) else { return false };
-        match *f.inst(si) {
-            InstData::Binary { op: BinaryOp::Ishl, args: [x, sh] } => {
-                f.resolve(x) == len_val && iconst_of(f, sh).is_some_and(|(_, k)| k == elem_bytes.trailing_zeros() as u128)
-            }
-            InstData::Binary { op: BinaryOp::Imul, args: [x, y] } => {
-                (f.resolve(x) == len_val && iconst_of(f, y).is_some_and(|(_, k)| k == elem_bytes as u128))
-                    || (f.resolve(y) == len_val && iconst_of(f, x).is_some_and(|(_, k)| k == elem_bytes as u128))
-            }
-            _ => false,
-        }
+    let off = if strip_nonnull(f, a) == ptr_base {
+        b
+    } else if strip_nonnull(f, b) == ptr_base {
+        a
+    } else {
+        return None;
     };
-    (strip_nonnull(f, a) == ptr_base && is_len_bytes(b)) || (strip_nonnull(f, b) == ptr_base && is_len_bytes(a))
+    let off = f.resolve(off);
+    if let Some((_, k)) = iconst_of(f, off) {
+        return (k % (elem_bytes as u128) == 0).then_some(PtrElemCount::Const(k / (elem_bytes as u128)));
+    }
+    if elem_bytes == 1 {
+        return Some(PtrElemCount::Dyn(off));
+    }
+    let si = f.value_inst(off)?;
+    match *f.inst(si) {
+        InstData::Binary { op: BinaryOp::Ishl, args: [x, sh] } => {
+            let bits = f.value_type(f.resolve(x)).bits() as u128;
+            (bits > 0 && iconst_of(f, sh).is_some_and(|(_, k)| (k % bits) == elem_bytes.trailing_zeros() as u128))
+                .then_some(PtrElemCount::Dyn(f.resolve(x)))
+        }
+        InstData::Binary { op: BinaryOp::Imul, args: [x, y] } => {
+            if iconst_of(f, y).is_some_and(|(_, k)| k == elem_bytes as u128) {
+                Some(PtrElemCount::Dyn(f.resolve(x)))
+            } else if iconst_of(f, x).is_some_and(|(_, k)| k == elem_bytes as u128) {
+                Some(PtrElemCount::Dyn(f.resolve(y)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks if `end_val == ptr_base + c * elem_bytes` where `c <=u len_val` (Lean Wave 28 T1–T2).
+fn match_ptr_end(f: &Function, ptr_base: Value, len_val: Value, elem_bytes: u32, end_val: Value) -> bool {
+    match extract_ptr_elem_count(f, ptr_base, elem_bytes, end_val) {
+        Some(PtrElemCount::Dyn(c)) => proved_ule_val(f, c, len_val, 0),
+        _ => false,
+    }
+}
+
+/// Certifies that a companion pointer IV `p2` (with external inits `p2_inits`) covers
+/// at least `count` elements in direction `dir` inside an immutable slice or local
+/// `ReadOnly` static `DataDecl` (Lean Wave 28 T5, T5b). Returns `Some(from_static_rodata)`.
+fn certify_companion_ptr(
+    f: &Function,
+    decls: &ModuleDecls,
+    dir: Direction,
+    p2_inits: &[Value],
+    count: PtrElemCount,
+    elem_bytes: u32,
+) -> Option<bool> {
+    let entry = f.entry_block()?;
+    let entry_params = f.block_params(entry);
+    let max_bytes: u128 = if f.ptr_32 { i32::MAX as u128 } else { i64::MAX as u128 };
+    if p2_inits.is_empty() {
+        return None;
+    }
+
+    match dir {
+        Direction::Forward => {
+            // Forward companion starts at `ptr_b` and reads `count` elements `[ptr_b .. ptr_b + count*E)`.
+            let first = strip_nonnull(f, p2_inits[0]);
+            if !p2_inits.iter().all(|&v| strip_nonnull(f, v) == first) {
+                return None;
+            }
+            if let PtrElemCount::Dyn(cnt_v) = count {
+                for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
+                    if slice_elem != elem_bytes {
+                        continue;
+                    }
+                    let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
+                    let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
+                    if first == ptr_v && proved_ule_val(f, cnt_v, len_v, 0) {
+                        return Some(false);
+                    }
+                }
+            }
+            if let PtrElemCount::Const(n) = count
+                && let Some(&InstData::SymbolAddr { sym: Symbol::Data(did), offset }) = f.value_inst_data(first)
+            {
+                let d = decls.data(did);
+                if offset >= 0
+                    && d.linkage == Linkage::Local
+                    && d.kind == DataKind::ReadOnly
+                    && d.relocs.is_empty()
+                    && let Some(total) = n.checked_mul(elem_bytes as u128)
+                    && let Some(end_off) = (offset as u128).checked_add(total)
+                    && end_off <= d.bytes.len() as u128
+                    && total <= max_bytes
+                {
+                    return Some(true);
+                }
+            }
+            None
+        }
+        Direction::Reverse => {
+            // Reverse companion starts at `p2_init` and steps down `count` elements:
+            // requires `p2_init == base_b + c2 * E` with `count <= c2 <= len_b` so
+            // `[p2_init - count*E .. p2_init) ⊆ [base_b .. base_b + len_b*E)`.
+            if let PtrElemCount::Dyn(cnt_v) = count {
+                for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
+                    if slice_elem != elem_bytes {
+                        continue;
+                    }
+                    let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
+                    let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
+                    let all_ok = p2_inits.iter().all(|&init| {
+                        matches!(
+                            extract_ptr_elem_count(f, ptr_v, elem_bytes, init),
+                            Some(PtrElemCount::Dyn(c2))
+                                if proved_ule_val(f, cnt_v, c2, 0) && proved_ule_val(f, c2, len_v, 0)
+                        )
+                    });
+                    if all_ok {
+                        return Some(false);
+                    }
+                }
+            }
+            if let PtrElemCount::Const(n) = count
+                && let Some(total) = n.checked_mul(elem_bytes as u128)
+                && total <= max_bytes
+            {
+                // Local static `DataDecl` where every init is `sym + c2 * E` with `n <= c2 <= bytes/E`.
+                let mut sym_base: Option<(DataId, i32)> = None;
+                let all_ok = p2_inits.iter().all(|&init| {
+                    let init_clean = strip_nonnull(f, init);
+                    let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(init_clean) else {
+                        return false;
+                    };
+                    let (a, b) = (f.resolve(a), f.resolve(b));
+                    let pair = if let Some((_, k)) = iconst_of(f, b) {
+                        Some((strip_nonnull(f, a), k))
+                    } else if let Some((_, k)) = iconst_of(f, a) {
+                        Some((strip_nonnull(f, b), k))
+                    } else {
+                        None
+                    };
+                    let Some((base, bytes)) = pair else { return false };
+                    let Some(&InstData::SymbolAddr { sym: Symbol::Data(did), offset }) = f.value_inst_data(base) else {
+                        return false;
+                    };
+                    if let Some((prev_did, prev_off)) = sym_base {
+                        if prev_did != did || prev_off != offset {
+                            return false;
+                        }
+                    } else {
+                        sym_base = Some((did, offset));
+                    }
+                    let d = decls.data(did);
+                    offset >= 0
+                        && d.linkage == Linkage::Local
+                        && d.kind == DataKind::ReadOnly
+                        && d.relocs.is_empty()
+                        && bytes % (elem_bytes as u128) == 0
+                        && bytes >= total
+                        && (offset as u128).checked_add(bytes).is_some_and(|e| e <= d.bytes.len() as u128)
+                        && bytes <= max_bytes
+                });
+                if all_ok && sym_base.is_some() {
+                    return Some(true);
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Checks if `end_val` equals `ptr_base + x * elem_bytes` for ANY loop-invariant
@@ -490,14 +705,14 @@ fn certify_footprint(
     match (dir, iv_kind) {
         (Direction::Forward, IvKind::Index { base }) => {
             let end_val = end_val_resolved?;
-            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)`.
+            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with `end_val <=u len_v` (Lean W28 T1–T2).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
                 }
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
-                if base == ptr_v && end_val == len_v {
+                if base == ptr_v && proved_ule_val(f, end_val, len_v, 0) {
                     let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
                     return Some((all_zero, false));
                 }
@@ -577,14 +792,14 @@ fn certify_footprint(
             {
                 return None;
             }
-            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with all inits == `len_v`.
+            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with all inits `<=u len_v` (Lean W28 T1–T2).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
                 }
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
-                if base == ptr_v && ext_inits.iter().all(|&v| f.resolve(v) == len_v) {
+                if base == ptr_v && ext_inits.iter().all(|&v| proved_ule_val(f, v, len_v, 0)) {
                     return Some((true, false));
                 }
             }
@@ -891,16 +1106,56 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                 break;
             }
         }
-        if impure || loads.len() != 1 {
+        if impure || loads.is_empty() || loads.len() > 2 {
             continue;
         }
-        let (load_blk, load_inst) = loads[0];
-        let InstData::Load { ty: load_ty, flags: load_flags, addr: load_addr, offset: load_offset } = *f.inst(load_inst) else {
+        // Choose primary load block (`load_blk`) in CFG entry order so `load_blk` matches
+        // `header` (bottom-tested) or `header`'s in-loop successor (top-tested), regardless
+        // of `lp.blocks` iteration order.
+        if loads.len() == 2 {
+            let h_body = f.terminator(header).and_then(|t| match *f.inst(t) {
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    if lp.blocks.contains(&then_dest.block) && !lp.blocks.contains(&else_dest.block) {
+                        Some(then_dest.block)
+                    } else if lp.blocks.contains(&else_dest.block) && !lp.blocks.contains(&then_dest.block) {
+                        Some(else_dest.block)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
+            if loads[1].0 == header && loads[0].0 != header {
+                loads.swap(0, 1);
+            } else if let Some(hb) = h_body
+                && loads[0].0 != header
+                && loads[0].0 != hb
+                && loads[1].0 == hb
+            {
+                loads.swap(0, 1);
+            }
+        }
+        let (load_blk, mut load_inst) = loads[0];
+        let InstData::Load { ty: load_ty, flags: mut load_flags, addr: load_addr, offset: load_offset } =
+            *f.inst(load_inst)
+        else {
             continue;
         };
-        let load_val = f.first_result(load_inst);
+        let mut load_val = f.first_result(load_inst);
         let elem_bytes = load_ty.bytes();
         let Some(vec_shape) = target.shape_for(load_ty) else { continue };
+        let mut second_raw = if loads.len() == 2 {
+            let (b2, i2) = loads[1];
+            let InstData::Load { ty: ty2, flags: flags2, addr: addr2, offset: off2 } = *f.inst(i2) else {
+                continue;
+            };
+            if ty2 != load_ty {
+                continue;
+            }
+            Some((b2, i2, f.first_result(i2), flags2, addr2, off2))
+        } else {
+            None
+        };
 
         // Classify loop CFG into Shape 1A (`HeaderBody` / short-circuit chain),
         // Shape 1B (`HeaderBodyLatch` / short-circuit chain + latch),
@@ -1185,7 +1440,9 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
         }
 
         // Identify which header param is the primary bound-tested IV (Forward or Reverse).
-        let mut primary: Option<(usize, Direction, IvKind, Option<Value>)> = None;
+        // If two pointer loads exist and `loads[1]` is the one addressed by the bound-tested
+        // primary IV, swap `(load_a, load_b)` so `load_a` always tracks the primary IV.
+        let mut primary: Option<(usize, Direction, IvKind, Option<Value>, bool)> = None;
         for (idx, &pv) in header_params.iter().enumerate() {
             let dir = if steps[idx] > 0 { Direction::Forward } else { Direction::Reverse };
             let cmp_val = if shape_kind == LoopShape::BodyLatch { back_args[idx] } else { pv };
@@ -1204,26 +1461,38 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                 && steps[idx].unsigned_abs() == 1
                 && let Some(base) = match_index_addr(f, &iblock, &lp.blocks, addr_iv, elem_bytes, load_addr)
             {
-                primary = Some((idx, dir, IvKind::Index { base }, end_val));
+                primary = Some((idx, dir, IvKind::Index { base }, end_val, false));
                 break;
             }
             if steps[idx].unsigned_abs() == u64::from(elem_bytes) {
-                let ptr_ok = if load_offset == 0 {
-                    strip_nonnull(f, load_addr) == strip_nonnull(f, addr_iv)
-                } else {
-                    // `instcombine` folds `load(p - elem_bytes)` into `load [p - elem_bytes]`
-                    // for reverse `slice::Iter::next_back` (`rposition`/`rfind`, Lean Wave 27 T2).
-                    dir == Direction::Reverse
-                        && load_offset == -(elem_bytes as i32)
-                        && strip_nonnull(f, load_addr) == strip_nonnull(f, pv)
+                let ptr_match = |addr: Value, off: i32| {
+                    if off == 0 {
+                        strip_nonnull(f, addr) == strip_nonnull(f, addr_iv)
+                    } else {
+                        dir == Direction::Reverse
+                            && off == -(elem_bytes as i32)
+                            && strip_nonnull(f, addr) == strip_nonnull(f, pv)
+                    }
                 };
-                if ptr_ok {
-                    primary = Some((idx, dir, IvKind::Pointer, end_val));
+                if ptr_match(load_addr, load_offset) {
+                    primary = Some((idx, dir, IvKind::Pointer, end_val, false));
+                    break;
+                }
+                if let Some((_, _, _, _, addr2, off2)) = second_raw
+                    && ptr_match(addr2, off2)
+                {
+                    primary = Some((idx, dir, IvKind::Pointer, end_val, true));
                     break;
                 }
             }
         }
-        let Some((iv_param_idx, dir, iv_kind, end_val)) = primary else { continue };
+        let Some((iv_param_idx, dir, iv_kind, end_val, swap_loads)) = primary else { continue };
+        if swap_loads && let Some((_b2, i2, val2, flags2, _addr2, _off2)) = second_raw {
+            second_raw = Some((load_blk, load_inst, load_val, load_flags, load_addr, load_offset));
+            load_inst = i2;
+            load_val = val2;
+            load_flags = flags2;
+        }
         let iv_val = header_params[iv_param_idx];
         let iv_next = back_args[iv_param_idx];
         let iv_step = steps[iv_param_idx].unsigned_abs();
@@ -1244,7 +1513,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             None
         };
 
-        // Certify speculative read footprint (Lean Wave 26 T1–T4, Wave 27 T1–T2).
+        // Certify speculative read footprint for load A (Lean Wave 26 T1–T4, Wave 27 T1–T2, Wave 28 T1–T5).
         let ext_inits: SmallVec<[Value; 4]> = ext_edges
             .iter()
             .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
@@ -1255,8 +1524,112 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             continue;
         };
 
+        // Match & independently certify optional second lockstep load (`LoadB`, Wave 28.1).
+        let second = if let Some((_b2, i2, val2, flags2, addr2, off2)) = second_raw {
+            let addr_iv = match dir {
+                Direction::Forward => iv_val,
+                Direction::Reverse => iv_next,
+            };
+            match iv_kind {
+                IvKind::Index { .. } => {
+                    if off2 != 0 {
+                        continue;
+                    }
+                    let Some(base2) = match_index_addr(f, &iblock, &lp.blocks, addr_iv, elem_bytes, addr2) else {
+                        continue;
+                    };
+                    let Some((_known2, static2)) =
+                        certify_footprint(f, cx.decls, dir, IvKind::Index { base: base2 }, &ext_inits, end_val, elem_bytes)
+                    else {
+                        continue;
+                    };
+                    Some(SecondLoad {
+                        inst: i2,
+                        val: val2,
+                        flags: flags2,
+                        index_base: Some(base2),
+                        cert_static_rodata: Some(static2),
+                    })
+                }
+                IvKind::Pointer => {
+                    // Pointer-mode 2-input requires a companion pointer IV stepping by the exact
+                    // same signed `±elem_bytes` AND certified for the exact same element count (Lean T5).
+                    let Some(ref c) = comp else { continue };
+                    let expected_step = if dir == Direction::Forward { elem_bytes as i64 } else { -(elem_bytes as i64) };
+                    if c.step != expected_step {
+                        continue;
+                    }
+                    let c_addr_iv = match dir {
+                        Direction::Forward => c.param_val,
+                        Direction::Reverse => c.next_val,
+                    };
+                    let ptr2_ok = if off2 == 0 {
+                        strip_nonnull(f, addr2) == strip_nonnull(f, c_addr_iv)
+                    } else {
+                        dir == Direction::Reverse
+                            && off2 == -(elem_bytes as i32)
+                            && strip_nonnull(f, addr2) == strip_nonnull(f, c.param_val)
+                    };
+                    if !ptr2_ok {
+                        continue;
+                    }
+                    // Extract exact element count traversed by primary pointer IV `p1`.
+                    let Some(ev) = end_val else { continue };
+                    let count = match dir {
+                        Direction::Forward => {
+                            let first_p1 = strip_nonnull(f, ext_inits[0]);
+                            if !ext_inits.iter().all(|&v| strip_nonnull(f, v) == first_p1) {
+                                continue;
+                            }
+                            let Some(cnt) = extract_ptr_elem_count(f, first_p1, elem_bytes, ev) else {
+                                continue;
+                            };
+                            cnt
+                        }
+                        Direction::Reverse => {
+                            let lo1 = strip_nonnull(f, ev);
+                            let Some(cnt0) = extract_ptr_elem_count(f, lo1, elem_bytes, ext_inits[0]) else {
+                                continue;
+                            };
+                            if !ext_inits
+                                .iter()
+                                .all(|&v| extract_ptr_elem_count(f, lo1, elem_bytes, v) == Some(cnt0))
+                            {
+                                continue;
+                            }
+                            cnt0
+                        }
+                    };
+                    let comp_inits: SmallVec<[Value; 4]> = ext_edges
+                        .iter()
+                        .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[c.param_idx]))
+                        .collect();
+                    let Some(static2) = certify_companion_ptr(f, cx.decls, dir, &comp_inits, count, elem_bytes) else {
+                        continue;
+                    };
+                    Some(SecondLoad {
+                        inst: i2,
+                        val: val2,
+                        flags: flags2,
+                        index_base: None,
+                        cert_static_rodata: Some(static2),
+                    })
+                }
+            }
+        } else {
+            None
+        };
+
         // Match pure vectorizable predicate tree (single block, OR-chain, or AND-chain).
-        let mc = PredMatchCtx { f, iblock: &iblock, loop_blocks: &lp.blocks, load_val, elem_ty: load_ty, target };
+        let mc = PredMatchCtx {
+            f,
+            iblock: &iblock,
+            loop_blocks: &lp.blocks,
+            load_val,
+            load_b_val: second.map(|s| s.val),
+            elem_ty: load_ty,
+            target,
+        };
         let (pred, found_on_true) = if pred_chain.len() == 1 {
             let (pc, fot) = pred_chain[0];
             let Some(p) = match_pred_expr(mc, pc, 0) else { continue };
@@ -1284,12 +1657,13 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             (acc.unwrap(), true)
         };
 
-        // Check ALL loop-defined values for external uses & exact exit reconstruction (Lean T11).
+        // Check ALL loop-defined values for external uses & exact exit reconstruction (Lean W26 T11, W28 T7–T8b).
         let reconstructible = |v: Value| -> bool {
             let v = f.resolve(v);
             v == iv_val
                 || v == iv_next
                 || v == load_val
+                || second.is_some_and(|s| v == s.val)
                 || comp.as_ref().is_some_and(|c| v == c.param_val || v == c.next_val)
                 || iconst_of(f, v).is_some()
                 || is_loop_invariant(f, &iblock, &lp.blocks, v)
@@ -1325,7 +1699,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             }
         }
 
-        let mut promote_to_found: SmallVec<[Value; 3]> = SmallVec::new();
+        let mut promote_to_found: SmallVec<[Value; 4]> = SmallVec::new();
         let mut ext_ok = true;
         let found_unique_pred = (chain_len == 1 || chain_is_and) && cfg.preds(found_exit) == [found_pred_blk];
         let nf_pred_blk = if shape_kind == LoopShape::BodyLatch { latch } else { header };
@@ -1385,6 +1759,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             load_val,
             load_ty,
             load_flags,
+            second,
             vec_shape,
             pred,
             found_on_true,
@@ -1412,20 +1787,18 @@ fn emit_splat_val(f: &mut Function, pre_blk: Block, shape: VecShape, scalar: Val
 
 fn emit_val_expr(
     f: &mut Function,
-    pre_blk: Block,
-    body_blk: Block,
-    shape: VecShape,
-    vec_load: Value,
+    ec: PredEmitCtx,
     expr: &ValExpr,
-    loc_from: Inst,
 ) -> Value {
+    let PredEmitCtx { pre_blk, body_blk, shape, vec_load, vec_load_b, loc_from } = ec;
     match expr {
-        ValExpr::Load => vec_load,
-        ValExpr::Bin { op, lhs, rhs, swapped } => {
-            let lv = emit_val_expr(f, pre_blk, body_blk, shape, vec_load, lhs, loc_from);
-            let rv = emit_splat_val(f, pre_blk, shape, *rhs, loc_from);
-            let args = if *swapped { [rv, lv] } else { [lv, rv] };
-            let (bi, bv) = make1(f, InstData::VBinary { op: *op, shape, args }, shape.vec_type());
+        ValExpr::LoadA => vec_load,
+        ValExpr::LoadB => vec_load_b.expect("LoadB emitted without second vector load"),
+        ValExpr::Inv(v) => emit_splat_val(f, pre_blk, shape, *v, loc_from),
+        ValExpr::Bin { op, lhs, rhs } => {
+            let lv = emit_val_expr(f, ec, lhs);
+            let rv = emit_val_expr(f, ec, rhs);
+            let (bi, bv) = make1(f, InstData::VBinary { op: *op, shape, args: [lv, rv] }, shape.vec_type());
             f.copy_loc(loc_from, bi);
             f.append_inst(body_blk, bi);
             bv
@@ -1454,16 +1827,17 @@ struct PredEmitCtx {
     body_blk: Block,
     shape: VecShape,
     vec_load: Value,
+    vec_load_b: Option<Value>,
     loc_from: Inst,
 }
 
 fn emit_pred_expr(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bool) -> Value {
-    let PredEmitCtx { pre_blk, body_blk, shape, vec_load, loc_from } = ec;
+    let PredEmitCtx { pre_blk, body_blk, shape, loc_from, .. } = ec;
     match pred {
         PredExpr::Cmp { cc, lhs, rhs } => {
             let eff_cc = if invert { invert_cc(*cc) } else { *cc };
-            let lv = emit_val_expr(f, pre_blk, body_blk, shape, vec_load, lhs, loc_from);
-            let rv = emit_splat_val(f, pre_blk, shape, *rhs, loc_from);
+            let lv = emit_val_expr(f, ec, lhs);
+            let rv = emit_val_expr(f, ec, rhs);
             let (ci, cv) = make1(f, InstData::VIcmp { cc: eff_cc, shape, args: [lv, rv] }, shape.vec_type());
             f.copy_loc(loc_from, ci);
             f.append_inst(body_blk, ci);
@@ -1673,8 +2047,8 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             sv
         }
     };
-    let load_addr = match plan.iv_kind {
-        IvKind::Pointer => chunk_base_iv,
+    let (load_addr, idx_off_val) = match plan.iv_kind {
+        IvKind::Pointer => (chunk_base_iv, None),
         IvKind::Index { base } => {
             let off_val = if elem_bytes == 1 {
                 chunk_base_iv
@@ -1690,10 +2064,10 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, off_val] }, ptr_ty);
             f.copy_loc(loc_from, ai);
             f.append_inst(vec_body, ai);
-            av
+            (av, Some(off_val))
         }
     };
-    // Preserve call-local vs global readonly scope (P1-1):
+    // Preserve call-local vs global readonly scope independently for each slice:
     // - Local immutable static `DataDecl`: globally `READONLY | NOTRAP`.
     // - Call-local `ro_slices`: `READONLY | SCOPED` (stripped by `inline.rs:6908`
     //   if ever inlined, and no unconditional `NOTRAP` above the `rem >= VL` guard).
@@ -1710,8 +2084,55 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
     f.copy_loc(loc_from, vload_i);
     f.append_inst(vec_body, vload_i);
 
+    let (chunk_base_comp, vload_b_v) = if let Some(sec) = plan.second {
+        let (cb_comp, load_b_addr) = match sec.index_base {
+            Some(base_b) => {
+                let off_val = idx_off_val.expect("index mode offset");
+                let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base_b, off_val] }, ptr_ty);
+                f.copy_loc(sec.inst, ai);
+                f.append_inst(vec_body, ai);
+                (None, av)
+            }
+            None => {
+                let comp_v = v_comp.expect("pointer-mode second load requires companion IV");
+                let cb = match plan.dir {
+                    Direction::Forward => comp_v,
+                    Direction::Reverse => {
+                        let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [comp_v, step_cv] }, ptr_ty);
+                        f.copy_loc(sec.inst, si);
+                        f.append_inst(vec_body, si);
+                        sv
+                    }
+                };
+                (Some(cb), cb)
+            }
+        };
+        let wide_flags_b = if sec.cert_static_rodata == Some(true) {
+            sec.flags.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP)
+        } else {
+            sec.flags.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED)
+        };
+        let (vli, vlv) = make1(
+            f,
+            InstData::Load { ty: plan.vec_shape.vec_type(), flags: wide_flags_b, addr: load_b_addr, offset: 0 },
+            plan.vec_shape.vec_type(),
+        );
+        f.copy_loc(sec.inst, vli);
+        f.append_inst(vec_body, vli);
+        (cb_comp, Some(vlv))
+    } else {
+        (None, None)
+    };
+
     let invert_pred = !plan.found_on_true;
-    let ec = PredEmitCtx { pre_blk: vec_pre, body_blk: vec_body, shape: plan.vec_shape, vec_load: vload_v, loc_from };
+    let ec = PredEmitCtx {
+        pre_blk: vec_pre,
+        body_blk: vec_body,
+        shape: plan.vec_shape,
+        vec_load: vload_v,
+        vec_load_b: vload_b_v,
+        loc_from,
+    };
     let mask_v = emit_pred_expr(f, ec, &plan.pred, invert_pred);
 
     let (bm_in_body, hit_cond) = if target.use_umax_i8x16 {
@@ -1867,6 +2288,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         a == plan.iv_val
             || a == plan.iv_next
             || a == plan.load_val
+            || plan.second.is_some_and(|s| a == s.val)
             || plan.comp.as_ref().is_some_and(|c| a == c.param_val || a == c.next_val)
     });
     let lane_ptr = if needs_lane {
@@ -1933,6 +2355,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
     let mut hit_elem_cache: Option<Value> = None;
     let mut hit_comp_cache: Option<Value> = None;
     let mut hit_load_cache: Option<Value> = None;
+    let mut hit_load_b_cache: Option<Value> = None;
     // Exact matched element index/pointer:
     // - Forward: `v_iv + lane * iv_step` (`== plan.iv_val`, while `plan.iv_next == hit + iv_step`).
     // - Reverse: `(v_iv - chunk_step) + lane * iv_step` (`== plan.iv_next`, while pre-decrement `plan.iv_val == hit + iv_step`).
@@ -2054,6 +2477,58 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
                 lv
             };
             rebuilt_found_args.push(hload);
+        } else if let Some(sec) = plan.second
+            && a == sec.val
+        {
+            let hload_b = if let Some(v) = hit_load_b_cache {
+                v
+            } else {
+                let haddr_b = match sec.index_base {
+                    Some(base_b) => {
+                        let hiv = get_hit_elem(f);
+                        let off = if elem_bytes == 1 {
+                            hiv
+                        } else {
+                            let (shi, shv) = make_const(f, ptr_ty, elem_bytes.trailing_zeros() as u128).unwrap();
+                            let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [hiv, shv] }, ptr_ty);
+                            f.copy_loc(sec.inst, shi);
+                            f.copy_loc(sec.inst, si);
+                            f.append_inst(vec_hit, shi);
+                            f.append_inst(vec_hit, si);
+                            sv
+                        };
+                        let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base_b, off] }, ptr_ty);
+                        f.copy_loc(sec.inst, ai);
+                        f.append_inst(vec_hit, ai);
+                        av
+                    }
+                    None => {
+                        // Pointer-mode second load: `chunk_base_comp + lane * elem_bytes`
+                        // equals `p2 + lane*E` (Forward) and `p2 - (VL - lane)*E` (Reverse, Lean W28 T8b).
+                        let cb = chunk_base_comp.expect("pointer-mode chunk_base_comp");
+                        let off = scale_lane(f, lane_ptr.unwrap(), elem_bytes);
+                        let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [cb, off] }, ptr_ty);
+                        f.copy_loc(sec.inst, ai);
+                        f.append_inst(vec_hit, ai);
+                        av
+                    }
+                };
+                let hit_flags_b = if sec.cert_static_rodata == Some(true) {
+                    sec.flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP)
+                } else {
+                    sec.flags.without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED)
+                };
+                let (li, lv) = make1(
+                    f,
+                    InstData::Load { ty: plan.load_ty, flags: hit_flags_b, addr: haddr_b, offset: 0 },
+                    plan.load_ty,
+                );
+                f.copy_loc(sec.inst, li);
+                f.append_inst(vec_hit, li);
+                hit_load_b_cache = Some(lv);
+                lv
+            };
+            rebuilt_found_args.push(hload_b);
         } else if let Some((ty, k)) = iconst_of(f, a) {
             let (ci, cv) = make_const(f, ty, k).unwrap();
             f.copy_loc(loc_from, ci);
@@ -2159,6 +2634,8 @@ struct CountPlan {
     acc_val: Value,
     acc_next: Value,
     acc_ty: Type,
+    /// Optional companion pointer IV `(param_idx, param_val, next_val)` for 2-input pointer count (Wave 28.1).
+    comp_ptr: Option<(usize, Value, Value)>,
     known_start_le_end: bool,
     /// `None` = uncertified full-traversal (keep original `load_flags.widened()`);
     /// `Some(false)` = `ro_slices` (`READONLY | SCOPED`, no `NOTRAP`);
@@ -2167,6 +2644,8 @@ struct CountPlan {
     load_inst: Inst,
     load_ty: Type,
     load_flags: MemFlags,
+    /// Optional second lockstep load (`LoadB`) for 2-input SIMD predicate count (Wave 28.1).
+    second: Option<SecondLoad>,
     vec_shape: VecShape,
     pred: PredExpr,
     count_on_true: bool,
@@ -2311,7 +2790,7 @@ fn resolve_diamond_arm(
     join: Block,
     dest: BlockCall,
     visited: &mut SmallVec<[Block; 8]>,
-) -> Option<SmallVec<[Value; 2]>> {
+) -> Option<SmallVec<[Value; 3]>> {
     if dest.block == join {
         return Some(f.list(dest.args).iter().map(|&v| f.resolve(v)).collect());
     }
@@ -2330,7 +2809,7 @@ fn resolve_diamond_arm(
     Some(f.list(jdest.args).iter().map(|&v| f.resolve(v)).collect())
 }
 
-type CountChainResult = (SmallVec<[(Value, bool); 6]>, SmallVec<[Value; 2]>, SmallVec<[Value; 2]>);
+type CountChainResult = (SmallVec<[(Value, bool); 6]>, SmallVec<[Value; 3]>, SmallVec<[Value; 3]>);
 
 /// Walks a single-block diamond OR a short-circuit `||` predicate chain starting at
 /// `start_blk` and merging into `join`, where every step branches on its matching arm
@@ -2374,7 +2853,7 @@ fn walk_count_diamond_or_chain(
         }
         // Resolve the shared `inc` destination to its `join` edge args.
         let mut v2 = visited.clone();
-        let inc_args: SmallVec<[Value; 2]> = if inc_first.block == join {
+        let inc_args: SmallVec<[Value; 3]> = if inc_first.block == join {
             f.list(inc_first.args).iter().map(|&v| f.resolve(v)).collect()
         } else {
             let ib = inc_first.block;
@@ -2392,13 +2871,13 @@ fn walk_count_diamond_or_chain(
             f.list(idest.args).iter().map(|&v| f.resolve(v)).collect()
         };
         let inc_blk_target = inc_first.block;
-        let inc_bc_args: SmallVec<[Value; 2]> = f.list(inc_first.args).iter().map(|&v| f.resolve(v)).collect();
+        let inc_bc_args: SmallVec<[Value; 3]> = f.list(inc_first.args).iter().map(|&v| f.resolve(v)).collect();
 
         let mut chain: SmallVec<[(Value, bool); 6]> = SmallVec::new();
         chain.push((c0, first_on_true));
         let mut cur_prev = start_blk;
         let mut cur_bc = next_first;
-        let mut skip_args_opt: Option<SmallVec<[Value; 2]>> = None;
+        let mut skip_args_opt: Option<SmallVec<[Value; 3]>> = None;
         for _ in 0..6 {
             if cur_bc.block == join {
                 skip_args_opt = Some(f.list(cur_bc.args).iter().map(|&v| f.resolve(v)).collect());
@@ -2421,8 +2900,8 @@ fn walk_count_diamond_or_chain(
                     break;
                 }
                 InstData::Brif { cond: cc, then_dest: td, else_dest: ed } => {
-                    let td_args: SmallVec<[Value; 2]> = f.list(td.args).iter().map(|&v| f.resolve(v)).collect();
-                    let ed_args: SmallVec<[Value; 2]> = f.list(ed.args).iter().map(|&v| f.resolve(v)).collect();
+                    let td_args: SmallVec<[Value; 3]> = f.list(td.args).iter().map(|&v| f.resolve(v)).collect();
+                    let ed_args: SmallVec<[Value; 3]> = f.list(ed.args).iter().map(|&v| f.resolve(v)).collect();
                     if td.block == inc_blk_target && td_args == inc_bc_args {
                         chain.push((cc, true));
                         cur_prev = cur;
@@ -2484,9 +2963,10 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             continue;
         }
         let header_params = f.block_params(header);
-        if header_params.len() != 2 {
+        if header_params.len() != 2 && header_params.len() != 3 {
             continue;
         }
+        let n_params = header_params.len();
 
         // Partition incoming edges of `header` into backedges vs external entries.
         let mut back_edges: SmallVec<[(Inst, usize, Block); 2]> = SmallVec::new();
@@ -2543,16 +3023,54 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                 break;
             }
         }
-        if impure || loads.len() != 1 {
+        if impure || loads.is_empty() || loads.len() > 2 {
             continue;
         }
-        let (load_blk, load_inst) = loads[0];
-        let InstData::Load { ty: load_ty, flags: load_flags, addr: load_addr, .. } = *f.inst(load_inst) else {
+        if n_params == 3 && loads.len() != 2 {
+            continue;
+        }
+        if loads.len() == 2 {
+            let h_body = f.terminator(header).and_then(|t| match *f.inst(t) {
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    if lp.blocks.contains(&then_dest.block) && !lp.blocks.contains(&else_dest.block) {
+                        Some(then_dest.block)
+                    } else if lp.blocks.contains(&else_dest.block) && !lp.blocks.contains(&then_dest.block) {
+                        Some(else_dest.block)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
+            if loads[1].0 == header && loads[0].0 != header {
+                loads.swap(0, 1);
+            } else if let Some(hb) = h_body
+                && loads[0].0 != header
+                && loads[0].0 != hb
+                && loads[1].0 == hb
+            {
+                loads.swap(0, 1);
+            }
+        }
+        let (load_blk, mut load_inst) = loads[0];
+        let InstData::Load { ty: load_ty, flags: mut load_flags, addr: load_addr, .. } = *f.inst(load_inst) else {
             continue;
         };
-        let load_val = f.first_result(load_inst);
+        let mut load_val = f.first_result(load_inst);
         let elem_bytes = load_ty.bytes();
         let Some(vec_shape) = target.shape_for(load_ty) else { continue };
+        let mut second_raw = if loads.len() == 2 {
+            let (b2, i2) = loads[1];
+            let InstData::Load { ty: ty2, flags: flags2, addr: addr2, .. } = *f.inst(i2) else {
+                continue;
+            };
+            if ty2 != load_ty {
+                continue;
+            }
+            Some((b2, i2, f.first_result(i2), flags2, addr2))
+        } else {
+            None
+        };
 
         // Classify full-traversal loop CFG (zero early exits!).
         // Either:
@@ -2589,8 +3107,8 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         if lp.blocks.len() != 2 || back_edges.len() != 1 {
                             continue;
                         }
-                        let ba: SmallVec<[Value; 2]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
-                        if ba.len() != 2 {
+                        let ba: SmallVec<[Value; 3]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
+                        if ba.len() != n_params {
                             continue;
                         }
                         (
@@ -2613,8 +3131,8 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         // Case 1: diamond / short-circuit `||` chain directly back to `header`.
                         if let Some((ch, ta, ea)) =
                             walk_count_diamond_or_chain(f, cfg, &lp.blocks, body_blk, header, &mut visited)
-                            && ta.len() == 2
-                            && ea.len() == 2
+                            && ta.len() == n_params
+                            && ea.len() == n_params
                         {
                             (
                                 LoopShape::HeaderBody,
@@ -2651,8 +3169,8 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                             if ta.len() != 1 || ea.len() != 1 {
                                 continue;
                             }
-                            let la: SmallVec<[Value; 2]> = f.list(ldest.args).iter().map(|&v| f.resolve(v)).collect();
-                            if la.len() != 2 {
+                            let la: SmallVec<[Value; 3]> = f.list(ldest.args).iter().map(|&v| f.resolve(v)).collect();
+                            if la.len() != n_params {
                                 continue;
                             }
                             let merged = f.block_params(latch)[0];
@@ -2689,8 +3207,8 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                 } else {
                     continue;
                 };
-                let ba: SmallVec<[Value; 2]> = f.list(back_bc.args).iter().map(|&v| f.resolve(v)).collect();
-                if ba.len() != 2 {
+                let ba: SmallVec<[Value; 3]> = f.list(back_bc.args).iter().map(|&v| f.resolve(v)).collect();
+                if ba.len() != n_params {
                     continue;
                 }
                 let ex_args: SmallVec<[Value; 4]> = f.list(ex_bc.args).iter().map(|&v| f.resolve(v)).collect();
@@ -2741,9 +3259,10 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                 }
             };
 
-        // Identify primary forward IV vs accumulator block param.
+        // Identify primary forward IV vs accumulator block param (and swap `(load_a, load_b)`
+        // in 2-input pointer mode if `loads[1]` is the one addressed by the bound-tested IV).
         let (ba0, ba1_opt) = back_iv_candidates;
-        let mut primary: Option<(usize, IvKind, u64, Value, Value)> = None;
+        let mut primary: Option<(usize, IvKind, u64, Value, Value, bool)> = None;
         for (idx, &pv) in header_params.iter().enumerate() {
             if f.value_type(pv) != ptr_ty {
                 continue;
@@ -2771,16 +3290,63 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             if step == 1
                 && let Some(base) = match_index_addr(f, &iblock, &lp.blocks, pv, elem_bytes, load_addr)
             {
-                primary = Some((idx, IvKind::Index { base }, 1, ba0[idx], end_val));
+                primary = Some((idx, IvKind::Index { base }, 1, ba0[idx], end_val, false));
                 break;
             }
-            if step == u64::from(elem_bytes) && strip_nonnull(f, load_addr) == pv {
-                primary = Some((idx, IvKind::Pointer, u64::from(elem_bytes), ba0[idx], end_val));
-                break;
+            if step == u64::from(elem_bytes) {
+                if strip_nonnull(f, load_addr) == pv {
+                    primary = Some((idx, IvKind::Pointer, u64::from(elem_bytes), ba0[idx], end_val, false));
+                    break;
+                }
+                if let Some((b2, _, _, _, addr2)) = second_raw
+                    && b2 == load_blk
+                    && strip_nonnull(f, addr2) == pv
+                {
+                    primary = Some((idx, IvKind::Pointer, u64::from(elem_bytes), ba0[idx], end_val, true));
+                    break;
+                }
             }
         }
-        let Some((iv_param_idx, iv_kind, iv_step, iv_next, end_val)) = primary else { continue };
-        let acc_param_idx = 1 - iv_param_idx;
+        let Some((iv_param_idx, iv_kind, iv_step, iv_next, end_val, swap_loads)) = primary else { continue };
+        if swap_loads && let Some((_b2, i2, val2, flags2, _addr2)) = second_raw {
+            second_raw = Some((load_blk, load_inst, load_val, load_flags, load_addr));
+            load_inst = i2;
+            load_val = val2;
+            load_flags = flags2;
+        }
+        let iv_val = header_params[iv_param_idx];
+
+        // Identify optional companion pointer IV (for 3-param 2-input pointer count) and accumulator.
+        let (comp_ptr, acc_param_idx) = if n_params == 3 {
+            if iv_kind != IvKind::Pointer {
+                continue;
+            }
+            let Some((_, _, _, _, addr2)) = second_raw else { continue };
+            let mut found_comp: Option<(usize, Value, Value)> = None;
+            for (idx, &pv) in header_params.iter().enumerate() {
+                if idx == iv_param_idx || f.value_type(pv) != ptr_ty {
+                    continue;
+                }
+                let Some(st0) = match_step_const(f, ba0[idx], pv, ptr_ty) else { continue };
+                if st0 != elem_bytes as i64 {
+                    continue;
+                }
+                if let Some(ref ba1) = ba1_opt
+                    && match_step_const(f, ba1[idx], pv, ptr_ty) != Some(st0)
+                {
+                    continue;
+                }
+                if strip_nonnull(f, addr2) == strip_nonnull(f, pv) {
+                    found_comp = Some((idx, pv, ba0[idx]));
+                    break;
+                }
+            }
+            let Some(cp) = found_comp else { continue };
+            let acc_idx = 3 - iv_param_idx - cp.0;
+            (Some(cp), acc_idx)
+        } else {
+            (None, 1 - iv_param_idx)
+        };
         let acc_val = header_params[acc_param_idx];
         let acc_ty = f.value_type(acc_val);
         if !matches!(acc_ty, Type::I32 | Type::I64) {
@@ -2788,8 +3354,100 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
         }
         let acc_next = if acc_exit_val != Value::INVALID { acc_exit_val } else { ba0[acc_param_idx] };
 
+        // Check full-traversal footprint & pointer stride congruence for load A (Lean W27 T22, W28 T1–T5).
+        let ext_inits: SmallVec<[Value; 4]> = ext_edges
+            .iter()
+            .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
+            .collect();
+        let cert = certify_footprint(f, cx.decls, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes);
+        let (known_start_le_end, cert_static_rodata) = match cert {
+            Some((known, is_static)) => (known, Some(is_static)),
+            None => {
+                if iv_kind == IvKind::Pointer
+                    && !ext_inits
+                        .iter()
+                        .all(|&init| match_any_ptr_stride_congruent(f, strip_nonnull(f, init), elem_bytes, end_val))
+                {
+                    continue;
+                }
+                let known = matches!(iv_kind, IvKind::Index { .. }) && ext_inits.iter().all(|&v| is_const_zero(f, v));
+                (known, None)
+            }
+        };
+
+        // Validate optional second lockstep load (`LoadB`, Wave 28.1) with Astra 6 P0 guard:
+        // if `load_b` is NOT in the single unconditionally-executed `load_blk`, it MUST be certified
+        // so eager SIMD loads can never fault when a short-circuit guard skips `load_b` (Lean W28 T13).
+        let second = if let Some((b2, i2, val2, flags2, addr2)) = second_raw {
+            let uncond_b = b2 == load_blk;
+            match iv_kind {
+                IvKind::Index { .. } => {
+                    let Some(base2) = match_index_addr(f, &iblock, &lp.blocks, iv_val, elem_bytes, addr2) else {
+                        continue;
+                    };
+                    let cert_b = certify_footprint(
+                        f,
+                        cx.decls,
+                        Direction::Forward,
+                        IvKind::Index { base: base2 },
+                        &ext_inits,
+                        Some(end_val),
+                        elem_bytes,
+                    )
+                    .map(|(_, is_static)| is_static);
+                    if !uncond_b && cert_b.is_none() {
+                        continue;
+                    }
+                    Some(SecondLoad {
+                        inst: i2,
+                        val: val2,
+                        flags: flags2,
+                        index_base: Some(base2),
+                        cert_static_rodata: cert_b,
+                    })
+                }
+                IvKind::Pointer => {
+                    let Some((c_idx, _, _)) = comp_ptr else { continue };
+                    let comp_inits: SmallVec<[Value; 4]> = ext_edges
+                        .iter()
+                        .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[c_idx]))
+                        .collect();
+                    let cert_b = {
+                        let first_p1 = strip_nonnull(f, ext_inits[0]);
+                        if ext_inits.iter().all(|&v| strip_nonnull(f, v) == first_p1)
+                            && let Some(cnt) = extract_ptr_elem_count(f, first_p1, elem_bytes, end_val)
+                        {
+                            certify_companion_ptr(f, cx.decls, Direction::Forward, &comp_inits, cnt, elem_bytes)
+                        } else {
+                            None
+                        }
+                    };
+                    if !uncond_b && cert_b.is_none() {
+                        continue;
+                    }
+                    Some(SecondLoad {
+                        inst: i2,
+                        val: val2,
+                        flags: flags2,
+                        index_base: None,
+                        cert_static_rodata: cert_b,
+                    })
+                }
+            }
+        } else {
+            None
+        };
+
         // Match predicate expression for the accumulator increment.
-        let mc = PredMatchCtx { f, iblock: &iblock, loop_blocks: &lp.blocks, load_val, elem_ty: load_ty, target };
+        let mc = PredMatchCtx {
+            f,
+            iblock: &iblock,
+            loop_blocks: &lp.blocks,
+            load_val,
+            load_b_val: second.map(|s| s.val),
+            elem_ty: load_ty,
+            target,
+        };
         let (pred, count_on_true) = match acc_src {
             AccSource::Branchless => {
                 let Some(r) = match_branchless_count_update(mc, acc_val, acc_ty, ba0[acc_param_idx], 0) else {
@@ -2854,36 +3512,13 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             }
         };
 
-        // Check full-traversal footprint & pointer stride congruence (Lean Wave 27 T22).
-        let ext_inits: SmallVec<[Value; 4]> = ext_edges
-            .iter()
-            .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
-            .collect();
-        let cert = certify_footprint(f, cx.decls, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes);
-        let (known_start_le_end, cert_static_rodata) = match cert {
-            Some((known, is_static)) => (known, Some(is_static)),
-            None => {
-                // Full-traversal count loops do zero speculative reads, so uncertified slices
-                // are still sound as long as pointer stride congruence holds and we keep
-                // strictly `load_flags.widened()` (never manufacturing `READONLY`/`NOTRAP`).
-                if iv_kind == IvKind::Pointer
-                    && !ext_inits
-                        .iter()
-                        .all(|&init| match_any_ptr_stride_congruent(f, strip_nonnull(f, init), elem_bytes, end_val))
-                {
-                    continue;
-                }
-                let known = matches!(iv_kind, IvKind::Index { .. }) && ext_inits.iter().all(|&v| is_const_zero(f, v));
-                (known, None)
-            }
-        };
-
         // Validate exit arguments & external direct uses.
         if shape_kind == LoopShape::BodyLatch {
             let ex_ok = exit_args.iter().all(|&v| {
                 v == acc_next
                     || v == iv_next
                     || v == end_val
+                    || comp_ptr.is_some_and(|(_, _, c_next)| v == c_next)
                     || iconst_of(f, v).is_some()
                     || is_loop_invariant(f, &iblock, &lp.blocks, v)
             });
@@ -2939,11 +3574,13 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             acc_val,
             acc_next,
             acc_ty,
+            comp_ptr,
             known_start_le_end,
             cert_static_rodata,
             load_inst,
             load_ty,
             load_flags,
+            second,
             vec_shape,
             pred,
             count_on_true,
@@ -2965,16 +3602,19 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
     let vec_body = f.create_block();
     let vec_tail_chk = (plan.shape_kind == LoopShape::BodyLatch).then(|| f.create_block());
 
-    let mut pre_params: SmallVec<[Value; 2]> = SmallVec::new();
-    let mut hdr_params: SmallVec<[Value; 2]> = SmallVec::new();
-    for p_idx in 0..2 {
-        let ty = if p_idx == plan.iv_param_idx { ptr_ty } else { plan.acc_ty };
+    let n_params = if plan.comp_ptr.is_some() { 3 } else { 2 };
+    let mut pre_params: SmallVec<[Value; 3]> = SmallVec::new();
+    let mut hdr_params: SmallVec<[Value; 3]> = SmallVec::new();
+    for p_idx in 0..n_params {
+        let ty = if p_idx == plan.acc_param_idx { plan.acc_ty } else { ptr_ty };
         pre_params.push(f.append_block_param(vec_pre, ty));
         hdr_params.push(f.append_block_param(vec_hdr, ty));
     }
     let pre_iv = pre_params[plan.iv_param_idx];
     let v_iv = hdr_params[plan.iv_param_idx];
     let v_acc = hdr_params[plan.acc_param_idx];
+    let pre_comp = plan.comp_ptr.map(|(idx, _, _)| pre_params[idx]);
+    let v_comp = plan.comp_ptr.map(|(idx, _, _)| hdr_params[idx]);
 
     // Redirect all external incoming edges targeting `plan.header` to `vec_pre`.
     let orig_layout: Vec<Block> = f.layout.clone();
@@ -3025,9 +3665,9 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         plan.end_val
     };
 
-    // Build `vec_body`: wide load, predicate mask, ISA-optimal chunk count (Lean T17–T21).
-    let load_addr = match plan.iv_kind {
-        IvKind::Pointer => v_iv,
+    // Build `vec_body`: wide load(s), predicate mask, ISA-optimal chunk count (Lean W27 T17–T21, W28 T11–T12).
+    let (load_addr, idx_off_val) = match plan.iv_kind {
+        IvKind::Pointer => (v_iv, None),
         IvKind::Index { base } => {
             let off_val = if elem_bytes == 1 {
                 v_iv
@@ -3043,7 +3683,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
             let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, off_val] }, ptr_ty);
             f.copy_loc(loc_from, ai);
             f.append_inst(vec_body, ai);
-            av
+            (av, Some(off_val))
         }
     };
     let wide_flags = match plan.cert_static_rodata {
@@ -3059,7 +3699,40 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
     f.copy_loc(loc_from, vload_i);
     f.append_inst(vec_body, vload_i);
 
-    let ec = PredEmitCtx { pre_blk: vec_pre, body_blk: vec_body, shape: plan.vec_shape, vec_load: vload_v, loc_from };
+    let vload_b_v = plan.second.map(|sec| {
+        let load_b_addr = match sec.index_base {
+            Some(base_b) => {
+                let off_val = idx_off_val.expect("index mode offset");
+                let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base_b, off_val] }, ptr_ty);
+                f.copy_loc(sec.inst, ai);
+                f.append_inst(vec_body, ai);
+                av
+            }
+            None => v_comp.expect("pointer-mode count second load requires companion IV"),
+        };
+        let wide_flags_b = match sec.cert_static_rodata {
+            Some(true) => sec.flags.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP),
+            Some(false) => sec.flags.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED),
+            None => sec.flags.widened(),
+        };
+        let (vli, vlv) = make1(
+            f,
+            InstData::Load { ty: plan.vec_shape.vec_type(), flags: wide_flags_b, addr: load_b_addr, offset: 0 },
+            plan.vec_shape.vec_type(),
+        );
+        f.copy_loc(sec.inst, vli);
+        f.append_inst(vec_body, vli);
+        vlv
+    });
+
+    let ec = PredEmitCtx {
+        pre_blk: vec_pre,
+        body_blk: vec_body,
+        shape: plan.vec_shape,
+        vec_load: vload_v,
+        vec_load_b: vload_b_v,
+        loc_from,
+    };
     let mask_v = emit_pred_expr(f, ec, &plan.pred, !plan.count_on_true);
 
     let (raw_cnt, raw_ty) = if target.use_umax_i8x16 {
@@ -3118,10 +3791,22 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
     f.copy_loc(loc_from, next_ivi);
     f.append_inst(vec_body, acci);
     f.append_inst(vec_body, next_ivi);
+    let next_comp_v = v_comp.map(|vc| {
+        let (ci, cv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [vc, step_cv] }, ptr_ty);
+        f.copy_loc(loc_from, ci);
+        f.append_inst(vec_body, ci);
+        cv
+    });
 
-    let mut adv_args: SmallVec<[Value; 2]> = SmallVec::new();
-    for p_idx in 0..2 {
-        adv_args.push(if p_idx == plan.iv_param_idx { next_ivv } else { accv });
+    let mut adv_args: SmallVec<[Value; 3]> = SmallVec::new();
+    for p_idx in 0..n_params {
+        if p_idx == plan.iv_param_idx {
+            adv_args.push(next_ivv);
+        } else if p_idx == plan.acc_param_idx {
+            adv_args.push(accv);
+        } else {
+            adv_args.push(next_comp_v.unwrap());
+        }
     }
     let adv_list = f.make_list(&adv_args);
     let jmp_back = f.make_inst(InstData::Jump { dest: BlockCall { block: vec_hdr, args: adv_list } }, &[]);
@@ -3165,6 +3850,8 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
                 ex_rebuilt.push(v_acc);
             } else if a == plan.iv_next {
                 ex_rebuilt.push(v_iv);
+            } else if plan.comp_ptr.is_some_and(|(_, _, c_next)| a == c_next) {
+                ex_rebuilt.push(v_comp.unwrap());
             } else if let Some((ty, k)) = iconst_of(f, a) {
                 let (ci, cv) = make_const(f, ty, k).unwrap();
                 f.copy_loc(loc_from, ci);
@@ -3202,9 +3889,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         f.append_inst(vec_pre, gi);
         pre_guard = Some(gv);
     }
-    if plan.cert_static_rodata.is_none()
-        && let IvKind::Index { base } = plan.iv_kind
-    {
+    let emit_index_nonwrap = |f: &mut Function, base: Value, pre_guard: &mut Option<Value>| {
         let max_ptr: u128 = if f.ptr_32 { u32::MAX as u128 } else { u64::MAX as u128 };
         let (mi, mv) = make_const(f, ptr_ty, max_ptr).unwrap();
         let (ai, avail) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [mv, base] }, ptr_ty);
@@ -3230,7 +3915,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
             }
             bv
         };
-        pre_guard = Some(match pre_guard {
+        *pre_guard = Some(match *pre_guard {
             None => nonwrap,
             Some(prev) => {
                 let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [prev, nonwrap] }, Type::I8);
@@ -3239,6 +3924,40 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
                 bv
             }
         });
+    };
+    if plan.cert_static_rodata.is_none()
+        && let IvKind::Index { base } = plan.iv_kind
+    {
+        emit_index_nonwrap(f, base, &mut pre_guard);
+    }
+    if let Some(sec) = plan.second
+        && sec.cert_static_rodata.is_none()
+    {
+        match sec.index_base {
+            Some(base_b) => emit_index_nonwrap(f, base_b, &mut pre_guard),
+            None => {
+                // Uncertified companion pointer `pre_comp`: guard `MAX_PTR - pre_comp >= (end - pre_iv)`
+                // so wide loads on the second slice cannot wrap the address-space boundary (Lean W28 T2).
+                let max_ptr: u128 = if f.ptr_32 { u32::MAX as u128 } else { u64::MAX as u128 };
+                let (mi, mv) = make_const(f, ptr_ty, max_ptr).unwrap();
+                let (ai, avail) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [mv, pre_comp.unwrap()] }, ptr_ty);
+                let (si, span) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [end_val_pre, pre_iv] }, ptr_ty);
+                let (ci, nonwrap) = make1(f, InstData::Icmp { cc: IntCC::Uge, args: [avail, span] }, Type::I8);
+                for inst in [mi, ai, si, ci] {
+                    f.copy_loc(loc_from, inst);
+                    f.append_inst(vec_pre, inst);
+                }
+                pre_guard = Some(match pre_guard {
+                    None => nonwrap,
+                    Some(prev) => {
+                        let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [prev, nonwrap] }, Type::I8);
+                        f.copy_loc(loc_from, bi);
+                        f.append_inst(vec_pre, bi);
+                        bv
+                    }
+                });
+            }
+        }
     }
     if let Some(gv) = pre_guard {
         let br_pre = f.make_inst(
@@ -4371,5 +5090,386 @@ block5:
                 assert_eq!(eval_slice_u64(&opt_and, fid_and, &b, &[]), eval_slice_u64(&orig_and, fid_and, &b, &[]));
             }
         }
+    }
+
+    fn eval_two_slices_u64(
+        m: &Module,
+        fid: FuncId,
+        a: &[u8],
+        b: &[u8],
+        extra: &[forge_interp::Val],
+    ) -> u64 {
+        let mut interp = forge_interp::Interpreter::new(m);
+        let pa = interp.mem.malloc(a.len().max(1) as u64).unwrap();
+        if !a.is_empty() {
+            interp.mem.slice_mut(pa, a.len() as u64).unwrap().copy_from_slice(a);
+        }
+        let pb = interp.mem.malloc(b.len().max(1) as u64).unwrap();
+        if !b.is_empty() {
+            interp.mem.slice_mut(pb, b.len() as u64).unwrap().copy_from_slice(b);
+        }
+        let mut args = vec![
+            forge_interp::Val::u64(pa),
+            forge_interp::Val::u64(a.len() as u64),
+            forge_interp::Val::u64(pb),
+            forge_interp::Val::u64(b.len() as u64),
+        ];
+        args.extend_from_slice(extra);
+        interp.call(fid, &args).unwrap()[0].as_u64()
+    }
+
+    #[test]
+    fn wave28_two_input_search_and_count_across_all_isas_and_guards() {
+        // 1. Forward 2-input mismatch with `end = umin(len_a, len_b)` across x86-64 AVX2, AArch64 NEON, Wasm32 SIMD128.
+        let fwd_mismatch = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  pa = iadd a, i
+  xa = load.i8 pa
+  pb = iadd b, i
+  xb = load.i8 pb
+  ne = icmp ne xa, xb
+  brif ne, block3, block5
+block3:
+  return i
+block4:
+  return n
+block5:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2)
+}
+"#;
+        let orig_fm = parse_module(fwd_mismatch).unwrap();
+        let fid_fm = orig_fm.decls.func_by_name("f").unwrap();
+        let (opt_avx2, ch_avx2) = run_target(fwd_mismatch, true, false, true, false);
+        assert!(ch_avx2);
+        assert!(dump(&opt_avx2).contains("vbitmask.i8x32"));
+        let (opt_a64, ch_a64) = run_target(fwd_mismatch, false, true, false, false);
+        assert!(ch_a64);
+        assert!(dump(&opt_a64).contains("vreduce_umax.i8x16"));
+        let fm_w32 = fwd_mismatch.replace("i64", "i32");
+        let (opt_w32, ch_w32) = run_target(&fm_w32, false, false, false, true);
+        assert!(ch_w32);
+        assert!(dump(&opt_w32).contains("vbitmask.i8x16"));
+
+        for (la, lb) in [(0usize, 0), (1, 1), (15, 16), (32, 32), (33, 65), (70, 70)] {
+            let a = vec![b'a'; la];
+            let mut b = vec![b'a'; lb];
+            assert_eq!(eval_two_slices_u64(&opt_avx2, fid_fm, &a, &b, &[]), eval_two_slices_u64(&orig_fm, fid_fm, &a, &b, &[]));
+            assert_eq!(eval_two_slices_u64(&opt_a64, fid_fm, &a, &b, &[]), eval_two_slices_u64(&orig_fm, fid_fm, &a, &b, &[]));
+            let m = la.min(lb);
+            if m > 0 {
+                for pos in [0, m / 2, m - 1] {
+                    b[pos] = b'Z';
+                    assert_eq!(
+                        eval_two_slices_u64(&opt_avx2, fid_fm, &a, &b, &[]),
+                        eval_two_slices_u64(&orig_fm, fid_fm, &a, &b, &[]),
+                        "fwd mismatch avx2 la={la} lb={lb} pos={pos}"
+                    );
+                    assert_eq!(
+                        eval_two_slices_u64(&opt_a64, fid_fm, &a, &b, &[]),
+                        eval_two_slices_u64(&orig_fm, fid_fm, &a, &b, &[]),
+                        "fwd mismatch a64 la={la} lb={lb} pos={pos}"
+                    );
+                    b[pos] = b'a';
+                }
+            }
+        }
+
+        // 2. Reverse 2-input pointer-mode mismatch with folded `-1` offset AND exit reconstruction
+        //    of BOTH loaded values (`load_a` and `load_b`, Lean W28 T4, T8b).
+        let rev_ptr2 = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  ea = iadd a, n
+  eb = iadd b, n
+  jump block1(ea, eb)
+block1(pa: i64, pb: i64):
+  done = icmp eq pa, a
+  brif done, block4, block2
+block2:
+  m1 = iconst.i64 -1
+  pa2 = iadd pa, m1
+  pb2 = iadd pb, m1
+  xa = load.i8 pa-1
+  xb = load.i8 pb-1
+  ne = icmp ne xa, xb
+  brif ne, block3(xa, xb), block1(pa2, pb2)
+block3(ra: i8, rb: i8):
+  ua = uext.i64 ra
+  ub = uext.i64 rb
+  sh = iconst.i64 8
+  hi = ishl ua, sh
+  out = bor hi, ub
+  return out
+block4:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let orig_rp = parse_module(rev_ptr2).unwrap();
+        let fid_rp = orig_rp.decls.func_by_name("f").unwrap();
+        let (opt_rp, ch_rp) = run_target(rev_ptr2, true, false, true, false);
+        assert!(ch_rp, "reverse 2-input pointer search must vectorize");
+        for len in [0usize, 1, 15, 32, 33, 66] {
+            let mut a = vec![b'k'; len];
+            let mut b = vec![b'k'; len];
+            assert_eq!(eval_two_slices_u64(&opt_rp, fid_rp, &a, &b, &[]), eval_two_slices_u64(&orig_rp, fid_rp, &a, &b, &[]));
+            if len > 3 {
+                a[1] = 0x12;
+                b[1] = 0x34;
+                a[len - 2] = 0x56;
+                b[len - 2] = 0x78;
+                assert_eq!(
+                    eval_two_slices_u64(&opt_rp, fid_rp, &a, &b, &[]),
+                    eval_two_slices_u64(&orig_rp, fid_rp, &a, &b, &[]),
+                    "rev_ptr2 hit load reconstruction len={len}"
+                );
+            }
+        }
+
+        // 3. Two-input predicate count (Hamming distance `a[i] != b[i]`), uncertified index mode
+        //    AND 3-param pointer mode — verifies per-base nonwrap guards on Wasm32 + exactness.
+        let count2_idx = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  pa = iadd a, i
+  xa = load.i8 pa
+  pb = iadd b, i
+  xb = load.i8 pb
+  ne = icmp ne xa, xb
+  inc = uext.i64 ne
+  acc2 = iadd acc, inc
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig_c2 = parse_module(count2_idx).unwrap();
+        let fid_c2 = orig_c2.decls.func_by_name("f").unwrap();
+        let (opt_c2_avx2, ch_c2_avx2) = run_count_target(count2_idx, true, false, true, false);
+        assert!(ch_c2_avx2);
+        let (opt_c2_a64, ch_c2_a64) = run_count_target(count2_idx, false, true, false, false);
+        assert!(ch_c2_a64);
+        assert!(dump(&opt_c2_a64).contains("vreduce_iadd.i8x16"));
+        let c2_w32 = count2_idx.replace("i64", "i32");
+        let (opt_c2_w32, ch_c2_w32) = run_count_target(&c2_w32, false, false, false, true);
+        assert!(ch_c2_w32);
+        // Both uncertified indexed bases must emit independent MAX_PTR nonwrap guards (`icmp uge` >= 2 in preheader).
+        let txt_c2_w32 = dump(&opt_c2_w32);
+        assert!(txt_c2_w32.matches("icmp uge").count() >= 3, "expected 2 preheader nonwrap uge + 1 loop uge:\n{txt_c2_w32}");
+        for len in [0usize, 1, 16, 31, 32, 33, 75] {
+            let a: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let b: Vec<u8> = (0..len).map(|i| if i % 5 == 0 { (i * 7 + 1) as u8 } else { (i * 7) as u8 }).collect();
+            let want = eval_two_slices_u64(&orig_c2, fid_c2, &a, &b, &[]);
+            assert_eq!(eval_two_slices_u64(&opt_c2_avx2, fid_c2, &a, &b, &[]), want);
+            assert_eq!(eval_two_slices_u64(&opt_c2_a64, fid_c2, &a, &b, &[]), want);
+        }
+
+        // 4. 3-param pointer-mode 2-input predicate count (`p1, p2, acc`).
+        let count2_ptr = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  end = iadd a, n
+  z = iconst.i64 0
+  jump block1(a, b, z)
+block1(pa: i64, pb: i64, acc: i64):
+  c = icmp ult pa, end
+  brif c, block2, block3
+block2:
+  xa = load.i8 pa
+  xb = load.i8 pb
+  ne = icmp ne xa, xb
+  inc = uext.i64 ne
+  acc2 = iadd acc, inc
+  one = iconst.i64 1
+  pa2 = iadd pa, one
+  pb2 = iadd pb, one
+  jump block1(pa2, pb2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig_cp = parse_module(count2_ptr).unwrap();
+        let fid_cp = orig_cp.decls.func_by_name("f").unwrap();
+        let (opt_cp, ch_cp) = run_count_target(count2_ptr, true, false, true, false);
+        assert!(ch_cp, "3-param pointer-mode 2-input count must vectorize");
+        let a: Vec<u8> = (0..67).map(|i| i as u8).collect();
+        let b: Vec<u8> = (0..67).map(|i| if i % 3 == 0 { 255 } else { i as u8 }).collect();
+        assert_eq!(eval_two_slices_u64(&opt_cp, fid_cp, &a, &b, &[]), eval_two_slices_u64(&orig_cp, fid_cp, &a, &b, &[]));
+
+        // 5. NEGATIVE REGRESSIONS (Astra 6 P0 & Lean W28 T5b, T13):
+        // 5a. Astra 6 P0 / P1 regression (Lean T13): short-circuit `a[i] == 0 || b[i] == 7`
+        //     with exact `acc + 1` arm MUST vectorize when `b` IS certified via `ro_slices`,
+        //     and MUST be rejected when `b` is NOT certified (isolating the conditional-load guard!).
+        let cond_b_base = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+{RO_SLICES}block0(a: i64, la: i64, b: i64, lb: i64):
+  n = umin la, lb
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block6
+block2:
+  pa = iadd a, i
+  xa = load.i8 pa
+  z8 = iconst.i8 0
+  is_z = icmp eq xa, z8
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif is_z, block4, block3
+block3:
+  pb = iadd b, i
+  xb = load.i8 pb
+  k7 = iconst.i8 7
+  eq7 = icmp eq xb, k7
+  brif eq7, block4, block5
+block4:
+  acc2 = iadd acc, one
+  jump block1(i2, acc2)
+block5:
+  jump block1(i2, acc)
+block6:
+  return acc
+}
+"#;
+        let cond_b_uncert = cond_b_base.replace("{RO_SLICES}", "  ro_slices 0 1 1\n");
+        assert!(
+            !run_count_target(&cond_b_uncert, true, false, true, false).1,
+            "uncertified conditional second load in short-circuit || count must be rejected (Astra 6 P0 / Lean T13)"
+        );
+        let cond_b_cert = cond_b_base.replace("{RO_SLICES}", "  ro_slices 0 1 1 2 3 1\n");
+        let orig_cbc = parse_module(&cond_b_cert).unwrap();
+        let fid_cbc = orig_cbc.decls.func_by_name("f").unwrap();
+        let (opt_cbc, ch_cbc) = run_count_target(&cond_b_cert, true, false, true, false);
+        assert!(
+            ch_cbc,
+            "same short-circuit || count MUST vectorize once second slice is certified via ro_slices"
+        );
+        let a_cb: Vec<u8> = (0..67).map(|i| if i % 4 == 0 { 0 } else { 1 }).collect();
+        let b_cb: Vec<u8> = (0..67).map(|i| if i % 6 == 3 { 7 } else { 2 }).collect();
+        assert_eq!(
+            eval_two_slices_u64(&opt_cbc, fid_cbc, &a_cb, &b_cb, &[]),
+            eval_two_slices_u64(&orig_cbc, fid_cbc, &a_cb, &b_cb, &[])
+        );
+
+        // 5b. Pointer-mode 2-input search where `p1` traverses `la` (64) and `p2` has unrelated `lb` (1) MUST be rejected!
+        let bad_ptr_unequal = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  end = iadd a, la
+  jump block1(a, b)
+block1(pa: i64, pb: i64):
+  c = icmp ult pa, end
+  brif c, block2, block4
+block2:
+  xa = load.i8 pa
+  xb = load.i8 pb
+  ne = icmp ne xa, xb
+  one = iconst.i64 1
+  pa2 = iadd pa, one
+  pb2 = iadd pb, one
+  brif ne, block3, block1(pa2, pb2)
+block3:
+  r1 = iconst.i64 1
+  return r1
+block4:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        assert!(
+            !run_target(bad_ptr_unequal, true, false, true, false).1,
+            "pointer-mode 2-input search without proven count <= len_b must be rejected (Lean T5b)"
+        );
+
+        // 5c. Signed select bound `select(la <s lb, la, lb)` MUST NOT certify `ro_slices`!
+        let bad_signed_select = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  lt = icmp slt la, lb
+  n = select lt, la, lb
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  pa = iadd a, i
+  xa = load.i8 pa
+  pb = iadd b, i
+  xb = load.i8 pb
+  ne = icmp ne xa, xb
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif ne, block3, block1(i2)
+block3:
+  return i
+block4:
+  return n
+}
+"#;
+        assert!(
+            !run_target(bad_signed_select, true, false, true, false).1,
+            "signed select must not certify unsigned slice bound"
+        );
+
+        // 5d. Wasm32 must reject shifts in ValExpr (`wasm_simd_ok` rejects `Ushr`/`Ishl`).
+        let wasm_shift = r#"
+func @f(i32, i32, i32, i32) -> i32 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i32, la: i32, b: i32, lb: i32):
+  n = umin la, lb
+  z = iconst.i32 0
+  jump block1(z)
+block1(i: i32):
+  c = icmp ult i, n
+  brif c, block2, block4
+block2:
+  pa = iadd a, i
+  xa = load.i8 pa
+  sh = iconst.i8 1
+  xs = ushr xa, sh
+  pb = iadd b, i
+  xb = load.i8 pb
+  ne = icmp ne xs, xb
+  one = iconst.i32 1
+  i2 = iadd i, one
+  brif ne, block3, block1(i2)
+block3:
+  return i
+block4:
+  return n
+}
+"#;
+        assert!(
+            !run_target(wasm_shift, false, false, false, true).1,
+            "Wasm32 SIMD128 must reject vector shift in ValExpr"
+        );
     }
 }
