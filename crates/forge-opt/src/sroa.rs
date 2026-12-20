@@ -579,12 +579,9 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 let len_u64 = k as u64;
                 if len_u64 <= MAX_MEMOP_EXPAND {
                     // A large (> 64 B) scalar-only slot with > 8 distinct fields
-                    // copied to/from external memory would expand a vector
-                    // memcpy into scalar loads/stores whose fields stay live
-                    // (loop-carried GPR phis inside a loop, spills outside
-                    // one): a 100-byte struct pushed into a `Vec` became 25
-                    // spilled `i32` pieces instead of three `ymm` moves. Keep
-                    // such copies, inside a loop or not.
+                    // copied to/from external memory inside a loop would expand
+                    // vector memcpy into scalar loads/stores and turn all fields
+                    // into loop-carried GPR phis that spill heavily.
                     if len_u64 > 64
                         && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
                         && !a.v256_slots.contains(si)
@@ -594,7 +591,13 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                             a.derived_of::<RESOLVED>(f, v)
                                 .is_some_and(|(ds, _)| !a.slots[ds.index()].bad)
                         });
-                        if !both_promotable {
+                        if !both_promotable
+                            && loops
+                                .get_or_insert_with(|| crate::util::analyses_loops(f))
+                                .li()
+                                .block_loop[mb.index()]
+                                .is_some()
+                        {
                             let mut offs: SmallVec<[i64; 16]> = SmallVec::new();
                             for acc in &su.accesses {
                                 if !offs.contains(&acc.off) {
