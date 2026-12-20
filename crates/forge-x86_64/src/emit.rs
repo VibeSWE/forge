@@ -517,6 +517,10 @@ struct Emitter<'a> {
     /// The register of the `setcc` emitted next was zeroed before the
     /// comparison it reads (see [`setcc_zero_first`]).
     setcc_zeroed: bool,
+    /// `(code end, spill slot, hw GPR)` of the GPR spill store emitted last;
+    /// a reload of that slot emitted right after it (same code offset, no label
+    /// bound in between) reads the stored register (`wave26` §3).
+    last_spill: Option<(u32, u32, u8)>,
     /// True while emitting shrink-wrapped pre-prologue blocks: `MInst::Ret`
     /// emits a bare `ret` without restoring a frame or setting `epilogue_at`.
     in_pre_prologue: bool,
@@ -2070,7 +2074,27 @@ fn emit_relaxed(
         } else {
             0
         };
-        fold_trivial_jumps(ec, &mut call_sites, min_off);
+        // Every label offset read after this point by something other than a
+        // fixup: jump-table entries, landing pads and the shrink-wrapped
+        // prologue / first post-prologue block. Funclet EH (`ec.eh`) exports
+        // every block offset (`EhOut::block_off`), so it keeps the
+        // all-labels pin set.
+        let pins: Option<Vec<u32>> = if ec.eh.is_some() {
+            None
+        } else {
+            let lo = |l: u32| ec.label_off[ec.forward[l as usize] as usize];
+            let mut v: Vec<u32> = lc.jt_targets.iter().map(|&b| lo(b)).collect();
+            v.extend(call_sites.iter().map(|&(_, _, pad, _)| lo(pad)));
+            if let Some(p) = shrink {
+                v.push(ec.label_off[p.prologue_label as usize]);
+                if let Some(&b) = p.post_blocks.first() {
+                    v.push(ec.label_off[lc.mblocks[b].id as usize]);
+                }
+            }
+            Some(v)
+        };
+        let cond_tail = !darwin && !lc.win64 && !frame.win64;
+        fold_trivial_jumps(ec, &mut call_sites, min_off, pins.as_deref(), cond_tail);
         align_loops(lc, ec, &mut call_sites, min_off)
     } else {
         0
@@ -2177,6 +2201,7 @@ fn emit_once(
         cur_src_block: NONE,
         dead_end: NONE,
         setcc_zeroed: false,
+        last_spill: None,
         in_pre_prologue: false,
         min_size: lc.min_size,
         loop_header_of: &mut ec.loop_header_of,
@@ -2284,11 +2309,46 @@ fn thread_jumps(ec: &mut EmitCtx) -> bool {
     changed
 }
 
+/// Sorted code offsets something may enter other than by fallthrough: every
+/// fixup target plus `pins` (`Some`: exact; `None`: every bound label).
+fn referenced_offsets(ec: &EmitCtx, pins: Option<&[u32]>) -> Vec<u32> {
+    let mut v: Vec<u32> = match pins {
+        Some(p) => p.iter().copied().filter(|&x| x != NONE).collect(),
+        None => ec.label_off.iter().copied().filter(|&x| x != NONE).collect(),
+    };
+    for fx in &ec.fixups {
+        let t = if fx.label != NONE { ec.label_off[ec.forward[fx.label as usize] as usize] } else { fx.target };
+        if t != NONE {
+            v.push(t);
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Removes fallthrough jumps (`jmp +0` to the immediately following
 /// instruction) and folds `jcc 1f; jmp L; 1:` into `j!cc L` after branch
 /// relaxation. Only deletes bytes (strictly shortening all `Rel8` spans) and
 /// runs before `align_loops` and `resolve`.
-fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
+///
+/// `pins` names every code offset that something other than a fixup enters
+/// (jump-table entries, landing pads, the shrink-wrap prologue). `Some`
+/// makes the "nothing else enters the `jmp`" test exact: a block label that
+/// no fixup and no pin references is entered only by fallthrough from the
+/// `jcc` right before it (`wave26_jump_fold_and_spill_fwd.lean` §1). `None`
+/// keeps the conservative test (every block label counts as a reference).
+///
+/// When the `jcc` is short and `L` is out of rel8 reach from it, the pair
+/// `7x rel8; E9 rel32` (7B) becomes one `0F 8x^1 rel32` (6B): one byte and
+/// one taken branch fewer on the not-taken path (`wave26` §2).
+fn fold_trivial_jumps(
+    ec: &mut EmitCtx,
+    call_sites: &mut [(u32, u32, u32, bool)],
+    min_off: u32,
+    pins: Option<&[u32]>,
+    cond_tail: bool,
+) -> u32 {
     let target_of = |ec: &EmitCtx, fx: &Fixup| {
         if fx.label != NONE {
             ec.label_off[ec.forward[fx.label as usize] as usize]
@@ -2323,9 +2383,13 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
 
     let code_len = ec.code.len() as u32;
     let mut removed_fix = vec![false; ec.fixups.len()];
+    // `jcc` fixups already retargeted by a fold (not reused by another).
+    let mut modified_fix = vec![false; ec.fixups.len()];
     // Sorted non-overlapping byte ranges `(start, end)` to delete from `ec.code`.
     let mut spans: Vec<(u32, u32)> = Vec::new();
     let mut targets_sorted: Option<Vec<u32>> = None;
+    // Offsets (pre-compaction) of old `jcc` targets that become fallthrough.
+    let mut falls_in: Vec<u32> = Vec::new();
 
     for i in 0..ec.fixups.len() {
         let j = ec.fixups[i];
@@ -2353,6 +2417,9 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
         if c_end != j_start || target_of(ec, &c) != j_end {
             continue;
         }
+        // Short `jcc` whose inverted target is out of rel8 reach: widen it
+        // to rel32 in place of the `E9 rel32` (only when that saves bytes).
+        let mut widen = false;
         if c_short {
             let new_disp = if j_tgt >= j_end {
                 j_tgt as i64 - j_end as i64
@@ -2360,22 +2427,45 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
                 j_tgt as i64 - c_end as i64
             };
             if !(-128..=127).contains(&new_disp) {
-                continue;
+                if pins.is_none() || j.kind != FixKind::Jmp32 || j_end - j_start != 5 {
+                    continue;
+                }
+                widen = true;
             }
         }
-        let referenced = targets_sorted.get_or_insert_with(|| {
-            let mut v: Vec<u32> = ec.label_off.iter().copied().filter(|&x| x != NONE).collect();
-            for fx in &ec.fixups {
-                let t = target_of(ec, fx);
-                if t != NONE {
-                    v.push(t);
+        let referenced = targets_sorted.get_or_insert_with(|| referenced_offsets(ec, pins));
+        if referenced.binary_search(&j_start).is_ok() {
+            continue;
+        }
+        // A block label at `j_start` may carry a CFI row (a state restore);
+        // keep such hops so no row moves onto another block's code.
+        if pins.is_some() && ec.cfi_rows.iter().any(|&(at, _)| (j_start..j_end).contains(&at)) {
+            continue;
+        }
+        if widen {
+            // `7x rel8; E9 rel32` -> `0F 8(x^1) rel32`; the last byte of the
+            // old `jmp` is deleted.
+            let cc = ec.code[c_start as usize] & 0x0F;
+            let at = c_start as usize;
+            ec.code[at] = 0x0F;
+            ec.code[at + 1] = 0x80 | (cc ^ 1);
+            ec.code[at + 2..at + 6].fill(0);
+            ec.fixups[i - 1].at = c_start + 2;
+            ec.fixups[i - 1].kind = FixKind::Jcc32;
+            ec.fixups[i - 1].label = j.label;
+            ec.fixups[i - 1].target = j.target;
+            modified_fix[i - 1] = true;
+            removed_fix[i] = true;
+            spans.push((c_start + 6, j_end));
+            falls_in.push(j_end);
+            // The old `jmp`'s offset is now inside the widened `jcc`: move
+            // its (unreferenced) label and line rows to the next instruction,
+            // where the plain fold leaves them too.
+            for l in ec.label_off.iter_mut().chain(ec.lines.iter_mut().map(|(at, _)| at)) {
+                if (j_start..j_end).contains(l) {
+                    *l = j_end;
                 }
             }
-            v.sort_unstable();
-            v.dedup();
-            v
-        });
-        if referenced.binary_search(&j_start).is_ok() {
             continue;
         }
         // Invert the condition bit (bit 0 of `0x7x` or `0x0F 0x8x`).
@@ -2386,8 +2476,79 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
         }
         ec.fixups[i - 1].label = j.label;
         ec.fixups[i - 1].target = j.target;
+        modified_fix[i - 1] = true;
         removed_fix[i] = true;
         spans.push((j_start, j_end));
+        falls_in.push(j_end);
+    }
+    // Conditional tail calls (ELF only, exact pins): `jcc 1f; jmp sym; 1:`
+    // where `jmp sym` is a whole (frameless) tail-call block becomes
+    // `j!cc sym`, the `R_X86_64_PLT32` moving to the `jcc`'s rel32 field
+    // (`wave26_jump_fold_and_spill_fwd.lean` §4). Win64 is excluded: its
+    // unwinder accepts no `jcc` as an epilogue end.
+    if cond_tail && pins.is_some() {
+        let mut by_end: Vec<(u32, usize)> = (0..ec.fixups.len())
+            .filter(|&k| !removed_fix[k] && !modified_fix[k])
+            .filter_map(|k| jcc_span(&ec.code, &ec.fixups[k]).map(|(_, e, _)| (e, k)))
+            .collect();
+        by_end.sort_unstable();
+        for ri in 0..ec.relocs.len() {
+            let (kind, addend, off) = (ec.relocs[ri].kind, ec.relocs[ri].addend, ec.relocs[ri].offset);
+            if kind != RelocKind::X86CallPc32 || addend != 0 || off == 0 {
+                continue;
+            }
+            let (j_start, j_end) = (off - 1, off + 4);
+            if ec.code[j_start as usize] != 0xE9 || j_start < min_off || j_end >= code_len {
+                continue;
+            }
+            let Ok(p) = by_end.binary_search_by_key(&j_start, |&(e, _)| e) else { continue };
+            let k = by_end[p].1;
+            if removed_fix[k] || modified_fix[k] {
+                continue;
+            }
+            let c = ec.fixups[k];
+            let Some((c_start, c_end, c_short)) = jcc_span(&ec.code, &c) else { continue };
+            if c_end != j_start || target_of(ec, &c) != j_end || c_start < min_off {
+                continue;
+            }
+            let referenced = targets_sorted.get_or_insert_with(|| referenced_offsets(ec, pins));
+            if referenced.binary_search(&j_start).is_ok()
+                || ec.cfi_rows.iter().any(|&(at, _)| (j_start..j_end).contains(&at))
+            {
+                continue;
+            }
+            let at = c_start as usize;
+            if c_short {
+                // `7x rel8; E9 rel32` -> `0F 8(x^1) rel32`.
+                let cc = ec.code[at] & 0x0F;
+                ec.code[at] = 0x0F;
+                ec.code[at + 1] = 0x80 | (cc ^ 1);
+                spans.push((c_start + 6, j_end));
+            } else {
+                // `0F 8x rel32; E9 rel32` -> `0F 8(x^1) rel32`.
+                ec.code[at + 1] ^= 1;
+                spans.push((j_start, j_end));
+            }
+            ec.code[at + 2..at + 6].fill(0);
+            ec.relocs[ri].offset = c_start + 2;
+            removed_fix[k] = true;
+            falls_in.push(j_end);
+            for l in ec.label_off.iter_mut().chain(ec.lines.iter_mut().map(|(at, _)| at)) {
+                if (j_start..j_end).contains(l) {
+                    *l = j_end;
+                }
+            }
+        }
+    }
+    // The old `jcc` target now follows it: its labels are entered by
+    // fallthrough (`align_loops` padding policy).
+    if !falls_in.is_empty() {
+        falls_in.sort_unstable();
+        for (l, &off) in ec.label_off.iter().enumerate() {
+            if off != NONE && falls_in.binary_search(&off).is_ok() && let Some(f) = ec.label_falls_in.get_mut(l) {
+                *f = true;
+            }
+        }
     }
 
     if spans.is_empty() {
@@ -7422,6 +7583,7 @@ fn emit_body(
             let block_start = em.code.len() as u32;
             label_off[pb.emit_label as usize] = block_start;
             em.bound[pb.emit_label as usize] = block_start;
+            em.last_spill = None;
             em.cold = mb.cold;
             em.cur_src_block = if mb.cold || mb.sunk { NONE } else { mb.ir_block };
             em.dirty_upper = track_dirty && dirty_upper_in.get(mb.id as usize).copied().unwrap_or(false);
@@ -7472,6 +7634,7 @@ fn emit_body(
         let pro_at = em.code.len() as u32;
         label_off[plan.prologue_label as usize] = pro_at;
         em.bound[plan.prologue_label as usize] = pro_at;
+        em.last_spill = None;
         em.prologue();
         em.reset_gpr_state();
         for op in &plan.deferred {
@@ -7699,6 +7862,7 @@ fn emit_body(
         em.label_falls_in[mb.id as usize] = falls_in;
         label_off[mb.id as usize] = block_start;
         em.bound[mb.id as usize] = block_start;
+        em.last_spill = None;
         em.dirty_upper = track_dirty && dirty_upper_in.get(mb.id as usize).copied().unwrap_or(false);
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
             let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
@@ -11345,6 +11509,10 @@ impl Emitter<'_> {
     }
 
     fn emit_edit(&mut self, from: Loc, to: Loc, class: RegClass) -> R<()> {
+        // Only the edit right after a GPR spill may forward from it.
+        let last_spill = self.last_spill.take();
+        let mut spilled: Option<(u32, u8)> = None;
+        let mut forwarded: Option<u8> = None;
         if class != RegClass::Int || (matches!(from, Loc::Stack(_)) && matches!(to, Loc::Stack(_))) {
             self.xscratch_mask = None;
         }
@@ -11423,6 +11591,7 @@ impl Emitter<'_> {
                 let m = self.spill(s);
                 if !is_xmm(a) {
                     self.store64(hw(a), m);
+                    spilled = Some((s, hw(a)));
                 } else if class == RegClass::Vector {
                     if self.frame.zmm {
                         // Unaligned 64-byte spill, like the 32-byte one.
@@ -11441,7 +11610,22 @@ impl Emitter<'_> {
                 let Loc::Stack(s) = from else { return err("bad edit") };
                 let m = self.spill(s);
                 if !is_xmm(b) {
-                    self.load64(hw(b), m);
+                    // Spill-to-reload forwarding: `mov [s], a` immediately
+                    // followed (same offset, same block) by `mov b, [s]`
+                    // reads `a`; copy the register instead of the store
+                    // forwarding round trip, or emit nothing when `b == a`
+                    // (`wave26_jump_fold_and_spill_fwd.lean` §3).
+                    let at = self.code.len() as u32;
+                    match last_spill {
+                        Some((end, s0, a)) if peepholes() && end == at && s0 == s => {
+                            let bh = hw(b);
+                            if a != bh && (self.reg_eq[bh as usize] & (1u16 << a)) == 0 {
+                                self.mov_rr(Sz::Q, bh, a);
+                            }
+                            forwarded = Some(a);
+                        }
+                        _ => self.load64(hw(b), m),
+                    }
                 } else if class == RegClass::Vector {
                     if self.frame.zmm {
                         self.vmovups512_ld(hw(b), m);
@@ -11541,7 +11725,12 @@ impl Emitter<'_> {
             },
             (None, Some(b)) => {
                 if !is_xmm(b) {
-                    self.clear_gpr_known(hw(b));
+                    match forwarded {
+                        // `b` holds `a`'s bits (`a == b`: nothing changed).
+                        Some(a) if a != hw(b) => self.copy_gpr_known(hw(b), a),
+                        Some(_) => {}
+                        None => self.clear_gpr_known(hw(b)),
+                    }
                 } else if !is_upper(b) {
                     let bh = hw(b);
                     self.zero_xmms &= !(1u16 << bh);
@@ -11563,6 +11752,7 @@ impl Emitter<'_> {
             }
             (Some(_), None) => {}
         }
+        self.last_spill = spilled.map(|(s, a)| (self.code.len() as u32, s, a));
         Ok(())
     }
 
@@ -14934,6 +15124,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         cur_src_block: NONE,
         dead_end: NONE,
         setcc_zeroed: false,
+        last_spill: None,
         in_pre_prologue: false,
         min_size: false,
         loop_header_of: &mut [],
@@ -15930,11 +16121,146 @@ mod tests {
             ],
             ..Default::default()
         };
-        let removed = fold_trivial_jumps(&mut ec, &mut [], 0);
+        let removed = fold_trivial_jumps(&mut ec, &mut [], 0, None, false);
         assert_eq!(removed, 4);
         resolve(&mut ec).unwrap();
         // Remaining: `jne +1 (L_end); nop; ret` => 4 bytes total.
         assert_eq!(ec.code, vec![0x75, 0x01, 0x90, 0xC3]);
+    }
+
+    /// `je L_c; L_b: jmp L_d; L_c: nop; L_d: ret` where `L_b` is a block
+    /// label that no fixup enters (`wave26_jump_fold_and_spill_fwd.lean` §1).
+    fn orphan_hop_ctx() -> EmitCtx {
+        EmitCtx {
+            forward: vec![0, 1, 2, 3],
+            label_off: vec![0, 2, 4, 5],
+            label_falls_in: vec![false; 4],
+            code: vec![
+                0x74, 0, // 0: L_a: je L_c (4)
+                0xEB, 0, // 2: L_b: jmp L_d (5)
+                0x90, // 4: L_c: nop
+                0xC3, // 5: L_d: ret
+            ],
+            fixups: vec![
+                Fixup { at: 1, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fold_trivial_jumps_exact_pins_fold_unreferenced_block_label() {
+        // The conservative test keeps the hop: `L_b` is a block label.
+        let mut ec = orphan_hop_ctx();
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, None, false), 0);
+        // With exact pins nothing enters `L_b` but the fallthrough from `je`.
+        let mut ec = orphan_hop_ctx();
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), false), 2);
+        resolve(&mut ec).unwrap();
+        assert_eq!(ec.code, vec![0x75, 0x01, 0x90, 0xC3], "jne L_d; nop; ret");
+        assert!(ec.label_falls_in[2], "L_c is now entered by fallthrough");
+    }
+
+    #[test]
+    fn fold_trivial_jumps_exact_pins_keep_pinned_or_cfi_hop() {
+        // A jump-table entry / landing pad at `L_b` pins it.
+        let mut ec = orphan_hop_ctx();
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[2]), false), 0);
+        // A CFI row at `L_b` keeps it too.
+        let mut ec = orphan_hop_ctx();
+        ec.cfi_rows.push((2, CfiRow::CfaOffset(8)));
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), false), 0);
+        // A second fixup entering `L_b` keeps it.
+        let mut ec = orphan_hop_ctx();
+        ec.code.extend_from_slice(&[0xEB, 0]);
+        ec.fixups.push(Fixup { at: 7, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 });
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), false), 0);
+    }
+
+    #[test]
+    fn fold_trivial_jumps_conditional_tail_call() {
+        // `lock dec [rax]; jne L; jmp sym; L: ret` drop-glue shape, both jcc widths.
+        let tail = |long: bool| {
+            let mut code = if long { vec![0x0F, 0x85, 0, 0, 0, 0] } else { vec![0x75, 0] };
+            let j = code.len() as u32;
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0, 0xC3]);
+            EmitCtx {
+                forward: vec![0, 1, 2],
+                label_off: vec![0, j, j + 5],
+                label_falls_in: vec![false; 3],
+                code,
+                fixups: vec![Fixup {
+                    at: if long { 2 } else { 1 },
+                    label: 2,
+                    target: NONE,
+                    jt_base: NONE,
+                    ord: NONE,
+                    src_block: NONE,
+                    kind: if long { FixKind::Jcc32 } else { FixKind::Rel8 },
+                    fuse_len: 0,
+                }],
+                relocs: vec![Reloc {
+                    offset: j + 1,
+                    kind: RelocKind::X86CallPc32,
+                    target: RelocTarget::LibCall(forge_codegen::LibCall::TlsGetAddr),
+                    addend: 0,
+                }],
+                ..Default::default()
+            }
+        };
+        for long in [false, true] {
+            // Off (Mach-O / Win64 / conservative pins): unchanged.
+            let mut ec = tail(long);
+            assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), false), 0);
+            let mut ec = tail(long);
+            assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, None, true), 0);
+            // On: `je sym; ret`, the PLT32 field now the `jcc`'s.
+            let mut ec = tail(long);
+            assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), true), if long { 5 } else { 1 });
+            resolve(&mut ec).unwrap();
+            assert_eq!(ec.code, vec![0x0F, 0x84, 0, 0, 0, 0, 0xC3], "je rel32 sym; ret (long={long})");
+            assert_eq!(ec.relocs[0].offset, 2);
+            assert!(ec.fixups.is_empty());
+            assert!(ec.label_falls_in[2], "the `ret` block is now entered by fallthrough");
+            // A pinned tail block (e.g. a jump-table entry) is kept.
+            let mut ec = tail(long);
+            let j = ec.label_off[1];
+            assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[j]), true), 0);
+        }
+    }
+
+    #[test]
+    fn fold_trivial_jumps_widens_short_jcc_over_far_jmp() {
+        // 0: je L_c (74 rel8)          2: L_b: jmp L_far (E9 rel32)
+        // 7: L_c: 200 x nop             207: L_far: ret
+        let mut code = vec![0x74, 0, 0xE9, 0, 0, 0, 0];
+        code.extend(std::iter::repeat_n(0x90, 200));
+        code.push(0xC3);
+        let mut ec = EmitCtx {
+            forward: vec![0, 1, 2, 3],
+            label_off: vec![0, 2, 7, 207],
+            label_falls_in: vec![false; 4],
+            code,
+            fixups: vec![
+                Fixup { at: 1, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
+            ],
+            lines: vec![(0, 1), (2, 2), (7, 3)],
+            ..Default::default()
+        };
+        // Conservative pins never widen.
+        let mut ec0 = EmitCtx { code: ec.code.clone(), fixups: ec.fixups.clone(), label_off: ec.label_off.clone(), forward: ec.forward.clone(), label_falls_in: vec![false; 4], ..Default::default() };
+        assert_eq!(fold_trivial_jumps(&mut ec0, &mut [], 0, None, false), 0);
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), false), 1);
+        resolve(&mut ec).unwrap();
+        // jne rel32 to L_far: 206 - (0 + 6) = 200.
+        assert_eq!(&ec.code[..6], &[0x0F, 0x85, 200, 0, 0, 0]);
+        assert_eq!(ec.code.len(), 207);
+        assert_eq!(ec.code[206], 0xC3);
+        assert_eq!(ec.label_off, vec![0, 6, 6, 206]);
+        assert_eq!(ec.lines, vec![(0, 1), (6, 2), (6, 3)]);
+        assert!(ec.label_falls_in[2]);
     }
 
     #[test]
@@ -17714,6 +18040,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: false,
             loop_header_of: &mut [],
@@ -17787,6 +18114,176 @@ block0:
         em.emit_inst(&cmp, NONE, &[], &[], false).unwrap();
         em.update_zero_after_inst(&cmp);
         assert!(em.code.len() > len_clob, "Cmp after modifying RDI must NOT elide");
+    }
+
+    #[test]
+    fn wave26_spill_reload_forwarding() {
+        let rr = Reg::preg;
+        let frame = Frame {
+            win64: false,
+            win64_abi: false,
+            msvc: false,
+            avx: false,
+            avx2: false,
+            ymm: false,
+            zmm: false,
+            features: crate::X86Features::default(),
+            needs_vzeroupper: false,
+            sysv_wide_param: false,
+            xscratch: 15,
+            needs_frame: false,
+            red_zone: false,
+            fp: false,
+            fp_bias: 0,
+            saved: Vec::new(),
+            saved_xmm: Vec::new(),
+            locals: 0,
+            realign: 0,
+            spill_off: vec![16, 24],
+            funclet: false,
+            parent_slots: Vec::new(),
+            unwind_help: None,
+        };
+        let mut code = Vec::new();
+        let mut seh = Vec::new();
+        let mut pe = 0u32;
+        let mut cfi = Vec::new();
+        let mut lines = Vec::new();
+        let mut vt = ValueTables::default();
+        let mut jt = Vec::new();
+        let mut fixups = Vec::new();
+        let mut relocs = Vec::new();
+        let mut pool = Vec::new();
+        let mut pool_fix = Vec::new();
+        let mut ub = Vec::new();
+        let mut co = Vec::new();
+        let mut ap = Vec::new();
+        let mut em = Emitter {
+            seh_record: &mut seh,
+            prologue_end: &mut pe,
+            cfi_rows: &mut cfi,
+            insts: &[],
+            infos: &[],
+            asm: &[],
+            call_locs: &[],
+            inst_locs: &[],
+            cur_row: 0,
+            lines: &mut lines,
+            remat_def: &[],
+            table_values: &[],
+            short_tables: false,
+            consts512: &[],
+            consts256: &[],
+            value_tables: &mut vt,
+            jt_tables: &mut jt,
+            code: &mut code,
+            fixups: &mut fixups,
+            relocs: &mut relocs,
+            pool: &mut pool,
+            pool_fix: &mut pool_fix,
+            unwind_barriers: &mut ub,
+            call_offs: &mut co,
+            asm_pads: &mut ap,
+            frame: &frame,
+            slot_off: &[],
+            bound: vec![NONE; 4],
+            scratch_busy: false,
+            gap_flags_live: true,
+            xscratch_busy: false,
+            xscratch_mask: None,
+            r11_const: None,
+            zero_regs: 0,
+            u8_regs: 0,
+            u32_regs: 0,
+            reg_const: [None; 16],
+            reg_eq: [0; 16],
+            last_flags: None,
+            zero_hi64_xmms: 0,
+        zero_hi128_xmms: 0,
+        vec_eq: [0; 16],
+        zero_xmms: 0,
+            rsp_bias: 0,
+            num_insts: 0,
+            darwin: false,
+            last_call: (NONE, 0),
+            call_sites: Vec::new(),
+            short_br: &[],
+            br_ord: 0,
+            trap_at: NONE,
+            epilogue_at: NONE,
+            epilogue_len: 0,
+            epilogue_vzero_at: NONE,
+            epilogue_vzero_len: 0,
+            dirty_upper: false,
+            cold: false,
+            cur_src_block: NONE,
+            dead_end: NONE,
+            setcc_zeroed: false,
+            last_spill: None,
+            in_pre_prologue: false,
+            min_size: false,
+            loop_header_of: &mut [],
+            label_falls_in: &mut [],
+            loop_of: &[],
+            loop_parent: &[],
+            u64tof_stubs: Vec::new(),
+            fminmax_stubs: Vec::new(),
+            ftoint_stubs: Vec::new(),
+            allow_cold_stubs: false,
+            entry_tests: &[],
+            last_fuse_start: NONE,
+            last_fuse_end: NONE,
+            carry_live: true,
+        };
+
+        let _ = rr;
+        let ld_rdi_slot0: [u8; 5] = [0x48, 0x8B, 0x7C, 0x24, 0x10]; // mov rdi, [rsp+0x10]
+        // 1. `mov [s0], rbx; mov rdi, [s0]` -> `mov [s0], rbx; mov rdi, rbx`.
+        em.emit_edit(Loc::Reg(RBX), Loc::Stack(0), RegClass::Int).unwrap();
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RDI), RegClass::Int).unwrap();
+        assert_eq!(&em.code[st..], &[0x48, 0x89, 0xDF], "reload forwards from the spilled register");
+        assert_ne!(em.reg_eq[RDI.0 as usize] & (1u16 << RBX.0), 0, "rdi == rbx is known");
+        // 2. Reload into the spilled register itself: nothing.
+        em.reset_gpr_state();
+        em.emit_edit(Loc::Reg(RBX), Loc::Stack(0), RegClass::Int).unwrap();
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RBX), RegClass::Int).unwrap();
+        assert_eq!(em.code.len(), st, "reload of the same register is elided");
+        // 3. Another slot: a real load.
+        em.emit_edit(Loc::Reg(RBX), Loc::Stack(1), RegClass::Int).unwrap();
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RDI), RegClass::Int).unwrap();
+        assert_eq!(&em.code[st..], &ld_rdi_slot0, "a different slot is loaded");
+        // 4. Any instruction between the spill and the reload: a real load.
+        em.reset_gpr_state();
+        em.emit_edit(Loc::Reg(RBX), Loc::Stack(0), RegClass::Int).unwrap();
+        let clob = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: Reg::preg(RBX), rn: Reg::preg(RBX), imm: 1 };
+        em.emit_inst(&clob, NONE, &[], &[], false).unwrap();
+        em.update_zero_after_inst(&clob);
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RDI), RegClass::Int).unwrap();
+        assert_eq!(&em.code[st..], &ld_rdi_slot0, "an intervening instruction blocks forwarding");
+        // 5. A label bound between them (block start): a real load.
+        em.emit_edit(Loc::Reg(RBX), Loc::Stack(0), RegClass::Int).unwrap();
+        em.last_spill = None;
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RDI), RegClass::Int).unwrap();
+        assert_eq!(&em.code[st..], &ld_rdi_slot0, "a bound label blocks forwarding");
+        // 6. Only the very next edit forwards; a reg-reg edit in between blocks it.
+        em.reset_gpr_state();
+        em.emit_edit(Loc::Reg(RBX), Loc::Stack(0), RegClass::Int).unwrap();
+        em.emit_edit(Loc::Reg(RSI), Loc::Reg(RDX), RegClass::Int).unwrap();
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RDI), RegClass::Int).unwrap();
+        assert_eq!(&em.code[st..], &ld_rdi_slot0, "an intervening edit blocks forwarding");
+        // 7. The scratch register (r11) forwards too: `mov rax, r11`.
+        em.reset_gpr_state();
+        em.scratch_busy = true;
+        em.emit_edit(Loc::Scratch, Loc::Stack(0), RegClass::Int).unwrap();
+        let st = em.code.len();
+        em.emit_edit(Loc::Stack(0), Loc::Reg(RAX), RegClass::Int).unwrap();
+        assert_eq!(&em.code[st..], &[0x4C, 0x89, 0xD8], "mov rax, r11");
     }
 
     #[test]
@@ -17892,6 +18389,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: false,
             loop_header_of: &mut [],
@@ -18194,6 +18692,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: false,
             loop_header_of: &mut [],
@@ -18358,6 +18857,7 @@ block0:
                 cur_src_block: NONE,
                 dead_end: NONE,
                 setcc_zeroed: false,
+                last_spill: None,
                 in_pre_prologue: false,
                 min_size: false,
                 loop_header_of: &mut [],
@@ -18487,6 +18987,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: false,
             loop_header_of: &mut [],
@@ -18786,6 +19287,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: true,
             loop_header_of: &mut [],
@@ -19009,6 +19511,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: false,
             loop_header_of: &mut [],
@@ -19288,6 +19791,7 @@ block0:
             cur_src_block: NONE,
             dead_end: NONE,
             setcc_zeroed: false,
+            last_spill: None,
             in_pre_prologue: false,
             min_size: false,
             loop_header_of: &mut [],
