@@ -251,9 +251,9 @@ impl ValueTables {
         self.fixups.push((at, offset));
     }
 
-    fn append(&self, code: &mut Vec<u8>) {
+    fn append(&self, code: &mut Vec<u8>) -> R<()> {
         if self.fixups.is_empty() {
-            return;
+            return Ok(());
         }
         let base = code.len().next_multiple_of(Self::ALIGN);
         code.resize(base, 0xCC);
@@ -261,8 +261,12 @@ impl ValueTables {
         for &(at, offset) in &self.fixups {
             let at = at as usize;
             let v = (base + offset as usize) as i64 - (at as i64 + 4);
-            code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            let Ok(v) = i32::try_from(v) else {
+                return err("internal: value table out of rel32 reach");
+            };
+            code[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
+        Ok(())
     }
 }
 
@@ -739,7 +743,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         for &(at, idx, end_off) in ec.pool_fix.iter() {
             let at = at as usize;
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + i64::from(end_off));
-            ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            let Ok(v) = i32::try_from(v) else {
+                return err("internal: literal pool out of rel32 reach");
+            };
+            ec.code[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
     } else if !lc.skip_fetch_padding && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
@@ -751,7 +758,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     if !ec.value_tables.fixups.is_empty() {
         align = align.max(ValueTables::ALIGN as u32);
     }
-    ec.value_tables.append(&mut ec.code);
+    ec.value_tables.append(&mut ec.code)?;
     let mut jump_tables = Vec::new();
     if !ec.jt_tables.is_empty() {
         for &(lea_at, start, len) in &ec.jt_tables {
@@ -766,7 +773,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 ec.code.push(0xCC);
             }
             let base = ec.code.len() as u32;
-            let lea_disp = (base as i64 - (lea_at as i64 + 4)) as i32;
+            let Ok(lea_disp) = i32::try_from(base as i64 - (lea_at as i64 + 4)) else {
+                return err("internal: jump table out of rel32 reach");
+            };
             ec.code[lea_at as usize..lea_at as usize + 4].copy_from_slice(&lea_disp.to_le_bytes());
             for target in targets {
                 let rel = target as i64 - base as i64;
@@ -775,7 +784,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                         .map_err(|_| CodegenError::Invalid("jump table entry out of reach".into()))?;
                     ec.code.extend_from_slice(&off.to_le_bytes());
                 } else {
-                    ec.code.extend_from_slice(&(rel as i32).to_le_bytes());
+                    let Ok(rel) = i32::try_from(rel) else {
+                        return err("internal: jump table entry out of rel32 reach");
+                    };
+                    ec.code.extend_from_slice(&rel.to_le_bytes());
                 }
             }
         }
