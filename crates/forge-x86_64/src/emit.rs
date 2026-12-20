@@ -703,7 +703,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.entry_tests.resize(lc.num_mblock_ids as usize, NONE);
     } else {
         compute_dead_insts(lc, ec);
-        optimize_setcc_and_flags(lc, ec, env, &frame, shrink.as_ref());
+        optimize_setcc_and_flags(lc, ec, shrink.as_ref());
         entry_tests(lc, ec);
     }
     compute_dirty_upper(lc, ec, &frame);
@@ -6080,6 +6080,32 @@ fn is_full_flag_setter(mi: MInst) -> bool {
     }
 }
 
+/// Whether `cc` is a single-instruction hardware x86-64 condition code (`0..=15`,
+/// matching Lean `Wave27Isel.evalCc : Fin 16`), strictly excluding compound float
+/// predicates (`Cc::FEq | Cc::FNe`) that emit two `SETcc` instructions plus `AND`/`OR`.
+#[inline]
+fn is_single_hw_cc(cc: Cc) -> bool {
+    matches!(
+        cc,
+        Cc::O
+            | Cc::No
+            | Cc::B
+            | Cc::Ae
+            | Cc::E
+            | Cc::Ne
+            | Cc::Be
+            | Cc::A
+            | Cc::S
+            | Cc::Ns
+            | Cc::P
+            | Cc::Np
+            | Cc::L
+            | Cc::Ge
+            | Cc::Le
+            | Cc::G
+    )
+}
+
 /// Positive whitelist of straight-line instructions guaranteed to preserve both
 /// RFLAGS and Emitter `reg_const` on all untouched GPRs (`Wave27Isel.mid_list_disjoint`).
 fn is_flag_preserving_hoist_mid(mi: MInst) -> bool {
@@ -6096,37 +6122,63 @@ fn is_flag_preserving_hoist_mid(mi: MInst) -> bool {
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
-                | MInst::Setcc { .. }
                 | MInst::Cmov { .. }
                 | MInst::FMov { .. }
                 | MInst::VMov { .. }
                 | MInst::FConst { .. }
                 | MInst::VConst { .. }
                 | MInst::VConst256 { .. }
+                | MInst::Setcc { .. }
         )
+        && match mi {
+            MInst::Setcc { cc, .. } => is_single_hw_cc(cc),
+            _ => true,
+        }
 }
 
-/// `cmp; setcc r8; movzx r32, r8` as `xor r32, r32; cmp; setcc r8`, one or
-/// two bytes shorter, and the result no longer waits for the register's
-/// previous value. `first` is the flag-setting instruction and `next` the
-/// `Setcc` right after it, with no allocator edit between them. Returns the
-/// hardware number of the register to zero before `first`.
-///
-/// * `first` does not read incoming flags (so `Adc`/`Sbb` are strictly
-///   excluded because `xor` clears `CF`).
-/// * Either `first` overwrites all condition flags (`is_full_flag_setter`), OR
-///   `first` is `Bt`/`BtImm` with `Cc::B | Cc::Ae` and `!flags_after_next`
-///   (since `xor` clobbers `ZF` which `bt` leaves untouched).
-/// * `first` neither reads nor writes `rd`.
+/// Pre-existing single-step adjacent `cmp; setcc r8; movzx r32, r8` ->
+/// `xor r32, r32; cmp; setcc r8` (strictly for direct `i + 1` with no dead
+/// instruction and no allocator edit between `first` and `next`).
+/// Kept strictly as a subset of `main` (excluding `AluImm(Add|Sub, ±1)` which
+/// may encode as non-CF `inc`/`dec`); W27.3 multi-step hoisting uses
+/// [`is_full_flag_setter`] and [`is_single_hw_cc`] exclusively.
 fn setcc_zero_first(mut first: MInst, next: MInst, flags_after_next: bool, infos: &[CallInfo]) -> Option<u8> {
     if !peepholes() {
         return None;
     }
     let MInst::Setcc { cc, rd } = next else { return None };
-    let ok = is_full_flag_setter(first)
-        || (matches!(first, MInst::Bt { .. } | MInst::BtImm { .. })
-            && !flags_after_next
-            && matches!(cc, Cc::B | Cc::Ae));
+    let ok = match first {
+        MInst::Cmp { .. }
+        | MInst::CmpImm { .. }
+        | MInst::CmpMem { .. }
+        | MInst::CmpMemRev { .. }
+        | MInst::CmpMemImm { .. }
+        | MInst::Test { .. }
+        | MInst::TestImm { .. }
+        | MInst::TestMem { .. }
+        | MInst::TestMemImm { .. }
+        | MInst::FCmp { .. }
+        | MInst::FCmpMem { .. }
+        | MInst::VTest { .. }
+        | MInst::Alu {
+            op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
+            flags: true,
+            ..
+        }
+        | MInst::AluImm {
+            op: AluOp::And | AluOp::Or | AluOp::Xor,
+            flags: true,
+            ..
+        } => true,
+        MInst::AluImm {
+            op: AluOp::Add | AluOp::Sub,
+            flags: true,
+            imm,
+            ..
+        } => !matches!(imm, 1 | -1),
+        MInst::Bt { .. } | MInst::BtImm { .. } => !flags_after_next && matches!(cc, Cc::B | Cc::Ae),
+        _ => false,
+    };
     if !ok {
         return None;
     }
@@ -7916,113 +7968,18 @@ fn u_inc_exact(sz: Sz, imm: i32) -> Option<i32> {
     }
 }
 
-fn rename_gpr_in_amode(mem: AMode, old_r: Reg, new_r: Reg) -> AMode {
-    let sub = |r: Reg| if r == old_r { new_r } else { r };
-    match mem {
-        AMode::Base { base, disp } => AMode::Base { base: sub(base), disp },
-        AMode::Index { base, index, shift, disp } => {
-            AMode::Index { base: sub(base), index: sub(index), shift, disp }
-        }
-        AMode::SlotIndex { slot, off, index, shift } => {
-            AMode::SlotIndex { slot, off, index: sub(index), shift }
-        }
-        AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_) => mem,
-    }
-}
-
-/// Wave 27.2 positive whitelist of instructions with no fixed-GPR constraints on `p_old`
-/// (`Wave27Isel.RInst.renameSafe`, `w27_2_retarget_span_simulates`).
-fn rename_gpr_in_inst(mi: MInst, p_old: PReg, p_new: PReg) -> Option<MInst> {
-    let old_r = Reg::preg(p_old);
-    let new_r = Reg::preg(p_new);
-    let sub = |r: Reg| if r == old_r { new_r } else { r };
-    let subm = |m: AMode| rename_gpr_in_amode(m, old_r, new_r);
-    Some(match mi {
-        MInst::Mov { rd, rm } => MInst::Mov { rd: sub(rd), rm: sub(rm) },
-        MInst::MovImm { sz, rd, value } => MInst::MovImm { sz, rd: sub(rd), value },
-        MInst::Alu { op, sz, flags, rd, rn, rm } => {
-            MInst::Alu { op, sz, flags, rd: sub(rd), rn: sub(rn), rm: sub(rm) }
-        }
-        MInst::AluImm { op, sz, flags, rd, rn, imm } => {
-            MInst::AluImm { op, sz, flags, rd: sub(rd), rn: sub(rn), imm }
-        }
-        MInst::AluMem { op, sz, rd, rn, mem } => {
-            MInst::AluMem { op, sz, rd: sub(rd), rn: sub(rn), mem: subm(mem) }
-        }
-        MInst::AluMemImm { sz, op, mem, imm, locked } => {
-            MInst::AluMemImm { sz, op, mem: subm(mem), imm, locked }
-        }
-        MInst::AluMemReg { sz, op, mem, rs } => {
-            MInst::AluMemReg { sz, op, mem: subm(mem), rs: sub(rs) }
-        }
-        MInst::Un { op, sz, rd, rn } => MInst::Un { op, sz, rd: sub(rd), rn: sub(rn) },
-        MInst::ShiftImm { op, sz, rd, rn, amt } => {
-            MInst::ShiftImm { op, sz, rd: sub(rd), rn: sub(rn), amt }
-        }
-        MInst::Bmi { op, sz, rd, rn, rm } => {
-            MInst::Bmi { op, sz, rd: sub(rd), rn: sub(rn), rm: sub(rm) }
-        }
-        MInst::BmiUn { op, sz, rd, rn } => MInst::BmiUn { op, sz, rd: sub(rd), rn: sub(rn) },
-        MInst::Rorx { sz, rd, rn, amt } => MInst::Rorx { sz, rd: sub(rd), rn: sub(rn), amt },
-        MInst::Bit { op, sz, rd, rn } => MInst::Bit { op, sz, rd: sub(rd), rn: sub(rn) },
-        MInst::BitMutImm { op, rd, rn, bit } => {
-            MInst::BitMutImm { op, rd: sub(rd), rn: sub(rn), bit }
-        }
-        MInst::ImulMemImm { sz, rd, mem, imm } => {
-            MInst::ImulMemImm { sz, rd: sub(rd), mem: subm(mem), imm }
-        }
-        MInst::Ext { signed, from, to, rd, rn } => {
-            MInst::Ext { signed, from, to, rd: sub(rd), rn: sub(rn) }
-        }
-        MInst::Cmov { sz, cc, rd, rn, rm } => {
-            MInst::Cmov { sz, cc, rd: sub(rd), rn: sub(rn), rm: sub(rm) }
-        }
-        MInst::Cmp { sz, rn, rm } => MInst::Cmp { sz, rn: sub(rn), rm: sub(rm) },
-        MInst::CmpImm { sz, rn, imm } => MInst::CmpImm { sz, rn: sub(rn), imm },
-        MInst::CmpMem { sz, rn, mem } => MInst::CmpMem { sz, rn: sub(rn), mem: subm(mem) },
-        MInst::CmpMemRev { sz, mem, rm } => MInst::CmpMemRev { sz, mem: subm(mem), rm: sub(rm) },
-        MInst::CmpMemImm { sz, mem, imm } => MInst::CmpMemImm { sz, mem: subm(mem), imm },
-        MInst::Test { sz, rn, rm } => MInst::Test { sz, rn: sub(rn), rm: sub(rm) },
-        MInst::TestImm { sz, rn, imm } => MInst::TestImm { sz, rn: sub(rn), imm },
-        MInst::TestMem { sz, rn, mem } => MInst::TestMem { sz, rn: sub(rn), mem: subm(mem) },
-        MInst::TestMemImm { sz, mem, imm } => MInst::TestMemImm { sz, mem: subm(mem), imm },
-        MInst::Bt { sz, rn, rm } => MInst::Bt { sz, rn: sub(rn), rm: sub(rm) },
-        MInst::BtImm { rn, bit } => MInst::BtImm { rn: sub(rn), bit },
-        MInst::Lea { sz, rd, mem } => MInst::Lea { sz, rd: sub(rd), mem: subm(mem) },
-        MInst::LeaIndex { sz, rd, index, shift, disp } => {
-            MInst::LeaIndex { sz, rd: sub(rd), index: sub(index), shift, disp }
-        }
-        MInst::Load { op, rd, mem } => MInst::Load { op, rd: sub(rd), mem: subm(mem) },
-        MInst::Store { op, rs, mem } => MInst::Store { op, rs: sub(rs), mem: subm(mem) },
-        MInst::StoreImm { sz, imm, mem } => MInst::StoreImm { sz, imm, mem: subm(mem) },
-        MInst::Setcc { cc, rd } => MInst::Setcc { cc, rd: sub(rd) },
-        MInst::SbbMask { sz, rd } => MInst::SbbMask { sz, rd: sub(rd) },
-        MInst::GprToXmm { sz, rd, rn } => MInst::GprToXmm { sz, rd, rn: sub(rn) },
-        MInst::IntToF { isz, fsz, rd, rn } => MInst::IntToF { isz, fsz, rd, rn: sub(rn) },
-        MInst::XmmToGpr { sz, rd, rn } => MInst::XmmToGpr { sz, rd: sub(rd), rn },
-        MInst::CvtFToSi { truncate, isz, fsz, rd, rn } => {
-            MInst::CvtFToSi { truncate, isz, fsz, rd: sub(rd), rn }
-        }
-        MInst::Prefetch { hint, mem } => MInst::Prefetch { hint, mem: subm(mem) },
-        _ => return None,
-    })
-}
-
-/// Wave 27.1 + Wave 27.2 post-RA optimization pass on `post_live` blocks:
+/// Wave 27.1 post-RA optimization pass on `post_live` blocks:
 /// 1. W27.1a: `[CmpImm(k)] + Setcc(B|Be) + ShiftImm(Shl, 1..=31)` ->
 ///    `[CmpImm(k+1)] + SbbMask(L) + AluImm(And, L, 1 << amt)`
 ///    (`Wave27Isel.w27_1_carry_mask_shift_simulates`, `w27_1_direct_setb_shl_simulates`).
-/// 2. W27.2: Post-RA global-liveness free-register retargeting of colliding `Setcc`
-///    and colliding live-flag `MovImm(0)` live ranges (`Wave27Isel.w27_2_retarget_span_simulates`).
-/// 3. W27.1b: Standalone colliding `CmpImm(k) + Setcc(Be|A)` -> `CmpImm(k+1) + Setcc(B|Ae)`
-///    unlocking 4B `sbb; neg/inc` (`Wave27Isel.w27_1_uinc_be_iff_b`, `w27_1_uinc_a_iff_ae`).
+/// 2. W27.1b: Standalone colliding `CmpImm(k) + Setcc(Be|A)` -> `CmpImm(k+1) + Setcc(B|Ae)`
+///    unlocking 4B `sbb; neg/inc` (`Wave27Isel.w27_1_uinc_be_iff_b`, `w27_1_uinc_a_iff_ae`,
+///    `w27_1_uinc_be_a_simulates`).
 ///
 /// Also refreshes `ec.scratch_bool` (`flags_after`) on `post_live` blocks skipping `dead_inst`.
 fn optimize_setcc_and_flags(
     lc: &mut LowerCtx,
     ec: &mut EmitCtx,
-    env: &RegEnv,
-    frame: &Frame,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) {
     let post_live: &[usize] = shrink.map_or(ec.live_blocks.as_slice(), |p| p.post_blocks.as_slice());
@@ -8145,115 +8102,6 @@ fn optimize_setcc_and_flags(
         }
     }
 
-    // ABI-safe allocatable GPRs after prologue: caller-saved GPRs + already-saved `frame.saved`,
-    // strictly excluding `RSP`, `RBP`, `R11`, and any `lc.asm_regs`.
-    let mut avail_gprs = 0u32;
-    for &p in env.allocatable[0].iter() {
-        if is_ra_preg(p)
-            && !is_xmm(p)
-            && p != RSP
-            && p != RBP
-            && p != R11
-            && (!env.callee_saved.contains(p) || frame.saved.contains(&p))
-            && !lc.asm_regs.contains(p)
-        {
-            avail_gprs |= 1u32 << p.0;
-        }
-    }
-
-    let edit_gpr_mask = |e: forge_codegen::Edit| -> u32 {
-        let mut m = 0u32;
-        if let Loc::Reg(p) = e.to
-            && is_ra_preg(p)
-            && !is_xmm(p)
-        {
-            m |= 1u32 << p.0;
-        }
-        if let Loc::Reg(p) | Loc::RematBase(_, Some(p)) = e.from
-            && is_ra_preg(p)
-            && !is_xmm(p)
-        {
-            m |= 1u32 << p.0;
-        }
-        m
-    };
-
-    let inst_gpr_mask = |mut mi: MInst, infos: &[CallInfo]| -> u32 {
-        let mut m = 0u32;
-        mi.visit_operands(infos, &mut |r, _| {
-            let p = r.to_preg();
-            if is_ra_preg(p) && !is_xmm(p) {
-                m |= 1u32 << p.0;
-            }
-        });
-        if let Some(clob) = mi.clobbers(infos) {
-            for p in clob.iter() {
-                if is_ra_preg(p) && !is_xmm(p) {
-                    m |= 1u32 << p.0;
-                }
-            }
-        }
-        m
-    };
-
-    let compute_live_after_blk = |insts: &[MInst],
-                                  dead: &[bool],
-                                  infos: &[CallInfo],
-                                  edits: &[forge_codegen::Edit],
-                                  mb_start: u32,
-                                  mb_end: u32,
-                                  live_out: u32,
-                                  out: &mut Vec<u32>| {
-        let len = (mb_end - mb_start) as usize;
-        out.clear();
-        out.resize(len, 0);
-        let mut live = live_out;
-        let mut ek = edits.partition_point(|e| e.gap < mb_end);
-        for i in (mb_start..mb_end).rev() {
-            out[(i - mb_start) as usize] = live;
-            if !dead[i as usize] {
-                let mut mi = insts[i as usize];
-                if let Some(clob) = mi.clobbers(infos) {
-                    for p in clob.iter() {
-                        if is_ra_preg(p) {
-                            live &= !(1u32 << p.0);
-                        }
-                    }
-                }
-                let mut uses_mask = 0u32;
-                let mut defs_mask = 0u32;
-                mi.visit_operands(infos, &mut |r, k| {
-                    let p = r.to_preg();
-                    if is_ra_preg(p) {
-                        if k == OperandKind::Use {
-                            uses_mask |= 1u32 << p.0;
-                        } else {
-                            defs_mask |= 1u32 << p.0;
-                        }
-                    }
-                });
-                live = (live & !defs_mask) | uses_mask;
-            }
-            while ek > 0 && edits[ek - 1].gap == i {
-                ek -= 1;
-                let e = edits[ek];
-                if let Loc::Reg(p) = e.to
-                    && is_ra_preg(p)
-                {
-                    live &= !(1u32 << p.0);
-                }
-                if let Loc::Reg(p) | Loc::RematBase(_, Some(p)) = e.from
-                    && is_ra_preg(p)
-                {
-                    live |= 1u32 << p.0;
-                }
-            }
-        }
-    };
-
-    // Encoding-size priority: low regs without REX on setcc (RAX..RBX),
-    // low regs with 1B REX on setcc (RSI, RDI), then R8..R15.
-    const PREF_ORDER: [PReg; 13] = [RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, R10, R12, R13, R14, R15];
     let mut live_after_blk = Vec::new();
 
     for &li in post_live {
@@ -8277,17 +8125,54 @@ fn optimize_setcc_and_flags(
         {
             live_out |= live_in[next_li];
         }
-        compute_live_after_blk(&lc.insts, &ec.dead_inst, &lc.call_infos, edits, mb_start, mb_end, live_out, &mut live_after_blk);
-
-        let gap_edits_mask = |gap_lo: u32, gap_hi: u32| -> u32 {
-            let mut m = 0u32;
-            let mut k = edits.partition_point(|e| e.gap < gap_lo);
-            while k < edits.len() && edits[k].gap <= gap_hi {
-                m |= edit_gpr_mask(edits[k]);
-                k += 1;
+        let len = (mb_end - mb_start) as usize;
+        live_after_blk.clear();
+        live_after_blk.resize(len, 0);
+        {
+            let mut live = live_out;
+            let mut ek = edits.partition_point(|e| e.gap < mb_end);
+            for i in (mb_start..mb_end).rev() {
+                live_after_blk[(i - mb_start) as usize] = live;
+                if !ec.dead_inst[i as usize] {
+                    let mut mi = lc.insts[i as usize];
+                    if let Some(clob) = mi.clobbers(&lc.call_infos) {
+                        for p in clob.iter() {
+                            if is_ra_preg(p) {
+                                live &= !(1u32 << p.0);
+                            }
+                        }
+                    }
+                    let mut uses_mask = 0u32;
+                    let mut defs_mask = 0u32;
+                    mi.visit_operands(&lc.call_infos, &mut |r, k| {
+                        let p = r.to_preg();
+                        if is_ra_preg(p) {
+                            if k == OperandKind::Use {
+                                uses_mask |= 1u32 << p.0;
+                            } else {
+                                defs_mask |= 1u32 << p.0;
+                            }
+                        }
+                    });
+                    live = (live & !defs_mask) | uses_mask;
+                }
+                while ek > 0 && edits[ek - 1].gap == i {
+                    ek -= 1;
+                    let e = edits[ek];
+                    if let Loc::Reg(p) = e.to
+                        && is_ra_preg(p)
+                    {
+                        live &= !(1u32 << p.0);
+                    }
+                    if let Loc::Reg(p) | Loc::RematBase(_, Some(p)) = e.from
+                        && is_ra_preg(p)
+                    {
+                        live |= 1u32 << p.0;
+                    }
+                }
             }
-            m
-        };
+        }
+
         let has_edits_in = |gap_lo: u32, gap_hi: u32| -> bool {
             let k = edits.partition_point(|e| e.gap < gap_lo);
             k < edits.len() && edits[k].gap <= gap_hi
@@ -8376,187 +8261,38 @@ fn optimize_setcc_and_flags(
         }
         if blk_changed_a {
             refresh_block_flags(&lc.insts, &ec.dead_inst, &mut ec.scratch_bool, mb_start, mb_end);
-            compute_live_after_blk(&lc.insts, &ec.dead_inst, &lc.call_infos, edits, mb_start, mb_end, live_out, &mut live_after_blk);
         }
 
-        // Helper for Pass C (W27.1b): standalone colliding `CmpImm(k) + Setcc(Be|A)` ->
+        // Pass B (W27.1b): standalone colliding `CmpImm(k) + Setcc(Be|A)` ->
         // `CmpImm(k+1) + Setcc(B|Ae)` unlocking 4B `sbb; neg/inc`.
-        let try_norm_be_a = |insts: &mut [MInst], dead: &[bool], flags_after: &[bool], j: u32| -> bool {
-            if dead[j as usize] || flags_after[j as usize] {
-                return false;
+        for j in mb_start..mb_end {
+            if ec.dead_inst[j as usize] || ec.scratch_bool[j as usize] {
+                continue;
             }
-            let MInst::Setcc { cc: cc @ (Cc::Be | Cc::A), rd } = insts[j as usize] else {
-                return false;
+            let MInst::Setcc { cc: cc @ (Cc::Be | Cc::A), rd } = lc.insts[j as usize] else {
+                continue;
             };
             let mut i = j;
             while i > mb_start {
                 i -= 1;
-                if !dead[i as usize] {
+                if !ec.dead_inst[i as usize] {
                     break;
                 }
             }
-            if i == j || dead[i as usize] || has_edits_in(i + 1, j) {
-                return false;
+            if i == j || ec.dead_inst[i as usize] || has_edits_in(i + 1, j) {
+                continue;
             }
-            let MInst::CmpImm { sz, rn, imm } = insts[i as usize] else {
-                return false;
+            let MInst::CmpImm { sz, rn, imm } = lc.insts[i as usize] else {
+                continue;
             };
             if rn != rd || (sz != Sz::B && imm == 127) {
-                return false;
+                continue;
             }
             let Some(imm_next) = u_inc_exact(sz, imm) else {
-                return false;
+                continue;
             };
-            insts[i as usize] = MInst::CmpImm { sz, rn, imm: imm_next };
-            insts[j as usize] = MInst::Setcc { cc: if cc == Cc::Be { Cc::B } else { Cc::Ae }, rd };
-            true
-        };
-
-        // Under `-Oz` (`min_size`), 4B `sbb; neg/inc` beats 5B `xor; setcc` on low colliding regs,
-        // so run W27.1b before W27.2 when `lc.min_size`.
-        if lc.min_size {
-            for j in mb_start..mb_end {
-                try_norm_be_a(&mut lc.insts, &ec.dead_inst, &ec.scratch_bool, j);
-            }
-        }
-
-        // Pass B (W27.2): Post-RA global-liveness free-register retargeting for colliding
-        // `Setcc` and colliding live-flag `MovImm(0)` (`Wave27Isel.w27_2_retarget_span_simulates`).
-        if avail_gprs != 0 {
-            for j in mb_start..mb_end {
-                if ec.dead_inst[j as usize] {
-                    continue;
-                }
-                let (is_setcc, p_old) = match lc.insts[j as usize] {
-                    MInst::Setcc { cc, rd } => {
-                        if matches!(cc, Cc::B | Cc::Ae) && !ec.scratch_bool[j as usize] {
-                            continue;
-                        }
-                        let Some(p) = rd.as_preg() else { continue };
-                        (true, p)
-                    }
-                    MInst::MovImm { sz, rd, value } if ec.scratch_bool[j as usize] => {
-                        let v0 = if sz == Sz::L { value & 0xffff_ffff } else { value };
-                        if v0 != 0 {
-                            continue;
-                        }
-                        let Some(p) = rd.as_preg() else { continue };
-                        (false, p)
-                    }
-                    _ => continue,
-                };
-                if !is_ra_preg(p_old) || is_xmm(p_old) || p_old == RSP || p_old == RBP || p_old == R11 {
-                    continue;
-                }
-                if (live_after_blk[(j - mb_start) as usize] & (1u32 << p_old.0)) == 0 {
-                    continue;
-                }
-
-                // Walk backward up to 8 instructions to find the full-flag-overwriting producer `i`.
-                let mut setter_i: Option<u32> = None;
-                let mut touched_before_j = 0u32;
-                let min_i = j.saturating_sub(8).max(mb_start);
-                let mut cur = j;
-                while cur > min_i {
-                    touched_before_j |= gap_edits_mask(cur, cur);
-                    cur -= 1;
-                    if ec.dead_inst[cur as usize] {
-                        continue;
-                    }
-                    let mi_c = lc.insts[cur as usize];
-                    if is_full_flag_setter(mi_c) {
-                        touched_before_j |= inst_gpr_mask(mi_c, &lc.call_infos);
-                        setter_i = Some(cur);
-                        break;
-                    }
-                    if is_flag_preserving_hoist_mid(mi_c)
-                        && ec.scratch_bool[cur as usize]
-                        && !matches!(mi_c, MInst::LeaIndex { index, .. } if hw(index.to_preg()) == RSPH)
-                    {
-                        touched_before_j |= inst_gpr_mask(mi_c, &lc.call_infos);
-                    } else {
-                        break;
-                    }
-                }
-                let Some(i) = setter_i else { continue };
-                // Only retarget if `p_old` actually collides with `i..j` (otherwise W27.3 hoists directly).
-                if (touched_before_j & (1u32 << p_old.0)) == 0 {
-                    continue;
-                }
-
-                // Walk forward from `j + 1` to find `last_use` where `p_old` dies in-block.
-                // Every instruction in `j + 1 ..= lu` MUST be in the positively proved
-                // `rename_gpr_in_inst` whitelist (`Wave27Isel.RInst.renameSafe`), with ZERO
-                // intervening allocator `Edit`s inside `j + 1 ..= lu`.
-                let mut last_use: Option<u32> = None;
-                let max_k = mb_end.min(j + 17);
-                let mut k = j + 1;
-                while k < max_k {
-                    if has_edits_in(k, k) {
-                        break;
-                    }
-                    if !ec.dead_inst[k as usize] {
-                        let mi_k = lc.insts[k as usize];
-                        if rename_gpr_in_inst(mi_k, p_old, p_old).is_none() {
-                            break;
-                        }
-                    }
-                    if (live_after_blk[(k - mb_start) as usize] & (1u32 << p_old.0)) == 0 {
-                        last_use = Some(k);
-                        break;
-                    }
-                    k += 1;
-                }
-                let Some(lu) = last_use else { continue };
-
-                // Compute forbidden registers: live after `lu`, `p_old`, and any GPR touched in `i..=lu`.
-                let mut forbidden = live_after_blk[(lu - mb_start) as usize] | (1u32 << p_old.0);
-                for m in i..=lu {
-                    if m > i {
-                        forbidden |= gap_edits_mask(m, m);
-                    }
-                    if !ec.dead_inst[m as usize] {
-                        forbidden |= inst_gpr_mask(lc.insts[m as usize], &lc.call_infos);
-                    }
-                }
-                let free = avail_gprs & !forbidden;
-                if free == 0 {
-                    continue;
-                }
-                let mut chosen: Option<PReg> = None;
-                for p in PREF_ORDER {
-                    if (free & (1u32 << p.0)) != 0 {
-                        chosen = Some(p);
-                        break;
-                    }
-                }
-                let Some(p_new) = chosen else { continue };
-                if is_setcc && lc.min_size {
-                    let new_bytes = (if hw(p_new) < 8 { 2 } else { 3 }) + (if hw(p_new) < 4 { 3 } else { 4 });
-                    let old_bytes = (if hw(p_old) < 4 { 3 } else { 4 }) + (if hw(p_old) < 4 { 3 } else { 4 });
-                    if new_bytes > old_bytes {
-                        continue;
-                    }
-                }
-
-                // Apply α-renaming `p_old -> p_new` across `j..=lu` (every live inst verified
-                // in `rename_gpr_in_inst`, matching `Wave27Isel.w27_2_retarget_span_simulates`).
-                for m in j..=lu {
-                    if ec.dead_inst[m as usize] {
-                        continue;
-                    }
-                    lc.insts[m as usize] = rename_gpr_in_inst(lc.insts[m as usize], p_old, p_new)
-                        .expect("verified rename-safe");
-                }
-                compute_live_after_blk(&lc.insts, &ec.dead_inst, &lc.call_infos, edits, mb_start, mb_end, live_out, &mut live_after_blk);
-            }
-        }
-
-        // Pass C (W27.1b) for non-`min_size`: catch any remaining colliding `CmpImm(k) + Setcc(Be|A)`.
-        if !lc.min_size {
-            for j in mb_start..mb_end {
-                try_norm_be_a(&mut lc.insts, &ec.dead_inst, &ec.scratch_bool, j);
-            }
+            lc.insts[i as usize] = MInst::CmpImm { sz, rn, imm: imm_next };
+            lc.insts[j as usize] = MInst::Setcc { cc: if cc == Cc::Be { Cc::B } else { Cc::Ae }, rd };
         }
     }
 }
@@ -8997,160 +8733,161 @@ fn emit_body(
                 em.setcc_zeroed = true;
             }
             let dup_cmp = peepholes() && em.matches_last_flags(&mi);
-            // Wave 27.3: Generalized multi-step `setcc_zero_first` & live-flag `MovImm(0)` /
+            let mut zeroed_next_d: Option<u8> = None;
+            // Pre-existing single-step adjacent `setcc_zero_first` (unchanged from `main`,
+            // strictly adjacent `i + 1`, non-dead, edit-free).
+            if !dup_cmp
+                && i + 1 < mb.end
+                && !dead_inst.get(i as usize + 1).copied().unwrap_or(false)
+                && edits.get(ek).is_none_or(|e| e.gap != i + 1)
+                && let Some(d) = setcc_zero_first(mi, lc.insts[i as usize + 1], flags_after[i as usize + 1], &lc.call_infos)
+                && (em.u8_regs & (1u16 << d)) == 0
+            {
+                em.grp1_rr(6, Sz::L, d, d);
+                em.setcc_zeroed = true;
+                em.r11_const = None;
+                em.clear_gpr_known(d);
+                em.clear_gpr_known(R11H);
+                em.last_flags = None;
+                zeroed_next_d = Some(d);
+            }
+            // Wave 27.3: Generalized multi-step `setcc` zero-first & live-flag `MovImm(0)` /
             // `Remat(0)` hoisting before any full-flag-overwriting instruction (`is_full_flag_setter`),
-            // scanning across dead insts, whitelisted flag-preserving instructions, and edits
-            // (`Wave27Isel.w27_3_guarded_setcc_hoist_simulates`,
+            // restricted strictly to single-instruction hardware `Setcc` predicates (`is_single_hw_cc`,
+            // excluding compound float `Cc::FEq | Cc::FNe`) and rejecting partial flag setters such as
+            // `Bt`/`BtImm` (`Wave27Isel.w27_3_guarded_setcc_hoist_simulates`,
             // `w27_3_guarded_two_setcc_hoist_simulates`, `w27_3_guarded_mov0_hoist_simulates`).
-            if !dup_cmp && peepholes() && i + 1 < mb.end {
-                if is_full_flag_setter(mi) {
-                    let mut touched_gprs: u16 = (1u16 << RSPH) | (1u16 << R11H);
-                    let mut tmp = mi;
-                    tmp.visit_operands(&lc.call_infos, &mut |r, _| {
+            if !dup_cmp && peepholes() && i + 1 < mb.end && is_full_flag_setter(mi) {
+                let mut touched_gprs: u16 = (1u16 << RSPH) | (1u16 << R11H);
+                if let Some(d0) = zeroed_next_d {
+                    touched_gprs |= 1u16 << d0;
+                }
+                let mut tmp = mi;
+                tmp.visit_operands(&lc.call_infos, &mut |r, _| {
+                    let p = r.to_preg();
+                    if !is_xmm(p) && !is_upper(p) && !is_k(p) {
+                        touched_gprs |= 1u16 << hw(p);
+                    }
+                });
+                if let Some(clob) = mi.clobbers(&lc.call_infos) {
+                    for p in clob.iter() {
+                        if !is_xmm(p) && !is_upper(p) && !is_k(p) {
+                            touched_gprs |= 1u16 << hw(p);
+                        }
+                    }
+                }
+                let mut setcc_cands = smallvec::SmallVec::<[(u32, u8); 4]>::new();
+                let mut mov0_cand: Option<u8> = None;
+                let mut scan_ek = ek;
+                let max_k = mb.end.min(i + 9);
+                for k in (i + 1)..max_k {
+                    while scan_ek < edits.len() && edits[scan_ek].gap < k {
+                        scan_ek += 1;
+                    }
+                    let k_dead = dead_inst.get(k as usize).copied().unwrap_or(false);
+                    let mi_k = lc.insts[k as usize];
+                    let k_gap_fl = if k_dead {
+                        flags_after[k as usize]
+                    } else {
+                        mi_k.reads_flags() || (flags_after[k as usize] && mi_k.keeps_flags())
+                    };
+                    if !k_gap_fl {
+                        break;
+                    }
+                    while scan_ek < edits.len() && edits[scan_ek].gap == k {
+                        let e = edits[scan_ek];
+                        if mov0_cand.is_none()
+                            && flags_live
+                            && em.zero_regs == 0
+                            && e.class == RegClass::Int
+                            && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
+                            && !is_xmm(p)
+                        {
+                            let zh = hw(p);
+                            if (touched_gprs & (1u16 << zh)) == 0
+                                && let Some(&di) = em.remat_def.get(v as usize)
+                                && let Some(MInst::MovImm { sz: msz, value: mv, .. }) = lc.insts.get(di as usize)
+                            {
+                                let v0 = if *msz == Sz::L { mv & 0xffff_ffff } else { *mv };
+                                if v0 == 0 {
+                                    mov0_cand = Some(zh);
+                                    touched_gprs |= 1u16 << zh;
+                                }
+                            }
+                        }
+                        if let Loc::Reg(r) | Loc::RematBase(_, Some(r)) = e.from
+                            && !is_xmm(r)
+                            && !is_upper(r)
+                            && !is_k(r)
+                        {
+                            touched_gprs |= 1u16 << hw(r);
+                        }
+                        if let Loc::Reg(r) = e.to
+                            && !is_xmm(r)
+                            && !is_upper(r)
+                            && !is_k(r)
+                        {
+                            touched_gprs |= 1u16 << hw(r);
+                        }
+                        scan_ek += 1;
+                    }
+                    if k_dead {
+                        continue;
+                    }
+                    match mi_k {
+                        MInst::Setcc { cc, rd } if is_single_hw_cc(cc) && !(k == i + 1 && zeroed_next_d.is_some()) => {
+                            let d = hw(rd.to_preg());
+                            if (touched_gprs & (1u16 << d)) == 0
+                                && (em.u8_regs & (1u16 << d)) == 0
+                                && setcc_cands.len() < 4
+                            {
+                                setcc_cands.push((k, d));
+                                touched_gprs |= 1u16 << d;
+                            }
+                        }
+                        MInst::MovImm { sz: msz, rd: zrd, value: mv }
+                            if mov0_cand.is_none()
+                                && flags_live
+                                && em.zero_regs == 0
+                                && flags_after[k as usize] =>
+                        {
+                            let v0 = if msz == Sz::L { mv & 0xffff_ffff } else { mv };
+                            if v0 == 0 {
+                                let zh = hw(zrd.to_preg());
+                                if (touched_gprs & (1u16 << zh)) == 0 {
+                                    mov0_cand = Some(zh);
+                                    touched_gprs |= 1u16 << zh;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !is_flag_preserving_hoist_mid(mi_k)
+                        || !flags_after[k as usize]
+                        || matches!(mi_k, MInst::LeaIndex { index, .. } if hw(index.to_preg()) == RSPH)
+                    {
+                        break;
+                    }
+                    let mut tmp_k = mi_k;
+                    tmp_k.visit_operands(&lc.call_infos, &mut |r, _| {
                         let p = r.to_preg();
                         if !is_xmm(p) && !is_upper(p) && !is_k(p) {
                             touched_gprs |= 1u16 << hw(p);
                         }
                     });
-                    if let Some(clob) = mi.clobbers(&lc.call_infos) {
-                        for p in clob.iter() {
-                            if !is_xmm(p) && !is_upper(p) && !is_k(p) {
-                                touched_gprs |= 1u16 << hw(p);
-                            }
-                        }
-                    }
-                    let mut setcc_cands = smallvec::SmallVec::<[(u32, u8); 4]>::new();
-                    let mut mov0_cand: Option<u8> = None;
-                    let mut scan_ek = ek;
-                    let max_k = mb.end.min(i + 9);
-                    for k in (i + 1)..max_k {
-                        while scan_ek < edits.len() && edits[scan_ek].gap < k {
-                            scan_ek += 1;
-                        }
-                        let k_dead = dead_inst.get(k as usize).copied().unwrap_or(false);
-                        let mi_k = lc.insts[k as usize];
-                        let k_gap_fl = if k_dead {
-                            flags_after[k as usize]
-                        } else {
-                            mi_k.reads_flags() || (flags_after[k as usize] && mi_k.keeps_flags())
-                        };
-                        if !k_gap_fl {
-                            break;
-                        }
-                        while scan_ek < edits.len() && edits[scan_ek].gap == k {
-                            let e = edits[scan_ek];
-                            if mov0_cand.is_none()
-                                && flags_live
-                                && em.zero_regs == 0
-                                && e.class == RegClass::Int
-                                && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
-                                && !is_xmm(p)
-                            {
-                                let zh = hw(p);
-                                if (touched_gprs & (1u16 << zh)) == 0
-                                    && let Some(&di) = em.remat_def.get(v as usize)
-                                    && let Some(MInst::MovImm { sz: msz, value: mv, .. }) = lc.insts.get(di as usize)
-                                {
-                                    let v0 = if *msz == Sz::L { mv & 0xffff_ffff } else { *mv };
-                                    if v0 == 0 {
-                                        mov0_cand = Some(zh);
-                                        touched_gprs |= 1u16 << zh;
-                                    }
-                                }
-                            }
-                            if let Loc::Reg(r) | Loc::RematBase(_, Some(r)) = e.from
-                                && !is_xmm(r)
-                                && !is_upper(r)
-                                && !is_k(r)
-                            {
-                                touched_gprs |= 1u16 << hw(r);
-                            }
-                            if let Loc::Reg(r) = e.to
-                                && !is_xmm(r)
-                                && !is_upper(r)
-                                && !is_k(r)
-                            {
-                                touched_gprs |= 1u16 << hw(r);
-                            }
-                            scan_ek += 1;
-                        }
-                        if k_dead {
-                            continue;
-                        }
-                        match mi_k {
-                            MInst::Setcc { rd, .. } => {
-                                let d = hw(rd.to_preg());
-                                if (touched_gprs & (1u16 << d)) == 0
-                                    && (em.u8_regs & (1u16 << d)) == 0
-                                    && setcc_cands.len() < 4
-                                {
-                                    setcc_cands.push((k, d));
-                                    touched_gprs |= 1u16 << d;
-                                }
-                            }
-                            MInst::MovImm { sz: msz, rd: zrd, value: mv }
-                                if mov0_cand.is_none()
-                                    && flags_live
-                                    && em.zero_regs == 0
-                                    && flags_after[k as usize] =>
-                            {
-                                let v0 = if msz == Sz::L { mv & 0xffff_ffff } else { mv };
-                                if v0 == 0 {
-                                    let zh = hw(zrd.to_preg());
-                                    if (touched_gprs & (1u16 << zh)) == 0 {
-                                        mov0_cand = Some(zh);
-                                        touched_gprs |= 1u16 << zh;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        if !is_flag_preserving_hoist_mid(mi_k)
-                            || !flags_after[k as usize]
-                            || matches!(mi_k, MInst::LeaIndex { index, .. } if hw(index.to_preg()) == RSPH)
-                        {
-                            break;
-                        }
-                        let mut tmp_k = mi_k;
-                        tmp_k.visit_operands(&lc.call_infos, &mut |r, _| {
-                            let p = r.to_preg();
-                            if !is_xmm(p) && !is_upper(p) && !is_k(p) {
-                                touched_gprs |= 1u16 << hw(p);
-                            }
-                        });
-                    }
-                    for (k, d) in setcc_cands {
-                        em.grp1_rr(6, Sz::L, d, d);
-                        em.r11_const = None;
-                        em.clear_gpr_known(d);
-                        em.clear_gpr_known(R11H);
-                        em.last_flags = None;
-                        pending_setcc_zero.push(k);
-                    }
-                    if let Some(zh) = mov0_cand {
-                        em.grp1_rr(6, Sz::L, zh, zh);
-                        em.set_gpr_const(zh, 0);
-                        em.last_flags = None;
-                    }
-                } else if matches!(mi, MInst::Bt { .. } | MInst::BtImm { .. }) {
-                    // Single-step `Bt`/`BtImm` -> `Setcc(B|Ae)` (skips dead insts, exact `!flags_after`).
-                    let mut k = i + 1;
-                    while k < mb.end && dead_inst.get(k as usize).copied().unwrap_or(false) {
-                        k += 1;
-                    }
-                    let has_gap_edit = edits.get(ek).is_some_and(|e| e.gap <= k);
-                    if k < mb.end
-                        && !has_gap_edit
-                        && let Some(d) = setcc_zero_first(mi, lc.insts[k as usize], flags_after[k as usize], &lc.call_infos)
-                        && (em.u8_regs & (1u16 << d)) == 0
-                    {
-                        em.grp1_rr(6, Sz::L, d, d);
-                        em.r11_const = None;
-                        em.clear_gpr_known(d);
-                        em.clear_gpr_known(R11H);
-                        em.last_flags = None;
-                        pending_setcc_zero.push(k);
-                    }
+                }
+                for (k, d) in setcc_cands {
+                    em.grp1_rr(6, Sz::L, d, d);
+                    em.r11_const = None;
+                    em.clear_gpr_known(d);
+                    em.clear_gpr_known(R11H);
+                    em.last_flags = None;
+                    pending_setcc_zero.push(k);
+                }
+                if let Some(zh) = mov0_cand {
+                    em.grp1_rr(6, Sz::L, zh, zh);
+                    em.set_gpr_const(zh, 0);
+                    em.last_flags = None;
                 }
             }
             if r11_free && let MInst::StoreImm { sz, imm, mem } = mi {
@@ -17012,17 +16749,29 @@ mod tests {
             MInst::Alu { op: AluOp::Sub, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), rm: rr(RSI) },
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), imm: 2 },
         ] {
+            assert!(is_full_flag_setter(first), "{first:?}");
             assert_eq!(setcc_zero_first(first, set(Cc::B, RAX), false, &infos), Some(0), "{first:?}");
             assert_eq!(setcc_zero_first(first, set(Cc::B, RAX), true, &infos), Some(0), "{first:?}");
             assert_eq!(setcc_zero_first(first, set(Cc::FEq, RDX), false, &infos), Some(2), "{first:?}");
             // Not before another instruction than the `setcc`.
             assert_eq!(setcc_zero_first(first, MInst::Mov { rd: rr(RAX), rm: rr(RDX) }, false, &infos), None);
         }
-        // `Bt`/`BtImm` only when `!flags_after_next` and `Cc::B | Cc::Ae`.
+        // Single-instruction hardware predicates match Lean `Fin 16`; compound float predicates are rejected by W27.3.
+        for cc in [
+            Cc::O, Cc::No, Cc::B, Cc::Ae, Cc::E, Cc::Ne, Cc::Be, Cc::A,
+            Cc::S, Cc::Ns, Cc::P, Cc::Np, Cc::L, Cc::Ge, Cc::Le, Cc::G,
+        ] {
+            assert!(is_single_hw_cc(cc), "{cc:?}");
+        }
+        assert!(!is_single_hw_cc(Cc::FEq));
+        assert!(!is_single_hw_cc(Cc::FNe));
+        // Pre-existing adjacent `Bt`/`BtImm` only when `!flags_after_next` and `Cc::B | Cc::Ae`,
+        // while W27.3 `is_full_flag_setter` strictly rejects `Bt`/`BtImm`.
         for bt in [
             MInst::Bt { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) },
             MInst::BtImm { rn: rr(RDI), bit: 9 },
         ] {
+            assert!(!is_full_flag_setter(bt), "{bt:?}");
             assert_eq!(setcc_zero_first(bt, set(Cc::B, RAX), false, &infos), Some(0), "{bt:?}");
             assert_eq!(setcc_zero_first(bt, set(Cc::Ae, RAX), false, &infos), Some(0), "{bt:?}");
             assert_eq!(setcc_zero_first(bt, set(Cc::B, RAX), true, &infos), None, "{bt:?} live flags");
@@ -17053,6 +16802,7 @@ mod tests {
             MInst::AluImm { op: AluOp::Add, sz: Sz::L, flags: true, rd: rr(RDI), rn: rr(RDI), imm: -1 },
             MInst::AluImm { op: AluOp::Sub, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), imm: 1 },
             MInst::AluImm { op: AluOp::Sub, sz: Sz::L, flags: true, rd: rr(RDI), rn: rr(RDI), imm: -1 },
+            MInst::AluMemImm { sz: Sz::Q, op: AluOp::Add, mem: mem(RDI), imm: 1, locked: false },
             MInst::Alu { op: AluOp::Imul, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), rm: rr(RSI) },
             MInst::Alu { op: AluOp::Sub, sz: Sz::Q, flags: false, rd: rr(RDI), rn: rr(RDI), rm: rr(RSI) },
             MInst::Load { op: LoadOp::Q64, rd: rr(RDI), mem: mem(RSI) },
@@ -21206,15 +20956,6 @@ block0:
         assert_eq!(shl_mask_imm32(31), Some(i32::MIN));
         assert_eq!(shl_mask_imm32(32), None);
 
-        let env = crate::regs::reg_env();
-        let frame = Frame {
-            win64: false, win64_abi: false, msvc: false, avx: false, avx2: false,
-            ymm: false, zmm: false, features: Default::default(), needs_vzeroupper: false,
-            sysv_wide_param: false, xscratch: 15, needs_frame: false, red_zone: false,
-            fp: false, fp_bias: 0, saved: Vec::new(), saved_xmm: Vec::new(), locals: 0,
-            realign: 0, spill_off: Vec::new(), funclet: false, parent_slots: Vec::new(),
-            unwind_help: None,
-        };
         let ret_uses = |regs: &[PReg]| -> CallInfo {
             let mut uses = forge_codegen::PRegSet::EMPTY;
             for &r in regs {
@@ -21238,7 +20979,7 @@ block0:
                 ..Default::default()
             };
             ec.ra_out.edits = edits;
-            optimize_setcc_and_flags(&mut lc, &mut ec, &env, &frame, None);
+            optimize_setcc_and_flags(&mut lc, &mut ec, None);
             lc.insts
         };
 
@@ -21331,9 +21072,8 @@ block0:
     }
 
     #[test]
-    fn wave27_retarget_colliding_setcc_and_mov0_respects_liveness_and_abi() {
+    fn wave27_w27_3_hoist_rejects_compound_float_cc_and_bt_setters() {
         let rr = Reg::preg;
-        let env = crate::regs::reg_env();
         let frame = Frame {
             win64: false, win64_abi: false, msvc: false, avx: false, avx2: false,
             ymm: false, zmm: false, features: Default::default(), needs_vzeroupper: false,
@@ -21342,17 +21082,20 @@ block0:
             realign: 0, spill_off: Vec::new(), funclet: false, parent_slots: Vec::new(),
             unwind_help: None,
         };
-        let ret_uses = |regs: &[PReg]| -> CallInfo {
-            let mut uses = forge_codegen::PRegSet::EMPTY;
-            for &r in regs {
-                uses = uses.with(r);
-            }
-            CallInfo { uses, ..Default::default() }
-        };
-        let run_opt = |insts: Vec<MInst>, ret_info: CallInfo, edits: Vec<forge_codegen::Edit>| -> Vec<MInst> {
+        let emit_block = |insts: Vec<MInst>, dead_inst: Vec<bool>| -> Vec<u8> {
             let n = insts.len();
+            assert_eq!(n, dead_inst.len());
+            let mut flags_after = vec![false; n];
+            let mut live = false;
+            for i in (0..n).rev() {
+                flags_after[i] = live;
+                if !dead_inst[i] {
+                    let mi = insts[i];
+                    live = mi.reads_flags() || (live && mi.keeps_flags());
+                }
+            }
             let mut lc = LowerCtx::default();
-            lc.call_infos.push(ret_info);
+            lc.call_infos.push(CallInfo::default());
             lc.insts = insts;
             lc.mblocks.push(MBlock { id: 0, start: 0, end: n as u32, ..MBlock::default() });
             lc.num_mblock_ids = 1;
@@ -21360,128 +21103,142 @@ block0:
             let mut ec = EmitCtx {
                 forward: vec![0],
                 live_blocks: vec![0],
-                dead_inst: vec![false; n],
-                scratch_bool: vec![false; n],
+                dead_inst,
+                scratch_bool: flags_after,
+                entry_tests: vec![NONE],
+                dirty_upper: vec![false],
                 ..Default::default()
             };
-            ec.ra_out.edits = edits;
-            optimize_setcc_and_flags(&mut lc, &mut ec, &env, &frame, None);
-            lc.insts
+            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
+            ec.code
         };
+        let has_bytes = |code: &[u8], pat: &[u8]| code.windows(pat.len()).any(|w| w == pat);
+        let xor_eax = [0x31, 0xc0];
+        let movzx_eax_al = [0x0f, 0xb6, 0xc0];
 
-        // Positive (W27.2a): colliding `Test(RDI, RDI) + Setcc(Ne, RDI) + Alu(And, RAX, RAX, RDI)`
-        // where `RDI` dies at `And` -> retargets `Setcc`+`And` to free caller-saved `RCX`.
-        let pos1 = run_opt(
+        // 1. Single-cause compound float `Setcc(FEq | FNe)` guard (`is_single_hw_cc`):
+        //    Positive control (`Cc::E`): `FCmp; Mov; Setcc(E, RAX)` DOES hoist `xor eax, eax`
+        //    before `ucomisd` and drops trailing `movzx eax, al`.
+        let pos_fcmp = emit_block(
             vec![
-                MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) },
-                MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) },
-                MInst::Alu { op: AluOp::And, sz: Sz::L, flags: false, rd: rr(RAX), rn: rr(RAX), rm: rr(RDI) },
+                MInst::FCmp { sz: FSz::D, rn: rr(PReg(16)), rm: rr(PReg(17)) },
+                MInst::Mov { rd: rr(RSI), rm: rr(RDI) },
+                MInst::Setcc { cc: Cc::E, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX]),
-            Vec::new(),
+            vec![false; 4],
         );
-        assert_eq!(pos1[1], MInst::Setcc { cc: Cc::Ne, rd: rr(RCX) });
-        assert_eq!(pos1[2], MInst::Alu { op: AluOp::And, sz: Sz::L, flags: false, rd: rr(RAX), rn: rr(RAX), rm: rr(RCX) });
+        assert!(pos_fcmp.starts_with(&xor_eax), "positive FCmp+Setcc(E) must hoist xor eax, eax: {pos_fcmp:02x?}");
+        assert!(!has_bytes(&pos_fcmp, &movzx_eax_al), "positive FCmp+Setcc(E) must omit movzx: {pos_fcmp:02x?}");
 
-        // Positive (W27.2a with indexed `AMode::Index`, proved by `Wave27Isel.RAddr.index`):
-        // colliding `Test(RDI, RDI) + Setcc(Ne, RDI) + Load(Q64, RAX, [RSI + RDI*8])`.
-        let pos_idx = run_opt(
+        //    Single-cause negative (`Cc::FEq` and `Cc::FNe`): IDENTICAL block with only
+        //    `Cc::E` changed to `Cc::FEq` / `Cc::FNe` MUST NOT hoist `xor eax, eax` and MUST
+        //    keep `movzx eax, al` (fails immediately if `is_single_hw_cc` is removed).
+        for compound_cc in [Cc::FEq, Cc::FNe] {
+            let neg_fcmp = emit_block(
+                vec![
+                    MInst::FCmp { sz: FSz::D, rn: rr(PReg(16)), rm: rr(PReg(17)) },
+                    MInst::Mov { rd: rr(RSI), rm: rr(RDI) },
+                    MInst::Setcc { cc: compound_cc, rd: rr(RAX) },
+                    MInst::Ret { info: 0 },
+                ],
+                vec![false; 4],
+            );
+            assert!(
+                !has_bytes(&neg_fcmp, &xor_eax),
+                "W27.3 must NOT hoist xor for compound float {compound_cc:?}: {neg_fcmp:02x?}"
+            );
+            assert!(
+                has_bytes(&neg_fcmp, &movzx_eax_al),
+                "W27.3 must keep movzx for compound float {compound_cc:?}: {neg_fcmp:02x?}"
+            );
+        }
+
+        // 2. Single-cause `Bt` / `BtImm` setter guard (`is_full_flag_setter`):
+        //    Positive control (`CmpImm`): `CmpImm; dead; Setcc(B, RAX)` DOES hoist `xor eax, eax`
+        //    before `cmp` and emits `setb al` without `movzx`.
+        let pos_cmp_dead = emit_block(
             vec![
-                MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) },
-                MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) },
-                MInst::Load {
-                    op: LoadOp::Q64,
-                    rd: rr(RAX),
-                    mem: AMode::Index { base: rr(RSI), index: rr(RDI), shift: 3, disp: 0 },
-                },
+                MInst::CmpImm { sz: Sz::Q, rn: rr(RDI), imm: 3 },
+                MInst::Mov { rd: rr(R8), rm: rr(R9) },
+                MInst::Setcc { cc: Cc::B, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX]),
-            Vec::new(),
+            vec![false, true, false, false],
         );
-        assert_eq!(pos_idx[1], MInst::Setcc { cc: Cc::Ne, rd: rr(RCX) });
-        assert_eq!(
-            pos_idx[2],
-            MInst::Load {
-                op: LoadOp::Q64,
-                rd: rr(RAX),
-                mem: AMode::Index { base: rr(RSI), index: rr(RCX), shift: 3, disp: 0 },
-            }
-        );
+        assert!(pos_cmp_dead.starts_with(&xor_eax), "positive CmpImm+dead+Setcc(B) must hoist xor: {pos_cmp_dead:02x?}");
+        assert!(has_bytes(&pos_cmp_dead, &[0x0f, 0x92, 0xc0]), "positive CmpImm+dead+Setcc(B) must emit setb al: {pos_cmp_dead:02x?}");
 
-        // Positive (W27.2b): colliding `CmpImm(B, RAX, -2) + MovImm(L, RAX, 0) + Cmov(L, E, RCX, RAX, RCX)`
-        // -> retargets `MovImm(0)`+`Cmov` from `RAX` to free caller-saved `RDX`, unlocking W27.3 hoist.
-        let pos2 = run_opt(
+        //    Single-cause negative (`BtImm` across dead inst, `Bt` across dead inst, and adjacent `BtImm`):
+        //    IDENTICAL block with only the flag setter changed to `BtImm` / `Bt` MUST NOT hoist
+        //    `xor eax, eax` (matching `Wave27Isel.w27_3_cex_bt_hoist_clobbers_zf`; fails immediately
+        //    if `Bt`/`BtImm` hoisting is re-enabled).
+        let neg_btimm_dead = emit_block(
             vec![
-                MInst::CmpImm { sz: Sz::B, rn: rr(RAX), imm: -2 },
-                MInst::MovImm { sz: Sz::L, rd: rr(RAX), value: 0 },
-                MInst::Cmov { sz: Sz::L, cc: Cc::E, rd: rr(RCX), rn: rr(RAX), rm: rr(RCX) },
-                MInst::Mov { rd: rr(RAX), rm: rr(RCX) },
+                MInst::BtImm { rn: rr(RDI), bit: 3 },
+                MInst::Mov { rd: rr(R8), rm: rr(R9) },
+                MInst::Setcc { cc: Cc::B, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX]),
-            Vec::new(),
+            vec![false, true, false, false],
         );
-        assert_eq!(pos2[1], MInst::MovImm { sz: Sz::L, rd: rr(RDX), value: 0 });
-        assert_eq!(pos2[2], MInst::Cmov { sz: Sz::L, cc: Cc::E, rd: rr(RCX), rn: rr(RDX), rm: rr(RCX) });
+        assert!(!has_bytes(&neg_btimm_dead, &xor_eax), "W27.3 must NOT hoist xor before BtImm+dead+Setcc(B): {neg_btimm_dead:02x?}");
+        assert!(neg_btimm_dead.starts_with(&[0x0f, 0xba, 0xe7, 0x03]), "BtImm must remain first instruction: {neg_btimm_dead:02x?}");
 
-        // Negative 1 (single-cause: `RAX` has a real `Ret` return use AND is also used by `And`,
-        // so `RAX` is live after `Setcc` and still live-out at `Ret` — MUST NOT retarget).
-        let neg_ret = run_opt(
+        let neg_bt_dead = emit_block(
             vec![
-                MInst::Test { sz: Sz::Q, rn: rr(RAX), rm: rr(RAX) },
-                MInst::Setcc { cc: Cc::Ne, rd: rr(RAX) },
-                MInst::Alu { op: AluOp::And, sz: Sz::L, flags: false, rd: rr(RDX), rn: rr(RDX), rm: rr(RAX) },
+                MInst::Bt { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) },
+                MInst::Mov { rd: rr(R8), rm: rr(R9) },
+                MInst::Setcc { cc: Cc::Ae, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX, RDX]),
-            Vec::new(),
+            vec![false, true, false, false],
         );
-        assert_eq!(neg_ret[1], MInst::Setcc { cc: Cc::Ne, rd: rr(RAX) }, "RAX live-out at Ret must not retarget");
+        assert!(!has_bytes(&neg_bt_dead, &xor_eax), "W27.3 must NOT hoist xor before Bt+dead+Setcc(Ae): {neg_bt_dead:02x?}");
 
-        // Negative 2 (single-cause: opaque `Div r8` inside the span between `Setcc(Ne, RDI)`
-        // and final use of `RDI`, with `RCX` free — rejected by unconditional `renameSafe` check!).
-        let neg_div = run_opt(
+        let neg_btimm_mid = emit_block(
             vec![
-                MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) },
-                MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) },
-                MInst::Div { signed: false, sz: Sz::Q, rm: rr(R8) },
-                MInst::Alu { op: AluOp::And, sz: Sz::L, flags: false, rd: rr(RAX), rn: rr(RAX), rm: rr(RDI) },
+                MInst::BtImm { rn: rr(RDI), bit: 3 },
+                MInst::Mov { rd: rr(RSI), rm: rr(RDX) },
+                MInst::Setcc { cc: Cc::B, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX]),
-            Vec::new(),
+            vec![false; 4],
         );
-        assert_eq!(neg_div[1], MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) }, "opaque Div in span must reject retargeting");
+        assert!(!has_bytes(&neg_btimm_mid, &xor_eax), "W27.3 must NOT hoist xor before BtImm+Mov+Setcc(B): {neg_btimm_mid:02x?}");
 
-        // Negative 3 (single-cause: unrelated allocator `Edit` inside the span `j+1..=lu` —
-        // rejected by `!has_edits_in(k, k)`!).
-        let neg_edit = run_opt(
+        //    Also verify W27.3-only setter (`AluMem`) rejects `Setcc(FEq)` while accepting `Setcc(E)`.
+        let pos_alumem = emit_block(
             vec![
-                MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) },
-                MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) },
-                MInst::Alu { op: AluOp::And, sz: Sz::L, flags: false, rd: rr(RAX), rn: rr(RAX), rm: rr(RDI) },
+                MInst::AluMem { op: AluOp::Add, sz: Sz::Q, rd: rr(RDI), rn: rr(RDI), mem: AMode::Base { base: rr(RSI), disp: 0 } },
+                MInst::Setcc { cc: Cc::E, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX]),
-            vec![forge_codegen::Edit { gap: 2, from: Loc::Reg(R8), to: Loc::Reg(R9), class: RegClass::Int }],
+            vec![false; 3],
         );
-        assert_eq!(neg_edit[1], MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) }, "intervening Edit in span must reject retargeting");
+        assert!(pos_alumem.starts_with(&xor_eax), "W27.3 AluMem+Setcc(E) must hoist xor: {pos_alumem:02x?}");
+        let neg_alumem_feq = emit_block(
+            vec![
+                MInst::AluMem { op: AluOp::Add, sz: Sz::Q, rd: rr(RDI), rn: rr(RDI), mem: AMode::Base { base: rr(RSI), disp: 0 } },
+                MInst::Setcc { cc: Cc::FEq, rd: rr(RAX) },
+                MInst::Ret { info: 0 },
+            ],
+            vec![false; 3],
+        );
+        assert!(!has_bytes(&neg_alumem_feq, &xor_eax), "W27.3 AluMem+Setcc(FEq) must NOT hoist xor: {neg_alumem_feq:02x?}");
+        assert!(has_bytes(&neg_alumem_feq, &movzx_eax_al), "W27.3 AluMem+Setcc(FEq) must keep movzx: {neg_alumem_feq:02x?}");
 
-        // Negative 4 (single-cause: `AluImm { op: Add, imm: 1 }` before `Setcc` is NOT a full flag
-        // setter because it may encode as `inc`, so Pass B must not treat it as a full setter!).
-        let neg_inc = run_opt(
+        //    Also verify partial setter `AluImm(Add, imm: 1)` (may lower to `inc`) does not hoist.
+        let neg_inc = emit_block(
             vec![
                 MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), imm: 1 },
-                MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) },
-                MInst::Alu { op: AluOp::And, sz: Sz::L, flags: false, rd: rr(RAX), rn: rr(RAX), rm: rr(RDI) },
+                MInst::Setcc { cc: Cc::E, rd: rr(RAX) },
                 MInst::Ret { info: 0 },
             ],
-            ret_uses(&[RAX]),
-            Vec::new(),
+            vec![false; 3],
         );
-        assert_eq!(neg_inc[1], MInst::Setcc { cc: Cc::Ne, rd: rr(RDI) }, "add 1 (possible inc) must not trigger retargeting");
+        assert!(!has_bytes(&neg_inc, &xor_eax), "W27.3 must NOT hoist xor before Add 1 (possible inc): {neg_inc:02x?}");
+        assert!(has_bytes(&neg_inc, &movzx_eax_al), "W27.3 must keep movzx after Add 1: {neg_inc:02x?}");
     }
 
     #[test]

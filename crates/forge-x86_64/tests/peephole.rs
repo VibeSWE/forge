@@ -4739,10 +4739,10 @@ block0(x: i64, _y: i64):
 /// Wave 27 `isel`: hardware execution + byte-pattern checks for:
 /// - W27.1: `to_ascii_lowercase` carry-mask shift fusion (`cmp b, 0x1a; sbb r, r; and r, 0x20`)
 ///   and boundary guards (`u8 <= 255`, `u64 <= i32::MAX`).
-/// - W27.2: colliding `setcc` retargeting (`test; setne; and`) with 0 `movzx`.
-/// - W27.3: multi-step `setcc_zero_first` on signed 3-way compare (`setg; sets; sub`) with 0 `movzx`.
+/// - W27.3: multi-step `setcc` zero-first hoisting on signed 3-way compare (`setg; sets; sub`)
+///   with 0 `movzx`.
 #[test]
-fn wave27_isel_setcc_carry_mask_and_retarget_hardware_exact() {
+fn wave27_isel_setcc_carry_mask_and_hoist_hardware_exact() {
     // 1. ASCII lowercase: `b | (((b.wrapping_sub(65) <= 25) as u8) << 5)`.
     let ir_ascii = r#"
 func @ascii_lower(i64, i64) -> i64 export {
@@ -4811,28 +4811,6 @@ block0(x: i64, _y: i64):
         cf_cmp3.code
     );
 
-    // 4. Colliding `test + setne + and`: W27.2 retargets colliding setcc to a free GPR (0 movzx!).
-    let ir_and_bool = r#"
-func @both_nonzero(i64, i64) -> i64 export {
-block0(a: i64, b: i64):
-  z = iconst.i64 0
-  ca = icmp ne a, z
-  cb = icmp ne b, z
-  ea = uext.i32 ca
-  eb = uext.i32 cb
-  both = band ea, eb
-  out = uext.i64 both
-  return out
-}
-"#;
-    let cf_and = compile(ir_and_bool);
-    assert_eq!(
-        movzx(&cf_and),
-        0,
-        "W27.2+W27.3 should emit 0 movzx for (a != 0) & (b != 0): {:02x?}",
-        cf_and.code
-    );
-
     let ascii_cases: Vec<(u64, u64, u64)> = (0u64..=255)
         .map(|v| {
             let b = v as u8;
@@ -4855,20 +4833,12 @@ block0(a: i64, b: i64):
         (1u64, 0, 1),
         (i64::MAX as u64, 0, 1),
     ];
-    let and_cases = vec![
-        (0u64, 0u64, 0),
-        (0, 7, 0),
-        (5, 0, 0),
-        (5, 7, 1),
-        (u64::MAX, 1, 1),
-    ];
     run(
         "wave27-isel",
         &[
             (&cf_ascii, Run::Values(ascii_cases)),
             (&cf_imax, Run::Values(imax_cases)),
             (&cf_cmp3, Run::Values(cmp3_cases)),
-            (&cf_and, Run::Values(and_cases)),
         ],
     );
 }
