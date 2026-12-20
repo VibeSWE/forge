@@ -129,7 +129,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         max_uf: !f.ptr_32 && !x86_64 && o3,
         psadbw_widen: x86_64,
     };
-    let (vectorized, counted) = vectorize_loops(f, target);
+    let count_skipped = crate::search_vec::run_count(f, cx, avx2);
+    let (vectorized, counted) = vectorize_loops(f, target, &count_skipped);
     let search_vectorized = crate::search_vec::run(f, cx, avx2);
     // A vector loop with a known trip count (`for i in 0..64` over a block)
     // runs a few trips and never its scalar rest: fold its guard and unroll
@@ -139,7 +140,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_pass("instcombine", f, cx);
         crate::run_pass("unroll", f, cx);
     }
-    changed | vectorized | search_vectorized
+    changed | !count_skipped.is_empty() | vectorized | search_vectorized
 }
 
 /// Match the AVX2 implications in `forge_x86_64::X86Features::from_names`.
@@ -243,12 +244,12 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    vectorize_loops(f, Target::default()).0
+    vectorize_loops(f, Target::default(), &[]).0
 }
 
 /// Vectorizes what it can; returns whether it did, and whether one of the
 /// loops it vectorized has a constant trip count ([`constant_trips`]).
-fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
+fn vectorize_loops(f: &mut Function, target: Target, skip_headers: &[Block]) -> (bool, bool) {
     let mut cfg = Cfg::compute(f);
     let mut cands = chain_loops(f, &cfg);
     cands.extend(self_loops(f));
@@ -258,8 +259,11 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut changed = false;
     let mut counted = false;
     for chain in cands {
-        // A cold loop is not worth a guard and a second copy.
-        if chain.iter().any(|b| f.blocks[b.index()].cold) {
+        // Skip loops already vectorized by `search_vec::run_count` (both vector
+        // header and `< VL` scalar tail) as well as cold loops.
+        if chain.first().is_some_and(|h| skip_headers.contains(h))
+            || chain.iter().any(|b| f.blocks[b.index()].cold)
+        {
             continue;
         }
         let target = Target { widen_loads: target.widen_loads && chain.len() == 2, ..target };

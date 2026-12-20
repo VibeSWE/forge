@@ -418,4 +418,113 @@ mod wide_vector_tests {
             }
         }
     }
+
+    #[test]
+    fn zero_operand_widen_shuffles_emit_zip_without_tbl() {
+        let compile_words = |src: &str| -> Vec<u32> {
+            let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+            let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+            code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+        };
+        let is_tbl = |w: u32| w & 0xFFE0_FC00 == 0x4E00_0000;
+        let is_zip1 = |w: u32, sz: u32| w & 0xFFE0_FC00 == (0x4E00_3800 | (sz << 22));
+        let is_zip2 = |w: u32, sz: u32| w & 0xFFE0_FC00 == (0x4E00_7800 | (sz << 22));
+
+        // 1. WIDEN_LOW_U32 (x, 0) -> zip1.4s (sz = 2), zero tbl
+        let w = compile_words(
+            "func @widen_lo_u32(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle x, z, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0, "unexpected tbl: {w:#x?}");
+        assert_eq!(w.iter().filter(|&&x| is_zip1(x, 2)).count(), 1, "expected zip1.4s: {w:#x?}");
+
+        // 2. WIDEN_HIGH_U32 (x, 0) -> zip2.4s (sz = 2), zero tbl
+        let w = compile_words(
+            "func @widen_hi_u32(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle x, z, [8, 9, 10, 11, 16, 17, 18, 19, 12, 13, 14, 15, 16, 17, 18, 19]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0, "unexpected tbl: {w:#x?}");
+        assert_eq!(w.iter().filter(|&&x| is_zip2(x, 2)).count(), 1, "expected zip2.4s: {w:#x?}");
+
+        // 3. u8 -> u16 low/high and u16 -> u32 low with repeated zero byte 16
+        let w = compile_words(
+            "func @widen_u8_lo(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle x, z, [0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0);
+        assert_eq!(w.iter().filter(|&&x| is_zip1(x, 0)).count(), 1);
+
+        let w = compile_words(
+            "func @widen_u16_hi(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle x, z, [8, 9, 16, 16, 10, 11, 16, 16, 12, 13, 16, 16, 14, 15, 16, 16]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0);
+        assert_eq!(w.iter().filter(|&&x| is_zip2(x, 1)).count(), 1);
+
+        // 4. Swapped operand order: (zero, x) -> zip1.4s without tbl
+        let w = compile_words(
+            "func @widen_lo_swapped(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle z, x, [16, 17, 18, 19, 0, 1, 2, 3, 20, 21, 22, 23, 0, 1, 2, 3]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0);
+        assert_eq!(w.iter().filter(|&&x| is_zip1(x, 2)).count(), 1);
+
+        // 5. Negative test: nonzero second operand MUST NOT falsely match zip1
+        let w = compile_words(
+            "func @nonzero_y_stays_tbl(v128, v128) -> v128 export {\n\
+             block0(x: v128, y: v128):\n\
+               r = shuffle x, y, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_zip1(x, 2)).count(), 0, "must not fold nonzero y into zip1");
+
+        // 6. P2 coverage: zero-operand `uzp1.4s` and `trn1.4s` (no tbl!) + single-source zero.
+        let is_uzp1 = |w: u32, sz: u32| w & 0xFFE0_FC00 == (0x4E00_1800 | (sz << 22));
+        let is_trn1 = |w: u32, sz: u32| w & 0xFFE0_FC00 == (0x4E00_2800 | (sz << 22));
+        let w = compile_words(
+            "func @uzp1_zero(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle x, z, [0, 1, 2, 3, 8, 9, 10, 11, 16, 16, 16, 16, 16, 16, 16, 16]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0, "unexpected tbl for uzp1_zero: {w:#x?}");
+        assert_eq!(w.iter().filter(|&&x| is_uzp1(x, 2)).count(), 1, "expected uzp1.4s: {w:#x?}");
+
+        let w = compile_words(
+            "func @trn1_zero(v128) -> v128 export {\n\
+             block0(x: v128):\n\
+               z = vconst 0, 0\n\
+               r = shuffle x, z, [0, 1, 2, 3, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16]\n\
+               return r\n\
+             }\n",
+        );
+        assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0, "unexpected tbl for trn1_zero: {w:#x?}");
+        assert_eq!(w.iter().filter(|&&x| is_trn1(x, 2)).count(), 1, "expected trn1.4s: {w:#x?}");
+    }
 }
