@@ -1054,6 +1054,11 @@ pub enum MInst {
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`,
     /// `src` holds the byte replicated to 64 bits; for `SetZero`, `src` is unused.
     MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },
+    /// Atomic 32-byte AVX non-overlapping copy via `Frame::xscratch`
+    /// (`vmovups ymm(xscratch), [src]; vmovups [dst], ymm(xscratch)`).
+    /// Allocates no YMM vreg, so it is sound even when `LowerCtx::ymm == false`
+    /// (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_1`, §3 `T3_3`).
+    MemCopy256 { dst: AMode, src: AMode },
     /// `rep movsb` (`F3 A4`, `DF = 0` per SysV/Win64 ABI): non-overlapping copy
     /// of `rcx` bytes from `[rsi]` to `[rdi]`, advancing `rdi`/`rsi` and zeroing `rcx`.
     /// Strictly for `MemOpKind::Copy`, NEVER overlapping `MemOpKind::Move`.
@@ -1382,6 +1387,10 @@ impl MInst {
                 v(dst, Use);
                 v(src, Use)
             }
+            MInst::MemCopy256 { dst, src } => {
+                amode(dst, &mut v);
+                amode(src, &mut v);
+            }
             MInst::RepMovsb => {
                 v(&mut rr(RDI), Use);
                 v(&mut rr(RSI), Use);
@@ -1531,6 +1540,7 @@ impl MInst {
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
+                | MInst::MemCopy256 { .. }
                 | MInst::RepMovsb
                 | MInst::RepStosb
                 | MInst::Prefetch { .. }

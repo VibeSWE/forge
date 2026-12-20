@@ -620,6 +620,12 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             {
                 return false;
             }
+            MInst::MemCopy256 { dst, src }
+                if matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
+                    || matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)) =>
+            {
+                return false;
+            }
             _ => {}
         }
         let mut bad = false;
@@ -733,6 +739,12 @@ pub(super) fn plan(
                 | MInst::AtomicRmwLoop { mem, .. }
                 | MInst::Prefetch { mem, .. }
                     if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::Spill(_)) =>
+                {
+                    return None;
+                }
+                MInst::MemCopy256 { dst, src }
+                    if matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::Spill(_))
+                        || matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::Spill(_)) =>
                 {
                     return None;
                 }

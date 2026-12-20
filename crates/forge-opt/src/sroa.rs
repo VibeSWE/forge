@@ -37,11 +37,17 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // no whole-function constant-copy analysis.
     let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
-    let changed = sroa_with_cx(f, cx) | a | c;
+    let mut changed = sroa_with_cx(f, cx) | a | c;
     // The markers of the slots promoted away: barriers to the passes until
     // `compact`, and nothing to scope.
     if changed {
         crate::util::drop_unreferenced_lifetimes(f);
+    }
+    // Promote enum discriminant loads on remaining slots (including `Result`/`Option`
+    // temporaries exposed after inlining) into block-param phis so the following
+    // `jump_thread` + `memcpyopt` passes can fold them away.
+    if !f.slots.is_empty() && crate::tagphi::run(f, cx) {
+        changed = true;
     }
     changed
 }

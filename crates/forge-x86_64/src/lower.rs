@@ -164,6 +164,9 @@ pub struct LowerCtx {
     /// Per stack-slot mask of 8-byte granules written by narrower (<16B) stores
     /// anywhere in the function (bit 63 covers offsets < 0 or >= 504).
     slot_narrow_mask: Vec<u64>,
+    /// Conservative per-slot escape bit: `false` guarantees no non-slot register
+    /// value can alias this stack slot (`wave27_memory_avx_memops_and_copies.lean` §3 `T3_1`).
+    slot_escaped: Vec<bool>,
     /// Payload masks that can read a rotate emitted by their sole predecessor.
     rotated_payloads: rustc_hash::FxHashMap<Inst, Reg>,
     // per block
@@ -602,12 +605,152 @@ fn root_of(root: &[u32], v: Value) -> Option<Value> {
 }
 
 /// True when `lower_memop` lowers this constant-length `MemOp` directly to
-/// `MInst::Load`/`MInst::Store` using folded `AMode` operands.
-pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64, min_size: bool) -> bool {
+/// `MInst::Load`/`MInst::Store` or `MInst::MemCopy256` using folded `AMode` operands
+/// (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_1`, `T1_4`).
+pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64, min_size: bool, cold_or_opt_size: bool) -> bool {
     match kind {
-        MemOpKind::Copy => len > 0 && len <= if min_size { 32 } else { 8 * chunk },
+        MemOpKind::Copy => {
+            let cap = if min_size {
+                32
+            } else if cold_or_opt_size {
+                128
+            } else {
+                8 * chunk
+            };
+            len > 0 && len <= cap
+        }
         MemOpKind::Move => (16..=if min_size { 32 } else { 64 }).contains(&len),
         MemOpKind::Set => false,
+    }
+}
+
+/// Conservative non-escaping stack-slot analysis for `pair_copy`
+/// (`wave27_memory_avx_memops_and_copies.lean` §3 `T3_1`, `C3_1`).
+/// A slot stays non-escaping (`false`) only when every value derived from
+/// `StackAddr { slot }` (strictly via `NonNull` and constant-offset `I64` `Iadd`)
+/// is used solely as a direct memory address operand.
+fn compute_slot_escaped(f: &Function, order: &[Block], const_root: &[u32], out: &mut Vec<bool>) {
+    out.clear();
+    out.resize(f.slots.len(), false);
+    if f.slots.is_empty() {
+        return;
+    }
+    let is_const_i32 = |v: Value| -> bool {
+        let Some(k) = root_of(const_root, v) else { return false };
+        let Some(InstData::Iconst { imm, .. }) = f.value_inst_data(k) else { return false };
+        let val = (*imm as u64 & f.value_type(k).mask() & f.value_type(v).mask()) as i64;
+        i32::try_from(val).is_ok()
+    };
+    let mut val_slot = vec![NONE; f.values.len()];
+    for &b in order {
+        for &inst in f.block_insts(b) {
+            if let InstData::StackAddr { slot, .. } = *f.inst(inst) {
+                val_slot[f.first_result(inst).index()] = slot.0;
+            }
+        }
+    }
+    let mut settled = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        for &b in order {
+            for &inst in f.block_insts(b) {
+                match *f.inst(inst) {
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                        let s = val_slot[f.resolve(arg).index()];
+                        let r = f.first_result(inst).index();
+                        if s != NONE && val_slot[r] != s {
+                            val_slot[r] = s;
+                            changed = true;
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }
+                        if f.value_type(f.first_result(inst)) == Type::I64 =>
+                    {
+                        let sa = val_slot[f.resolve(a).index()];
+                        let sb = val_slot[f.resolve(b).index()];
+                        let r = f.first_result(inst).index();
+                        let next = match (sa != NONE, sb != NONE) {
+                            (true, false) if is_const_i32(b) => Some(sa),
+                            (false, true) if is_const_i32(a) => Some(sb),
+                            (true, _) | (_, true) => {
+                                if sa != NONE {
+                                    out[sa as usize] = true;
+                                }
+                                if sb != NONE {
+                                    out[sb as usize] = true;
+                                }
+                                None
+                            }
+                            (false, false) => None,
+                        };
+                        if let Some(s) = next && val_slot[r] != s {
+                            val_slot[r] = s;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        out.fill(true);
+        return;
+    }
+    for &b in order {
+        for &inst in f.block_insts(b) {
+            let d = *f.inst(inst);
+            match d {
+                InstData::Load { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::Unary { op: UnaryOp::NonNull, .. } => {}
+                InstData::Store { value, .. }
+                | InstData::AtomicStore { value, .. }
+                | InstData::AtomicRmw { value, .. } => {
+                    let s = val_slot[f.resolve(value).index()];
+                    if s != NONE {
+                        out[s as usize] = true;
+                    }
+                }
+                InstData::AtomicCas { expected, replacement, .. } => {
+                    for v in [expected, replacement] {
+                        let s = val_slot[f.resolve(v).index()];
+                        if s != NONE {
+                            out[s as usize] = true;
+                        }
+                    }
+                }
+                InstData::MemOp { kind, args: [_, src, len] } => {
+                    let sl = val_slot[f.resolve(len).index()];
+                    if sl != NONE {
+                        out[sl as usize] = true;
+                    }
+                    if kind == MemOpKind::Set {
+                        let ss = val_slot[f.resolve(src).index()];
+                        if ss != NONE {
+                            out[ss as usize] = true;
+                        }
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Iadd, .. }
+                    if f.value_type(f.first_result(inst)) == Type::I64 =>
+                {
+                    // Non-const or two-slot adds already marked escaped in fixpoint above.
+                }
+                _ => {
+                    f.for_each_arg(inst, |arg| {
+                        let s = val_slot[f.resolve(arg).index()];
+                        if s != NONE {
+                            out[s as usize] = true;
+                        }
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -629,7 +772,7 @@ fn mark_slot_narrow(mask: &mut [u64], slot: u32, off: i64, len: i64) {
     }
 }
 
-fn find_base_stack_slot(f: &Function, mut v: Value, depth: u8) -> Option<u32> {
+pub(super) fn find_base_stack_slot(f: &Function, mut v: Value, depth: u8) -> Option<u32> {
     for _ in 0..depth {
         v = f.resolve(v);
         match *f.value_inst_data(v)? {
@@ -929,7 +1072,8 @@ impl<'a> Lower<'a> {
                 .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name)),
             _ => false,
         };
-        let memop_chunk = u64::from(crate::emit::copy_chunk(c.ymm, c.zmm));
+        let memop_chunk = u64::from(crate::emit::mem_copy_chunk(c.avx, c.ymm, c.zmm));
+        compute_slot_escaped(f, &c.order, &c.const_root, &mut c.slot_escaped);
         let const_val = |v: Value| -> Option<u64> {
             let k = root_of(&c.const_root, v)?;
             let InstData::Iconst { imm, .. } = *f.value_inst_data(k)? else { return None };
@@ -1017,7 +1161,9 @@ impl<'a> Lower<'a> {
                         c.other_uses[a.index()] -= 1;
                     }
                 } else if let InstData::MemOp { kind, args: [dst, src, len] } = *d
-                    && const_val(len).is_some_and(|n| memop_uses_amode(kind, n, memop_chunk, c.min_size))
+                    && const_val(len).is_some_and(|n| {
+                        memop_uses_amode(kind, n, memop_chunk, c.min_size, f.blocks[b.index()].cold || c.opt_size)
+                    })
                 {
                     for addr in [dst, src] {
                         let a = f.resolve(addr);

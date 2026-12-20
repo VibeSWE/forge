@@ -168,8 +168,19 @@ fn left_by(f: &Function, slot_of: &dyn Fn(&Function, Value) -> Option<StackSlot>
                     return None;
                 }
             }
-            InstData::MemOp { args: [d, _, _], .. } => {
+            InstData::MemOp { args: [d, _, len], .. } => {
                 if slot_of(f, d) == Some(s) {
+                    // Skip constant-range `MemOp` disjoint from `[off, off + size)`
+                    // (`wave27_memory_avx_memops_and_copies.lean` §4 `T4_1_left_by_skips_disjoint_memop`, `C4_1`).
+                    if let (Base::Slot(x), mo) = decompose(f, d, 0)
+                        && x == s
+                        && let Some(mlen) = iconst_of(f, len).and_then(|(_, v)| i64::try_from(v).ok())
+                        && mlen >= 0
+                        && let Some(mend) = mo.checked_add(mlen)
+                        && (mend <= off || off.checked_add(size).is_some_and(|end| end <= mo))
+                    {
+                        continue;
+                    }
                     return None;
                 }
             }
@@ -236,4 +247,125 @@ fn split_load(
     f.blocks[b.index()].insts.retain(|&x| x != load);
     f.replace_uses(old, param);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn wave27_tagphi_skips_disjoint_memop_and_rejects_overlap() {
+        // Positive (T4_1): tag stored at ss0+0 followed by disjoint payload memcpy at ss0+8.
+        let disjoint = r#"
+func @disjoint_tag(i64, ptr) -> i64 export {
+  ss0 = slot 40 align 8
+block0(cond: i64, payload: ptr):
+  brif cond, block1, block2
+block1:
+  p1 = stack_addr ss0
+  k1 = iconst.i64 1
+  store k1, p1
+  p1_hi = stack_addr ss0+8
+  n32 = iconst.i64 32
+  memcpy p1_hi, payload, n32
+  jump block3
+block2:
+  p2 = stack_addr ss0
+  k0 = iconst.i64 0
+  store k0, p2
+  jump block3
+block3:
+  p3 = stack_addr ss0
+  tag = load.i64 p3
+  return tag
+}
+"#;
+        let orig = parse_module(disjoint).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "disjoint payload memcpy must not block tagphi:\n{}", opt.bodies[0].as_ref().unwrap());
+        verify_module(&opt).unwrap();
+        assert_eq!(opt.bodies[0].as_ref().unwrap().block_params(Block(3)).len(), 1);
+        // Negative (C4_1): overlapping memcpy at ss0+0 invalidates the tag store at ss0+0.
+        let overlap = r#"
+func @overlap_tag(i64, ptr) -> i64 export {
+  ss0 = slot 40 align 8
+block0(cond: i64, payload: ptr):
+  brif cond, block1, block2
+block1:
+  p1 = stack_addr ss0
+  k1 = iconst.i64 1
+  store k1, p1
+  n32 = iconst.i64 32
+  memcpy p1, payload, n32
+  jump block3
+block2:
+  p2 = stack_addr ss0
+  k0 = iconst.i64 0
+  store k0, p2
+  jump block3
+block3:
+  p3 = stack_addr ss0
+  tag = load.i64 p3
+  return tag
+}
+"#;
+        let orig_ov = parse_module(overlap).unwrap();
+        let mut opt_ov = orig_ov.clone();
+        let cx_ov = PassCtx { decls: &opt_ov.decls, level: crate::OptLevel::O2, attrs: None };
+        let _ = run(opt_ov.bodies[0].as_mut().unwrap(), &cx_ov);
+        verify_module(&opt_ov).unwrap();
+        // Verify block1 did NOT forward constant `k1 = 1` across the overlapping memcpy (must reload).
+        let f_ov = opt_ov.bodies[0].as_ref().unwrap();
+        let j1 = f_ov.terminator(Block(1)).unwrap();
+        if let InstData::Jump { dest } = *f_ov.inst(j1)
+            && !dest.args.is_empty()
+        {
+            let passed = f_ov.list(dest.args)[0];
+            assert!(
+                iconst_of(f_ov, passed).is_none(),
+                "overlapping memcpy must not forward overwritten constant tag:\n{f_ov}"
+            );
+        }
+        // Check semantic refinement on disjoint case with an exported global buffer.
+        let with_buf = r#"
+data @buf local data align 8 zero 32
+func @harness(i64) -> i64 export {
+  ss0 = slot 40 align 8
+block0(cond: i64):
+  buf = symbol_addr @buf
+  brif cond, block1, block2
+block1:
+  p1 = stack_addr ss0
+  k1 = iconst.i64 1
+  store k1, p1
+  p1_hi = stack_addr ss0+8
+  n32 = iconst.i64 32
+  memcpy p1_hi, buf, n32
+  jump block3
+block2:
+  p2 = stack_addr ss0
+  k0 = iconst.i64 0
+  store k0, p2
+  jump block3
+block3:
+  p3 = stack_addr ss0
+  tag = load.i64 p3
+  return tag
+}
+"#;
+        let orig_h = parse_module(with_buf).unwrap();
+        let mut opt_h = orig_h.clone();
+        let cx_h = PassCtx { decls: &opt_h.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(opt_h.bodies[0].as_mut().unwrap(), &cx_h));
+        verify_module(&opt_h).unwrap();
+        let hid = orig_h.decls.func_by_name("harness").unwrap();
+        for cond in [0i64, 1] {
+            let exp = run_outcome(&orig_h, hid, &[Val::i64(cond)], 1000);
+            check_refines(&exp, &run_outcome(&opt_h, hid, &[Val::i64(cond)], 1000)).unwrap();
+        }
+    }
 }
