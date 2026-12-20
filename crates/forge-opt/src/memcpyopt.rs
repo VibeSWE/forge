@@ -3574,5 +3574,34 @@ block1:
 "#;
         let (_, opt_pw, _) = optimize_func(post_write, "post_copy_write");
         assert_eq!(copies(&opt_pw, "post_copy_write"), 1, "post-copy write must block merge_sret_slots (C4_3)");
+
+        // Negative (back edge): a loop inside the write region, before any copy-out,
+        // must block `merge_sret_slots`. Two copying exits keep `build_in_place` out of
+        // the way, as in the positive case. Both the on-stack `state == 1` check and the
+        // 64-visit budget refuse a cycle, so this test pins the outcome, not one guard
+        // (a negative control dropping only `state == 1` still passes, via the budget).
+        let looped = r#"
+func @loop_before_copy(ptr sret, i64, i64, i64) local {
+  ss0 = slot 32 align 8
+block0(sret: ptr, c: i64, d: i64, x: i64):
+  p = stack_addr ss0
+  jump block1
+block1:
+  store x, p
+  brif c, block1, block2
+block2:
+  brif d, block3, block4
+block3:
+  n32 = iconst.i64 32
+  memcpy sret, p, n32
+  return
+block4:
+  n32b = iconst.i64 32
+  memcpy sret, p, n32b
+  return
+}
+"#;
+        let (_, opt_lp, _) = optimize_func(looped, "loop_before_copy");
+        assert_eq!(copies(&opt_lp, "loop_before_copy"), 2, "a back edge before the copy-out must block merge_sret_slots");
     }
 }

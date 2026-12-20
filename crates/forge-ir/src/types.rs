@@ -205,6 +205,12 @@ pub enum ArgPurpose {
     /// it may write any byte of the value on some path. A byte that no path
     /// of the callee writes (padding, a hole between fields) keeps what the
     /// caller had there, so a rewrite must never store over it.
+    ///
+    /// The storage is also dead if the callee unwinds (or leaves without
+    /// returning): no caller reads it after an unwind, as with LLVM's
+    /// `dead_on_unwind`. `memcpyopt::merge_sret_slots` writes the result into
+    /// it before calls that may unwind, so a pass must never pass, as sret,
+    /// memory that is still read after the call unwinds.
     StructReturn,
     /// The first register-sized piece of an AArch64 by-value composite.
     /// All pieces travel in consecutive registers or in one stack slot.

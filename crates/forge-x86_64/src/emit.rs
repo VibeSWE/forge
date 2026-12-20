@@ -4920,8 +4920,11 @@ fn merge_zero_stores_v256(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [boo
                         break;
                     }
                     match mj {
+                        // The partner must already be zero before the first store and
+                        // still be zero here (T2_1 requires `z2` zero before store 1;
+                        // review P3: a partner zeroed between the stores is refused).
                         MInst::Store { op: StoreOp::V128, rs: rs2, mem: mem2 }
-                            if rs2.as_vreg().is_some_and(|v| mid_zeros.contains(&v.0))
+                            if rs2.as_vreg().is_some_and(|v| local_zeros.contains(&v.0) && mid_zeros.contains(&v.0))
                                 && split_amode(mem2).is_some_and(|(b, d)| b == base && (d == disp + 16 || d + 16 == disp)) =>
                         {
                             let low = if split_amode(mem2).is_some_and(|(_, d)| d < disp) { mem2 } else { mem };
@@ -14703,7 +14706,7 @@ impl Emitter<'_> {
             }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
             MInst::MemCopy256 { dst, src } => {
-                debug_assert!(self.frame.avx, "MemCopy256 requires AVX");
+                assert!(self.frame.avx, "MemCopy256 requires AVX");
                 self.xscratch_mask = None;
                 let x = self.frame.xscratch;
                 let ms = self.amode(src);

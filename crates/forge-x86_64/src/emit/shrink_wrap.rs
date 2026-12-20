@@ -1654,23 +1654,22 @@ mod tests {
             build_lc(&[(0, &entry), (1, &copy_block), (2, &early_ret0), (3, &early_ret1), (4, &body)]);
         let frame = test_frame();
 
-        if let Some(p) = plan(&lc, &frame, &forward, &[], &[], &live) {
-            let pre_ids: Vec<u32> = p.pre_blocks.iter().map(|pb| lc.mblocks[pb.orig_li].id).collect();
-            let post_ids: Vec<u32> = p.post_blocks.iter().map(|&li| lc.mblocks[li].id).collect();
-            assert!(
-                !pre_ids.contains(&1),
-                "block 1 with frame-addressed MemCopy256 must not be placed in pre_blocks: pre={pre_ids:?}, post={post_ids:?}"
-            );
-            assert_eq!(post_ids.first(), Some(&1), "block 1 must start post_blocks after prologue: post={post_ids:?}");
-            for pb in &p.pre_blocks {
-                for &(_, mi) in &pb.insts {
-                    if let MInst::MemCopy256 { dst, src } = mi {
-                        assert!(
-                            !matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
-                                && !matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)),
-                            "frame-addressed MemCopy256 leaked into pre_blocks: {mi:?}"
-                        );
-                    }
+        let p = plan(&lc, &frame, &forward, &[], &[], &live).expect("entry guard must still shrink-wrap so block placement is checked");
+        let pre_ids: Vec<u32> = p.pre_blocks.iter().map(|pb| lc.mblocks[pb.orig_li].id).collect();
+        let post_ids: Vec<u32> = p.post_blocks.iter().map(|&li| lc.mblocks[li].id).collect();
+        assert!(
+            !pre_ids.contains(&1),
+            "block 1 with frame-addressed MemCopy256 must not be placed in pre_blocks: pre={pre_ids:?}, post={post_ids:?}"
+        );
+        assert_eq!(post_ids.first(), Some(&1), "block 1 must start post_blocks after prologue: post={post_ids:?}");
+        for pb in &p.pre_blocks {
+            for &(_, mi) in &pb.insts {
+                if let MInst::MemCopy256 { dst, src } = mi {
+                    assert!(
+                        !matches!(dst, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
+                            && !matches!(src, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)),
+                        "frame-addressed MemCopy256 leaked into pre_blocks: {mi:?}"
+                    );
                 }
             }
         }
