@@ -2186,18 +2186,20 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             }
             continue;
         }
-        let InstData::Switch { mut arg, table } = *f.inst(t) else { continue };
+        let InstData::Switch { mut arg, mut table } = *f.inst(t) else { continue };
         if cx.decls.unreachable_traps && unreachable_default(f, t, table) {
             dropped = true;
-            if !matches!(*f.inst(t), InstData::Switch { .. }) {
-                continue;
-            }
+            // `unreachable_default` edits through `switch_mut`, which may
+            // give this switch a private copy of a shared table: re-read it.
+            let InstData::Switch { table: own, .. } = *f.inst(t) else { continue };
+            table = own;
             // Revisit niche decoding after the exhaustive match has
             // acquired a real default. Instcombine saw the trap instead.
             if let Some(term) = crate::instcombine::guarded_switch(f, arg, table) {
                 f.insts[t.index()] = term;
-                let InstData::Switch { arg: new_arg, .. } = term else { continue };
+                let InstData::Switch { arg: new_arg, table: new_table } = term else { continue };
                 arg = new_arg;
+                table = new_table;
             }
         }
         let data = f.switches[table.index()].clone();
