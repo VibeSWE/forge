@@ -97,6 +97,12 @@ fn fold_enumerate(f: &mut Function, h: Block, edges: &[(Inst, u32)]) -> Option<(
     let dt = analysis.dt();
     let pre = dt.idom(h)?;
     let entry = f.terminator(pre)?;
+    // The loop must be entered by a plain jump or branch: through an
+    // `invoke`'s unwind or catch edge the trip count inserted before the
+    // terminator would not be defined (Enumerate models normal entry only).
+    if !matches!(f.inst(entry), InstData::Jump { .. } | InstData::Brif { .. }) {
+        return None;
+    }
     let &latch = analysis.cfg.preds(h).iter().find(|&&b| b != pre)?;
     if !dt.is_reachable(latch) || !dt.dominates(h, latch)
         || !dt.dominates(h, body) || analysis.cfg.preds(body) != [h] || !dt.dominates(body, latch)
@@ -608,6 +614,26 @@ block5: cold
             ("jump block1(p2, i2, s2)", "brif other, block1(p2, i2, s2), block1(p2, i, s2)"),
         ] {
             walk(&ENUMERATE.replace(from, to), false, false);
+        }
+    }
+
+    #[test]
+    fn enumerated_walk_entered_through_a_catch_edge_is_kept() {
+        // Review case: the header is the catch target of an `invoke`, so a
+        // trip count placed before the preheader's terminator is undefined on
+        // that edge. The walk must stay as it is and keep its behaviour.
+        let src = format!(
+            "unwind\ndecl @__forge_test_throw(i64) import\n{}",
+            ENUMERATE
+                .replace("  jump block1(base, zero, zero)", "  call @__forge_test_throw(base)\n  invoke block6, catch block1(base, zero, zero)")
+                .trim_end()
+                .trim_end_matches('}')
+        ) + "block6:\n  return zero\n}";
+        let (orig, m) = walk(&src, false, false);
+        for len in [0i64, 1, 2, 5] {
+            let args = [Val::i64(7), Val::i64(len), Val::i64(len)];
+            let eval = |m: &Module| format!("{:?}", Interpreter::new(m).call("walk", &args));
+            assert_eq!(eval(&orig), eval(&m), "len={len}");
         }
     }
 
