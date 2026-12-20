@@ -8751,12 +8751,15 @@ fn emit_body(
                 em.last_flags = None;
                 zeroed_next_d = Some(d);
             }
-            // Wave 27.3: Generalized multi-step `setcc` zero-first & live-flag `MovImm(0)` /
-            // `Remat(0)` hoisting before any full-flag-overwriting instruction (`is_full_flag_setter`),
+            // Wave 27.3: Generalized multi-step `setcc` zero-first hoisting before any
+            // full-flag-overwriting instruction (`is_full_flag_setter`),
             // restricted strictly to single-instruction hardware `Setcc` predicates (`is_single_hw_cc`,
             // excluding compound float `Cc::FEq | Cc::FNe`) and rejecting partial flag setters such as
             // `Bt`/`BtImm` (`Wave27Isel.w27_3_guarded_setcc_hoist_simulates`,
-            // `w27_3_guarded_two_setcc_hoist_simulates`, `w27_3_guarded_mov0_hoist_simulates`).
+            // `w27_3_guarded_two_setcc_hoist_simulates`). A live-flag `MovImm(0)`/`Remat(0)`
+            // is not hoisted: recording the zero in the constant cache before the
+            // intervening instructions changes how they encode (e.g. `StoreImm(0)` no
+            // longer materializes R11), which the proof does not model (review P1).
             if !dup_cmp && peepholes() && i + 1 < mb.end && is_full_flag_setter(mi) {
                 let mut touched_gprs: u16 = (1u16 << RSPH) | (1u16 << R11H);
                 if let Some(d0) = zeroed_next_d {
@@ -8777,7 +8780,6 @@ fn emit_body(
                     }
                 }
                 let mut setcc_cands = smallvec::SmallVec::<[(u32, u8); 4]>::new();
-                let mut mov0_cand: Option<u8> = None;
                 let mut scan_ek = ek;
                 let max_k = mb.end.min(i + 9);
                 for k in (i + 1)..max_k {
@@ -8796,25 +8798,6 @@ fn emit_body(
                     }
                     while scan_ek < edits.len() && edits[scan_ek].gap == k {
                         let e = edits[scan_ek];
-                        if mov0_cand.is_none()
-                            && flags_live
-                            && em.zero_regs == 0
-                            && e.class == RegClass::Int
-                            && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
-                            && !is_xmm(p)
-                        {
-                            let zh = hw(p);
-                            if (touched_gprs & (1u16 << zh)) == 0
-                                && let Some(&di) = em.remat_def.get(v as usize)
-                                && let Some(MInst::MovImm { sz: msz, value: mv, .. }) = lc.insts.get(di as usize)
-                            {
-                                let v0 = if *msz == Sz::L { mv & 0xffff_ffff } else { *mv };
-                                if v0 == 0 {
-                                    mov0_cand = Some(zh);
-                                    touched_gprs |= 1u16 << zh;
-                                }
-                            }
-                        }
                         if let Loc::Reg(r) | Loc::RematBase(_, Some(r)) = e.from
                             && !is_xmm(r)
                             && !is_upper(r)
@@ -8845,21 +8828,6 @@ fn emit_body(
                                 touched_gprs |= 1u16 << d;
                             }
                         }
-                        MInst::MovImm { sz: msz, rd: zrd, value: mv }
-                            if mov0_cand.is_none()
-                                && flags_live
-                                && em.zero_regs == 0
-                                && flags_after[k as usize] =>
-                        {
-                            let v0 = if msz == Sz::L { mv & 0xffff_ffff } else { mv };
-                            if v0 == 0 {
-                                let zh = hw(zrd.to_preg());
-                                if (touched_gprs & (1u16 << zh)) == 0 {
-                                    mov0_cand = Some(zh);
-                                    touched_gprs |= 1u16 << zh;
-                                }
-                            }
-                        }
                         _ => {}
                     }
                     if !is_flag_preserving_hoist_mid(mi_k)
@@ -8883,11 +8851,6 @@ fn emit_body(
                     em.clear_gpr_known(R11H);
                     em.last_flags = None;
                     pending_setcc_zero.push(k);
-                }
-                if let Some(zh) = mov0_cand {
-                    em.grp1_rr(6, Sz::L, zh, zh);
-                    em.set_gpr_const(zh, 0);
-                    em.last_flags = None;
                 }
             }
             if r11_free && let MInst::StoreImm { sz, imm, mem } = mi {
