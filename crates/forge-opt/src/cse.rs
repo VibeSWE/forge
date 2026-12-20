@@ -1005,7 +1005,10 @@ impl State<'_> {
             _ => None,
         };
         let ty = f.value_type(lo);
-        if let Some(args) = parts(hi, min) {
+        // Enumerate.masked_upper: an unsigned AND is at most either
+        // operand. In particular i < (len & mask) proves i < len.
+        let upper = parts(hi, min).or_else(|| if signed { None } else { parts(hi, BinaryOp::Band) });
+        if let Some(args) = upper {
             for p in args {
                 if f.value_type(p) == ty || !signed {
                     let (l, r) = comparison_sources(f, cc, lo, p);
@@ -4620,6 +4623,33 @@ block4:
 "#);
             let cases = pairs().flat_map(|[a, b]| [0, 5, 128, 255, 256, 65535].map(move |c| [a, b, Val::new(Type::I16, c)]));
             check(&src, 3, &[expected, Some(0)], cases);
+        }
+    }
+
+    #[test]
+    fn masked_upper_bound_retains_unsigned_strictness() {
+        for (guard, strict, inclusive) in [
+            ("ult", Some(1), Some(1)),
+            ("ule", None, Some(1)),
+            ("slt", None, None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8, i8 export {{
+block0(i: i8, a: i8, b: i8):
+  zero = iconst.i8 0
+  limit = band a, b
+  ok = icmp {guard} i, limit
+  brif ok, block1, block2
+block1:
+  r = icmp ult i, a
+  s = icmp ule i, b
+  return r, s
+block2:
+  return zero, zero
+}}
+"#);
+            let cases = pairs().flat_map(|[i, a]| [0, 1, 7, 127, -128, -1].map(move |b| [i, a, Val::i8(b)]));
+            check(&src, 1, &[strict, inclusive], cases);
         }
     }
 
