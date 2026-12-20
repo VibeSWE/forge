@@ -113,9 +113,6 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Call-slot (`sret`) elision and slot merging first: forwarding would turn
     // reads of the final destination into reads of the temporary and keep it alive.
     let mut changed = has_slot_to_slot && has_sret_call && elide_call_slots(f, cx);
-    if has_sret_copy && has_sret_call && elide_sret_call_slots(f, cx) {
-        changed = true;
-    }
     if changed {
         crate::alias::forget_shared();
     }
@@ -2104,165 +2101,16 @@ fn sret_access_overlaps(f: &Function, i: Inst, derived: &[bool], sret: Value, ra
     }
 }
 
-/// `call @g(sret = &ss, ...); [mid]; memcpy(sret, &ss, sizeof(ss))` becomes
-/// `call @g(sret = sret, ...); [mid]` when `sret` is `f`'s own `StructReturn`
-/// parameter, does not escape, is untouched across `[0, len)` between `call`
-/// and `mc`, and every path from `call` reaches `mc` without unwinding
-/// (`wave27_memory_avx_memops_and_copies.lean` §4 `T4_2_elide_sret_call_slot_sound`, `C4_2`).
-fn elide_sret_call_slots(f: &mut Function, cx: &PassCtx) -> bool {
-    let Some(sret) = func_sret_param(f) else { return false };
-    let Some(derived) = collect_sret_derived(f, sret) else { return false };
-    let mut cands: Vec<(Block, u32, Inst)> = Vec::new();
-    for &b in &f.layout {
-        for (k, &i) in f.block_insts(b).iter().enumerate() {
-            if let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(i)
-                && let Some(len) = const_len(f, n)
-                && let (Base::Slot(ss), 0) = decompose(f, s, 0)
-                && len == u64::from(f.slots[ss.index()].size)
-                && f.slots[ss.index()].align < 16
-                && decompose(f, d, 0) == (Base::Val(sret), 0)
-            {
-                cands.push((b, k as u32, i));
-            }
-        }
-    }
-    if cands.is_empty() {
-        return false;
-    }
-    let ana = crate::util::analyses_rpo(f);
-    let cfg = &ana.cfg;
-    let (_, slot_of) = AliasInfo::slots(f);
-    let slot = |f: &Function, v: Value| slot_of.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
-    let ns = f.slots.len();
-    let mut is_src = BitSet::new(ns);
-    for &(_, _, i) in &cands {
-        let InstData::MemOp { args: [_, s, _], .. } = *f.inst(i) else { unreachable!() };
-        if let (Base::Slot(ss), _) = decompose(f, s, 0) {
-            is_src.insert(ss.index());
-        }
-    }
-    let mut src_uses: Vec<SmallVec<[(Block, u32, Inst); 3]>> = vec![SmallVec::new(); ns];
-    let mut src_too_many = BitSet::new(ns);
-    for &b in &f.layout {
-        for (k, &i) in f.block_insts(b).iter().enumerate() {
-            let d = f.inst(i);
-            match d {
-                InstData::StackAddr { .. } | InstData::Iconst { .. } | InstData::Lifetime { .. } => continue,
-                InstData::Binary { .. } | InstData::Unary { op: UnaryOp::NonNull, .. }
-                    if slot(f, f.first_result(i)).is_valid() =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
-            f.for_each_arg(i, |v| {
-                let s = slot(f, v);
-                if s.is_valid() && is_src.contains(s.index()) && src_uses[s.index()].last() != Some(&(b, k as u32, i)) {
-                    if src_uses[s.index()].len() < 3 {
-                        src_uses[s.index()].push((b, k as u32, i));
-                    } else {
-                        src_too_many.insert(s.index());
-                    }
-                }
-            });
-        }
-    }
-    let mut changed = false;
-    let mut removed: Vec<Inst> = Vec::new();
-    let mut rewrites: Vec<(Inst, usize, Value)> = Vec::new();
-    let mut touched_blocks: Vec<Block> = Vec::new();
-    'cand: for &(b, mpos, mc) in &cands {
-        let InstData::MemOp { args: [d, src, n], .. } = *f.inst(mc) else { unreachable!() };
-        let len = const_len(f, n).unwrap();
-        let (Base::Slot(ss), 0) = decompose(f, src, 0) else { continue };
-        if src_too_many.contains(ss.index()) {
-            continue;
-        }
-        let uses = &src_uses[ss.index()];
-        if uses.len() != 2 {
-            continue;
-        }
-        let (cb, cpos, call) = if uses[0].2 == mc {
-            uses[1]
-        } else if uses[1].2 == mc {
-            uses[0]
-        } else {
-            continue;
-        };
-        let InstData::Call { callee, args } = *f.inst(call) else { continue };
-        let params = &cx.decls.func(callee).sig.params;
-        let Some(sret_idx) = params.iter().position(|p| p.purpose == ArgPurpose::StructReturn) else {
-            continue;
-        };
-        let arg_list = f.list(args);
-        if sret_idx >= arg_list.len() || decompose(f, arg_list[sret_idx], 0) != (Base::Slot(ss), 0) {
-            continue;
-        }
-        for (idx, &av) in arg_list.iter().enumerate() {
-            if derived[f.resolve(av).index()] || (idx != sret_idx && slot(f, av) == ss) {
-                continue 'cand;
-            }
-        }
-        if slot(f, d) == ss || slot(f, n) == ss {
-            continue;
-        }
-        // Straight-line single-successor chain from `cb` to `b` (no side/unwind exits).
-        let mut chain: SmallVec<[Block; 8]> = SmallVec::new();
-        chain.push(cb);
-        let mut cur = cb;
-        while cur != b {
-            let succs = cfg.succs(cur);
-            if succs.len() != 1 || chain.len() > 32 || chain.contains(&succs[0]) {
-                continue 'cand;
-            }
-            cur = succs[0];
-            chain.push(cur);
-        }
-        if cb == b && cpos >= mpos {
-            continue;
-        }
-        for (ci, &blk) in chain.iter().enumerate() {
-            let insts = f.block_insts(blk);
-            let from = if ci == 0 { cpos as usize + 1 } else { 0 };
-            let to = if ci + 1 == chain.len() { mpos as usize } else { insts.len() };
-            for &mi in &insts[from..to] {
-                if matches!(f.inst(mi), InstData::Invoke { .. } | InstData::Trap { .. }) {
-                    continue 'cand;
-                }
-                if sret_access_overlaps(f, mi, &derived, sret, 0, len) {
-                    continue 'cand;
-                }
-            }
-        }
-        rewrites.push((call, sret_idx, sret));
-        removed.push(mc);
-        if !touched_blocks.contains(&b) {
-            touched_blocks.push(b);
-        }
-        changed = true;
-        break;
-    }
-    if !changed {
-        return false;
-    }
-    for (call, sret_idx, nv) in rewrites {
-        crate::thread::clone_lists(f, call);
-        if let InstData::Call { args, .. } = *f.inst(call) {
-            f.pool[args.start as usize + sret_idx] = nv;
-        }
-    }
-    for b in touched_blocks {
-        f.blocks[b.index()].insts.retain(|i| !removed.contains(i));
-    }
-    true
-}
-
 /// Direct `sret` multi-exit slot merge: when a non-escaping write-only slot `ss`
-/// is copied out to `(sret + off, len)` on EVERY exit reachable from any write
-/// to `ss`, and no other instruction in `f` touches `sret` overlapping
-/// `[off, off + len)`, rewrite all writes to `ss` directly to `sret + off`
-/// (stripping `STACK`/`ALIGNED`/`ALIGN16`) and delete every copy-out
-/// (`wave27_memory_avx_memops_and_copies.lean` §4 `T4_3_merge_sret_multi_exit_sound`, `C4_3`).
+/// is copied out to `(sret + off, len)` on every normal CFG path from any write
+/// to `ss` (acyclic DAG, no local `Invoke`/`Trap`/`Return` before a copy-out, and
+/// no writes or copy-outs reachable after a copy-out), and no other instruction in
+/// `f` touches `sret` overlapping `[off, off + len)`, rewrite all writes to `ss`
+/// directly to `sret + off` (stripping `STACK`/`ALIGNED`/`ALIGN16`) and delete
+/// every copy-out. Plain `Call`s may unwind out of `f`; this relies on the
+/// `StructReturn` `noalias` + `dead_on_unwind` contract (modelled explicitly as
+/// `SretDeadOnUnwindRefines` in `wave27_memory_avx_memops_and_copies.lean` §4
+/// `T4_3_merge_sret_multi_exit_sound`, `C4_2`, `C4_3`, `C4_4`).
 fn merge_sret_slots(f: &mut Function) -> bool {
     let mut any = false;
     for _ in 0..4 {
@@ -2458,9 +2306,11 @@ fn merge_sret_slots_once(f: &mut Function) -> bool {
                 }
             }
         }
-        // Must-reach-`copy_out` DAG check (`C4_3_non_copying_exit_breaks_merge_sret`):
-        // from every block writing `ss`, every forward path must hit a `copy_out`
-        // without cycling, unwinding (`Invoke`), trapping, or returning.
+        // Must-reach-`copy_out` DAG check (`T4_3_merge_sret_multi_exit_sound`, `C4_2`, `C4_4`):
+        // from every block writing `ss`, every normal CFG path must hit a `copy_out`
+        // without cycling, entering a local landing pad (`Invoke`), trapping, or
+        // returning. Plain `Call`s may unwind out of `f`; under Rust's `StructReturn`
+        // `noalias` + `dead_on_unwind` contract, unwinding leaves `sret` unobservable.
         let is_bad_mid = |i: Inst| {
             matches!(
                 f.inst(i),
@@ -3621,69 +3471,6 @@ block0(x: i64):
     }
 
     #[test]
-    fn wave27_elide_sret_call_slot_and_guard() {
-        // Positive (T4_2): `call @mk(ss0); memcpy(sret, ss0, 64)` -> `call @mk(sret)`.
-        let pos = r#"
-func @mk(ptr sret, i64) local {
-block0(out: ptr, x: i64):
-  store x, out
-  y = iadd x, x
-  store y, out+8
-  return
-}
-func @forward_sret(ptr sret, i64) local {
-  ss0 = slot 64 align 8
-block0(sret: ptr, x: i64):
-  p = stack_addr ss0
-  call @mk(p, x)
-  n64 = iconst.i64 64
-  memcpy sret, p, n64
-  return
-}
-func @driver(i64) -> i64 export {
-  ss0 = slot 64 align 8
-block0(x: i64):
-  out = stack_addr ss0
-  call @forward_sret(out, x)
-  a = load.i64 out
-  b = load.i64 out+8
-  r = iadd a, b
-  return r
-}
-"#;
-        let (orig, opt, changed) = optimize_func(pos, "forward_sret");
-        assert!(changed);
-        assert_eq!(copies(&opt, "forward_sret"), 0, "sret call-slot copy should be elided");
-        let id = orig.decls.func_by_name("driver").unwrap();
-        for x in [0i64, 7, -13] {
-            let exp = run_outcome(&orig, id, &[Val::i64(x)], 1000);
-            assert!(exp.result.is_ok());
-            check_refines(&exp, &run_outcome(&opt, id, &[Val::i64(x)], 1000)).unwrap();
-        }
-
-        // Negative (C4_2): reading `sret` between `call @mk(ss0)` and `memcpy(sret, ss0, 64)` blocks elision.
-        let neg = r#"
-func @mk(ptr sret, i64) local {
-block0(out: ptr, x: i64):
-  store x, out
-  return
-}
-func @mid_reads_sret(ptr sret, i64) -> i64 local {
-  ss0 = slot 64 align 8
-block0(sret: ptr, x: i64):
-  p = stack_addr ss0
-  call @mk(p, x)
-  old = load.i64 sret
-  n64 = iconst.i64 64
-  memcpy sret, p, n64
-  return old
-}
-"#;
-        let (_, opt_neg, _) = optimize_func(neg, "mid_reads_sret");
-        assert_eq!(copies(&opt_neg, "mid_reads_sret"), 1, "reading sret before memcpy must block elision (C4_2)");
-    }
-
-    #[test]
     fn wave27_merge_sret_multi_exit_and_guard() {
         // Positive (T4_3): multi-exit `sret + 8` copy-outs eliminate both memcpys and write directly to `sret + 8`.
         let pos = r#"
@@ -3743,7 +3530,7 @@ block0(cond: i64, x: i64):
             }
         }
 
-        // Negative (C4_3): an exit that does NOT copy `ss0` to `sret` blocks `merge_sret_slots`.
+        // Negative (C4_2): an exit that does NOT copy `ss0` to `sret` blocks `merge_sret_slots`.
         // Use two copying exits plus one non-copying exit so `build_in_place` (which only
         // handles single-copy-out slots by sinking) also stays out of the way.
         let neg = r#"
@@ -3768,6 +3555,24 @@ block4:
 }
 "#;
         let (_, opt_neg, _) = optimize_func(neg, "partial_exit");
-        assert_eq!(copies(&opt_neg, "partial_exit"), 2, "non-copying exit must block merge_sret_slots (C4_3)");
+        assert_eq!(copies(&opt_neg, "partial_exit"), 2, "non-copying exit must block merge_sret_slots (C4_2)");
+
+        // Negative (C4_3): a write to `ss0` reachable after `copy_out` blocks `merge_sret_slots`.
+        let post_write = r#"
+func @post_copy_write(ptr sret, i64, i64) local {
+  ss0 = slot 32 align 8
+block0(sret: ptr, x: i64, y: i64):
+  p = stack_addr ss0
+  store x, p
+  n32 = iconst.i64 32
+  memcpy sret, p, n32
+  jump block1
+block1:
+  store y, p
+  return
+}
+"#;
+        let (_, opt_pw, _) = optimize_func(post_write, "post_copy_write");
+        assert_eq!(copies(&opt_pw, "post_copy_write"), 1, "post-copy write must block merge_sret_slots (C4_3)");
     }
 }

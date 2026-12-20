@@ -5628,7 +5628,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             || lc.has_v256_call_ret
             || lc.has_v512_call_ret
             || edit_uses_ymm_any
-            || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm, lc.avx, lc.avx2)));
+            || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm, lc.avx, lc.avx2, lc.min_size)));
     let depth = locals + 8 * saved.len() as u64;
     if depth > X86_FRAME_MAX {
         fp_bias = 0;
@@ -7825,7 +7825,16 @@ fn emit_body(
                 em.emit_inst(&mi, next, &plan.pre_forward, &lc.jt_targets, flags_live)?;
                 em.update_zero_after_inst(&mi);
                 if track_dirty {
-                    em.dirty_upper = step_dirty_upper(em.dirty_upper, &mi, em.infos, wide, em.frame.avx, em.frame.avx2, em.frame.win64);
+                    em.dirty_upper = step_dirty_upper(
+                        em.dirty_upper,
+                        &mi,
+                        em.infos,
+                        wide,
+                        em.frame.avx,
+                        em.frame.avx2,
+                        em.min_size,
+                        em.frame.win64,
+                    );
                 }
             }
             while pek < pb.edits.len() {
@@ -8404,7 +8413,16 @@ fn emit_body(
                 em.update_zero_after_inst(&mi);
             }
             if track_dirty {
-                em.dirty_upper = step_dirty_upper(em.dirty_upper, &mi, em.infos, wide, em.frame.avx, em.frame.avx2, em.frame.win64);
+                em.dirty_upper = step_dirty_upper(
+                    em.dirty_upper,
+                    &mi,
+                    em.infos,
+                    wide,
+                    em.frame.avx,
+                    em.frame.avx2,
+                    em.min_size,
+                    em.frame.win64,
+                );
             }
             if em.frame.win64 && matches!(mi, MInst::Call { .. } | MInst::CallInd { .. } | MInst::CallIndMem { .. }) {
                 // The Windows unwinder classifies a caller by its return PC.
@@ -8822,7 +8840,8 @@ fn compute_zero_xmms_in(
 }
 
 /// Abstract 1-bit `dirty_upper` transfer function (`agent_03_x86_frames.lean` §3).
-fn step_dirty_upper(dirty: bool, mi: &MInst, infos: &[CallInfo], wide: bool, avx: bool, avx2: bool, win64: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn step_dirty_upper(dirty: bool, mi: &MInst, infos: &[CallInfo], wide: bool, avx: bool, avx2: bool, min_size: bool, win64: bool) -> bool {
     match *mi {
         MInst::Call { info, .. } | MInst::CallInd { info, .. } | MInst::CallIndMem { info, .. } => {
             let ci = &infos[info as usize];
@@ -8837,7 +8856,7 @@ fn step_dirty_upper(dirty: bool, mi: &MInst, infos: &[CallInfo], wide: bool, avx
                 dirty
             }
         }
-        _ => dirty || inst_uses_ymm(mi, wide, avx, avx2),
+        _ => dirty || inst_uses_ymm(mi, wide, avx, avx2, min_size),
     }
 }
 
@@ -8881,7 +8900,16 @@ fn compute_dirty_upper(lc: &LowerCtx, ec: &mut EmitCtx, frame: &Frame) {
                 if dead_inst.get(i as usize).copied().unwrap_or(false) {
                     continue;
                 }
-                dirty = step_dirty_upper(dirty, &lc.insts[i as usize], &lc.call_infos, wide, frame.avx, frame.avx2, frame.win64);
+                dirty = step_dirty_upper(
+                    dirty,
+                    &lc.insts[i as usize],
+                    &lc.call_infos,
+                    wide,
+                    frame.avx,
+                    frame.avx2,
+                    lc.min_size,
+                    frame.win64,
+                );
             }
             if !dirty || mb.end <= mb.start {
                 continue;
@@ -8924,7 +8952,7 @@ fn compute_dirty_upper(lc: &LowerCtx, ec: &mut EmitCtx, frame: &Frame) {
 /// True when `mi` emits at least one `L=1` (256-bit) VEX instruction or
 /// a 512-bit `EVEX` one: either leaves the upper state dirty. `wide`: the
 /// function's vector moves are 256 or 512 bits.
-fn inst_uses_ymm(mi: &MInst, wide: bool, avx: bool, avx2: bool) -> bool {
+fn inst_uses_ymm(mi: &MInst, wide: bool, avx: bool, avx2: bool, min_size: bool) -> bool {
     match *mi {
         MInst::Load { op: LoadOp::V256 | LoadOp::V512, .. }
         | MInst::LoadSymbol { op: LoadOp::V256 | LoadOp::V512, .. }
@@ -8970,22 +8998,23 @@ fn inst_uses_ymm(mi: &MInst, wide: bool, avx: bool, avx2: bool) -> bool {
         | MInst::EvexMaskLoad { ll, .. }
         | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
-        // `mem_inline` copies/zeroes through `ymm` / `zmm` when AVX/wide is enabled,
-        // and broadcasts non-zero `Set` through `ymm` when AVX2 is enabled.
-        MInst::MemInline { kind: MemKind::Copy | MemKind::SetZero, len, .. } => (avx || wide) && len >= 32,
-        MInst::MemInline { kind: MemKind::Set, len, .. } => avx2 && len >= 32,
+        // `mem_inline` copies/zeroes through `ymm` / `zmm` when wide or AVX (not `-Oz`)
+        // is enabled, and broadcasts non-zero `Set` through `ymm` when AVX2 (not `-Oz`) is enabled.
+        MInst::MemInline { kind: MemKind::Copy | MemKind::SetZero, len, .. } => ((avx && !min_size) || wide) && len >= 32,
+        MInst::MemInline { kind: MemKind::Set, len, .. } => avx2 && !min_size && len >= 32,
         _ => false,
     }
 }
 
 /// The bytes one move of an inline copy/zero takes, sized by enabled target
 /// features (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_4_memCopyChunk_legal`):
-/// 64B when `zmm && !no_v512()`, 32B when `avx || ymm || zmm` (using `Frame::xscratch`
-/// when `!ymm && !zmm`), else 16B.
-pub(crate) fn mem_copy_chunk(avx: bool, ymm: bool, zmm: bool) -> u32 {
+/// 64B when `zmm && !no_v512()`, 32B when `ymm || zmm || (avx && !min_size)`
+/// (keeping `-Oz` unchanged on non-YMM functions so no `vzeroupper` is introduced),
+/// else 16B.
+pub(crate) fn mem_copy_chunk(avx: bool, ymm: bool, zmm: bool, min_size: bool) -> u32 {
     if zmm && !crate::no_v512() {
         64
-    } else if avx || ymm || zmm {
+    } else if ymm || zmm || (avx && !min_size) {
         32
     } else {
         16
@@ -15144,7 +15173,7 @@ impl Emitter<'_> {
                         me.sse_m(sse::MOVUPS_ST, x, d(off));
                     }
                 };
-                let widest = mem_copy_chunk(self.frame.avx, self.frame.ymm, self.frame.zmm) as i32;
+                let widest = mem_copy_chunk(self.frame.avx, self.frame.ymm, self.frame.zmm, self.min_size) as i32;
                 let mut off = 0;
                 for w in [64, 32, 16] {
                     while w <= widest && len - off >= w {
@@ -15201,7 +15230,8 @@ impl Emitter<'_> {
             MemKind::Set => {
                 // AVX2 32-byte non-zero memset (`wave27_memory_avx_memops_and_copies.lean` §1 `T1_2b`, `T1_3`):
                 // `src` holds `byte * 0x0101_0101_0101_0101`; broadcast to all 4 qwords of `ymm(xscratch)`.
-                if self.frame.avx2 && len >= 32 {
+                // Skipped under `-Oz` (`min_size`) to avoid introducing `vzeroupper`.
+                if self.frame.avx2 && !self.min_size && len >= 32 {
                     let x = self.frame.xscratch;
                     self.movdq_to_xmm(true, x, src);
                     enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, false, true, 0x59, x, 0, x);
@@ -15247,7 +15277,7 @@ impl Emitter<'_> {
                 // Zero `xscratch` directly (zeroes full XMM/YMM/ZMM width under AVX/AVX-512)
                 // and emit widest vector stores + overlapping tail (`wave4_memops_and_opts.lean` §2).
                 let x = self.frame.xscratch;
-                let widest = mem_copy_chunk(self.frame.avx, self.frame.ymm, self.frame.zmm) as i32;
+                let widest = mem_copy_chunk(self.frame.avx, self.frame.ymm, self.frame.zmm, self.min_size) as i32;
                 if widest == 64 && len >= 64 {
                     self.vconst512(x, [0; 8]);
                 } else {
@@ -20202,7 +20232,7 @@ block0:
             lc.insts[3],
             MInst::Store { op: StoreOp::V256, rs, mem: AMode::Base { base: b, disp: 0 } } if rs == z && b == base
         ));
-        assert!(inst_uses_ymm(&lc.insts[3], false, true, true));
+        assert!(inst_uses_ymm(&lc.insts[3], false, true, true, false));
 
         // Negative (C2_1): aliasing StoreImm between V128 zero stores blocks merge.
         let mut lc_alias = make_lc(
@@ -20274,6 +20304,17 @@ block0:
         let zbytes = encode_inst_avx(&z64, false, false, false).unwrap();
         let z_cnt = zbytes.windows(3).filter(|w| w == &[0xC5, 0x7C, 0x11]).count();
         assert_eq!(z_cnt, 2, "64B AVX SetZero should emit 2x 32B stores: {zbytes:02x?}");
+
+        // Under `-Oz` (`min_size = true`) on a non-YMM function, AVX memops stay 16B and do not dirty YMM.
+        assert_eq!(mem_copy_chunk(true, false, false, true), 16);
+        assert_eq!(mem_copy_chunk(true, true, false, true), 32);
+        let c32 = MInst::MemInline { kind: MemKind::Copy, dst: rr(RDI), src: rr(RSI), len: 32 };
+        let s32 = MInst::MemInline { kind: MemKind::Set, dst: rr(RDI), src: rr(RSI), len: 32 };
+        let z32 = MInst::MemInline { kind: MemKind::SetZero, dst: rr(RDI), src: rr(RAX), len: 32 };
+        assert!(!inst_uses_ymm(&c32, false, true, true, true));
+        assert!(!inst_uses_ymm(&s32, false, true, true, true));
+        assert!(!inst_uses_ymm(&z32, false, true, true, true));
+        assert!(inst_uses_ymm(&c32, true, true, true, true));
     }
 
 }
