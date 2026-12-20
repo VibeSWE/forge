@@ -70,6 +70,7 @@ pub mod promote;
 pub mod reassoc;
 pub mod rangever;
 pub mod rotate;
+pub mod scale_iv;
 mod bump;
 pub mod sink;
 pub mod slp;
@@ -179,6 +180,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "peel", run: peel::run },
     Pass { name: "guarded_args", run: guarded_args::run },
     Pass { name: "merge_steps", run: merge_steps::run },
+    Pass { name: "scale_iv", run: scale_iv::run },
     Pass { name: "rewalk", run: rewalk::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
@@ -365,7 +367,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "scale_iv" => Self::Loop,
             "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -692,6 +694,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "sink",
             "guarded_args",
             "merge_steps",
+            "scale_iv",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
@@ -820,7 +823,7 @@ pub(crate) fn options() -> &'static Options {
                 is_heapfwd: name == "heapfwd",
                 dirties_slots: !matches!(
                     name,
-                    "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv"
+                    "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv" | "scale_iv"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
                         | "bump" | "rotate" | "countdown" | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes"
                 ),
@@ -833,7 +836,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_mem: !matches!(
                     name,
-                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
+                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "scale_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
                         | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
@@ -841,7 +844,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_heap: !matches!(
                     name,
-                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
+                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "scale_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
                         | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
@@ -855,7 +858,7 @@ pub(crate) fn options() -> &'static Options {
                 cfg_preserving: matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv" | "scale_iv"
                         | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm" | "countdown"
                 ),

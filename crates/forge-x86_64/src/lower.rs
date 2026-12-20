@@ -199,6 +199,8 @@ pub struct LowerCtx {
     /// or a preferred emission order.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// IR block index of each natural loop's header (`li.loops[l].header`).
+    pub(crate) loop_header: Vec<u32>,
     /// Per-loop PGO execution count of the loop header (`empty` without PGO).
     pub(crate) loop_pgo: Vec<u64>,
     /// Function PGO entry count (`None` without PGO).
@@ -816,6 +818,7 @@ impl<'a> Lower<'a> {
         c.emit_seq.clear();
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_header.clear();
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
         c.opt_size = f.opt_size != forge_ir::OptSize::None;
@@ -1206,6 +1209,7 @@ impl<'a> Lower<'a> {
                 let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
                 self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
                 self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+                self.c.loop_header.extend(li.loops.iter().map(|l| l.header.index() as u32));
                 if !f.pgo_block_counts.is_empty() {
                     self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
                 }

@@ -48,6 +48,7 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod backedge_layout;
 mod call_sink;
 mod edge_hoist;
 mod shrink_wrap;
@@ -654,6 +655,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         // Calls on the rare side of a loop branch go to the end.
         if call_sink::enabled() && lc.has_emit_order {
             call_sink::sink(lc, &ec.forward);
+        }
+        // Single-predecessor innermost-loop back-edge split blocks go right
+        // before their header so they fall through with zero `jmp`.
+        if backedge_layout::enabled() && lc.has_emit_order {
+            backedge_layout::place(lc, &ec.forward, ec.tails_from);
         }
     }
     // One reverse walk per block, including through long runs of loads and
@@ -2753,6 +2759,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     };
     let mut want: Vec<u32> = Vec::with_capacity(n);
     let mut phase: Vec<u32> = vec![0u32; n];
+    let mut jcc_pinned: Vec<bool> = vec![false; n];
     for (i, &(t, end)) in merged.iter().enumerate() {
         if end - t <= 32 && !calls_in(t, end) {
             want.push(32);
@@ -2779,6 +2786,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
                 if haz0 != haz16 {
                     w = 32;
                     phase[i] = if haz0 { 16 } else { 0 };
+                    jcc_pinned[i] = true;
                 }
             }
             want.push(w);
@@ -2805,8 +2813,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             // Match `.p2align 5, , 15` on fallthrough loop entries: emitting
             // 16..31 bytes (2-3 NOPs) on a hot fallthrough entry path (such as
             // an inner loop inside an outer loop) costs more retired NOPs than
-            // aligning to 16 bytes.
-            if w == 32 && phase[i] == 0 && header_falls_in[i] && pad > 15 {
+            // aligning to 16 bytes — EXCEPT when `jcc_pinned[i]` chose `phase == 0`
+            // specifically to avoid landing the backedge JCC on a 32-byte boundary!
+            if w == 32 && phase[i] == 0 && !jcc_pinned[i] && header_falls_in[i] && pad > 15 {
                 w = 16;
                 pad = (16 - (t & 15)) & 15;
             }
