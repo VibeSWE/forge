@@ -10,6 +10,9 @@
 //! guarantees. Debugging knobs (environment variables, read once):
 //! * `FORGE_VERIFY_EACH_PASS=1`: run the verifier after every pass and panic
 //!   naming the offending pass.
+//! * `FORGE_POOL_REPORT=<file>`: append `phase<TAB>function` to the file
+//!   whenever a release build gives a shared operand list or switch table a
+//!   private copy after a phase (debug builds panic instead).
 //! * `FORGE_OPT_DISABLE=pass1,pass2`: skip passes (bisecting miscompiles).
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
@@ -744,6 +747,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
 
 pub(crate) struct Options {
     pub verify_each: bool,
+    /// `FORGE_POOL_REPORT=<file>`: append a line naming the phase and the
+    /// function whenever a release build had to give a shared pool entry a
+    /// copy of its own (see [`own_pool_entries`]).
+    pub pool_report: Option<String>,
     pub disabled: Vec<String>,
     pub print_after: Option<String>,
     /// Only print functions whose name contains this (`FORGE_PRINT_FUNC`).
@@ -900,6 +907,7 @@ pub(crate) fn options() -> &'static Options {
         });
         Options {
             verify_each: env("FORGE_VERIFY_EACH_PASS").is_some_and(|s| s != "0"),
+            pool_report: env("FORGE_POOL_REPORT"),
             disabled,
             print_after: env("FORGE_PRINT_AFTER"),
             print_func: env("FORGE_PRINT_FUNC"),
@@ -1020,6 +1028,9 @@ fn run_pass_at(
     may_have_invoke: bool,
 ) -> bool {
     let name = PASSES[idx].name;
+    if run_body {
+        own_pass_input(func, name, cx.decls);
+    }
     let t0 = opts.time.then(Instant::now);
     let mut changed = run_body && (PASSES[idx].run)(func, cx);
     // Instructions a pass left after an invoking call run on the normal
@@ -1044,6 +1055,11 @@ fn run_pass_at(
     if opts.print_after.as_deref().is_some_and(|p| p == name || p == "all") && opts.prints(&func.name) {
         eprintln!("; after {name}\n{}", forge_ir::print::function_to_string(func, Some(cx.decls)));
     }
+    // Release builds give the next pass's input owners instead
+    // (`own_pass_input`), and the pipeline's output ([`run_pipeline`]).
+    if changed && (cfg!(debug_assertions) || opts.verify_each) {
+        own_pool_entries(func, name, cx.decls);
+    }
     if opts.verify_each {
         if let Some((b, i, v)) = util::find_aliased_operand(func) {
             panic!("forge-opt: pass `{name}` left aliased operand {v} in {i} ({b}) of {}", func.name);
@@ -1056,6 +1072,76 @@ fn run_pass_at(
         }
     }
     changed
+}
+
+/// Pool ownership (`forge_ir::verify::check_pool_ownership`) after `phase`
+/// changed `func`: no two laid-out instructions share an operand list or a
+/// switch table, so the next pass may rewrite either in place
+/// ([`Function::map_args`], [`Function::for_each_dest_mut`], [`util::edge_mut`])
+/// without changing the other. Debug builds and `FORGE_VERIFY_EACH_PASS`
+/// panic naming the phase that left a shared entry (every creator gives
+/// copies their own lists, see [`Function::copy_inst_data`]); release
+/// builds give such an entry a private copy, which leaves every operand's
+/// value unchanged (`wave28_pools_no_sharing.lean`:
+/// `unshare_preserves_denote`).
+pub(crate) fn own_pool_entries(func: &mut Function, phase: &str, decls: &ModuleDecls) {
+    if cfg!(debug_assertions) || options().verify_each {
+        if let Some(msg) = func.first_shared_pool_entry() {
+            panic!(
+                "forge-opt: `{phase}` left a shared pool entry in {}: {msg}\n{}",
+                func.name,
+                forge_ir::print::function_to_string(func, Some(decls))
+            );
+        }
+    } else {
+        own_pipeline_input(func, phase);
+    }
+}
+
+/// Gives every shared pool entry of `func` a private copy, in every build:
+/// what a pipeline starts from (the frontend's, the text and binary
+/// readers', a module phase's bodies) need not have been checked yet. The
+/// values every operand reads are unchanged
+/// (`wave28_pools_no_sharing.lean`: `unshare_preserves_denote`,
+/// `unshare_owned`).
+pub(crate) fn own_pipeline_input(func: &mut Function, phase: &str) {
+    if func.unshare_pool_entries()
+        && let Some(path) = &options().pool_report
+    {
+        use std::io::Write;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(out, "{phase}\t{}", func.name);
+        }
+    }
+}
+
+/// Pool ownership of what pass `name` is about to rewrite. A pass may run
+/// another one in its body (`loop_unswitch` and `peel` run `cfg_simplify`,
+/// `loop_vectorize` runs `instcombine`), and code between passes may change
+/// the function too: the check after a pass does not see what such code
+/// left. Debug builds and `FORGE_VERIFY_EACH_PASS` panic; release builds
+/// give every shared entry a copy of its own, so no pass ever rewrites a
+/// list or a table another instruction reads.
+pub(crate) fn own_pass_input(func: &mut Function, name: &str, decls: &ModuleDecls) {
+    if cfg!(debug_assertions) || options().verify_each {
+        if let Some(msg) = func.first_shared_pool_entry() {
+            panic!(
+                "forge-opt: pass `{name}` was handed a shared pool entry in {} (left by the pass that runs it, or by code between passes): {msg}\n{}",
+                func.name,
+                forge_ir::print::function_to_string(func, Some(decls))
+            );
+        }
+    } else {
+        own_pipeline_input(func, name);
+    }
+}
+
+/// [`own_pool_entries`] on every body of `module` after a module phase.
+pub(crate) fn own_module_pool_entries(module: &mut Module, phase: &str) {
+    let decls = &module.decls;
+    for f in module.bodies.iter_mut().flatten() {
+        own_pool_entries(f, phase, decls);
+    }
 }
 
 /// Runs a list of passes in order. A pass is skipped when it already ran
@@ -1111,6 +1197,7 @@ fn run_pipeline(
     if opts.time {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
+    own_pipeline_input(func, "pipeline input");
     let mut epoch = 0u32;
     let mut non_dce_epoch = 0u32;
     let mut cse_clean_non_dce = u32::MAX;
@@ -1448,6 +1535,8 @@ fn run_pipeline(
             }
         }
     }
+    // What the last pass left (release builds check pass inputs only).
+    own_pipeline_input(func, "pipeline output");
     out_clean
 }
 
@@ -1544,6 +1633,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         let t0 = timing.then(Instant::now);
         switch_lut::run(module);
         record("switch_lut(early)", t0);
+        own_module_pool_entries(module, "switch_lut(early)");
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (early): {e}"));
         }
@@ -1551,11 +1641,13 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
     let t0 = timing.then(Instant::now);
     inline::optimize_module_staged(module, level, after_inline, false, policy);
     record("inline+pipelines", t0);
+    own_module_pool_entries(module, "inline+pipelines");
     if level >= OptLevel::O2 {
         if options().switch_lut {
             let t0 = timing.then(Instant::now);
             switch_lut::run(module);
             record("switch_lut(late)", t0);
+            own_module_pool_entries(module, "switch_lut(late)");
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
             }
@@ -1565,6 +1657,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             let t0 = timing.then(Instant::now);
             crc::run(module, level);
             record("crc", t0);
+            own_module_pool_entries(module, "crc");
         }
         if options().const_merge {
             let t0 = timing.then(Instant::now);
@@ -1575,6 +1668,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             let t0 = timing.then(Instant::now);
             cold_outline::run(module);
             record("cold_outline", t0);
+            own_module_pool_entries(module, "cold_outline");
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
             }
@@ -1588,6 +1682,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             let win64 = windows && triple.starts_with("x86_64");
             fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
             record("fastpath", t0);
+            own_module_pool_entries(module, "fastpath");
         }
         // Hot/cold splitting adds cold helper prologues, call stubs, alignment
         // padding, and FDEs. When the root policy is not `-Copt-level=z`
@@ -1606,6 +1701,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
                 let t0 = timing.then(Instant::now);
                 merge_funcs::merge_direct_duplicates(module);
                 record("merge_direct(pre_split)", t0);
+                own_module_pool_entries(module, "merge_direct(pre_split)");
                 if options().verify_each {
                     forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pre-split direct merge: {e}"));
                 }
@@ -1615,6 +1711,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             let split_stats = pgo_split::run(module);
             pgo_did_split = split_stats.funcs_split > 0;
             record("pgo_split", t0);
+            own_module_pool_entries(module, "pgo_split");
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pgo hot/cold splitting: {e}"));
             }
@@ -1623,11 +1720,13 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             let t0 = timing.then(Instant::now);
             merge_funcs::run_sized_inner(module, policy.size_level(), !did_direct_merge || pgo_did_split);
             record("merge_funcs", t0);
+            own_module_pool_entries(module, "merge_funcs");
         }
         if !pgo_gen && options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
             let t0 = timing.then(Instant::now);
             prefix_lut::run(module);
             record("prefix_lut", t0);
+            own_module_pool_entries(module, "prefix_lut");
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("prefix_lut: {e}"));
             }
@@ -1636,10 +1735,12 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             let t0 = timing.then(Instant::now);
             cold_args::run(module);
             record("cold_args", t0);
+            own_module_pool_entries(module, "cold_args");
         }
         let t0 = timing.then(Instant::now);
         sret_promote_and_clean(module, level);
         record("sret_promote", t0);
+        own_module_pool_entries(module, "sret_promote");
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
@@ -1727,3 +1828,6 @@ mod tests_unwind;
 
 #[cfg(test)]
 mod tests_devirt;
+
+#[cfg(test)]
+mod tests_pools;

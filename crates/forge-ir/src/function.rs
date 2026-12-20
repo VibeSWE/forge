@@ -160,6 +160,14 @@ impl OptSize {
     }
 }
 
+/// Whether two non-empty operand lists name a common pool slot.
+#[inline]
+pub fn lists_overlap(a: ValueList, b: ValueList) -> bool {
+    let (a0, a1) = (u64::from(a.start), u64::from(a.start) + u64::from(a.len));
+    let (b0, b1) = (u64::from(b.start), u64::from(b.start) + u64::from(b.len));
+    a.len != 0 && b.len != 0 && a0 < b1 && b0 < a1
+}
+
 /// A function body in SSA form.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Function {
@@ -528,8 +536,16 @@ impl Function {
     // ---------------------------------------------------------- instructions
 
     /// Creates an instruction with results of the given types. The
-    /// instruction is not placed in any block.
+    /// instruction is not placed in any block. The two edges of a `Brif` or
+    /// `Invoke` given one argument list get a list each (pool ownership,
+    /// see [`Function::first_shared_pool_entry`]).
     pub fn make_inst(&mut self, data: InstData, result_tys: &[Type]) -> Inst {
+        let mut data = data;
+        if let InstData::Brif { then_dest: x, else_dest: y, .. } | InstData::Invoke { normal: x, unwind: y, .. } = &mut data
+            && lists_overlap(x.args, y.args)
+        {
+            y.args = self.copy_list(y.args);
+        }
         let inst = Inst::new(self.insts.len());
         self.insts.push(data);
         let first = self.values.len() as u32;
@@ -629,6 +645,198 @@ impl Function {
 
     pub fn block_call(&mut self, block: Block, args: &[Value]) -> BlockCall {
         BlockCall { block, args: self.make_list(args) }
+    }
+
+    // --------------------------------------------------- pool ownership
+
+    /// The pool-ownership invariant ([`crate::verify::check_pool_ownership`]):
+    /// every operand list of a laid-out instruction (call and return
+    /// arguments, the arguments of each branch edge, each switch case and
+    /// default included) owns its pool slots, and every laid-out `Switch`
+    /// owns its table. Two instructions that shared a list or a table would
+    /// both change when a pass rewrites one of them in place
+    /// ([`Function::map_args`], [`Function::list_mut`],
+    /// [`Function::for_each_dest_mut`]). Returns the first violation, in
+    /// layout order.
+    pub fn first_shared_pool_entry(&self) -> Option<String> {
+        let mut slots = BitSet::new(self.pool.len());
+        let mut tables = BitSet::new(self.switches.len());
+        for &b in &self.layout {
+            for &i in &self.blocks[b.index()].insts {
+                let mut bad = None;
+                if let InstData::Switch { table, .. } = self.insts[i.index()]
+                    && !tables.insert(table.index())
+                {
+                    return Some(format!("{i} in {b} shares switch table {table} with another switch"));
+                }
+                self.for_each_list(i, |l| {
+                    if bad.is_none() {
+                        bad = (l.start..l.start + l.len).find(|&k| !slots.insert(k as usize));
+                    }
+                });
+                if let Some(k) = bad {
+                    return Some(format!("{i} in {b} shares value-list pool slot {k} with another operand list"));
+                }
+            }
+        }
+        None
+    }
+
+    /// Re-establishes the pool-ownership invariant (see
+    /// [`Function::first_shared_pool_entry`]): an operand list that names a
+    /// pool slot an earlier list (in layout order) already names gets a
+    /// private copy of its values, and a `Switch` whose table an earlier
+    /// switch already names gets a private copy of the table (whose lists
+    /// are then copied the same way). The values every operand reads are
+    /// unchanged. Returns whether anything was copied. Readers of bodies
+    /// from outside (text, wire, caches) call it, so passes only ever see
+    /// owned lists.
+    pub fn unshare_pool_entries(&mut self) -> bool {
+        let (n, nt) = (self.pool.len(), self.switches.len());
+        let mut slots = BitSet::new(n);
+        let mut tables = BitSet::new(nt);
+        let mut changed = false;
+        // Claims `l`'s slots; returns a private copy if one was taken.
+        let mut own = |f: &mut Function, l: ValueList| -> Option<ValueList> {
+            let (s, e) = (l.start as usize, l.start as usize + l.len as usize);
+            // Lists appended by this walk are past `n` and owned already
+            // (an out-of-range list is `check_indices`' to report).
+            if s >= n || e > n || (s..e).all(|k| !slots.contains(k)) {
+                (s.min(n)..e.min(n)).for_each(|k| {
+                    slots.insert(k);
+                });
+                return None;
+            }
+            let start = f.pool.len() as u32;
+            f.pool.extend_from_within(s..e);
+            Some(ValueList { start, len: l.len })
+        };
+        for bi in 0..self.layout.len() {
+            let b = self.layout[bi];
+            for ii in 0..self.blocks[b.index()].insts.len() {
+                let i = self.blocks[b.index()].insts[ii];
+                let mut data = self.insts[i.index()];
+                let mut copied = false;
+                match &mut data {
+                    InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => {
+                        if let Some(l) = own(self, *args) {
+                            *args = l;
+                            copied = true;
+                        }
+                    }
+                    InstData::Jump { dest } => {
+                        if let Some(l) = own(self, dest.args) {
+                            dest.args = l;
+                            copied = true;
+                        }
+                    }
+                    InstData::Brif { then_dest: x, else_dest: y, .. } | InstData::Invoke { normal: x, unwind: y, .. } => {
+                        for d in [x, y] {
+                            if let Some(l) = own(self, d.args) {
+                                d.args = l;
+                                copied = true;
+                            }
+                        }
+                    }
+                    InstData::Switch { table, .. } => {
+                        // Tables copied by this walk are past `nt` and owned already.
+                        if table.index() < nt && !tables.insert(table.index()) {
+                            *table = self.create_switch(self.switches[table.index()].clone());
+                            copied = true;
+                        }
+                        let t = table.index();
+                        for k in 0..=self.switches[t].cases.len() {
+                            let l = self.switches[t].cases.get(k).map_or(self.switches[t].default.args, |c| c.1.args);
+                            if let Some(nl) = own(self, l) {
+                                match self.switches[t].cases.get_mut(k) {
+                                    Some(c) => c.1.args = nl,
+                                    None => self.switches[t].default.args = nl,
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if copied {
+                    self.insts[i.index()] = data;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// A private copy of the list `l`: the same values in new pool slots.
+    /// (`wave28_pools_no_sharing.lean`: `privatize_preserves_denote`.)
+    #[inline]
+    pub fn copy_list(&mut self, l: ValueList) -> ValueList {
+        if l.is_empty() {
+            return ValueList::EMPTY;
+        }
+        let start = self.pool.len() as u32;
+        self.pool.extend_from_within(l.start as usize..(l.start + l.len) as usize);
+        ValueList { start, len: l.len }
+    }
+
+    /// A private copy of the edge `bc` (same block, same arguments in new
+    /// pool slots).
+    #[inline]
+    pub fn copy_block_call(&mut self, bc: BlockCall) -> BlockCall {
+        BlockCall { block: bc.block, args: self.copy_list(bc.args) }
+    }
+
+    /// `data` with private copies of its operand lists and of its switch
+    /// table (whose lists are copied too). A pass that places a copy of an
+    /// existing instruction (duplication, unswitching, merging) uses it, so
+    /// the copy and the original own disjoint pool entries (see
+    /// [`Function::first_shared_pool_entry`]). Instructions without lists
+    /// come back unchanged.
+    pub fn copy_inst_data(&mut self, data: InstData) -> InstData {
+        let mut d = data;
+        match &mut d {
+            InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => {
+                *args = self.copy_list(*args)
+            }
+            InstData::Jump { dest } => *dest = self.copy_block_call(*dest),
+            InstData::Brif { then_dest: x, else_dest: y, .. } | InstData::Invoke { normal: x, unwind: y, .. } => {
+                *x = self.copy_block_call(*x);
+                *y = self.copy_block_call(*y);
+            }
+            InstData::Switch { table, .. } => *table = self.copy_switch(*table),
+            _ => {}
+        }
+        d
+    }
+
+    /// A new table with the cases and default of `table`, each edge with a
+    /// private copy of its arguments.
+    pub fn copy_switch(&mut self, table: SwitchRef) -> SwitchRef {
+        let mut t = self.switches[table.index()].clone();
+        for c in &mut t.cases {
+            c.1 = self.copy_block_call(c.1);
+        }
+        t.default = self.copy_block_call(t.default);
+        self.create_switch(t)
+    }
+
+    /// Calls `f` with every operand list of `inst` (see
+    /// [`Function::first_shared_pool_entry`]).
+    fn for_each_list(&self, inst: Inst, mut f: impl FnMut(ValueList)) {
+        match &self.insts[inst.index()] {
+            InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => f(*args),
+            InstData::Jump { dest } => f(dest.args),
+            InstData::Brif { then_dest: x, else_dest: y, .. } | InstData::Invoke { normal: x, unwind: y, .. } => {
+                f(x.args);
+                f(y.args)
+            }
+            InstData::Switch { table, .. } => {
+                let t = &self.switches[table.index()];
+                t.cases.iter().for_each(|c| f(c.1.args));
+                f(t.default.args)
+            }
+            _ => {}
+        }
     }
 
     // ------------------------------------------------------------- operands
@@ -936,7 +1144,27 @@ impl Function {
         r
     }
 
+    /// Adds a switch table. Edges given an argument list another edge of the
+    /// table already has get a copy of it (pool ownership, see
+    /// [`Function::first_shared_pool_entry`]).
     pub fn create_switch(&mut self, data: SwitchData) -> SwitchRef {
+        let mut data = data;
+        let mut lists: SmallVec<[ValueList; 8]> = SmallVec::new();
+        for k in 0..=data.cases.len() {
+            let l = data.cases.get(k).map_or(data.default.args, |c| c.1.args);
+            if l.is_empty() {
+                continue;
+            }
+            if lists.iter().any(|&o| lists_overlap(o, l)) {
+                let nl = self.copy_list(l);
+                match data.cases.get_mut(k) {
+                    Some(c) => c.1.args = nl,
+                    None => data.default.args = nl,
+                }
+            } else {
+                lists.push(l);
+            }
+        }
         let r = SwitchRef::new(self.switches.len());
         self.switches.push(data);
         r

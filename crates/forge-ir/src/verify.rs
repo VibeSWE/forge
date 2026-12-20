@@ -303,6 +303,21 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
     Ok(())
 }
 
+/// Pool ownership: no two operand lists of laid-out instructions (call and
+/// return arguments, every branch edge's arguments, each switch case and
+/// default) name the same pool slot, and no two laid-out `Switch`
+/// terminators name the same table. Passes rewrite lists and tables in
+/// place ([`Function::map_args`], [`Function::list_mut`],
+/// [`Function::for_each_dest_mut`]); with a shared entry such an edit would
+/// silently change a second instruction too (Lean:
+/// `wave28_pools_no_sharing.lean`, `edit_shared_changes_sibling`). Readers
+/// of outside bodies call [`Function::unshare_pool_entries`]; a pass that
+/// copies an instruction gives the copy its own lists
+/// ([`Function::copy_inst_data`]).
+pub fn check_pool_ownership(f: &Function) -> Result<(), String> {
+    f.first_shared_pool_entry().map_or(Ok(()), Err)
+}
+
 pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), VerifyError> {
     let err = |msg: String| Err(VerifyError { func: f.name.clone(), msg });
     if let Err(msg) = check_indices(f, decls) {
@@ -365,6 +380,10 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 return err(format!("{p} is not param {pi} of {b}"));
             }
         }
+    }
+
+    if let Err(msg) = check_pool_ownership(f) {
+        return err(msg);
     }
 
     // One block that ends the function dominates itself only.

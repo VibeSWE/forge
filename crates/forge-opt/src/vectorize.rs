@@ -3769,9 +3769,10 @@ impl Emitter<'_> {
             return r;
         }
         let ValueDef::Result(i, r) = f.value_def(v) else { unreachable!() };
-        let d = *f.inst(i);
         let args = f.inst_args(i);
         let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni(f, a, cx)).collect();
+        // The copy is rewritten in place below: it owns its operand lists.
+        let d = f.copy_inst_data(*f.inst(i));
         // All results: the flag of an overflow check is its second result.
         let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
         let tys: SmallVec<[Type; 2]> = olds.iter().map(|&o| f.value_type(o)).collect();
@@ -3812,9 +3813,10 @@ impl Emitter<'_> {
             return r;
         }
         let ValueDef::Result(i, r) = f.value_def(v) else { unreachable!() };
-        let d = *f.inst(i);
         let args = f.inst_args(i);
         let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni_vph_entry(f, a)).collect();
+        // The copy is rewritten in place below: it owns its operand lists.
+        let d = f.copy_inst_data(*f.inst(i));
         let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
         let tys: SmallVec<[Type; 2]> = olds.iter().map(|&o| f.value_type(o)).collect();
         let ni = f.make_inst(d, &tys);

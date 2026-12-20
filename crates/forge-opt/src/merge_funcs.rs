@@ -1250,7 +1250,7 @@ fn merge_shared_callees(m: &mut Module) {
 }
 
 #[cfg(test)]
-fn merge_parameterized(m: &mut Module) -> bool {
+pub(crate) fn merge_parameterized(m: &mut Module) -> bool {
     merge_parameterized_with_uses(m, false).0
 }
 

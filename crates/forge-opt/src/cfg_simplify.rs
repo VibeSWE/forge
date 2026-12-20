@@ -2505,7 +2505,8 @@ block4:
             let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
             f.insts[sw2.index()] = InstData::Switch { arg, table };
         }
-        verify_module(&orig).unwrap();
+        // Pool ownership rejects the hand-made sharing (no pass makes it).
+        assert!(verify_module(&orig).is_err_and(|e| e.msg.contains("shares")), "pool ownership");
         let mut opt = orig.clone();
         assert!(fold_branches(opt.bodies[id.index()].as_mut().unwrap()));
         verify_module(&opt).unwrap();

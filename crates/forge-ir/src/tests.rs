@@ -2391,3 +2391,155 @@ block0(v0: i32, v1: i32):
     assert!(from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::Call { .. })));
     assert!(!from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::CallIndirect { .. })));
 }
+
+// ------------------------------------------------- pool ownership (Wave 28)
+
+/// `f` of `src`, with every operand list each laid-out instruction reads.
+fn pool_fn(src: &str) -> Module {
+    parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"))
+}
+
+fn operand_lists(f: &Function) -> Vec<Vec<Value>> {
+    let mut out = Vec::new();
+    for (_, i) in f.layout_insts() {
+        match *f.inst(i) {
+            InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => out.push(f.list(args).to_vec()),
+            _ if f.inst(i).is_terminator() => f.for_each_dest(i, |bc| out.push(f.list(bc.args).to_vec())),
+            _ => {}
+        }
+    }
+    out
+}
+
+const TWO_RETURNS: &str = r#"
+func @f(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  brif c, block1(x, y), block2(y, x)
+block1(a: i64, b: i64):
+  return a
+block2(p: i64, q: i64):
+  return p
+}
+"#;
+
+#[test]
+fn pool_ownership_rejects_a_list_two_returns_read() {
+    let mut m = pool_fn(TWO_RETURNS);
+    verify_module(&m).unwrap();
+    let f = m.bodies[0].as_mut().unwrap();
+    let rets: Vec<Inst> = f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(f.inst(i), InstData::Return { .. })).collect();
+    // Block 2 returns block 1's list: `a`, which does not dominate it either;
+    // give block 2 a list naming its own `p` in the same slots instead.
+    let InstData::Return { args } = *f.inst(rets[0]) else { unreachable!() };
+    let p = f.block_params(f.layout[2])[0];
+    f.pool[args.start as usize] = p;
+    f.insts[rets[1].index()] = InstData::Return { args };
+    let e = crate::verify::check_pool_ownership(f).unwrap_err();
+    assert!(e.contains("shares value-list pool slot"), "{e}");
+    assert!(verify_module(&m).unwrap_err().msg.contains("shares value-list pool slot"));
+    let f = m.bodies[0].as_mut().unwrap();
+    let before = operand_lists(f);
+    assert!(f.unshare_pool_entries());
+    assert_eq!(operand_lists(f), before, "unsharing keeps every operand");
+    assert_eq!(f.first_shared_pool_entry(), None);
+    assert!(!f.unshare_pool_entries(), "a second walk finds nothing");
+}
+
+#[test]
+fn pool_ownership_sees_partly_overlapping_lists() {
+    let mut m = pool_fn(TWO_RETURNS);
+    let f = m.bodies[0].as_mut().unwrap();
+    let br = f.terminator(f.layout[0]).unwrap();
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(br) else { unreachable!() };
+    // `[x, y, x]`: the then edge reads `(x, y)` from its first two slots,
+    // the else edge `(y, x)` from its last two.
+    let (x, y) = (f.list(then_dest.args)[0], f.list(then_dest.args)[1]);
+    let l = f.make_list(&[x, y, x]);
+    let head = ValueList { start: l.start, len: 2 };
+    let tail = ValueList { start: l.start + 1, len: 2 };
+    f.insts[br.index()] = InstData::Brif {
+        cond,
+        then_dest: BlockCall { block: then_dest.block, args: head },
+        else_dest: BlockCall { block: else_dest.block, args: tail },
+    };
+    assert_eq!(operand_lists(f)[0..2], [vec![x, y], vec![y, x]]);
+    assert!(f.first_shared_pool_entry().unwrap().contains("shares value-list pool slot"));
+    let before = operand_lists(f);
+    assert!(f.unshare_pool_entries());
+    assert_eq!(operand_lists(f), before);
+    assert_eq!(f.first_shared_pool_entry(), None);
+}
+
+const TWO_SWITCHES: &str = r#"
+func @f(i8, i8, i64) -> i64 export {
+block0(c: i8, s: i8, x: i64):
+  brif c, block1, block2
+block1:
+  switch s, block3(x) [1: block4, 2: block3(x)]
+block2:
+  switch s, block3(x) [1: block4, 2: block3(x)]
+block3(r: i64):
+  return r
+block4:
+  return x
+}
+"#;
+
+#[test]
+fn pool_ownership_rejects_a_shared_switch_table_and_unshares_it_deeply() {
+    let mut m = pool_fn(TWO_SWITCHES);
+    verify_module(&m).unwrap();
+    let f = m.bodies[0].as_mut().unwrap();
+    let sws: Vec<Inst> = f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(f.inst(i), InstData::Switch { .. })).collect();
+    let InstData::Switch { table, .. } = *f.inst(sws[0]) else { unreachable!() };
+    let InstData::Switch { arg, .. } = *f.inst(sws[1]) else { unreachable!() };
+    f.insts[sws[1].index()] = InstData::Switch { arg, table };
+    assert!(f.first_shared_pool_entry().unwrap().contains("shares switch table"));
+    let before = operand_lists(f);
+    assert!(f.unshare_pool_entries());
+    assert_eq!(operand_lists(f), before);
+    assert_eq!(f.first_shared_pool_entry(), None, "the copied table's lists are private too");
+    let tables: Vec<SwitchRef> = sws.iter().map(|&i| match *f.inst(i) { InstData::Switch { table, .. } => table, _ => unreachable!() }).collect();
+    assert_ne!(tables[0], tables[1]);
+    assert_eq!(f.switches[tables[0].index()], {
+        let mut t = f.switches[tables[1].index()].clone();
+        // Same targets and values; only the list slots differ.
+        t.default.args = f.switches[tables[0].index()].default.args;
+        for (k, c) in t.cases.iter_mut().enumerate() {
+            c.1.args = f.switches[tables[0].index()].cases[k].1.args;
+        }
+        t
+    });
+    verify_module(&m).unwrap();
+}
+
+#[test]
+fn creating_instructions_and_tables_gives_each_edge_its_own_list() {
+    let mut m = pool_fn(TWO_SWITCHES);
+    let f = m.bodies[0].as_mut().unwrap();
+    let x = f.block_params(f.layout[0])[2];
+    let c = f.block_params(f.layout[0])[0];
+    let (b3, b4) = (f.layout[3], f.layout[4]);
+    let l = f.make_list(&[x]);
+    // One list given to both edges of a `brif`: `make_inst` copies it.
+    let br = f.make_inst(InstData::Brif { cond: c, then_dest: BlockCall { block: b3, args: l }, else_dest: BlockCall { block: b3, args: l } }, &[]);
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(br) else { unreachable!() };
+    assert!(!lists_overlap(then_dest.args, else_dest.args));
+    assert_eq!(f.list(then_dest.args), f.list(else_dest.args));
+    // One list given to two edges of a table: `create_switch` copies it.
+    let t = f.create_switch(SwitchData {
+        cases: vec![(1, BlockCall { block: b3, args: l }), (2, BlockCall { block: b4, args: ValueList::EMPTY })],
+        default: BlockCall { block: b3, args: l },
+    });
+    let d = &f.switches[t.index()];
+    assert!(!lists_overlap(d.cases[0].1.args, d.default.args));
+    assert_eq!(f.list(d.cases[0].1.args), f.list(d.default.args));
+    // A copied instruction owns its lists and its table.
+    let sw = f.terminator(f.layout[1]).unwrap();
+    let copy = f.copy_inst_data(*f.inst(sw));
+    let (InstData::Switch { table: t0, .. }, InstData::Switch { table: t1, .. }) = (*f.inst(sw), copy) else { unreachable!() };
+    assert_ne!(t0, t1);
+    let (a, b) = (&f.switches[t0.index()], &f.switches[t1.index()]);
+    assert!(!lists_overlap(a.default.args, b.default.args));
+    assert!(a.cases.iter().zip(&b.cases).all(|(p, q)| p.0 == q.0 && p.1.block == q.1.block && !lists_overlap(p.1.args, q.1.args)));
+}

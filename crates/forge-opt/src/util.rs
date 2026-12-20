@@ -472,8 +472,9 @@ pub fn switch_mut(f: &mut Function, term: Inst) -> &mut SwitchData {
         })
     });
     let table = if shared {
-        let cloned = f.switches[table.index()].clone();
-        let new_table = f.create_switch(cloned);
+        // A deep copy: the edges' argument lists are private too (pool
+        // ownership, `forge_ir::verify::check_pool_ownership`).
+        let new_table = f.copy_switch(table);
         f.insts[term.index()] = InstData::Switch { arg, table: new_table };
         new_table
     } else {
