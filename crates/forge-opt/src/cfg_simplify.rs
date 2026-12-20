@@ -460,7 +460,7 @@ const MAX_COVERED: u64 = 1024;
 /// keeps a panic there): the edge most cases share becomes the default,
 /// and those cases go. One compare less on the way to each arm, and the
 /// panic is unreachable.
-fn covered_default(f: &mut Function, arg: Value, table: SwitchRef) -> bool {
+fn covered_default(f: &mut Function, t: Inst, arg: Value, table: SwitchRef) -> bool {
     let max = max_value(f, arg);
     let sw = &f.switches[table.index()];
     if max >= MAX_COVERED || (sw.cases.len() as u64) <= max {
@@ -485,7 +485,7 @@ fn covered_default(f: &mut Function, arg: Value, table: SwitchRef) -> bool {
     let count = |bc: &BlockCall| firsts.iter().filter(|(_, o)| same_args(f, o, bc)).count();
     let Some(&(_, new_default)) = firsts.iter().max_by_key(|(k, bc)| (count(bc), *k)) else { return false };
     firsts.retain(|(_, bc)| !same_args(f, bc, &new_default));
-    let sw = &mut f.switches[table.index()];
+    let sw = crate::util::switch_mut(f, t);
     sw.cases = firsts.into_iter().collect();
     sw.default = new_default;
     true
@@ -525,7 +525,7 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     changed = true;
                 }
             }
-            InstData::Switch { arg, table } => {
+            InstData::Switch { arg, mut table } => {
                 let ty = f.value_type(arg);
                 if let Some((_, c)) = iconst_of(f, arg) {
                     let tb = &f.switches[table.index()];
@@ -535,33 +535,53 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     continue;
                 }
                 // Drop cases that can never match or that behave like the default.
+                // Never mutate a shared switch table in place; clone via `switch_mut`
+                // only when at least one case is dropped.
                 let default = f.switches[table.index()].default;
-                let mut cases = std::mem::take(&mut f.switches[table.index()].cases);
-                let n0 = cases.len();
                 let ty_mask = ty.mask();
                 // A switch takes its first matching label. Removing a
                 // default-equivalent case also shadows later copies of it.
                 let mut to_default: Option<rustc_hash::FxHashSet<u64>> = None;
-                cases.retain(|&(v, bc)| {
-                    if v > ty_mask {
-                        return false;
-                    }
-                    if same_args(f, &bc, &default) {
+                let mut new_cases: Option<Vec<(u64, BlockCall)>> = None;
+                let n0 = f.switches[table.index()].cases.len();
+                for idx in 0..n0 {
+                    let (v, bc) = f.switches[table.index()].cases[idx];
+                    let keep = if v > ty_mask {
+                        false
+                    } else if same_args(f, &bc, &default) {
                         to_default.get_or_insert_with(Default::default).insert(v);
-                        return false;
+                        false
+                    } else {
+                        !to_default.as_ref().is_some_and(|s| s.contains(&v))
+                    };
+                    if !keep && new_cases.is_none() {
+                        new_cases = Some(f.switches[table.index()].cases[..idx].to_vec());
+                    } else if keep && let Some(ref mut nc) = new_cases {
+                        nc.push((v, bc));
                     }
-                    !to_default.as_ref().is_some_and(|s| s.contains(&v))
-                });
-                changed |= cases.len() != n0;
-                f.switches[table.index()].cases = cases;
-                changed |= covered_default(f, arg, table);
+                }
+                if let Some(nc) = new_cases {
+                    crate::util::switch_mut(f, t).cases = nc;
+                    let InstData::Switch { table: nt, .. } = f.insts[t.index()] else { unreachable!() };
+                    table = nt;
+                    changed = true;
+                }
+                if covered_default(f, t, arg, table) {
+                    let InstData::Switch { table: nt, .. } = f.insts[t.index()] else { unreachable!() };
+                    table = nt;
+                    changed = true;
+                }
                 if f.switches[table.index()].cases.is_empty() {
                     // The default may be a case's edge now.
                     let dest = f.switches[table.index()].default;
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                 } else {
-                    changed |= absorb_u8_switch_default(f, b, arg, table);
+                    if absorb_u8_switch_default(f, b, t, arg, table) {
+                        let InstData::Switch { table: nt, .. } = f.insts[t.index()] else { unreachable!() };
+                        table = nt;
+                        changed = true;
+                    }
                     changed |= small_switch(f, b, t, arg, table);
                 }
             }
@@ -576,7 +596,7 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
 /// selector (e.g. `match byte { 0..=31 => ops, 32..=246 => small, 247..=250 => ... }`),
 /// fold those range branches into the switch so codegen emits a single
 /// 256-entry exhaustive jump table with zero range branches.
-fn absorb_u8_switch_default(f: &mut Function, b: Block, arg: Value, table: SwitchRef) -> bool {
+fn absorb_u8_switch_default(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
     if f.opt_size != OptSize::None {
         return false;
     }
@@ -767,8 +787,9 @@ fn absorb_u8_switch_default(f: &mut Function, b: Block, arg: Value, table: Switc
             new_cases.push((x as u64, bc));
         }
     }
-    f.switches[table.index()].default = new_default;
-    f.switches[table.index()].cases = new_cases;
+    let sw = crate::util::switch_mut(f, t);
+    sw.default = new_default;
+    sw.cases = new_cases;
     true
 }
 
@@ -2182,6 +2203,46 @@ block4:
                 let b = run_outcome(&m, id, &[Val::i8(x as i8)], 100);
                 check_refines(&a, &b).unwrap_or_else(|e| panic!("{name} x={x}: {e}\n{text}"));
             }
+        }
+    }
+
+    #[test]
+    fn fold_branches_shared_switch_table_preserves_wide_switch_cases() {
+        let src = r#"
+func @f(i8, i8, i32) -> i64 export {
+block0(flag: i8, x: i8, y: i32):
+  brif flag, block1, block2
+block1:
+  switch x, block4 [256: block3, 1: block3]
+block2:
+  switch y, block4 [256: block3, 1: block3]
+block3:
+  one = iconst.i64 1
+  return one
+block4:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(fold_branches(opt.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        // Exact counterexample input: flag=0, y=256 must reach hit (1), not default (0).
+        for (flag, x, y) in [(0i8, 0i8, 256i32), (0, 0, 1), (0, 0, 2), (1, 1, 0), (1, 0, 256)] {
+            let args = [Val::i8(flag), Val::i8(x), Val::i32(y)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("flag={flag} x={x} y={y}: {e}"));
         }
     }
 }

@@ -486,10 +486,10 @@ fn replay(f: &mut Function, a: &Cand, b: &Cand) -> bool {
                 (false, true) => f.insts[t.index()] = InstData::Jump { dest: else_dest },
                 _ => {}
             },
-            InstData::Switch { table, .. } => {
-                let mut cases = std::mem::take(&mut f.switches[table.index()].cases);
-                cases.retain(|(_, d)| taken(d));
-                f.switches[table.index()].cases = cases;
+            InstData::Switch { table, .. }
+                if f.switches[table.index()].cases.iter().any(|(_, d)| !taken(d)) =>
+            {
+                crate::util::switch_mut(f, t).cases.retain(|(_, d)| taken(d));
             }
             _ => {}
         }

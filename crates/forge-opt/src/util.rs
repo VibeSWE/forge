@@ -457,10 +457,35 @@ pub fn edge(f: &Function, term: Inst, idx: usize) -> BlockCall {
     }
 }
 
+/// Returns a mutable reference to `term`'s switch table, cloning it first if
+/// any other live `Switch` terminator in `f.layout` shares the same `SwitchRef`.
+///
+/// Copy-on-write here (and through [`edge_mut`]) ensures mutating one switch's
+/// edges or cases can never corrupt a sibling switch sharing the table.
+pub fn switch_mut(f: &mut Function, term: Inst) -> &mut SwitchData {
+    let InstData::Switch { arg, table } = f.insts[term.index()] else {
+        unreachable!("not a switch");
+    };
+    let shared = f.layout.iter().any(|&b| {
+        f.terminator(b).is_some_and(|t| {
+            t != term && matches!(f.insts[t.index()], InstData::Switch { table: tr, .. } if tr == table)
+        })
+    });
+    let table = if shared {
+        let cloned = f.switches[table.index()].clone();
+        let new_table = f.create_switch(cloned);
+        f.insts[term.index()] = InstData::Switch { arg, table: new_table };
+        new_table
+    } else {
+        table
+    };
+    &mut f.switches[table.index()]
+}
+
 #[inline]
 pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
-    if let InstData::Switch { table, .. } = f.insts[term.index()] {
-        let t = &mut f.switches[table.index()];
+    if matches!(f.insts[term.index()], InstData::Switch { .. }) {
+        let t = switch_mut(f, term);
         let n = t.cases.len();
         return if idx < n { &mut t.cases[idx].1 } else { &mut t.default };
     }
@@ -481,6 +506,37 @@ pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
             }
         }
         _ => unreachable!("not a branch"),
+    }
+}
+
+/// Gives instruction `i` private `ValueList`s (and a private `SwitchRef` for
+/// `Switch`, via [`edge_mut`] / [`switch_mut`]) before in-place operand
+/// rewriting (`resolve_args` / `map_args`), so shared pool slices or switch
+/// tables used by other instructions are never mutated.
+pub(crate) fn clone_lists(f: &mut Function, i: Inst) {
+    match *f.inst(i) {
+        InstData::Call { callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::Call { callee, args };
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::CallIndirect { sig, callee, args };
+        }
+        InstData::Return { args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::Return { args };
+        }
+        _ => {
+            for e in 0..num_edges(f, i) {
+                let bc = edge(f, i, e);
+                let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
+                edge_mut(f, i, e).args = f.make_list(&v);
+            }
+        }
     }
 }
 

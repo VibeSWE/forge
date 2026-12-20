@@ -21,56 +21,6 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-/// Gives `i` private `ValueList`s (and a private `SwitchRef` for `Switch`)
-/// before `resolve_args` / `map_args` rewrites operands in place, so pool
-/// slices or switch tables shared with instructions outside the dominated
-/// region are never mutated.
-fn cow_lists(f: &mut Function, i: Inst) {
-    let clone_bc = |f: &mut Function, bc: BlockCall| {
-        let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-        f.block_call(bc.block, &v)
-    };
-    match *f.inst(i) {
-        InstData::Call { callee, args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::Call { callee, args };
-        }
-        InstData::CallIndirect { sig, callee, args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::CallIndirect { sig, callee, args };
-        }
-        InstData::Return { args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::Return { args };
-        }
-        InstData::Jump { dest } => {
-            let dest = clone_bc(f, dest);
-            f.insts[i.index()] = InstData::Jump { dest };
-        }
-        InstData::Brif { cond, then_dest, else_dest } => {
-            let then_dest = clone_bc(f, then_dest);
-            let else_dest = clone_bc(f, else_dest);
-            f.insts[i.index()] = InstData::Brif { cond, then_dest, else_dest };
-        }
-        InstData::Invoke { normal, unwind, catch } => {
-            let normal = clone_bc(f, normal);
-            let unwind = clone_bc(f, unwind);
-            f.insts[i.index()] = InstData::Invoke { normal, unwind, catch };
-        }
-        InstData::Switch { arg, table } => {
-            let old = f.switches[table.index()].clone();
-            let cases = old.cases.into_iter().map(|(k, bc)| (k, clone_bc(f, bc))).collect();
-            let default = clone_bc(f, old.default);
-            let new_table = f.create_switch(SwitchData { cases, default });
-            f.insts[i.index()] = InstData::Switch { arg, table: new_table };
-        }
-        _ => {}
-    }
-}
-
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let a = niche_eq_run(f) | niche_switch_run(f) | value_eq_run(f) | eq_run(f, cx);
     let b = neq_switch_run(f);
@@ -627,7 +577,7 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
                     }
                 }
                 if any_match {
-                    cow_lists(f, i);
+                    crate::util::clone_lists(f, i);
                     resolve_args(f, i);
                     f.map_args(i, |v| match sc.replacements.get(&v) {
                         Some(&value) => {
@@ -717,7 +667,7 @@ fn value_eq_run(f: &mut Function) -> bool {
                     _ => false,
                 };
                 if has_from {
-                    cow_lists(f, i);
+                    crate::util::clone_lists(f, i);
                     resolve_args(f, i);
                     f.map_args(i, |v| if v == from { changed = true; to } else { v });
                 }

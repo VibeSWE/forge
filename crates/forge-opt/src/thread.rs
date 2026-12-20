@@ -1913,29 +1913,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
     if edits.is_empty() {
         return false;
     }
-    // Count SwitchRef users across live terminators so threading a switch edge
-    // never mutates another switch sharing the same SwitchRef (copy-on-write).
-    let mut sw_uses: Vec<u32> = Vec::new();
     for (pt, e, dest) in edits {
-        if let InstData::Switch { arg, table } = *f.inst(pt) {
-            if sw_uses.is_empty() {
-                sw_uses.resize(f.switches.len(), 0);
-                for &blk in &f.layout {
-                    if let Some(t) = f.terminator(blk)
-                        && let InstData::Switch { table: tr, .. } = *f.inst(t)
-                    {
-                        sw_uses[tr.index()] += 1;
-                    }
-                }
-            }
-            if sw_uses[table.index()] > 1 {
-                let cloned = f.switches[table.index()].clone();
-                let new_table = f.create_switch(cloned);
-                f.insts[pt.index()] = InstData::Switch { arg, table: new_table };
-                sw_uses[table.index()] -= 1;
-                sw_uses.push(1);
-            }
-        }
         let vals: SmallVec<[Value; 4]> = f.list(dest.args).iter().copied().collect();
         let bc = f.block_call(dest.block, &vals);
         *edge_mut(f, pt, e) = bc;
@@ -2407,7 +2385,11 @@ fn thread_from_guard(
             let sw = &f.switches[table.index()];
             let &(k, _) = sw.cases.get(e as usize)?;
             let arg = f.resolve(arg);
-            query.under_eq_const(f, arg, mask(f.value_type(arg), k as u128)).map(|t| usize::from(!t))
+            let ty = f.value_type(arg);
+            if !ty.is_int() || ty.bits() > 64 || k > ty.mask() {
+                return None;
+            }
+            query.under_eq_const(f, arg, k as u128).map(|t| usize::from(!t))
         }
         _ => None,
     };
@@ -2971,32 +2953,7 @@ fn clone_body_value(f: &mut Function, body: &[Inst], x: Block, v: Value, clones:
     nv
 }
 
-pub(crate) fn clone_lists(f: &mut Function, i: Inst) {
-    match *f.inst(i) {
-        InstData::Call { callee, args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::Call { callee, args };
-        }
-        InstData::CallIndirect { sig, callee, args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::CallIndirect { sig, callee, args };
-        }
-        InstData::Return { args } => {
-            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
-            let args = f.make_list(&v);
-            f.insts[i.index()] = InstData::Return { args };
-        }
-        _ => {
-            for e in 0..num_edges(f, i) {
-                let bc = edge(f, i, e);
-                let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-                edge_mut(f, i, e).args = f.make_list(&v);
-            }
-        }
-    }
-}
+pub(crate) use crate::util::clone_lists;
 
 const MAX_DUP_ROUNDS: usize = 8;
 const MAX_DUP_REGION_INSTS: usize = 16;
@@ -4799,6 +4756,150 @@ block4:
                 !eq_thread(m.bodies[id.index()].as_mut().unwrap()),
                 "negative guard `{name}` must prevent eq_thread from firing"
             );
+        }
+    }
+
+    #[test]
+    fn param_thread_shared_switch_table_preserves_sibling_switch() {
+        let src = r#"
+func @f(i8, i8, i32) -> i64 export {
+block0(flag: i8, x: i8, y: i32):
+  w = uext.i32 x
+  brif flag, block1, block2
+block1:
+  switch w, block5 [50: block3(x)]
+block2:
+  switch y, block5 [50: block3(x)]
+block3(v: i8):
+  k31 = iconst.i8 31
+  c = icmp ule v, k31
+  brif c, block4, block5
+block4:
+  one = iconst.i64 1
+  return one
+block5:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+        // Exact counterexample input: flag=0, x=5, y=50 must return 1 (not 0).
+        for (flag, x, y) in [(0i8, 5i8, 50i32), (1, 50, 0), (1, 5, 50), (0, 50, 50), (0, 5, 1)] {
+            let args = [Val::i8(flag), Val::i8(x), Val::i32(y)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("flag={flag} x={x} y={y}: {e}"));
+        }
+    }
+
+    #[test]
+    fn dup_correlated_join_shared_switch_table_preserves_false_arm() {
+        let src = r#"
+func @f(i8, i32, i32, i64) -> i64 export {
+block0(x: i8, s1: i32, s2: i32, ptr: i64):
+  w = uext.i32 x
+  k34w = iconst.i32 34
+  h = icmp ugt w, k34w
+  k34 = iconst.i8 34
+  q = icmp ugt x, k34
+  brif h, block1, block2
+block1:
+  switch s1, block5 [50: block3]
+block2:
+  switch s2, block5 [50: block3]
+block3:
+  seven = iconst.i64 7
+  store seven, ptr
+  brif q, block4, block5
+block4:
+  one = iconst.i64 1
+  return one
+block5:
+  zero = iconst.i64 0
+  return zero
+}
+func @drive(i8, i32, i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i8, s1: i32, s2: i32):
+  p = stack_addr ss0
+  r = call @f(x, s1, s2, p)
+  return r
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let fid = orig.decls.func_by_name("f").unwrap();
+        let did = orig.decls.func_by_name("drive").unwrap();
+        {
+            let f = orig.bodies[fid.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(dup_correlated_join(opt.bodies[fid.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        // Exact counterexample input: x=5, s2=50 must return 0 (not 1).
+        for (x, s1, s2) in [(5i8, 0i32, 50i32), (50, 50, 0), (50, 1, 50), (5, 50, 1)] {
+            let args = [Val::i8(x), Val::i32(s1), Val::i32(s2)];
+            check_refines(&run_outcome(&orig, did, &args, 100), &run_outcome(&opt, did, &args, 100))
+                .unwrap_or_else(|e| panic!("x={x} s1={s1} s2={s2}: {e}"));
+        }
+    }
+
+    #[test]
+    fn branch_thread_shared_switch_table_preserves_opposite_outcomes() {
+        let src = r#"
+func @f(i8, i32, i32) -> i64 export {
+block0(cond: i8, s1: i32, s2: i32):
+  brif cond, block1, block2
+block1:
+  switch s1, block5 [50: block3]
+block2:
+  switch s2, block5 [50: block3]
+block3:
+  brif cond, block4, block5
+block4:
+  one = iconst.i64 1
+  return one
+block5:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        {
+            let f = orig.bodies[id.index()].as_mut().unwrap();
+            let sw1 = f.terminator(Block(1)).unwrap();
+            let sw2 = f.terminator(Block(2)).unwrap();
+            let InstData::Switch { table, .. } = *f.inst(sw1) else { unreachable!() };
+            let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
+            f.insts[sw2.index()] = InstData::Switch { arg, table };
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(fact_thread(opt.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&opt).unwrap();
+        for (cond, s1, s2) in [(1i8, 50i32, 0i32), (0, 0, 50), (1, 1, 50), (0, 50, 1)] {
+            let args = [Val::i8(cond), Val::i32(s1), Val::i32(s2)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("cond={cond} s1={s1} s2={s2}: {e}"));
         }
     }
 }

@@ -428,6 +428,7 @@ fn try_copy(f: &mut Function, cx: &PassCtx, cfg: &Cfg, chain: &[Block]) -> bool 
             let mut reads = false;
             f.for_each_arg(i, |v| reads |= lp.param(f, v).is_some());
             if reads {
+                crate::util::clone_lists(f, i);
                 resolve_args(f, i);
                 f.map_args(i, |v| subst.iter().find(|s| s.0 == v).map_or(v, |s| s.1));
             }
@@ -1633,7 +1634,7 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
         f.insts[t.index()] = InstData::Jump { dest };
         return true;
     }
-    let data = &mut f.switches[table.index()];
+    let data = crate::util::switch_mut(f, t);
     data.cases = cases;
     data.default = dest;
     true
@@ -2856,6 +2857,24 @@ block4:
         for b in 0..=255u64 {
             let arg = [Val::new(Type::I8, b.into())];
             assert_eq!(ovm.call("circ", &arg).unwrap(), nvm.call("circ", &arg).unwrap(), "circ byte {b}");
+        }
+
+        // `word32` (`ptr_32 = true`) path (`wty = Type::I32` when `top < 32 && ty != I64`).
+        let keys32 = [2u64, 3, 5, 10, 20, 92];
+        let cases32 = keys32.iter().map(|k| format!("{k}: block1(yes)")).collect::<Vec<_>>().join(", ");
+        let src32 = format!(
+            "ptr32\nfunc @class32(i8) -> i8 export {{\nblock0(x: i8):\n  no = iconst.i8 0\n  yes = iconst.i8 1\n  switch x, block1(no) [{cases32}]\nblock1(result: i8):\n  return result\n}}"
+        );
+        let mut m32 = forge_ir::parse::parse_module(&src32).unwrap();
+        let cx32 = PassCtx { decls: &m32.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(m32.bodies[0].as_mut().unwrap(), &cx32));
+        forge_ir::verify::verify_module(&m32).unwrap();
+        let ir32 = forge_ir::print::function_to_string(m32.bodies[0].as_ref().unwrap(), Some(&m32.decls));
+        assert!(ir32.contains("uext.i32") && !ir32.contains("uext.i64"), "expected i32 word bitmask path:\n{ir32}");
+        let mut vm32 = Interpreter::new(&m32);
+        for b in 0..=255u64 {
+            let got = vm32.call("class32", &[Val::new(Type::I8, b.into())]).unwrap();
+            assert_eq!(got[0].as_u64(), u64::from(keys32.contains(&b)), "word32 byte {b}");
         }
     }
 }
