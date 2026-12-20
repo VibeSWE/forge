@@ -2577,6 +2577,60 @@ fn reloads_moved_to_several_predecessors_stay_in_gap_order() {
 }
 
 #[test]
+fn reloads_after_a_loop_test_move_to_the_way_back_from_a_call() {
+    // B0: v (p3); v (p4); [store p3 -> s0, p4 -> s1]; jump B1
+    // B1: ..; brif B2, B5          h: the loop test, touches neither
+    // B2: [reload s0 -> p3, s1 -> p4]; ..; brif B3, B4     c: only B1 enters
+    // B3: call (clobbers p3, p4); jump B1    the rare way around
+    // B4: ..; jump B1                         p3 and p4 still mirror the slots
+    // B5: ret                                 colder, reads neither
+    // The reloads of every turn go to the end of B3 (its jump is
+    // instruction 8): wave27_regalloc_chain_hoist.lean, `chain_hoist_refines`.
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let nn: &[(Option<u8>, &[u8])] = &[(None, &[]), (None, &[])];
+    let blocks = |h: &'static [(Option<u8>, &'static [u8])]| -> Vec<EditTestBlock<'static>> {
+        vec![
+            (&[(Some(3), &[]), (Some(4), &[]), (None, &[])], &[1]),
+            (h, &[2, 5]),
+            (&[(None, &[]), (None, &[])], &[3, 4]),
+            (&[(None, &[3, 4]), (None, &[])], &[1]),
+            (&[(None, &[]), (None, &[])], &[1]),
+            (&[(None, &[])], &[]),
+        ]
+    };
+    let (f, allocs) = edit_func(&blocks(nn));
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, p4, s0, s1, s2) = (Loc::Reg(PReg(3)), Loc::Reg(PReg(4)), Loc::Stack(0), Loc::Stack(1), Loc::Stack(2));
+    let edits = vec![mv(2, p3, s0), mv(2, p4, s1), mv(5, s0, p3), mv(5, s1, p4)];
+    let weights: &[u32] = &[1, 4, 4, 4, 4, 1];
+    let run = |f: &RaFunc, allocs: &[PReg], edits: Vec<Edit>, w: Option<&[u32]>, pairs: bool| {
+        let mut o = RaOutput { allocs: allocs.to_vec(), edits, num_spill_slots: 3, ..Default::default() };
+        forward_reloads_weighted(f, &env(5), w, pairs, &mut o);
+        assert!(o.edits.is_sorted_by_key(|e| e.gap));
+        o.edits
+    };
+    assert_eq!(run(&f, &allocs, edits.clone(), Some(weights), false), [mv(2, p3, s0), mv(2, p4, s1), mv(8, s0, p3), mv(8, s1, p4)]);
+    // Without weights there is no chain step; where loads pair, half of an
+    // `ldp` is no gain.
+    assert_eq!(run(&f, &allocs, edits.clone(), None, false), edits);
+    assert_eq!(run(&f, &allocs, edits.clone(), Some(weights), true), edits);
+    // Guard `dead`: B5 reads p3 (stores it), so p3's reload stays in B2.
+    let mut live = edits.clone();
+    live.push(mv(11, p3, s2));
+    assert_eq!(run(&f, &allocs, live, Some(weights), false), [mv(2, p3, s0), mv(2, p4, s1), mv(5, s0, p3), mv(8, s1, p4), mv(11, p3, s2)]);
+    // Guard `cleanH`: B1 writes p3.
+    let (f3, allocs3) = edit_func(&blocks(&[(Some(3), &[]), (None, &[])]));
+    assert_eq!(run(&f3, &allocs3, edits.clone(), Some(weights), false), [mv(2, p3, s0), mv(2, p4, s1), mv(5, s0, p3), mv(8, s1, p4)]);
+    // Guard `cNotTaker`: B2 is the way back itself and calls after its
+    // reload: it would take the reload and lose its own.
+    // B0: v (p3); [store p3 -> s0]; jump B1    B1: ..; brif B2, B3
+    // B2: [reload s0 -> p3]; call; jump B1    B3: ret
+    let (f4, allocs4) = edit_func(&[(&[(Some(3), &[]), (None, &[])], &[1]), (nn, &[2, 3]), (&[(None, &[3]), (None, &[])], &[1]), (j, &[])]);
+    let edits4 = vec![mv(1, p3, s0), mv(4, s0, p3)];
+    assert_eq!(run(&f4, &allocs4, edits4.clone(), Some(&[1, 4, 4, 1]), false), edits4);
+}
+
+#[test]
 fn remat_base_avoids_spill_slot_when_base_stays_live() {
     // 4 registers (p0, p1 caller-saved; p2, p3 callee-saved).
     // base (v0) and other (v1) take both callee-saved registers across Call;
