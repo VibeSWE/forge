@@ -4144,6 +4144,441 @@ block3:
     }
 }
 
+#[test]
+fn wave28_trunc_narrow_iv_uf_clamp_128_and_mask_fold() {
+    // 1. Narrow-IV `trunc.i8(i64_iv) * 3 ^ x` must stay at full 8-bit SIMD width
+    //    (`i8x32` on AVX2, `i8x16` on AArch64/SSE2/Wasm32) instead of 4-lane `i64x4`!
+    let trunc_fill = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i8) local target_features "avx2" {
+  noalias_args 0
+block0(dst: i64, n: i64, x: i8):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i8 3
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  ti = trunc.i8 i
+  m = imul ti, three
+  v = bxor m, x
+  p = iadd dst, i
+  store notrap v, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+func @drive(i64, i8) -> i64 export {
+block0(n: i64, x: i8):
+  c1 = iconst.i64 1
+  safe = umax n, c1
+  dst = call @malloc(safe)
+  call @kernel(dst, n, x)
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p = iadd dst, i
+  b = load.i8 p
+  b64 = uext.i64 b
+  c31 = iconst.i64 31
+  a1 = imul acc, c31
+  a2 = iadd a1, b64
+  ni = iadd i, c1
+  jump block1(ni, a2)
+block3:
+  return acc
+}
+"#;
+    for (label, x86_64, feat, expect_tok) in [
+        ("avx2", true, " target_features \"avx2\"", "vbxor.i8x32"),
+        ("aarch64", false, "", "vbxor.i8x16"),
+    ] {
+        let src = trunc_fill.replace(" target_features \"avx2\"", feat);
+        let (orig, opt, changed) = run_loop_vec_for_target(&src, x86_64, OptLevel::O3);
+        assert!(changed, "{label}: trunc narrow-IV fill must vectorize");
+        let kf = format!("{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+        assert!(kf.contains(expect_tok), "{label}: expected full-width {expect_tok}, got:\n{kf}");
+        assert!(!kf.contains("viadd.i64x4"), "{label}: must NOT widen to i64x4:\n{kf}");
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for &n in &[0i64, 1, 15, 16, 17, 31, 32, 33, 128, 300] {
+            let args = [Val::i64(n), Val::i8(0x5a)];
+            let before = run_outcome(&orig, drv, &args, 500_000);
+            let after = run_outcome(&opt, drv, &args, 500_000);
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("{label} n={n}: {e}"));
+        }
+    }
+
+    // 2. Astra 6 P0 regression (Lean W28 T17): `Trunc`-derived address on Wasm32 (`ptr_32`)
+    //    MUST NOT vectorize because scalar `trunc32(i64_iv)` wraps modulo 2^32 while `v128.load` traps.
+    let wasm_trunc_addr = r#"
+func @kernel(i64, i32) -> i32 export {
+block0(start: i64, n: i32):
+  z = iconst.i32 0
+  one32 = iconst.i32 1
+  one64 = iconst.i64 1
+  jump block1(z, start, z)
+block1(i: i32, p64: i64, acc: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p32 = trunc.i32 p64
+  b = load.i8 notrap p32
+  b32 = uext.i32 b
+  acc2 = iadd acc, b32
+  ni = iadd i, one32
+  np = iadd p64, one64
+  jump block1(ni, np, acc2)
+block3:
+  return acc
+}
+"#;
+    let mut mw = parse_module(wasm_trunc_addr).unwrap();
+    mw.decls.ptr_32 = true;
+    mw.decls.wasm_features = forge_ir::WasmFeatures::SIMD128;
+    for b in mw.bodies.iter_mut().flatten() {
+        b.ptr_32 = true;
+    }
+    let kfid = mw.decls.func_by_name("kernel").unwrap();
+    let cxw = PassCtx { decls: &mw.decls, level: OptLevel::O3, attrs: None };
+    let kf = mw.bodies[kfid.index()].as_mut().unwrap();
+    let changed_w = crate::vectorize::run(kf, &cxw);
+    assert!(!changed_w, "Wasm32 trunc32(i64_iv) address must be rejected (Astra 6 P0 / Lean T17)");
+
+    // 3. Wave 28.2b + 28.2c: 128-bit `const_t = 16` `uf` clamping (2 -> 1) + `Mask(8) * 32` / `Mask(8) << 5`
+    //    folding to single `VBinary::Band(mask, 32)` (Rust std `eq_ignore_ascii_inner` shape!)
+    //    across x86-64, AArch64, and Wasm32 SIMD128.
+    let eq_ascii_inner = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64) -> i8 local target_features "avx2" {
+  noalias_args 0 1
+block0(a: i64, b: i64):
+  z = iconst.i64 0
+  one64 = iconst.i64 1
+  c16 = iconst.i64 16
+  one8 = iconst.i8 1
+  c65 = iconst.i8 65
+  c25 = iconst.i8 25
+  c32 = iconst.i8 32
+  c5 = iconst.i8 5
+  jump block1(z, one8)
+block1(i: i64, ok: i8):
+  go = icmp ult i, c16
+  brif go, block2, block3
+block2:
+  pa = iadd a, i
+  xa = load.i8 notrap pa
+  da = isub xa, c65
+  ua = icmp ule da, c25
+  ma = imul ua, c32
+  la = bor xa, ma
+  pb = iadd b, i
+  xb = load.i8 notrap pb
+  db = isub xb, c65
+  ub = icmp ule db, c25
+  mb = ishl ub, c5
+  lb = bor xb, mb
+  eq = icmp eq la, lb
+  ok2 = band ok, eq
+  ni = iadd i, one64
+  jump block1(ni, ok2)
+block3:
+  return ok
+}
+func @drive(i8, i8) -> i8 export {
+block0(ca: i8, cb: i8):
+  c16 = iconst.i64 16
+  a = call @malloc(c16)
+  b = call @malloc(c16)
+  z = iconst.i64 0
+  c1 = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, c16
+  brif go, block2, block3
+block2:
+  pa = iadd a, i
+  pb = iadd b, i
+  ti = trunc.i8 i
+  va = iadd ca, ti
+  vb = iadd cb, ti
+  store va, pa
+  store vb, pb
+  ni = iadd i, c1
+  jump block1(ni)
+block3:
+  r = call @kernel(a, b)
+  return r
+}
+"#;
+    for (label, x86_64, feat) in [("avx2-128", true, " target_features \"avx2\""), ("aarch64", false, "")] {
+        let src = eq_ascii_inner.replace(" target_features \"avx2\"", feat);
+        let (orig, opt, changed) = run_loop_vec_for_target(&src, x86_64, OptLevel::O3);
+        assert!(changed, "{label}: 16-byte eq_ignore_ascii_inner must vectorize via uf clamp 2->1");
+        let kf = format!("{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+        assert!(kf.contains("vband.i8x16"), "{label}: expected folded vband.i8x16:\n{kf}");
+        assert!(!kf.contains("vimul.i8x16"), "{label}: mask*32 must fold to vband:\n{kf}");
+        assert!(!kf.contains("vishl.i8x16"), "{label}: mask<<5 must fold to vband:\n{kf}");
+        // Verify guard uses 16 (uf=1), NOT 32 (uf=2 which would make the vector loop dead!).
+        assert!(!kf.contains("iconst.i64 32"), "{label}: uf must clamp from 2 to 1 for const_t=16:\n{kf}");
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for (ca, cb) in [(b'A', b'a'), (b'A', b'A'), (b'K', b'k'), (b'A', b'b'), (b'@', b'`'), (0x41, 0x62)] {
+            let args = [Val::i8(ca as i8), Val::i8(cb as i8)];
+            let before = run_outcome(&orig, drv, &args, 500_000);
+            let after = run_outcome(&opt, drv, &args, 500_000);
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("{label} ca={ca} cb={cb}: {e}"));
+        }
+    }
+
+    // Also verify Wasm32 SIMD128 legality accepts `to_ascii_lowercase` with 16-byte uf clamp + `mask * 32 -> vband`!
+    let wasm_mask_store = r#"
+ptr32
+wasm_simd
+func @kernel(i32, i32) export {
+  noalias_args 0 1
+block0(src: i32, dst: i32):
+  z = iconst.i32 0
+  one32 = iconst.i32 1
+  c16 = iconst.i32 16
+  c65 = iconst.i8 65
+  c25 = iconst.i8 25
+  c32 = iconst.i8 32
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, c16
+  brif go, block2, block3
+block2:
+  ps = iadd src, i
+  x = load.i8 notrap ps
+  d = isub x, c65
+  u = icmp ule d, c25
+  m = imul u, c32
+  lo = bor x, m
+  pd = iadd dst, i
+  store notrap lo, pd
+  ni = iadd i, one32
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    // Helper: turn the emitted vector entry guard (`brif guard, vec_ph, scalar`) into
+    // `return guard` so we can execute the EXACT emitted guard arithmetic on Wasm32
+    // boundary addresses (`0xffff_fff8`, `0xffff_ffef`, `0xffff_fff0`, etc.) in `forge_interp`.
+    let eval_wasm_guard = |m: &Module, fid: FuncId, src: u32, dst: u32| -> i8 {
+        let mut probe = m.clone();
+        probe.decls.funcs[fid.index()].sig.returns.clear();
+        probe.decls.funcs[fid.index()].sig.returns.push(AbiParam::new(Type::I8));
+        let f = probe.bodies[fid.index()].as_mut().unwrap();
+        f.sig.returns.clear();
+        f.sig.returns.push(AbiParam::new(Type::I8));
+        let mut cur = f.entry_block().expect("entry block");
+        let guard_blk = loop {
+            let t = f.terminator(cur).expect("block terminator");
+            match *f.inst(t) {
+                InstData::Jump { ref dest } => cur = dest.block,
+                InstData::Brif { .. } => break cur,
+                ref other => panic!("unexpected terminator while locating guard block: {other:?}"),
+            }
+        };
+        let t = f.terminator(guard_blk).unwrap();
+        let InstData::Brif { cond, .. } = *f.inst(t) else { unreachable!() };
+        let args = f.make_list(&[cond]);
+        *f.inst_mut(t) = InstData::Return { args };
+        let out = run_outcome(&probe, fid, &[Val::i32(src as i32), Val::i32(dst as i32)], 10_000);
+        match out.result {
+            Ok(vals) if vals.len() == 1 => vals[0].as_i128() as i8,
+            other => panic!("guard evaluation failed for src={src:#x} dst={dst:#x}: {other:?}"),
+        }
+    };
+
+    let mut mw3 = parse_module(wasm_mask_store).unwrap();
+    let kf3 = mw3.decls.func_by_name("kernel").unwrap();
+    let cxw3 = PassCtx { decls: &mw3.decls, level: OptLevel::O3, attrs: None };
+    assert!(
+        crate::vectorize::run(mw3.bodies[kf3.index()].as_mut().unwrap(), &cxw3),
+        "Wasm32 SIMD128 must vectorize 16-byte to_ascii_lowercase via uf clamp + mask*32 -> vband"
+    );
+    let txt_w3 = format!("{}", mw3.body(kf3).unwrap());
+    assert!(txt_w3.contains("vband.i8x16") && !txt_w3.contains("vimul.i8x16"), "{txt_w3}");
+    // Astra 6 P0-1 regression: Wasm32 widened accesses MUST emit per-access MAX_PTR
+    // non-wrapping footprint guards even with `noalias_args` (src=0xfffffff8 must fall back to scalar).
+    assert_eq!(eval_wasm_guard(&mw3, kf3, 0xffff_fff8, 0x100), 0, "src=0xfffffff8 must reject SIMD");
+    assert_eq!(eval_wasm_guard(&mw3, kf3, 0x100, 0xffff_fff8), 0, "dst=0xfffffff8 must reject SIMD");
+    assert_eq!(eval_wasm_guard(&mw3, kf3, 0xffff_fff0, 0x200), 0, "src=0xfffffff0+16 wraps -> reject");
+    assert_eq!(eval_wasm_guard(&mw3, kf3, 0xffff_ffef, 0x200), 1, "src=0xffffffef+16 fits -> accept");
+    assert_eq!(eval_wasm_guard(&mw3, kf3, 0x100, 0x200), 1, "in-bounds nonwrap -> accept");
+
+    // Astra 6 P0-2 regression: overlapping Wasm32 `dst[i] = src[i] ^ 1` (without `noalias_args`)
+    // where `src = 0xffffffef, dst = 0xfffffff0, n = 16` (`dst + 16` wraps to 0) MUST reject the
+    // wrapping endpoint via `MAX_PTR - lo >=u len` BEFORE testing `s1 <=u a0 || a1 <=u s0`!
+    let wasm_overlap_wrap = r#"
+ptr32
+wasm_simd
+func @kernel(i32, i32) export {
+block0(src: i32, dst: i32):
+  z = iconst.i32 0
+  one32 = iconst.i32 1
+  c16 = iconst.i32 16
+  one8 = iconst.i8 1
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, c16
+  brif go, block2, block3
+block2:
+  ps = iadd src, i
+  x = load.i8 ps
+  y = bxor x, one8
+  pd = iadd dst, i
+  store y, pd
+  ni = iadd i, one32
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let mut mw4 = parse_module(wasm_overlap_wrap).unwrap();
+    let kf4 = mw4.decls.func_by_name("kernel").unwrap();
+    let cxw4 = PassCtx { decls: &mw4.decls, level: OptLevel::O3, attrs: None };
+    assert!(crate::vectorize::run(mw4.bodies[kf4.index()].as_mut().unwrap(), &cxw4));
+    assert_eq!(
+        eval_wasm_guard(&mw4, kf4, 0xffff_ffef, 0xffff_fff0),
+        0,
+        "Astra 6 P0-2: src=0xffffffef dst=0xfffffff0 (dst+16 wraps to 0) must reject SIMD"
+    );
+    assert_eq!(eval_wasm_guard(&mw4, kf4, 0x100, 0x108), 0, "overlapping ranges must reject SIMD");
+    assert_eq!(eval_wasm_guard(&mw4, kf4, 0x108, 0x100), 0, "reverse overlapping must reject SIMD");
+    assert_eq!(eval_wasm_guard(&mw4, kf4, 0x100, 0x110), 1, "disjoint nonwrap must accept SIMD");
+
+    // Also verify grouped 128-bit `const_t = 2` (`g = 2, w = 32, vf = 2, uf = 2 -> 1`) clamps & guards nonwrap!
+    let wasm_grouped_128 = r#"
+ptr32
+wasm_simd
+func @kernel(i32, i32) export {
+block0(src: i32, dst: i32):
+  z = iconst.i32 0
+  one32 = iconst.i32 1
+  c2 = iconst.i32 2
+  sh3 = iconst.i32 3
+  k1 = iconst.i32 5
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, c2
+  brif go, block2, block3
+block2:
+  off = ishl i, sh3
+  ps = iadd src, off
+  a0 = load.i32 ps
+  a1 = load.i32 ps+4
+  b0 = iadd a0, k1
+  b1 = iadd a1, k1
+  pd = iadd dst, off
+  store b0, pd
+  store b1, pd+4
+  ni = iadd i, one32
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let mut mw5 = parse_module(wasm_grouped_128).unwrap();
+    let kf5 = mw5.decls.func_by_name("kernel").unwrap();
+    let cxw5 = PassCtx { decls: &mw5.decls, level: OptLevel::O3, attrs: None };
+    assert!(
+        crate::vectorize::run(mw5.bodies[kf5.index()].as_mut().unwrap(), &cxw5),
+        "grouped 128-bit const_t=2 must clamp uf 2->1 and vectorize"
+    );
+    let txt_w5 = format!("{}", mw5.body(kf5).unwrap());
+    assert!(
+        txt_w5.contains("viadd.i32x4") && txt_w5.matches("load.v128").count() == 1,
+        "grouped 128-bit const_t=2 must clamp uf 2->1 (single load.v128) and emit viadd.i32x4:\n{txt_w5}"
+    );
+    assert_eq!(eval_wasm_guard(&mw5, kf5, 0xffff_fff0, 0x100), 0, "grouped wrapping src must reject");
+    assert_eq!(eval_wasm_guard(&mw5, kf5, 0x100, 0x104), 0, "grouped overlapping must reject");
+    assert_eq!(eval_wasm_guard(&mw5, kf5, 0x100, 0x110), 1, "grouped disjoint nonwrap must accept");
+
+    // Astra 6 P0 regression: Wasm32 in-place loops whose address depends on a trapping
+    // in-body instruction (`udiv base, divisor`) MUST NOT hoist that address into the
+    // entry guard before the `K != 0` check (zero-trip `n=0, divisor=0` must not trap!).
+    let wasm_udiv_inplace = r#"
+ptr32
+wasm_simd
+func @kernel(i32, i32, i32) export {
+block0(base: i32, divisor: i32, n: i32):
+  z = iconst.i32 0
+  one32 = iconst.i32 1
+  one8 = iconst.i8 1
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  q = udiv base, divisor
+  p = iadd q, i
+  x = load.i8 p
+  y = bxor x, one8
+  store y, p
+  ni = iadd i, one32
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let mut mw6 = parse_module(wasm_udiv_inplace).unwrap();
+    let kf6 = mw6.decls.func_by_name("kernel").unwrap();
+    let cxw6 = PassCtx { decls: &mw6.decls, level: OptLevel::O3, attrs: None };
+    assert!(
+        !crate::vectorize::run(mw6.bodies[kf6.index()].as_mut().unwrap(), &cxw6),
+        "Wasm32 ordinary in-place loop with non-speculatable udiv address must be rejected"
+    );
+    let out6 = run_outcome(&mw6, kf6, &[Val::i32(100), Val::i32(0), Val::i32(0)], 10_000);
+    assert_eq!(out6.result, Ok(vec![]), "zero-trip (n=0, divisor=0) must return without trapping");
+
+    let wasm_udiv_grouped = r#"
+ptr32
+wasm_simd
+func @kernel(i32, i32, i32) export {
+block0(base: i32, divisor: i32, n: i32):
+  z = iconst.i32 0
+  one32 = iconst.i32 1
+  sh3 = iconst.i32 3
+  k1 = iconst.i32 5
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  q = udiv base, divisor
+  off = ishl i, sh3
+  p = iadd q, off
+  a0 = load.i32 p
+  a1 = load.i32 p+4
+  b0 = iadd a0, k1
+  b1 = iadd a1, k1
+  store b0, p
+  store b1, p+4
+  ni = iadd i, one32
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let mut mw7 = parse_module(wasm_udiv_grouped).unwrap();
+    let kf7 = mw7.decls.func_by_name("kernel").unwrap();
+    let cxw7 = PassCtx { decls: &mw7.decls, level: OptLevel::O3, attrs: None };
+    assert!(
+        !crate::vectorize::run(mw7.bodies[kf7.index()].as_mut().unwrap(), &cxw7),
+        "Wasm32 grouped in-place loop with non-speculatable udiv address must be rejected"
+    );
+    let out7 = run_outcome(&mw7, kf7, &[Val::i32(100), Val::i32(0), Val::i32(0)], 10_000);
+    assert_eq!(out7.result, Ok(vec![]), "grouped zero-trip (n=0, divisor=0) must return without trapping");
+}
+
 
 
 
