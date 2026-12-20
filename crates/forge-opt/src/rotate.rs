@@ -552,6 +552,79 @@ fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
 }
 
 
+#[cfg(test)]
+thread_local! {
+    /// Negative control: the twin-exit check off.
+    static SKIP_SAME_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+fn skip_same_exit_check() -> bool {
+    #[cfg(test)]
+    {
+        SKIP_SAME_EXIT.with(|s| s.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// The edge from `c` (ending in a two-way branch) that leaves the loop.
+fn cmp_exit(f: &Function, c: Block, in_loop: &BitSet) -> Option<BlockCall> {
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(f.terminator(c)?) else { return None };
+    match (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index())) {
+        (false, true) => Some(then_dest),
+        (true, false) => Some(else_dest),
+        _ => None,
+    }
+}
+
+/// `a` (entered only from `h`) and `b` (entered only from `c`) are two
+/// blocks of the same code: no params, no arguments, the same constants and
+/// the same `return` or `jump` of the same values (equal constants count as
+/// the same value). Run from the same iteration, they do the same thing:
+/// both see the values defined at `h` or before it, and they name the same
+/// ones. (Lean: `same_code_same_exit`, which gives `exits_agree`.)
+fn same_exit_blocks(f: &Function, cfg: &forge_ir::analysis::Cfg, h: Block, a: BlockCall, c: Block, b: BlockCall) -> bool {
+    let konst = |v: Value| match f.value_inst_data(v) {
+        Some(d @ (InstData::Iconst { .. } | InstData::Fconst { .. })) => Some(*d),
+        _ => None,
+    };
+    let same_value = |x: Value, y: Value| {
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        x == y || konst(x).is_some_and(|k| konst(y) == Some(k))
+    };
+    let same_list = |p: ValueList, q: ValueList| {
+        let (p, q) = (f.list(p), f.list(q));
+        p.len() == q.len() && p.iter().zip(q).all(|(&x, &y)| same_value(x, y))
+    };
+    let (ia, ib) = (f.block_insts(a.block), f.block_insts(b.block));
+    if a.block == b.block
+        || !f.list(a.args).is_empty()
+        || !f.list(b.args).is_empty()
+        || !f.block_params(a.block).is_empty()
+        || !f.block_params(b.block).is_empty()
+        || cfg.preds(a.block) != [h]
+        || cfg.preds(b.block) != [c]
+        || ia.len() != ib.len()
+    {
+        return false;
+    }
+    let (Some((&ta, ca)), Some((&tb, cb))) = (ia.split_last(), ib.split_last()) else { return false };
+    let consts_same = ca.iter().zip(cb).all(|(&x, &y)| {
+        matches!(f.inst(x), InstData::Iconst { .. } | InstData::Fconst { .. }) && f.inst(x) == f.inst(y)
+    });
+    consts_same
+        && match (*f.inst(ta), *f.inst(tb)) {
+            (InstData::Return { args: p }, InstData::Return { args: q }) => same_list(p, q),
+            (InstData::Jump { dest: p }, InstData::Jump { dest: q }) => {
+                p.block == q.block && p.block != a.block && p.block != b.block && same_list(p.args, q.args)
+            }
+            _ => false,
+        }
+}
+
 /// Simplifies an inclusive-range loop (`for x in start..=end`) from two
 /// per-iteration loop checks (`exhausted` / overflow + `x > end`) into a
 /// single pre-loop `start > end` entry guard and a single `x == end` latch
@@ -746,13 +819,20 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
                 }
                 let (cur_idx, end, signed, stay_call, exit_c, local_insts) =
                     parse_cmp_block(f, cmp_b, h, &in_loop, &h_params, Some(exh_idx))?;
+                // Both exits do the same thing: one block with the same
+                // arguments, or two blocks of the same code entered only
+                // from here (Lean: `exits_agree` in `rotated_refines`,
+                // `need_same_exit`).
                 if exit_c.block != then_dest.block {
-                    return None;
-                }
-                let ea_h: SmallVec<[Value; 8]> = f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect();
-                let ea_c: SmallVec<[Value; 8]> = f.list(exit_c.args).iter().map(|&v| f.resolve(v)).collect();
-                if ea_h != ea_c {
-                    return None;
+                    if !same_exit_blocks(f, cfg, h, then_dest, cmp_b, exit_c) && !skip_same_exit_check() {
+                        return None;
+                    }
+                } else {
+                    let ea_h: SmallVec<[Value; 8]> = f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect();
+                    let ea_c: SmallVec<[Value; 8]> = f.list(exit_c.args).iter().map(|&v| f.resolve(v)).collect();
+                    if ea_h != ea_c {
+                        return None;
+                    }
                 }
                 if latch_pred == h || latch_pred == cmp_b {
                     return None;
@@ -899,17 +979,41 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
         let bridge_term = skip_bridge.and_then(|b| f.terminator(b));
         let mut bad = false;
         let mut next_used_in_body = false;
+        // Unrotated input (Shape A): a block past the loop may use the
+        // header's params where the body dominates it (a bounds-check
+        // panic: they become the new header's), or where an exit dominates
+        // it (`return acc`: the exit takes them as params, given on the
+        // guard and on the latch, as `exit_args` are).
+        let relax = exh_idx.is_some();
+        let exit_twin = if relax { cmp_exit(f, cmp_b, &in_loop).filter(|t| t.block != exit_h.block).map(|t| t.block) } else { None };
+        let mut body_out: SmallVec<[Block; 4]> = SmallVec::new();
+        let mut exit_vals: SmallVec<[Value; 4]> = SmallVec::new();
         for &b in &f.layout {
             if !dt.is_reachable(b) {
                 continue;
             }
             let inside = in_loop.contains(b.index());
+            let body_dom = relax && !inside && dt.dominates(body_b, b);
+            let exit_dom = relax
+                && !inside
+                && !body_dom
+                && (dt.dominates(exit_h.block, b) || exit_twin.is_some_and(|t| dt.dominates(t, b)));
             for &i in f.block_insts(b) {
                 f.for_each_arg(i, |raw| {
                     let v = f.resolve(raw);
                     if !inside {
                         if h_params.contains(&v) {
-                            bad = true;
+                            if body_dom {
+                                if !body_out.contains(&b) {
+                                    body_out.push(b);
+                                }
+                            } else if exit_dom && v != v_cur && v_exh_opt != Some(v) {
+                                if !exit_vals.contains(&v) {
+                                    exit_vals.push(v);
+                                }
+                            } else {
+                                bad = true;
+                            }
                         }
                         if cmp_local_insts.iter().any(|&ci| f.inst_results(ci).any(|r| r == v)) {
                             bad = true;
@@ -941,6 +1045,21 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
         if bad {
             continue;
         }
+        // The exit gets params only where it is entered from `h` (and `cmp_b`)
+        // alone; a twin exit only from `cmp_b` (it goes away).
+        if !exit_vals.is_empty() || exit_twin.is_some() {
+            let mut preds: SmallVec<[Block; 4]> = SmallVec::from_slice(cfg.preds(exit_h.block));
+            preds.sort();
+            preds.dedup();
+            let mut want: SmallVec<[Block; 2]> = SmallVec::from_slice(&[h]);
+            if exit_twin.is_none() {
+                want.push(cmp_b);
+            }
+            want.sort();
+            if preds != want || exit_twin.is_some_and(|t| cfg.preds(t) != [cmp_b]) {
+                continue;
+            }
+        }
         // In Shape A, also check `v_ov` only appears once in `latch_term` (at `exh_idx`),
         // and in Shape B, `v_ov` does not appear in `exit_l.args` or `back_args`.
         if let Some(ei) = exh_idx {
@@ -954,6 +1073,34 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
         }
 
         // Everything verified! Perform the rewrite:
+        // 0. The exit takes the header params it uses as params of its own
+        //    (passed by `h`; a twin exit from `cmp_b` goes away with it).
+        let exit_h = if exit_vals.is_empty() {
+            exit_h
+        } else {
+            let ea = exit_h.block;
+            let new_ps: SmallVec<[Value; 4]> = exit_vals.iter().map(|&v| f.append_block_param(ea, f.value_type(v))).collect();
+            let region: SmallVec<[Block; 8]> =
+                f.layout.iter().copied().filter(|&b| dt.is_reachable(b) && dt.dominates(ea, b) && !dt.dominates(body_b, b)).collect();
+            for b in region {
+                for k in 0..f.blocks[b.index()].insts.len() {
+                    let i = f.blocks[b.index()].insts[k];
+                    let mut hit = false;
+                    f.for_each_arg(i, |a| hit |= exit_vals.contains(&f.resolve(a)));
+                    if hit {
+                        if f.inst(i).is_terminator() || f.inst(i).is_call() {
+                            crate::thread::clone_lists(f, i);
+                        }
+                        resolve_args(f, i);
+                        f.map_args(i, |a| exit_vals.iter().position(|&v| v == a).map_or(a, |k| new_ps[k]));
+                    }
+                }
+            }
+            let h_term = f.terminator(h).unwrap();
+            crate::thread::clone_lists(f, h_term);
+            append_edge_args(f, h_term, 0, &exit_vals);
+            edge(f, h_term, 0)
+        };
         // Build kept param indices (all `h_params` except `exh_idx`).
         let kept_idx: SmallVec<[usize; 8]> = (0..h_params.len()).filter(|&k| Some(k) != exh_idx).collect();
         let kept_h_params: SmallVec<[Value; 8]> = kept_idx.iter().map(|&k| h_params[k]).collect();
@@ -969,8 +1116,9 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
             kept_h_params.iter().position(|&hp| hp == v).map_or(v, |k| body_params[k])
         };
 
-        // 2. Rewrite all uses of `kept_h_params` inside `in_loop \ {h, cmp_b}` to `body_params`.
-        for &b in &l.blocks {
+        // 2. Rewrite all uses of `kept_h_params` inside `in_loop \ {h, cmp_b}`
+        //    (and in the blocks past the loop the body dominates) to `body_params`.
+        for &b in l.blocks.iter().chain(&body_out) {
             if b == h || b == cmp_b {
                 continue;
             }
@@ -1234,6 +1382,140 @@ block4(res: i8):
             let args = [Val::i8(start as i8), Val::i8(end as i8)];
             check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
         }
+    }
+
+    /// `for x in s..=e` on `i8` (any `e`) with the two exits of the inlined
+    /// `next` as separate blocks (`ea` for the flag, `eb` for the compare),
+    /// both using `acc` directly, and a bounds-check panic using `x`.
+    fn twin_exit_src(ea: &str, eb: &str) -> String {
+        format!(
+            r#"
+decl @sink(i64) import
+decl @panic_bounds(i64, i64) import cold noreturn
+func @f(i8, i8, i8) -> i64 export {{
+block0(s: i8, e: i8, len: i8):
+  z64 = iconst.i64 0
+  z8 = iconst.i8 0
+  jump block2(z64, s, z8)
+block2(acc: i64, x: i8, exh: i8):
+  brif exh, block7, block3
+block3:
+  out = icmp ult e, x
+  brif out, block8, block4
+block4:
+  k = iconst.i8 1
+  nx, ov = uadd_overflow k, x
+  ok = icmp ugt len, x
+  brif ok, block5, block6
+block5:
+  x64 = uext.i64 x
+  call @sink(x64)
+  acc1 = iadd acc, x64
+  jump block2(acc1, nx, ov)
+block6: cold
+  x64p = uext.i64 x
+  len64 = uext.i64 len
+  call @panic_bounds(x64p, len64)
+  trap 1
+block7:
+{ea}
+block8:
+{eb}
+}}
+"#
+        )
+    }
+
+    /// Runs `simplify_inclusive_range_loop` on `@f`; the first input
+    /// (`s`, `e`, `len` from edge values) whose outcome differs, if any.
+    fn twin_exit_case(src: &str, skip_check: bool) -> (bool, Module, Option<String>) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        SKIP_SAME_EXIT.with(|c| c.set(skip_check));
+        let fired = simplify_inclusive_range_loop(m.bodies[id.index()].as_mut().unwrap());
+        SKIP_SAME_EXIT.with(|c| c.set(false));
+        if verify_module(&m).is_err() {
+            return (fired, m, Some("invalid IR".into()));
+        }
+        const EDGE: [u8; 12] = [0, 1, 2, 3, 100, 126, 127, 128, 200, 253, 254, 255];
+        for s in EDGE {
+            for e in EDGE {
+                for len in [0u8, 3, 128, 255] {
+                    let args = [Val::i8(s as i8), Val::i8(e as i8), Val::i8(len as i8)];
+                    if let Err(err) = check_refines(&run_outcome(&orig, id, &args, 100_000), &run_outcome(&m, id, &args, 100_000)) {
+                        return (fired, m, Some(format!("s={s} e={e} len={len}: {err}")));
+                    }
+                }
+            }
+        }
+        (fired, m, None)
+    }
+
+    // The two exits of the inlined `next` are distinct `return acc` blocks
+    // (`merge_ends` merges them only much later), and the panic uses `x`:
+    // the exit takes `acc` as a param, the panic the new header's `x`.
+    #[test]
+    fn simplify_inclusive_range_loop_merges_twin_return_exits() {
+        for (ea, eb) in [
+            ("  return acc", "  return acc"),
+            ("  c5 = iconst.i64 5\n  return c5", "  c6 = iconst.i64 5\n  return c6"),
+        ] {
+            let (fired, m, bad) = twin_exit_case(&twin_exit_src(ea, eb), false);
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.body(id).unwrap();
+            let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+            assert!(fired, "expected the rewrite:\n{ir}");
+            assert!(!ir.contains("uadd_overflow"), "{ir}");
+            if let Some((b, i, v)) = crate::util::find_aliased_operand(f) {
+                panic!("aliased operand {v} in {i} ({b}):\n{ir}");
+            }
+            assert!(bad.is_none(), "{}\n{ir}", bad.unwrap());
+        }
+    }
+
+    // Lean: `need_same_exit`. Exits that differ keep the loop as it is;
+    // without the check the guard and the latch both take the flag's exit.
+    #[test]
+    fn simplify_inclusive_range_loop_keeps_different_exits() {
+        let src = twin_exit_src("  big = iconst.i64 7777\n  r = iadd acc, big\n  return r", "  return acc");
+        let (fired, _, _) = twin_exit_case(&src, false);
+        assert!(!fired);
+        let (fired, m, bad) = twin_exit_case(&src, true);
+        assert!(fired && bad.is_some(), "control: {:?}\n{}", bad, forge_ir::print::module_to_string(&m));
+        // One block with a use past it (`jump` to a block using `acc`)
+        // takes `acc` as a param in that region too.
+        let src = r#"
+decl @sink(i64) import
+func @f(i8, i8, i8) -> i64 export {
+block0(s: i8, e: i8, len: i8):
+  z64 = iconst.i64 0
+  z8 = iconst.i8 0
+  jump block2(z64, s, z8)
+block2(acc: i64, x: i8, exh: i8):
+  brif exh, block7, block3
+block3:
+  out = icmp ult e, x
+  brif out, block7, block4
+block4:
+  k = iconst.i8 1
+  nx, ov = uadd_overflow k, x
+  x64 = uext.i64 x
+  call @sink(x64)
+  acc1 = iadd acc, x64
+  jump block2(acc1, nx, ov)
+block7:
+  jump block9
+block9:
+  l64 = uext.i64 len
+  r = iadd acc, l64
+  return r
+}
+"#;
+        let (fired, m, bad) = twin_exit_case(src, false);
+        assert!(fired, "{}", forge_ir::print::module_to_string(&m));
+        assert!(bad.is_none(), "{}", bad.unwrap());
     }
 
     // The next value is also used in the body, off the back edge (`block4`):
