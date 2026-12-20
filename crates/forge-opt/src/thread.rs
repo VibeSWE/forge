@@ -57,9 +57,15 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let entry = f.entry_block();
     let has_params = f.layout.iter().any(|&b| Some(b) != entry && !f.blocks[b.index()].params.is_empty());
     let a = if has_params { branch_tail_dup(f) } else { false };
+    // Merge two-sided range checks (`x >= lo && x <= hi` -> `(x - lo) <=u hi - lo`)
+    // before `eq_thread` so range threading cannot split the shared failure edge
+    // of an unmerged range test (e.g. `b < 'A'` threading past `'a'..='z'` while
+    // `b > 'Z'` stays on `'a'..='z'`). Re-run `merge_range_checks` if `eq_thread`
+    // exposes any new adjacent range checks.
+    let m0 = merge_range_checks(f);
     let b = eq_thread(f);
-    let c = merge_range_checks(f) | bit_tests(f);
-    let (d, e) = if has_params || a || b || c {
+    let c = (if b { merge_range_checks(f) } else { false }) | bit_tests(f);
+    let (d, e) = if has_params || a || m0 || b || c {
         let has_p = f.layout.iter().any(|&blk| Some(blk) != f.entry_block() && !f.blocks[blk.index()].params.is_empty());
         if has_p {
             let d = fold_param_compares(f) | sink_ord_compares(f) | sink_param_truncs(f);
@@ -78,15 +84,13 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         if crate::cfg_simplify::remove_trivial_params(f) {
             f.resolve_all_aliases();
         }
-        if e {
-            merge_range_checks(f);
-        }
+        merge_range_checks(f);
     }
-    if a | b | c | d | e | f_dup {
+    if a | m0 | b | c | d | e | f_dup {
         fold_constants(f);
     }
     let g = ord_switch_dup(f);
-    a | b | c | d | e | f_dup | g
+    a | m0 | b | c | d | e | f_dup | g
 }
 
 /// A block that holds nothing but a `switch` on its only param is taken
@@ -4900,6 +4904,151 @@ block5:
             let args = [Val::i8(cond), Val::i32(s1), Val::i32(s2)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
                 .unwrap_or_else(|e| panic!("cond={cond} s1={s1} s2={s2}: {e}"));
+        }
+    }
+
+    #[test]
+    fn byte_range_classifier_keeps_single_shifted_range_test_per_arm() {
+        // Exact `b64_val` shape from `rk-cel::value::decode_base64_into`:
+        // three two-sided byte range arms (`A..=Z`, `a..=z`, `0..=9`) followed
+        // by a switch on `+`/`/`. `jump_thread` (`thread::run`) must merge all
+        // three range arms into single shifted-unsigned `(b - lo) <=u span`
+        // tests rather than letting `eq_thread` split `b < 'A'` past `'a'..='z'`
+        // and leave two-sided `cmp 'A'` / `cmp 'Z'` compares behind.
+        let src = r#"
+func @b64_val(i8) -> i8 export {
+block0(v0: i8):
+  c65 = iconst.i8 65
+  ge_a = icmp uge v0, c65
+  brif ge_a, block10, block3
+block1:
+  z = iconst.i8 255
+  return z
+block2:
+  k191 = iconst.i8 191
+  r2 = iadd v0, k191
+  return r2
+block3:
+  c97 = iconst.i8 97
+  ge_la = icmp uge v0, c97
+  brif ge_la, block9, block5
+block4:
+  k185 = iconst.i8 185
+  r4 = iadd v0, k185
+  return r4
+block5:
+  c48 = iconst.i8 48
+  ge_0 = icmp uge v0, c48
+  brif ge_0, block8, block7
+block6:
+  k4 = iconst.i8 4
+  r6 = iadd v0, k4
+  return r6
+block7:
+  switch v0, block1 [43: block12, 47: block11]
+block8:
+  c57 = iconst.i8 57
+  le_9 = icmp ule v0, c57
+  brif le_9, block6, block7
+block9:
+  c122 = iconst.i8 122
+  le_lz = icmp ule v0, c122
+  brif le_lz, block4, block5
+block10:
+  c90 = iconst.i8 90
+  le_z = icmp ule v0, c90
+  brif le_z, block2, block3
+block11:
+  k63 = iconst.i8 63
+  return k63
+block12:
+  k62 = iconst.i8 62
+  return k62
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("b64_val").unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+
+        let f = opt.bodies[id.index()].as_ref().unwrap();
+        let mut live_icmps = 0usize;
+        let mut live_uge = 0usize;
+        let mut shifted_ules = 0usize;
+        for (_, i) in f.layout_insts() {
+            if let InstData::Icmp { cc, args: [a, b] } = *f.inst(i) {
+                live_icmps += 1;
+                if cc == IntCC::Uge {
+                    live_uge += 1;
+                }
+                if cc == IntCC::Ule
+                    && iconst_of(f, b).is_some()
+                    && matches!(f.value_inst_data(f.resolve(a)), Some(InstData::Binary { op: BinaryOp::Isub, .. }))
+                {
+                    shifted_ules += 1;
+                }
+            }
+        }
+        let ir = forge_ir::print::function_to_string(f, Some(&opt.decls));
+        assert_eq!(live_uge, 0, "two-sided `icmp uge` must not survive:\n{ir}");
+        assert_eq!(live_icmps, 3, "expected one icmp per range arm:\n{ir}");
+        assert_eq!(shifted_ules, 3, "expected 3 shifted-unsigned `(b - lo) <=u span` range tests:\n{ir}");
+
+        for byte in 0u8..=255 {
+            let args = [Val::i8(byte as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("byte={byte}: {e}"));
+        }
+
+        // Also verify `thread::run` still threads the JSON-escape high-byte fastpath
+        // (`b > 34 && b != 92` skips `b <= 31` directly to latch).
+        let json_src = r#"
+func @json_esc(i8) -> i64 export {
+block0(b: i8):
+  k34 = iconst.i8 34
+  hi = icmp ugt b, k34
+  brif hi, block1, block2
+block1:
+  k92 = iconst.i8 92
+  is_bs = icmp eq b, k92
+  brif is_bs, block4, block3
+block2:
+  k10 = iconst.i8 10
+  is_nl = icmp eq b, k10
+  brif is_nl, block4, block3
+block3:
+  k31 = iconst.i8 31
+  is_ctrl = icmp ule b, k31
+  brif is_ctrl, block5, block6
+block4:
+  r1 = iconst.i64 1
+  return r1
+block5:
+  r5 = iconst.i64 5
+  return r5
+block6:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        let jorig = parse_module(json_src).unwrap();
+        let jid = jorig.decls.func_by_name("json_esc").unwrap();
+        let mut jopt = jorig.clone();
+        let jcx = PassCtx { decls: &jopt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(jopt.bodies[jid.index()].as_mut().unwrap(), &jcx));
+        verify_module(&jopt).unwrap();
+        let jf = jopt.bodies[jid.index()].as_ref().unwrap();
+        let InstData::Brif { else_dest, .. } = *jf.inst(jf.terminator(Block(1)).unwrap()) else {
+            panic!("expected brif in block1");
+        };
+        assert_eq!(else_dest.block, Block(6), "hi-path `b > 34 && b != 92` must thread past `b <= 31` to block6");
+        for byte in 0u8..=255 {
+            let args = [Val::i8(byte as i8)];
+            check_refines(&run_outcome(&jorig, jid, &args, 100), &run_outcome(&jopt, jid, &args, 100))
+                .unwrap_or_else(|e| panic!("json byte={byte}: {e}"));
         }
     }
 }
