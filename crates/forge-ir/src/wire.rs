@@ -1547,6 +1547,64 @@ pub(crate) const LOCS_COLUMNS: u8 = 0x80;
 /// where `name` and `sig` are already in `decls.funcs[entry.id]`), omit `name`
 /// and `sig` to avoid duplicate bytes and string allocations on decode.
 pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: bool) {
+    write_function_mapped(w, f, include_header, &NoMap);
+}
+
+/// Renames the module-level ids a body references while it is encoded by
+/// [`write_function_mapped`]: `FuncId`s (`call`, `symbol_addr`), `DataId`s
+/// (`symbol_addr`, `tls_addr`) and the debug file index of every nonzero
+/// packed location. `FunctionCache` keys and stores bodies with the ids
+/// replaced by local symbol-table indices, so the bytes do not depend on
+/// where the module put each symbol.
+pub(crate) trait IdMap {
+    /// The identity map: [`write_function_mapped`] is [`write_function`].
+    const IDENTITY: bool = false;
+    fn func(&self, id: FuncId) -> FuncId;
+    fn data(&self, id: DataId) -> DataId;
+    /// A nonzero packed location ([`pack_loc`](crate::pack_loc)).
+    fn loc(&self, loc: u64) -> u64;
+}
+
+struct NoMap;
+
+impl IdMap for NoMap {
+    const IDENTITY: bool = true;
+    #[inline(always)]
+    fn func(&self, id: FuncId) -> FuncId {
+        id
+    }
+    #[inline(always)]
+    fn data(&self, id: DataId) -> DataId {
+        id
+    }
+    #[inline(always)]
+    fn loc(&self, loc: u64) -> u64 {
+        loc
+    }
+}
+
+#[inline(always)]
+fn enc_inst_mapped<M: IdMap>(w: &mut Writer<'_>, inst: &InstData, map: &M) {
+    if M::IDENTITY {
+        return enc_inst(w, inst);
+    }
+    match *inst {
+        InstData::SymbolAddr { sym, offset } => {
+            let sym = match sym {
+                Symbol::Func(id) => Symbol::Func(map.func(id)),
+                Symbol::Data(id) => Symbol::Data(map.data(id)),
+            };
+            enc_inst(w, &InstData::SymbolAddr { sym, offset });
+        }
+        InstData::TlsAddr { data } => enc_inst(w, &InstData::TlsAddr { data: map.data(data) }),
+        InstData::Call { callee, args } => enc_inst(w, &InstData::Call { callee: map.func(callee), args }),
+        _ => enc_inst(w, inst),
+    }
+}
+
+/// [`write_function`] with every module-level id renamed by `map` (see
+/// [`IdMap`]); the identity map writes the same bytes.
+pub(crate) fn write_function_mapped<M: IdMap>(w: &mut Writer<'_>, f: &Function, include_header: bool, map: &M) {
     // Pre-reserve a conservative estimate for the body to avoid repeated
     // reallocations across instructions, results, values, pool, and blocks.
     w.reserve(
@@ -1588,7 +1646,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
 
     w.len(f.insts.len());
     for inst in &f.insts {
-        enc_inst(w, inst);
+        enc_inst_mapped(w, inst, map);
     }
 
     // Compact cursor-coded `results`: 1 byte for every sequential instruction.
@@ -1732,6 +1790,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         w.len(f.locs.len());
         let mut prev_l = 0u64;
         for &l in &f.locs {
+            let l = if M::IDENTITY || l == 0 { l } else { map.loc(l) };
             w.varu64(l ^ prev_l);
             prev_l = l;
         }

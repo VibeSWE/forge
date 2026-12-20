@@ -112,26 +112,26 @@ pub(crate) fn codegen_int_binop<'tcx>(
         _ => bug(format_args!("int binop {bin_op:?}")),
     };
     let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) { fx.bcx.int_cast(b, ty, false) } else { b };
-    // On wasm32 the IR operation stays: `forge-wasm` calls the helper with
-    // the C ABI's `sret` pointer that compiler_builtins defines it with,
-    // where a call to `__udivti3(i128, i128) -> i128` would not match that
-    // definition (invalid IR in compiler_builtins itself, or once LTO
-    // merges it).
-    let wasm = fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
-    if !crate::is_win64(&fx.tcx.sess.target)
-        && !wasm
-        && ty == Type::I128
-        && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem)
-    {
-        let name = match op {
-            BinaryOp::Sdiv => "__divti3",
-            BinaryOp::Udiv => "__udivti3",
-            BinaryOp::Srem => "__modti3",
-            _ => "__umodti3",
-        };
-        let v = fx.lib_call(name, &[Type::I128, Type::I128], &[Type::I128], &[a, b])[0];
-        return CValue::by_val(v, lhs.layout());
-    }
+    // 128-bit `udiv`/`sdiv`/`urem`/`srem` stay IR operations on every
+    // target, so `forge-opt` can turn a constant divisor into a shift or a
+    // multiply-high (`instcombine::udiv_const`/`sdiv_const`). Whatever
+    // survives is lowered after optimization to the same runtime helper the
+    // frontend used to call directly, with the same C signature
+    // `(i128, i128) -> i128`:
+    // * SysV x86-64 / AArch64 (AAPCS64, Darwin): `legalize_i128` emits
+    //   `LibCall::{Udivti3, Divti3, Umodti3, Modti3}`, which the ISA lowers
+    //   with `libcall_signature` (an `i128` is a `(lo, hi)` register pair,
+    //   dividend first) through the same `lower_call` as a declared callee,
+    //   and whose symbol binds to a same-named declaration or definition
+    //   (`forge-object` `Symbols::target`, Mach-O `runtime_names`);
+    // * Win64: the x86-64 backend's wide-libcall adapter passes both
+    //   operands by reference and takes the result in `xmm0`, the ABI
+    //   compiler_builtins defines these helpers with on Windows;
+    // * wasm32: `forge-wasm` calls the helper with the C ABI's `sret`
+    //   pointer that compiler_builtins defines it with.
+    // compiler_builtins is never merged by LTO (`lto.rs`), so the helper
+    // stays an external, non-unwinding call either way. A zero divisor and
+    // `MIN / -1` reach the same helper: `fold::binary` declines both.
     let mut v = fx.bcx.binary(op, a, b);
     if bin_op == BinOp::MulUnchecked && ty != Type::I128 && fx.emit_nonnull {
         // The product does not wrap: it is zero only if a factor is.

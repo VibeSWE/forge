@@ -1023,6 +1023,14 @@ fn cases() -> Vec<Case> {
         (PUNPCKHDQ, "punpckhdq", false),
         (PUNPCKHQDQ, "punpckhqdq", false),
         (PSADBW, "psadbw", true),
+        (PADDUSB, "paddusb", true),
+        (PADDUSW, "paddusw", true),
+        (PADDSB, "paddsb", true),
+        (PADDSW, "paddsw", true),
+        (PSUBUSB, "psubusb", false),
+        (PSUBUSW, "psubusw", false),
+        (PSUBSB, "psubsb", false),
+        (PSUBSW, "psubsw", false),
         (PAVGB, "pavgb", true),
         (PAVGW, "pavgw", true),
         (PMADDWD, "pmaddwd", true),
@@ -3292,6 +3300,18 @@ fn avx_float_and_fma3_encodings_match_clang() {
     push(MInst::VexBlendv { op: sse::BLENDVPS, wide: true, rd: x(0), rn: x(1), rm: x(2), mask: x(3) }, false, true, "vblendvps ymm0, ymm1, ymm2, ymm3");
     push(MInst::VexBlendv { op: sse::BLENDVPS, wide: true, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, false, true, "vblendvps ymm8, ymm9, ymm10, ymm11");
     push(MInst::VexBlendv { op: sse::BLENDVPD, wide: true, rd: x(12), rn: x(13), rm: x(14), mask: x(8) }, false, true, "vblendvpd ymm12, ymm13, ymm14, ymm8");
+    // Wave 31: the 64-bit min/max select of a `pcmpgtq` mask (VEX.128 and VEX.256).
+    push(MInst::VexBlendv { op: sse::VPBLENDVB, wide: false, rd: x(0), rn: x(1), rm: x(2), mask: x(3) }, false, false, "vpblendvb xmm0, xmm1, xmm2, xmm3");
+    push(MInst::VexBlendv { op: sse::VPBLENDVB, wide: false, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, false, false, "vpblendvb xmm8, xmm9, xmm10, xmm11");
+    push(MInst::VexBlendv { op: sse::VPBLENDVB, wide: true, rd: x(12), rn: x(3), rm: x(14), mask: x(9) }, true, true, "vpblendvb ymm12, ymm3, ymm14, ymm9");
+    push(MInst::VAlu { op: sse::PCMPGTQ, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpcmpgtq xmm8, xmm9, xmm10");
+    push(MInst::VexAlu256 { op: sse::PCMPGTQ, rd: x(1), rn: x(9), rm: x(2) }, true, true, "vpcmpgtq ymm1, ymm9, ymm2");
+    // Wave 31: the nibble-table byte popcount (VEX.128 `vpshufb`) and VEX.128 saturating adds.
+    push(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpshufb xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PADDUSB, comm: true, rd: x(1), rn: x(2), rm: x(3) }, false, false, "vpaddusb xmm1, xmm2, xmm3");
+    push(MInst::VAlu { op: sse::PADDUSW, comm: true, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpaddusw xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PADDSB, comm: true, rd: x(1), rn: x(12), rm: x(3) }, false, false, "vpaddsb xmm1, xmm12, xmm3");
+    push(MInst::VAlu { op: sse::PADDSW, comm: true, rd: x(8), rn: x(9), rm: x(1) }, false, false, "vpaddsw xmm8, xmm9, xmm1");
 
     // VTest (128-bit and 256-bit)
     push(MInst::VTest { op: sse::VTESTPS, wide: false, rn: x(0), rm: x(1) }, false, false, "vtestps xmm0, xmm1");

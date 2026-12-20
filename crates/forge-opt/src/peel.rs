@@ -496,7 +496,7 @@ block2:
 block3:
   jump block1(ni, z, acc)
 block4:
-  nacc = iadd acc, i
+  nacc = bxor acc, i
   jump block1(ni, skip, nacc)
 block5:
   return acc

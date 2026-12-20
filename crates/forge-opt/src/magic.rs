@@ -114,15 +114,23 @@ pub fn unsigned(d: u128, n: u32, input_bits: u32) -> UMagic {
     UMagic::Add { m, post: l - 1 }
 }
 
-/// Signed magic for `n`-bit division by `d` (`|d| >= 2`, not a power of two).
+/// Signed magic for `n`-bit division by `d` (`2 <= |d| < 2^(n-1)`, `|d|`
+/// not a power of two, `n <= 128`; Hacker's Delight fig. 10-1).
 /// Returns `(m, s)` with `m` an `n`-bit pattern (sign matters).
 /// `q = smulhi(x, m); if d > 0 && m < 0 { q += x }; if d < 0 && m > 0 { q -= x };
 ///  q >>= s (arith); q += q >>> (n-1)`.
-pub fn signed(d: i64, n: u32) -> (u128, u32) {
+///
+/// All intermediate values are `n`-bit unsigned, as in the reference: the
+/// doublings of `q1`/`q2` may wrap past `2^n` and are reduced mod `2^n`
+/// (`wrapping_mul` for `n == 128`); `r1 < anc <= 2^(n-1)` and
+/// `r2 < |d| < 2^(n-1)` never do.
+pub fn signed(d: i128, n: u32) -> (u128, u32) {
+    debug_assert!((2..=128).contains(&n));
     let maskn: u128 = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
     let two_n1: u128 = 1u128 << (n - 1);
-    let ad: u128 = (d as i128).unsigned_abs();
-    let t: u128 = two_n1 + if d < 0 { 1 } else { 0 };
+    let ad: u128 = d.unsigned_abs();
+    debug_assert!(ad >= 2 && ad < two_n1 && !ad.is_power_of_two());
+    let t: u128 = two_n1 + u128::from(d < 0);
     let anc = t - 1 - t % ad;
     let mut p = n - 1;
     let mut q1 = two_n1 / anc;
@@ -131,28 +139,102 @@ pub fn signed(d: i64, n: u32) -> (u128, u32) {
     let mut r2 = two_n1 - q2 * ad;
     loop {
         p += 1;
-        q1 = (2 * q1) & maskn;
-        r1 = (2 * r1) & maskn;
+        q1 = q1.wrapping_mul(2) & maskn;
+        r1 = r1.wrapping_mul(2) & maskn;
         if r1 >= anc {
-            q1 = (q1 + 1) & maskn;
-            r1 = (r1 - anc) & maskn;
+            q1 = q1.wrapping_add(1) & maskn;
+            r1 = r1.wrapping_sub(anc) & maskn;
         }
-        q2 = (2 * q2) & maskn;
-        r2 = (2 * r2) & maskn;
+        q2 = q2.wrapping_mul(2) & maskn;
+        r2 = r2.wrapping_mul(2) & maskn;
         if r2 >= ad {
-            q2 = (q2 + 1) & maskn;
-            r2 = (r2 - ad) & maskn;
+            q2 = q2.wrapping_add(1) & maskn;
+            r2 = r2.wrapping_sub(ad) & maskn;
         }
         let delta = ad - r2;
         if !(q1 < delta || (q1 == delta && r1 == 0)) {
             break;
         }
     }
-    let mut m = (q2 + 1) & maskn;
+    let mut m = q2.wrapping_add(1) & maskn;
     if d < 0 {
         m = m.wrapping_neg() & maskn;
     }
     (m, p - n)
+}
+
+/// A 256-bit unsigned value as `(high, low)` 128-bit halves; tuple order
+/// is numeric order.
+type U256 = (u128, u128);
+
+/// The 256-bit product `a * b`.
+fn mul_wide(a: u128, b: u128) -> U256 {
+    let m = u128::from(u64::MAX);
+    let (a0, a1) = (a & m, a >> 64);
+    let (b0, b1) = (b & m, b >> 64);
+    let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+    let mid = (p00 >> 64) + (p01 & m) + (p10 & m);
+    ((p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64)), (p00 & m) | (mid << 64))
+}
+
+/// `v * 2^p`, or `None` when it reaches `2^256`.
+fn shl_wide(v: u128, p: u32) -> Option<U256> {
+    match p {
+        0 => Some((0, v)),
+        1..128 => Some((v >> (128 - p), v << p)),
+        128 => Some((v, 0)),
+        129..256 => (v >> (256 - p) == 0).then(|| (v << (p - 128), 0)),
+        _ => (v == 0).then_some((0, 0)),
+    }
+}
+
+/// Whether the signed magic `(m, s)` for `n`-bit division by `d` passes the
+/// exactness criterion of `wave31_i128_div.lean` (`magic_guard_sound`):
+/// the multiplier `M` that the pattern `m` stands for (`m` for `d > 0`,
+/// `2^n - m` for `d < 0`) has `e = M*|d| - 2^(n+s) > 0`, and for the
+/// dividend magnitudes up to `L` that need a strict (`c = 1`) or a
+/// non-strict (`c = 0`) bound, the two points that dominate all others,
+/// `L - (L+1) % |d|` and `L`, satisfy `z*e + c <= (|d| - z % |d|) * 2^(n+s)`.
+/// With `N = 2^(n-1)`: `d > 0` needs `L = N-1` strict and `L = N`
+/// non-strict; `d < 0` needs `L = N` strict and `L = N-1` non-strict.
+/// [`signed`] always passes (the Hacker's Delight theorem); the check makes
+/// the rewrite sound for every divisor by the Lean proof alone.
+pub fn signed_magic_exact(d: i128, n: u32, m: u128, s: u32) -> bool {
+    if !(2..=128).contains(&n) {
+        return false;
+    }
+    let maskn: u128 = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+    let half: u128 = 1u128 << (n - 1);
+    let ad = d.unsigned_abs();
+    if ad < 2 || ad >= half || m & !maskn != 0 {
+        return false;
+    }
+    let big_m = if d > 0 { m } else { m.wrapping_neg() & maskn };
+    let p = n + s;
+    let (Some(pow), true) = (shl_wide(1, p), big_m != 0) else { return false };
+    let md = mul_wide(big_m, ad);
+    if md <= pow {
+        return false;
+    }
+    // e = M*|d| - 2^p, at most |d| for the magic `signed` returns.
+    let (e_hi, e_lo) = if md.1 >= pow.1 { (md.0 - pow.0, md.1 - pow.1) } else { (md.0 - pow.0 - 1, md.1.wrapping_sub(pow.1)) };
+    if e_hi != 0 {
+        return false;
+    }
+    let e = e_lo;
+    let check = |l: u128, c: u128| -> bool {
+        let Some(anc) = l.checked_sub((l + 1) % ad) else { return false };
+        [anc, l].into_iter().all(|z| {
+            let (hi, lo) = mul_wide(z, e);
+            let (lo, carry) = lo.overflowing_add(c);
+            let Some(hi) = hi.checked_add(u128::from(carry)) else { return false };
+            match shl_wide(ad - z % ad, p) {
+                Some(rhs) => (hi, lo) <= rhs,
+                None => true,
+            }
+        })
+    };
+    if d > 0 { check(half - 1, 1) && check(half, 0) } else { check(half, 1) && check(half - 1, 0) }
 }
 
 /// Multiplicative inverse of odd `d` modulo `2^bits` (`1 <= bits <= 128`).
@@ -430,7 +512,7 @@ block0(byte: i8):
             if d.unsigned_abs() < 2 || d.unsigned_abs().is_power_of_two() {
                 continue;
             }
-            let (m, s) = signed(d, n);
+            let (m, s) = signed(i128::from(d), n);
             for x in -128i128..128 {
                 assert_eq!(eval_s(m, s, d, x, n), x / d as i128, "d={d} x={x} m={m:#x} s={s}");
             }
@@ -442,12 +524,214 @@ block0(byte: i8):
         for n in [16u32, 32] {
             let half = 1i64 << (n - 1);
             for d in [3i64, -3, 5, 7, -7, 10, 100, -100, 641, 1000, 7919, half - 1, -(half - 1)] {
-                let (m, s) = signed(d, n);
+                let (m, s) = signed(i128::from(d), n);
                 for x in [0i128, 1, -1, 2, 99, -99, 1000, (half - 1) as i128, -(half as i128), -(half as i128) + 1, 12345, -54321] {
                     if x < -(half as i128) || x >= half as i128 {
                         continue;
                     }
                     assert_eq!(eval_s(m, s, d, x, n), x / d as i128, "n={n} d={d} x={x}");
+                }
+            }
+        }
+    }
+
+    /// `smulhi` of two 128-bit values: the unsigned high half minus the
+    /// sign corrections (`mulhs(a, b) = mulhu(a, b) - [a<0]b - [b<0]a`).
+    fn smulhi128(a: i128, b: i128) -> i128 {
+        let m = u128::from(u64::MAX);
+        let (ua, ub) = (a as u128, b as u128);
+        let (a0, a1) = (ua & m, ua >> 64);
+        let (b0, b1) = (ub & m, ub >> 64);
+        let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+        let mid = (p00 >> 64) + (p01 & m) + (p10 & m);
+        let mut h = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+        if a < 0 {
+            h = h.wrapping_sub(ub);
+        }
+        if b < 0 {
+            h = h.wrapping_sub(ua);
+        }
+        h as i128
+    }
+
+    /// The exact IR sequence `sdiv_magic` emits at `n = 128`, in wrapping
+    /// 128-bit arithmetic.
+    fn eval_s128(m: u128, s: u32, d: i128, x: i128) -> i128 {
+        let ms = m as i128;
+        let mut q = smulhi128(x, ms);
+        if d > 0 && ms < 0 {
+            q = q.wrapping_add(x);
+        }
+        if d < 0 && ms > 0 {
+            q = q.wrapping_sub(x);
+        }
+        q >>= s;
+        q.wrapping_add(((q as u128) >> 127) as i128)
+    }
+
+    fn edge_dividends_128(d: i128) -> Vec<i128> {
+        let mut xs = vec![
+            0, 1, -1, 2, -2, 3, -3, i128::MIN, i128::MIN + 1, i128::MIN + 2, i128::MAX, i128::MAX - 1,
+            i128::from(i64::MIN), i128::from(i64::MAX), i128::from(u64::MAX), -i128::from(u64::MAX),
+            1 << 64, -(1 << 64), d, -d, d.wrapping_add(1), d.wrapping_sub(1), d.wrapping_neg().wrapping_add(1),
+            (i128::MAX / d) * d, (i128::MIN / d) * d, (i128::MAX / d) * d - 1, (i128::MIN / d) * d + 1,
+        ];
+        let mut x = 0x0123_4567_89ab_cdefu128;
+        for _ in 0..96 {
+            x = x.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645).wrapping_add(0x5851_f42d_4c95_7f2d_1405_7b7e_f767_814f);
+            xs.push(x as i128);
+            xs.push(((x as i128) / d) * d);
+            xs.push((((x as i128) / d) * d).wrapping_sub(1));
+        }
+        xs
+    }
+
+    #[test]
+    fn signed_128_magic_matches_native_division() {
+        let mut ds: Vec<i128> = vec![
+            3, 5, 6, 7, 10, 12, 25, 100, 641, 1000, 7919, 1_000_000_007, 10_000_000_000_000_000_000,
+            i128::from(i64::MAX), i128::from(u64::MAX), (1 << 64) + 1, (1 << 126) + 1, (1 << 126) - 1,
+            i128::MAX, i128::MAX - 1, i128::MAX - 2,
+        ];
+        ds.extend(ds.clone().into_iter().map(|d| -d));
+        for d in ds {
+            let (m, s) = signed(d, 128);
+            for x in edge_dividends_128(d) {
+                assert_eq!(eval_s128(m, s, d, x), x / d, "d={d} x={x} m={m:#x} s={s}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_128_and_64_agree_with_the_narrow_magic() {
+        // The widened `signed` keeps the multipliers it gave i64 divisors at
+        // n = 64 (the doublings only wrap at n = 128) and, at n = 128, the
+        // shift for a small divisor is the same as at n = 64.
+        for d in [3i128, -3, 7, -7, 10, 641, -1000, i128::from(i64::MAX), -i128::from(i64::MAX)] {
+            let (m64, s64) = signed(d, 64);
+            let (m128, s128) = signed(d, 128);
+            for x in [0i128, 1, -1, i128::from(i64::MIN), i128::from(i64::MAX), 12345, -98765] {
+                assert_eq!(eval_s(m64, s64, d as i64, x, 64), x / d, "n=64 d={d} x={x}");
+                assert_eq!(eval_s128(m128, s128, d, x), x / d, "n=128 d={d} x={x}");
+            }
+        }
+    }
+
+    /// The power-of-two sequence `sdiv_const` emits: `(a + bias) >>s s`,
+    /// `bias = (a >>s (w-1)) >>u (w-s)`, negated for a negative divisor.
+    fn eval_pow2_128(x: i128, s: u32, neg: bool) -> i128 {
+        let sign = x >> 127;
+        let bias = ((sign as u128) >> (128 - s)) as i128;
+        let q = x.wrapping_add(bias) >> s;
+        if neg { q.wrapping_neg() } else { q }
+    }
+
+    #[test]
+    fn signed_128_power_of_two_bias_shift_is_exact_through_min() {
+        for s in 1..=127u32 {
+            let k = 1i128.checked_shl(s).filter(|&k| k > 0);
+            for x in edge_dividends_128(3).into_iter().chain([1i128 << (s.min(126)), -(1i128 << s.min(126))]) {
+                if let Some(k) = k {
+                    assert_eq!(eval_pow2_128(x, s, false), x / k, "k=2^{s} x={x}");
+                    assert_eq!(eval_pow2_128(x, s, true), x / -k, "k=-2^{s} x={x}");
+                } else {
+                    // s = 127: only `-2^127 = MIN` is a divisor; the negated
+                    // bias shift equals `x == MIN ? 1 : 0`.
+                    assert_eq!(eval_pow2_128(x, 127, true), x.wrapping_div(i128::MIN), "x={x}");
+                    assert_eq!(eval_pow2_128(x, 127, true), i128::from(x == i128::MIN));
+                }
+            }
+        }
+        // Without the trailing negation, the s = 127 shift is the quotient by
+        // +2^127 (not an i128): -1 for MIN, which is not MIN / MIN.
+        assert_eq!(eval_pow2_128(i128::MIN, 127, false), -1);
+        assert_ne!(eval_pow2_128(i128::MIN, 127, false), i128::MIN / i128::MIN);
+    }
+
+    #[test]
+    fn signed_magic_passes_the_proved_exactness_check() {
+        for d in -128i128..128 {
+            if d.unsigned_abs() < 2 || d.unsigned_abs().is_power_of_two() {
+                continue;
+            }
+            let (m, s) = signed(d, 8);
+            assert!(signed_magic_exact(d, 8, m, s), "n=8 d={d}");
+        }
+        let mut ds: Vec<i128> = vec![3, 5, 6, 7, 10, 12, 25, 100, 641, 1000, 7919, 1_000_000_007, i128::from(i64::MAX), (1 << 126) + 1, i128::MAX - 2];
+        let mut x = 0x0bad_5eed_u128;
+        for _ in 0..200 {
+            x = x.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645).wrapping_add(0x5851_f42d_4c95_7f2d_1405_7b7e_f767_814f);
+            ds.push((x >> (x % 126)) as i128);
+        }
+        ds.extend(ds.clone().into_iter().map(|d| -d));
+        for n in [16u32, 32, 64, 128] {
+            for &d in &ds {
+                let ad = d.unsigned_abs();
+                if ad < 2 || ad.is_power_of_two() || ad >= 1u128 << (n - 1) {
+                    continue;
+                }
+                let (m, s) = signed(d, n);
+                assert!(signed_magic_exact(d, n, m, s), "n={n} d={d} m={m:#x} s={s}");
+                if n == 128 {
+                    for x in edge_dividends_128(d).into_iter().take(12) {
+                        assert_eq!(eval_s128(m, s, d, x), x / d, "d={d} x={x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_128_pins_the_lean_certificates() {
+        // `wave31_i128_div.lean` `magicSigned_*`: the kernel evaluates the
+        // transliterated algorithm to these values and checks `Guard` on them.
+        let pinned: &[(i128, u128, u32)] = &[
+            (3, 0x5555_5555_5555_5555_5555_5555_5555_5556, 0),
+            (-3, 0x5555_5555_5555_5555_5555_5555_5555_5555, 1),
+            (7, 0x9249_2492_4924_9249_2492_4924_9249_2493, 2),
+            (-7, 0x6db6_db6d_b6db_6db6_db6d_b6db_6db6_db6d, 2),
+            (10, 0x6666_6666_6666_6666_6666_6666_6666_6667, 2),
+            (-10, 0x9999_9999_9999_9999_9999_9999_9999_9999, 2),
+            (100, 0x28f5_c28f_5c28_f5c2_8f5c_28f5_c28f_5c29, 4),
+            (641, 0x663d_80ff_99c2_7f00_663d_80ff_99c2_7f01, 8),
+            (1_000_000_007, 0x8970_5f31_12a2_8fe4_7bf3_e6ef_a8f2_bf63, 29),
+            (-1_000_000_007, 0x768f_a0ce_ed5d_701b_840c_1910_570d_409d, 29),
+            (1_000_000_000_000_000_000, 0x0939_2ee8_e921_d5d0_73af_f322_e624_39fd, 55),
+            (i64::MAX as i128, 0x8000_0000_0000_0001_0000_0000_0000_0003, 62),
+            (-(i64::MAX as i128), 0x7fff_ffff_ffff_fffe_ffff_ffff_ffff_fffd, 62),
+            ((1 << 126) + 1, 0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff, 125),
+            (i128::MAX - 2, 0x2000_0000_0000_0000_0000_0000_0000_0001, 124),
+        ];
+        for &(d, m, s) in pinned {
+            assert_eq!(signed(d, 128), (m, s), "d={d}");
+            assert!(signed_magic_exact(d, 128, m, s), "d={d}");
+        }
+    }
+
+    #[test]
+    fn signed_magic_exactness_check_rejects_wrong_magic() {
+        // One too small: e <= 0. A shift one short: the bound fails.
+        for (d, n) in [(7i128, 32u32), (-7, 32), (10, 64), (641, 128), (-1_000_000_007, 128)] {
+            let (m, s) = signed(d, n);
+            let maskn = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+            let smaller = if d > 0 { m.wrapping_sub(1) & maskn } else { m.wrapping_add(1) & maskn };
+            assert!(!signed_magic_exact(d, n, smaller, s), "d={d} n={n}");
+            if s > 0 {
+                assert!(!signed_magic_exact(d, n, m, s - 1), "d={d} n={n}");
+            }
+        }
+        // At n = 8, every wrong `(m, s)` the check accepts is still exact.
+        for d in -127i128..128 {
+            if d.unsigned_abs() < 2 || d.unsigned_abs().is_power_of_two() {
+                continue;
+            }
+            for s in 0..8u32 {
+                for m in 0..256u128 {
+                    if signed_magic_exact(d, 8, m, s) {
+                        for x in -128i128..128 {
+                            assert_eq!(eval_s(m, s, d as i64, x, 8), x / d, "d={d} m={m} s={s} x={x}");
+                        }
+                    }
                 }
             }
         }

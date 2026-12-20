@@ -6736,6 +6736,12 @@ fn valu_pool_ok(op: SseOp) -> bool {
                 | sse::PSUBQ
                 | sse::PSUBUSB
                 | sse::PSUBUSW
+                | sse::PADDUSB
+                | sse::PADDUSW
+                | sse::PADDSB
+                | sse::PADDSW
+                | sse::PSUBSB
+                | sse::PSUBSW
                 | sse::PMULLW
                 | sse::PMULLD
                 | sse::PMULUDQ
@@ -9736,6 +9742,14 @@ pub(crate) fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::PSUBQ
         | sse::PSUBUSB
         | sse::PSUBUSW
+        // Wave 31: the saturating adds/subtracts take their VEX.128 form in AVX
+        // code like `psubus*` (no `movaps` + legacy SSE op, no SSE/AVX transition).
+        | sse::PADDUSB
+        | sse::PADDUSW
+        | sse::PADDSB
+        | sse::PADDSW
+        | sse::PSUBSB
+        | sse::PSUBSW
         | sse::PMULLW
         | sse::PMULLD
         | sse::PMULUDQ

@@ -4648,6 +4648,14 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128, max: u128) -> Option<Value> {
     // instead of expanding into a larger magic-multiply sequence (matching
     // LLVM's `isIntDivCheap` under `MinSize`).
     if c.f.opt_size == OptSize::MinSize {
+        // A 128-bit dividend known to fit 64 bits still avoids the
+        // `__udivti3` call: one 64-bit hardware divide (`k <= max`).
+        if w == 128 && max <= u64::MAX as u128 {
+            let x64 = narrow_to_i64(c, a, UnaryOp::Uext);
+            let kv = c.konst(Type::I64, k)?;
+            let q64 = c.bin(BinaryOp::Udiv, x64, kv);
+            return Some(c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: q64 }, ty));
+        }
         return None;
     }
     if w < 32 {
@@ -4702,10 +4710,7 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128, max: u128) -> Option<Value> {
     }
     // Narrow 128-bit dividends known <= u64::MAX to 64-bit magic multiply.
     if w == 128 && max <= u64::MAX as u128 {
-        let x64 = match c.def(a) {
-            Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) if c.ty(arg) == Type::I64 => c.f.resolve(arg),
-            _ => c.ins(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I64, arg: a }, Type::I64),
-        };
+        let x64 = narrow_to_i64(c, a, UnaryOp::Uext);
         let q64 = if let Some((m, shift)) = magic::low_product(k, 64, max) {
             let product = c.bin_imm(BinaryOp::Imul, x64, m)?;
             c.bin_imm(BinaryOp::Ushr, product, shift as u128)?
@@ -4739,21 +4744,35 @@ fn udiv_magic(c: &mut Cx, x: Value, k: u128, n: u32, input_bits: u32) -> Option<
     }
 }
 
+/// The low 64 bits of the 128-bit `a`, looking through an extension `ext`
+/// from exactly 64 bits (so `trunc(ext(x)) = x`).
+fn narrow_to_i64(c: &mut Cx, a: Value, ext: UnaryOp) -> Value {
+    match c.def(a) {
+        Some(InstData::Unary { op, arg, .. }) if op == ext && c.ty(arg) == Type::I64 => c.f.resolve(arg),
+        _ => c.ins(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I64, arg: a }, Type::I64),
+    }
+}
+
 /// `a / k` (signed, |k| >= 2).
 fn sdiv_const(c: &mut Cx, a: Value, k: i128) -> Option<Value> {
     use BinaryOp::*;
     let ty = c.ty(a);
     let w = ty.bits();
-    if w == 128 {
-        return None;
-    }
     let ak = k.unsigned_abs();
+    if w == 128
+        && let Some(q) = sdiv_const_128(c, a, k)
+    {
+        return q;
+    }
     if ak.is_power_of_two() {
         let s = ak.trailing_zeros();
         if s >= w {
             return None;
         }
-        // q = (a + ((a >>s (w-1)) >>u (w-s))) >>s s
+        // q = (a + ((a >>s (w-1)) >>u (w-s))) >>s s; negated for k < 0.
+        // Exact for every 1 <= s <= w-1 (`k = MIN` included: the shifted
+        // quotient by 2^(w-1) is -1 for MIN, else 0, and its negation is
+        // `a / MIN`).
         let sign = c.bin_imm(Sshr, a, (w - 1) as u128)?;
         let bias = c.bin_imm(Ushr, sign, (w - s) as u128)?;
         let t = c.bin(Iadd, a, bias);
@@ -4768,18 +4787,65 @@ fn sdiv_const(c: &mut Cx, a: Value, k: i128) -> Option<Value> {
     }
     if w < 32 {
         let x = c.ins(InstData::Unary { op: UnaryOp::Sext, ty: Type::I32, arg: a }, Type::I32);
-        let q = sdiv_magic(c, x, k as i64, 32)?;
+        let q = sdiv_magic(c, x, k, 32)?;
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
-    sdiv_magic(c, a, k as i64, w)
+    sdiv_magic(c, a, k, w)
 }
 
-fn sdiv_magic(c: &mut Cx, x: Value, k: i64, n: u32) -> Option<Value> {
+/// The 128-bit cases of [`sdiv_const`] that differ from the generic
+/// sequences: `Some(result)` decides, `None` falls through to them.
+fn sdiv_const_128(c: &mut Cx, a: Value, k: i128) -> Option<Option<Value>> {
+    let ty = c.ty(a);
+    // `a / MIN` is 1 when `a == MIN` and 0 otherwise: one compare instead
+    // of three 128-bit shifts and a negation (both are exact).
+    if k == i128::MIN {
+        let Some(kv) = c.wide_const(ty, k as u128) else { return Some(None) };
+        let eq = c.ins(InstData::Icmp { cc: IntCC::Eq, args: [a, kv] }, Type::I8);
+        return Some(Some(c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: eq }, ty)));
+    }
+    // A dividend sign-extended from 64 bits or fewer: the quotient of the
+    // 64-bit division, sign-extended. `|k| >= 2` cannot overflow it, and
+    // under `-Oz` the narrow division stays one hardware divide instead
+    // of a `__divti3` call.
+    if let Some(InstData::Unary { op: UnaryOp::Sext, arg, .. }) = c.def(a)
+        && c.ty(arg).is_int()
+        && c.ty(arg).bits() <= 64
+        && let Ok(k64) = i64::try_from(k)
+    {
+        let x64 = if c.ty(arg) == Type::I64 {
+            c.f.resolve(arg)
+        } else {
+            c.ins(InstData::Unary { op: UnaryOp::Sext, ty: Type::I64, arg }, Type::I64)
+        };
+        let q64 = match sdiv_const(c, x64, i128::from(k64)) {
+            Some(q) => q,
+            None => {
+                let kv = c.konst(Type::I64, k64 as u64 as u128)?;
+                c.bin(BinaryOp::Sdiv, x64, kv)
+            }
+        };
+        return Some(Some(c.ins(InstData::Unary { op: UnaryOp::Sext, ty, arg: q64 }, ty)));
+    }
+    None
+}
+
+/// Granlund-Montgomery signed division of the `n`-bit `x` by `k`
+/// (`2 <= |k| < 2^(n-1)`, `|k|` not a power of two, `n` up to 128).
+fn sdiv_magic(c: &mut Cx, x: Value, k: i128, n: u32) -> Option<Value> {
     use BinaryOp::*;
     let ty = c.ty(x);
+    let ak = k.unsigned_abs();
+    if ak < 2 || ak.is_power_of_two() || ak >= 1u128 << (n - 1) {
+        return None;
+    }
     let (m, s) = magic::signed(k, n);
+    // Translation validation: rewrite only what the Lean proof covers.
+    if !magic::signed_magic_exact(k, n, m, s) {
+        return None;
+    }
     let ms = sext(ty, m);
-    let mv = c.konst(ty, m)?;
+    let mv = c.wide_const(ty, m)?;
     let mut q = c.bin(Smulhi, x, mv);
     if k > 0 && ms < 0 {
         q = c.bin(Iadd, q, x);
@@ -10767,5 +10833,189 @@ block0(x: i8):
                 }
             }
         }
+    }
+
+    /// Builds `f(x) = x <op> k` on `i128` (or on `sext`/`uext` of an `i64`
+    /// argument when `ext` is given), runs instcombine + CSE + DCE at
+    /// `opt_size`, and returns the optimized module.
+    fn i128_divrem_module(op: &str, k: i64, ext: Option<&str>, opt_size: OptSize) -> (forge_ir::Module, forge_ir::Module) {
+        let (param, prologue) = match ext {
+            Some(e) => ("i64", format!("  x = {e}.i128 a\n")),
+            None => ("i128", "  x = iadd a, z\n".to_string()),
+        };
+        let src = format!(
+            "func @f({param}) -> i128 export {{\nblock0(a: {param}):\n  z = iconst.i128 0\n{prologue}  k = iconst.i128 {k}\n  r = {op} x, k\n  return r\n}}\n"
+        );
+        let before = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = after.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O2, attrs: None };
+        let f = after.bodies[id.index()].as_mut().unwrap();
+        f.opt_size = opt_size;
+        crate::run_passes(&["instcombine", "cse", "dce"], f, &cx);
+        verify_module(&after).unwrap_or_else(|e| panic!("{e:?}\n{src}\n{}", after.body(id).unwrap()));
+        (before, after)
+    }
+
+    fn count_binop(f: &Function, ty: Type, op: BinaryOp) -> usize {
+        f.layout_insts()
+            .filter(|&(_, i)| matches!(*f.inst(i), InstData::Binary { op: o, .. } if o == op) && f.value_type(f.first_result(i)) == ty)
+            .count()
+    }
+
+    fn i128_edge_values(k: i128) -> Vec<i128> {
+        let mut xs = vec![
+            0, 1, -1, 2, -2, 3, -3, 7, -7, 10, -10, i128::MIN, i128::MIN + 1, i128::MAX, i128::MAX - 1,
+            i128::from(i64::MIN), i128::from(i64::MIN) - 1, i128::from(i64::MAX), i128::from(i64::MAX) + 1,
+            i128::from(u64::MAX), i128::from(u64::MAX) + 1, -i128::from(u64::MAX),
+            k, k.wrapping_neg(), k.wrapping_add(1), k.wrapping_sub(1),
+        ];
+        if k != 0 {
+            xs.extend([(i128::MAX / k) * k, (i128::MIN / k).wrapping_mul(k), ((i128::MAX / k) * k).wrapping_sub(1)]);
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834u128;
+        for _ in 0..48 {
+            x = x.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645).wrapping_add(0x5851_f42d_4c95_7f2d_1405_7b7e_f767_814f);
+            xs.push(x as i128);
+            if k != 0 {
+                xs.push(((x as i128) / k).wrapping_mul(k));
+                xs.push((((x as i128) / k).wrapping_mul(k)).wrapping_add(k.signum()));
+            }
+        }
+        xs
+    }
+
+    fn native(op: &str, x: i128, k: i128) -> i128 {
+        let (ux, uk) = (x as u128, k as u128);
+        match op {
+            "sdiv" => x.wrapping_div(k),
+            "srem" => x.wrapping_rem(k),
+            "udiv" => (ux / uk) as i128,
+            _ => (ux % uk) as i128,
+        }
+    }
+
+    const I128_DIVISORS: &[i64] = &[
+        2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, 10, -10, 12, 16, -16, 25, 100, -100, 641, 1000, -1000,
+        7919, 1_000_000_007, -1_000_000_007, 1_000_000_000_000_000_000, -1_000_000_000_000_000_000,
+        1 << 62, -(1 << 62), i64::MAX, -i64::MAX, i64::MIN,
+    ];
+
+    #[test]
+    fn i128_constant_divrem_expands_and_matches_native() {
+        let ops = [("sdiv", BinaryOp::Sdiv), ("srem", BinaryOp::Srem), ("udiv", BinaryOp::Udiv), ("urem", BinaryOp::Urem)];
+        for &(name, op) in &ops {
+            for &k in I128_DIVISORS {
+                let (before, after) = i128_divrem_module(name, k, None, OptSize::None);
+                let id = after.decls.func_by_name("f").unwrap();
+                let f = after.body(id).unwrap();
+                // Unsigned divisors are the sign-extended pattern (`k < 0`
+                // reads as `2^128 - |k|`): quotient 0 or 1, a compare.
+                assert_eq!(count_binop(f, Type::I128, op), 0, "{name} by {k} must not stay a 128-bit libcall:\n{f}");
+                let kk = i128::from(k);
+                for x in i128_edge_values(kk) {
+                    let want = native(name, x, kk);
+                    let got = forge_interp::Interpreter::new(&after).call("f", &[Val::i128(x)]).unwrap()[0].bits as i128;
+                    let orig = forge_interp::Interpreter::new(&before).call("f", &[Val::i128(x)]).unwrap()[0].bits as i128;
+                    assert_eq!(orig, want, "interpreter reference {name} {x} / {k}");
+                    assert_eq!(got, want, "{name} {x} by {k}:\n{f}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i128_signed_division_by_a_large_odd_constant_uses_one_smulhi() {
+        for k in [7i64, -7, 10, 1_000_000_007, -i64::MAX] {
+            let (_, after) = i128_divrem_module("sdiv", k, None, OptSize::None);
+            let f = after.body(after.decls.func_by_name("f").unwrap()).unwrap();
+            assert_eq!(count_binop(f, Type::I128, BinaryOp::Smulhi), 1, "{k}:\n{f}");
+            assert_eq!(count_binop(f, Type::I128, BinaryOp::Sdiv), 0, "{k}:\n{f}");
+        }
+    }
+
+    #[test]
+    fn i128_division_of_extended_i64_narrows_to_64_bits() {
+        for &(op, ext) in &[("sdiv", "sext"), ("srem", "sext"), ("udiv", "uext"), ("urem", "uext")] {
+            for &k in I128_DIVISORS.iter().filter(|&&k| k > 0 || op.starts_with('s')) {
+                for opt_size in [OptSize::None, OptSize::MinSize] {
+                    let (before, after) = i128_divrem_module(op, k, Some(ext), opt_size);
+                    let id = after.decls.func_by_name("f").unwrap();
+                    let f = after.body(id).unwrap();
+                    for bop in [BinaryOp::Sdiv, BinaryOp::Udiv, BinaryOp::Srem, BinaryOp::Urem, BinaryOp::Smulhi, BinaryOp::Umulhi] {
+                        assert_eq!(count_binop(f, Type::I128, bop), 0, "{op} {ext} by {k} at {opt_size:?} kept a 128-bit {bop:?}:\n{f}");
+                    }
+                    let kk = i128::from(k);
+                    let mut xs: Vec<i64> = vec![0, 1, -1, 2, -2, i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1, k, k.wrapping_neg(), 7, -7, 1000, -1000];
+                    let mut x = 0x243f_6a88_85a3_08d3u64;
+                    for _ in 0..32 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        xs.push(x as i64);
+                    }
+                    for x in xs {
+                        let wide = if ext == "sext" { i128::from(x) } else { i128::from(x as u64) };
+                        let want = native(op, wide, kk);
+                        let got = forge_interp::Interpreter::new(&after).call("f", &[Val::u64(x as u64)]).unwrap()[0].bits as i128;
+                        let orig = forge_interp::Interpreter::new(&before).call("f", &[Val::u64(x as u64)]).unwrap()[0].bits as i128;
+                        assert_eq!(orig, want, "reference {op} {ext} {x} / {k}");
+                        assert_eq!(got, want, "{op} {ext} {x} by {k} at {opt_size:?}:\n{f}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i128_divrem_at_min_size_keeps_the_libcall_for_non_power_of_two() {
+        for &(name, op) in &[("sdiv", BinaryOp::Sdiv), ("srem", BinaryOp::Srem), ("udiv", BinaryOp::Udiv), ("urem", BinaryOp::Urem)] {
+            for k in [3i64, 7, -7, 10, 1_000_000_007] {
+                if k < 0 && name.starts_with('u') {
+                    continue;
+                }
+                let (_, after) = i128_divrem_module(name, k, None, OptSize::MinSize);
+                let f = after.body(after.decls.func_by_name("f").unwrap()).unwrap();
+                assert_eq!(count_binop(f, Type::I128, op), 1, "{name} by {k} at MinSize:\n{f}");
+                assert_eq!(count_binop(f, Type::I128, BinaryOp::Smulhi) + count_binop(f, Type::I128, BinaryOp::Umulhi), 0, "{f}");
+            }
+            // Powers of two still become shifts / masks.
+            for k in [2i64, 8, -8, 1 << 40, i64::MIN] {
+                if k < 0 && name.starts_with('u') {
+                    continue;
+                }
+                let (before, after) = i128_divrem_module(name, k, None, OptSize::MinSize);
+                let f = after.body(after.decls.func_by_name("f").unwrap()).unwrap();
+                assert_eq!(count_binop(f, Type::I128, op), 0, "{name} by {k} at MinSize:\n{f}");
+                for x in i128_edge_values(i128::from(k)) {
+                    let want = native(name, x, i128::from(k));
+                    assert_eq!(forge_interp::Interpreter::new(&before).call("f", &[Val::i128(x)]).unwrap()[0].bits as i128, want);
+                    assert_eq!(forge_interp::Interpreter::new(&after).call("f", &[Val::i128(x)]).unwrap()[0].bits as i128, want, "{name} {x} by {k}:\n{f}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i128_divrem_by_zero_and_min_by_minus_one_are_left_alone() {
+        // Zero divisor: the operation (and so the libcall and its trap) stays.
+        for name in ["sdiv", "srem", "udiv", "urem"] {
+            let (_, after) = i128_divrem_module(name, 0, None, OptSize::None);
+            let f = after.body(after.decls.func_by_name("f").unwrap()).unwrap();
+            let op = match name { "sdiv" => BinaryOp::Sdiv, "srem" => BinaryOp::Srem, "udiv" => BinaryOp::Udiv, _ => BinaryOp::Urem };
+            assert_eq!(count_binop(f, Type::I128, op), 1, "{f}");
+            assert_eq!(
+                forge_interp::Interpreter::new(&after).call("f", &[Val::i128(5)]),
+                Err(forge_interp::Trap::DivByZero),
+                "{name} by 0"
+            );
+        }
+        // `x / -1` is a negation, which wraps `MIN` to `MIN` like `__divti3`;
+        // `x % -1` is 0.
+        let (_, after) = i128_divrem_module("sdiv", -1, None, OptSize::None);
+        let r = forge_interp::Interpreter::new(&after).call("f", &[Val::i128(i128::MIN)]).unwrap()[0].bits as i128;
+        assert_eq!(r, i128::MIN.wrapping_div(-1));
+        let (_, after) = i128_divrem_module("srem", -1, None, OptSize::None);
+        let r = forge_interp::Interpreter::new(&after).call("f", &[Val::i128(i128::MIN)]).unwrap()[0].bits as i128;
+        assert_eq!(r, 0);
     }
 }

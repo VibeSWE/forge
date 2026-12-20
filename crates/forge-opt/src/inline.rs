@@ -1890,7 +1890,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         .collect();
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
-    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
+    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v3", level as u8 | info.size << 4));
     let inputs: Vec<Mutex<Option<Box<Function>>>> = std::mem::take(&mut m.bodies)
         .into_iter()
         .map(|b| Mutex::new(b.map(Box::new)))
@@ -2463,13 +2463,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // round from it.
     let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
-    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || {
-        let attrs: Vec<_> = (0..nf).map(|i| {
-            let id = FuncId::new(i);
-            (summaries.get(id).map_or(0, |s| s.encode()), summaries.nounwind(id))
-        }).collect();
-        (level as u8 | size << 4, attrs)
-    });
+    // The summaries the late passes read are checked per function (the
+    // queries stored with each entry), not hashed for the whole module.
+    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || level as u8 | size << 4);
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = pipeline_threads(bodies.len(), total);
@@ -2496,26 +2492,38 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             run_passes(cleanup, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
-        let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
-        let key = if use_cache { cache.as_ref().and_then(|c| c.key(f, decls)) } else { None };
-        if let (Some(c), Some(k)) = (&cache, key)
-            && let Some(saved) = c.restore_function(fid, k) {
-            *f = saved;
-            return;
-        }
+        // Which passes the late pipeline skips is an input of the result:
+        // part of the key.
         if clean & attrs_mask != 0
             && direct_callees(f).any(|g| attr_changed.contains(g.index()) || (g == fid && has_useful_summary(&summaries, fid)))
         {
             clean &= !attrs_mask;
         }
-        if lv != level || fsize != size {
-            let (_, late) = crate::pipeline_indices_sized(lv, fsize);
-            crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
-        } else {
-            crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
+        let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
+        let key = if use_cache { cache.as_ref().and_then(|c| c.key(fid, f, decls, &clean.to_le_bytes())) } else { None };
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && let Some((queries, saved)) = c.restore_with_function::<Queries>(k)
+            && queries_hold(&queries, k, fid, &cx)
+        {
+            *f = saved;
+            return;
         }
-        if let (Some(c), Some(k)) = (&cache, key) {
-            c.record_function(fid, k, f);
+        let run = |f: &mut Function| {
+            if lv != level || fsize != size {
+                let (_, late) = crate::pipeline_indices_sized(lv, fsize);
+                crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
+            } else {
+                crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
+            }
+        };
+        if let (Some(c), Some(k)) = (&cache, &key) {
+            let ((), ids) = crate::fnattr::track_queries(|| run(f));
+            match local_queries(ids, k, fid, &cx) {
+                Some(queries) => c.record_with_function(k, &queries, f),
+                None => c.reject_hit(k),
+            }
+        } else {
+            run(f);
         }
     };
     if threads <= 1 {
@@ -3582,26 +3590,68 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
     if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
         return run(body);
     }
-    let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
+    let Some((cache, key)) = cache.and_then(|c| c.key(fid, body, cx.decls, &[]).map(|key| (c, key))) else {
         return run(body);
     };
-    let facts = |id| {
-        cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
-    };
-    type Queries = Vec<(FuncId, (u128, bool))>;
     // The late pipeline skips passes known clean when the early pipeline
     // finished. Reconstructing only a subset can rerun a pass and change
     // instruction order on an otherwise identical rebuild.
-    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(fid, key)
+    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(&key)
         && clean.leading_zeros() as usize >= u64::BITS as usize - crate::PASSES.len()
-        && queries.iter().all(|&(id, before)| facts(id) == before) {
+        && queries_hold(&queries, &key, fid, cx) {
         *body = saved;
         return clean;
     }
     let (clean, ids) = crate::fnattr::track_queries(|| run(body));
-    let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
-    cache.record_with_function(fid, key, &(queries, clean), body);
+    match local_queries(ids, &key, fid, cx) {
+        Some(queries) => cache.record_with_function(&key, &(queries, clean), body),
+        None => cache.reject_hit(&key),
+    }
     clean
+}
+
+/// The callee summaries a cached evaluation queried, by local index in its
+/// key's function table (see `body_cache::CacheKey`; [`SELF_QUERY`]: the
+/// function itself): what to check on a hit, whatever ids the module gives
+/// those callees now.
+type Queries = Vec<(u32, (u128, bool))>;
+
+/// A query of the function's own summary when the body does not name it
+/// (its declaration is in every key).
+const SELF_QUERY: u32 = u32::MAX;
+
+/// A summary as the passes of `cx` see it (`fnattr::AttrView`).
+fn summary_facts(cx: &PassCtx, id: FuncId) -> (u128, bool) {
+    cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
+}
+
+/// Every queried summary is still what the cached evaluation saw.
+fn queries_hold(queries: &Queries, key: &forge_ir::body_cache::CacheKey, fid: FuncId, cx: &PassCtx) -> bool {
+    queries.iter().all(|&(i, before)| {
+        let id = if i == SELF_QUERY { Some(fid) } else { key.func(i) };
+        id.is_some_and(|id| summary_facts(cx, id) == before)
+    })
+}
+
+/// `ids` by local index, or `None` (record nothing) when a pass queried a
+/// function outside the key's table: its result may then depend on more
+/// than the key covers.
+fn local_queries(ids: Vec<FuncId>, key: &forge_ir::body_cache::CacheKey, fid: FuncId, cx: &PassCtx) -> Option<Queries> {
+    let index: Option<FxHashMap<FuncId, u32>> =
+        (ids.len() > 8 && key.funcs().len() > 32).then(|| key.funcs().iter().enumerate().map(|(i, &g)| (g, i as u32)).collect());
+    let local = |id: FuncId| {
+        let i = match &index {
+            Some(index) => index.get(&id).copied(),
+            None => key.local_func(id),
+        };
+        i.or((id == fid).then_some(SELF_QUERY))
+    };
+    let mut queries = ids
+        .into_iter()
+        .map(|id| Some((local(id)?, summary_facts(cx, id))))
+        .collect::<Option<Queries>>()?;
+    queries.sort_unstable_by_key(|&(i, _)| i);
+    Some(queries)
 }
 
 /// `call_indirect` of `symbol_addr @f` with a matching signature becomes a
@@ -4021,6 +4071,16 @@ const BIG_CALLER: usize = 150;
 /// functions; at 8, by 64 bytes). `FORGE_XCRATE_INLINE` overrides it
 /// (0: none).
 const XCRATE_THRESHOLD: usize = 8;
+/// The cross-crate limit of a site whose callback argument the copy
+/// resolves (`resolves_callback`: a known `symbol_addr` the walker then
+/// calls directly, and can inline in turn), plus 4 per constant argument:
+/// the in-loop limit such sites already get (`loop_limit`). Only at speed
+/// (never under `-Copt-level=s`/`z` or `opt_size`), outside cold paths and
+/// landing pads, without `FORGE_XCRATE_INLINE`, and for a callee with a
+/// small frame. Verified in `wave31_cache_and_callback_inline.lean` §3
+/// (`xlimit_size_mode_unchanged`, `xlimit_mono`, `xlimit_bounded`,
+/// `inline_devirt_eq_call`).
+const XCRATE_CALLBACK_LIMIT: usize = 220;
 
 const BIG_CALLER_THRESHOLD: usize = 45;
 const BIG_PLAIN_CALLER_THRESHOLD: usize = 180;
@@ -5921,6 +5981,19 @@ fn inline_into(
                                 REPEAT_NOLOOP_COST
                             };
                             if dn.cost <= leaf_limit { xlimit.max(leaf_limit) } else { xlimit }
+                        } else {
+                            xlimit
+                        };
+                        let xlimit = if resolved_callback
+                            && xoverride.is_none()
+                            && caller_size == 0
+                            && level >= OptLevel::O2
+                            && !pgo_site.is_cold()
+                            && !cold
+                            && !pad
+                            && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT
+                        {
+                            xlimit.max(XCRATE_CALLBACK_LIMIT + 4 * nconst)
                         } else {
                             xlimit
                         };
@@ -14246,6 +14319,184 @@ block0(x: i64, y: i64):
 {m}");
         assert!(!calls(&m, "caller_a", "tiny_loop"), "small xcrate leaf loop should inline inside loop:
 {m}");
+    }
+
+    /// Whole-program snapshots are keyed by symbol: a warm rebuild, and one
+    /// of a module with an unrelated function inserted before the others
+    /// (every `FuncId` moves), hit in the early and late phases and give
+    /// what a fresh compile gives.
+    #[test]
+    fn body_cache_hits_after_an_unrelated_insert_and_matches_fresh() {
+        use forge_ir::body_cache::{BodyCacheOptions, with_body_cache_opts};
+        let mut base = String::from("decl @ext(i64) -> i64 import\n");
+        for k in 0..6 {
+            let body = chain("v", "x", "y", 12);
+            writeln!(
+                base,
+                "func @leaf{k}(i64, i64) -> i64 local noinline {{
+block0(x: i64, y: i64):
+{body}  z = iconst.i64 0
+  jump block1(z, v12)
+block1(i: i64, acc: i64):
+  c = icmp uge i, y
+  brif c, block3, block2
+block2:
+  k1 = iconst.i64 1
+  acc2 = iadd acc, i
+  i2 = iadd i, k1
+  jump block1(i2, acc2)
+block3:
+  r = call @ext(acc)
+  return r
+}}
+func @user{k}(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = call @leaf{k}(x, y)
+  fp = symbol_addr @leaf{k}
+  b = call @ext(fp)
+  s = iadd a, b
+  return s
+}}"
+            )
+            .unwrap();
+        }
+        let build = |unrelated: bool| {
+            let mut text = String::new();
+            if unrelated {
+                text.push_str("func @first(i64) -> i64 export {\nblock0(x: i64):\n  r = call @ext(x)\n  return r\n}\n");
+            }
+            text.push_str(&base);
+            let mut m = parse_module(&text).unwrap();
+            verify_module(&m).unwrap();
+            m.decls.whole_program = true;
+            m
+        };
+        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1 };
+        let dir = std::env::temp_dir().join(format!("forge-opt-body-cache-renumber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("m.bodies");
+        let optimize = |m: &mut Module| optimize_module_with_inlining(m, OptLevel::O3);
+        let cached = |unrelated: bool| {
+            let mut m = build(unrelated);
+            let ((), stats) = with_body_cache_opts(Some(path.clone()), opts, || optimize(&mut m));
+            verify_module(&m).unwrap();
+            (m.to_string(), stats)
+        };
+        let fresh = |unrelated: bool| {
+            let mut m = build(unrelated);
+            optimize(&mut m);
+            m.to_string()
+        };
+        let (cold, stats) = cached(false);
+        assert_eq!(stats.early.hits + stats.bodies.hits, 0);
+        assert!(stats.early.misses > 0 && stats.bodies.misses > 0, "{stats:?}");
+        assert_eq!(cold, fresh(false));
+        let (warm, stats) = cached(false);
+        assert!(stats.early.hits > 0 && stats.bodies.hits > 0, "warm rebuild must hit: {stats:?}");
+        assert_eq!(warm, fresh(false));
+        let (moved, stats) = cached(true);
+        assert!(stats.early.hits >= 6 && stats.bodies.hits >= 6, "an unrelated insert must keep the other keys: {stats:?}");
+        assert_eq!(moved, fresh(true), "renumbered hits must give the fresh output");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cross-crate walker (~100 instructions, a loop calling its callback
+    /// argument) is copied into a caller that passes a known function at
+    /// speed (`XCRATE_CALLBACK_LIMIT`): the callback then becomes a direct
+    /// call. Not under `-Copt-level=s`/`z` or `opt_size`, and not for a
+    /// dynamic callback.
+    #[test]
+    fn xcrate_resolved_callback_walker_inlines_only_at_speed() {
+        if crate::options().inline_threshold.is_some() || crate::options().xcrate_inline.is_some() {
+            return;
+        }
+        let body = chain("v", "a", "b", 44);
+        let src = format!(
+            "decl @finish(i64) -> i64 import
+func @cb(i64) -> i64 local {{
+block0(x: i64):
+  k1 = iconst.i64 1
+  r = iadd x, k1
+  return r
+}}
+func @walk(i64, i64, i64) -> i64 local {{
+  sig0 = (i64) -> i64
+block0(a: i64, b: i64, fn_ptr: i64):
+{body}  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(a, v44)
+block1(i: i64, acc: i64):
+  done = icmp eq i, zero
+  brif done, block3, block2
+block2:
+  acc2 = call_indirect sig0, fn_ptr(acc)
+  i2 = isub i, one
+  jump block1(i2, acc2)
+block3:
+  r = call @finish(acc)
+  return r
+}}
+func @known_a(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  fp = symbol_addr @cb
+  r = call @walk(a, b, fp)
+  return r
+}}
+func @known_b(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  fp = symbol_addr @cb
+  r = call @walk(b, a, fp)
+  return r
+}}
+func @dynamic(i64, i64, i64) -> i64 export {{
+block0(a: i64, b: i64, fp: i64):
+  r = call @walk(a, b, fp)
+  return r
+}}
+"
+        );
+        let build = |opt_size: bool| {
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            m.decls.home = vec![2; m.decls.funcs.len()];
+            for name in ["cb", "walk"] {
+                let id = m.decls.func_by_name(name).unwrap();
+                m.decls.home[id.index()] = 1;
+            }
+            for f in m.bodies.iter_mut().flatten() {
+                f.pre_opt = true;
+                if opt_size && f.name.starts_with("known") {
+                    f.opt_size = OptSize::Size;
+                }
+            }
+            m
+        };
+        let walk_cost = {
+            let m = build(false);
+            m.body(m.decls.func_by_name("walk").unwrap()).unwrap().num_live_insts()
+        };
+        assert!((90..=130).contains(&walk_cost), "walker of ~100 instructions: {walk_cost}");
+        let orig = build(false);
+        let mut speed = build(false);
+        optimize_module_staged(&mut speed, OptLevel::O3, None, false, InlinePolicy::Default);
+        verify_module(&speed).unwrap();
+        for caller in ["known_a", "known_b"] {
+            assert!(!calls(&speed, caller, "walk"), "O3: the walker with a resolved callback must be inlined into {caller}:\n{speed}");
+            for x in [0, 1, 5] {
+                check_run(&orig, &speed, caller, &[x, 3]);
+            }
+        }
+        assert!(calls(&speed, "dynamic", "walk"), "O3: a dynamic callback keeps the cross-crate limit:\n{speed}");
+        for policy in [InlinePolicy::Size, InlinePolicy::MinSize] {
+            let mut small = build(false);
+            optimize_module_staged(&mut small, OptLevel::O2, None, false, policy);
+            verify_module(&small).unwrap();
+            assert!(calls(&small, "known_a", "walk"), "{policy:?}: no cross-crate callback widening:\n{small}");
+        }
+        let mut sized = build(true);
+        optimize_module_staged(&mut sized, OptLevel::O3, None, false, InlinePolicy::Default);
+        verify_module(&sized).unwrap();
+        assert!(calls(&sized, "known_a", "walk"), "opt_size: no cross-crate callback widening:\n{sized}");
     }
 
     #[test]

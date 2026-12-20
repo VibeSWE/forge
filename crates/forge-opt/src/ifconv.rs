@@ -177,14 +177,46 @@ const MAX_SIDE_INSTS: usize = 3;
 const MAX_PURE_SIDE_INSTS: usize = 4;
 /// Inside a loop, pure float diamonds/triangles that flatten into `select`
 /// chains (e.g. piecewise `lerp` / `smoothstep` / multi-arm clamps) unblock
-/// the loop vectorizer, which requires a single block chain. Integer diamonds
-/// keep the standard `MAX_PURE_SIDE_INSTS` budget so predictable scalar
-/// decoder/scanner loops do not turn cheap branches into heavy select chains.
+/// the loop vectorizer, which requires a single block chain. Cheap integer
+/// loop arms without heavy multiply/divide/overflow ops may use up to
+/// `MAX_LOOP_INT_PURE_SIDE_INSTS`, while heavier integer arms keep the
+/// standard `MAX_PURE_SIDE_INSTS` budget.
 const MAX_LOOP_PURE_SIDE_INSTS: usize = 10;
+const MAX_LOOP_INT_PURE_SIDE_INSTS: usize = 6;
 const MAX_LOOP_SHARED_PURE_INSTS: usize = 5;
 const MAX_LOOP_DIAMOND_COST: usize = 14;
 const MAX_SELECTS: usize = 3;
 const MAX_LOOP_SELECTS: usize = 4;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SideBudget {
+    Standard,
+    IntLoop,
+    FloatLoop,
+}
+
+impl SideBudget {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FloatLoop, _) | (_, Self::FloatLoop) => Self::FloatLoop,
+            (Self::IntLoop, _) | (_, Self::IntLoop) => Self::IntLoop,
+            (Self::Standard, Self::Standard) => Self::Standard,
+        }
+    }
+}
+
+/// Heavy integer ops that must not use the widened integer loop side budget.
+fn has_heavy_int_op(f: &Function, body: &[Inst]) -> bool {
+    body.iter().any(|&i| {
+        matches!(
+            f.inst(i),
+            InstData::Binary {
+                op: BinaryOp::Imul | BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem,
+                ..
+            } | InstData::Overflow { .. }
+        )
+    })
+}
 
 /// Whether a branch is a float diamond/triangle: its condition is a floating-point
 /// compare (`fcmp`) or at least one differing selected result is `f32`/`f64`.
@@ -249,7 +281,7 @@ fn side_block(
     an: &mut Option<Analyses>,
     uses_cache: &mut Option<Vec<u32>>,
     loop_blocks: &mut Option<Option<BitSet>>,
-) -> Option<(BlockCall, bool, usize, bool)> {
+) -> Option<(BlockCall, bool, usize, SideBudget)> {
     let np = npreds[b.index()];
     if np == 0 || f.blocks[b.index()].cold || b == h || b == entry {
         return None;
@@ -271,14 +303,14 @@ fn side_block(
         // that none of `b`'s parameters or defined values escape `b` (e.g.
         // when `b` is a loop header dominating `h` and `dest.block`): bypassing
         // `b` on one edge would leave those dominating values stale.
-        let widened = if non_const <= MAX_SIDE_INSTS && body.len() <= MAX_SIDE_INSTS + 3 {
-            false
+        let budget = if non_const <= MAX_SIDE_INSTS && body.len() <= MAX_SIDE_INSTS + 3 {
+            SideBudget::Standard
         } else if all_pure
             && weight <= MAX_LOOP_SHARED_PURE_INSTS
             && body.len() <= MAX_LOOP_SHARED_PURE_INSTS + 3
             && is_in_loop(f, h, loop_blocks)
         {
-            true
+            SideBudget::FloatLoop
         } else {
             return None;
         };
@@ -315,13 +347,19 @@ fn side_block(
                 return None;
             }
         }
-        return Some((dest, true, weight, widened));
+        return Some((dest, true, weight, budget));
     }
     let limit = if all_pure { MAX_PURE_SIDE_INSTS } else { MAX_SIDE_INSTS };
-    let widened = if non_const <= limit {
-        false
-    } else if all_pure && weight <= MAX_LOOP_PURE_SIDE_INSTS && is_in_loop(f, h, loop_blocks) {
-        true
+    let budget = if non_const <= limit {
+        SideBudget::Standard
+    } else if all_pure && is_in_loop(f, h, loop_blocks) {
+        if weight <= MAX_LOOP_INT_PURE_SIDE_INSTS && !has_heavy_int_op(f, body) {
+            SideBudget::IntLoop
+        } else if weight <= MAX_LOOP_PURE_SIDE_INSTS {
+            SideBudget::FloatLoop
+        } else {
+            return None;
+        }
     } else {
         return None;
     };
@@ -332,7 +370,7 @@ fn side_block(
     {
         return None;
     }
-    Some((dest, false, weight, widened))
+    Some((dest, false, weight, budget))
 }
 
 /// Reference argument guarantees hold throughout this function, including
@@ -590,6 +628,8 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
     }
     let mut changed = false;
     let mut an: Option<Analyses> = None;
+    let mut alias_cache: Option<crate::alias::AliasInfo> = None;
+    let mut roots_cache: Option<Option<Vec<crate::vectorize::Root>>> = None;
     let mut uses_cache: Option<Vec<u32>> = None;
     let mut loop_blocks: Option<Option<BitSet>> = None;
     let mut sw_defaults: Option<FxHashMap<Block, SmallVec<[Value; 2]>>> = None;
@@ -613,7 +653,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
                 continue;
             }
             let nsel = ta.iter().zip(&ea).filter(|(a, b)| a != b).count();
-            let max_sel = if nsel > MAX_SELECTS && is_float && is_in_loop(f, h, &mut loop_blocks) {
+            let max_sel = if nsel > MAX_SELECTS && is_in_loop(f, h, &mut loop_blocks) {
                 MAX_LOOP_SELECTS
             } else {
                 MAX_SELECTS
@@ -642,6 +682,8 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
             npreds[tb.index()] -= 1;
             changed = true;
             an = None;
+            alias_cache = None;
+            roots_cache = None;
             uses_cache = None;
             loop_blocks = None;
             sw_defaults = None;
@@ -703,6 +745,8 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
             f.append_inst(h, r);
             changed = true;
             an = None;
+            alias_cache = None;
+            roots_cache = None;
             uses_cache = None;
             loop_blocks = None;
             sw_defaults = None;
@@ -710,15 +754,40 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         }
         let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
         let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
-        // (join, then-side info, else-side info, combined weight, any_widened)
+        // (join, then-side info, else-side info, combined weight, merged budget)
         // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
-        let (join, t_side, e_side, total_weight, any_widened) = match (ts, es) {
-            (Some((tj, tsh, tw, twid)), Some((ej, esh, ew, ewid))) if tj.block == ej.block => {
-                (tj.block, Some((tb, tj, tsh)), Some((eb, ej, esh)), tw + ew, twid || ewid)
+        let (join, t_side, e_side, total_weight, budget) = match (ts, es) {
+            (Some((tj, tsh, tw, tb_bud)), Some((ej, esh, ew, eb_bud))) if tj.block == ej.block => {
+                (tj.block, Some((tb, tj, tsh)), Some((eb, ej, esh)), tw + ew, tb_bud.merge(eb_bud))
             }
-            (Some((tj, tsh, tw, twid)), _) if tj.block == eb => (eb, Some((tb, tj, tsh)), None, tw, twid),
-            (_, Some((ej, esh, ew, ewid))) if ej.block == tb => (tb, None, Some((eb, ej, esh)), ew, ewid),
-            _ => continue,
+            (Some((tj, tsh, tw, tb_bud)), _) if tj.block == eb => (eb, Some((tb, tj, tsh)), None, tw, tb_bud),
+            (_, Some((ej, esh, ew, eb_bud))) if ej.block == tb => (tb, None, Some((eb, ej, esh)), ew, eb_bud),
+            _ => {
+                if !float_loop_only
+                    && try_cond_store_ifconv(
+                        f,
+                        h,
+                        cond,
+                        then_dest,
+                        else_dest,
+                        entry,
+                        &mut npreds,
+                        &mut an,
+                        &mut alias_cache,
+                        &mut roots_cache,
+                        &mut loop_blocks,
+                    )
+                {
+                    changed = true;
+                    an = None;
+                    alias_cache = None;
+                    roots_cache = None;
+                    uses_cache = None;
+                    loop_blocks = None;
+                    sw_defaults = None;
+                }
+                continue;
+            }
         };
         if join == h || join == entry {
             continue;
@@ -759,15 +828,25 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         if float_loop_only && !is_float {
             continue;
         }
-        if any_widened && (!is_float || total_weight > MAX_LOOP_DIAMOND_COST) {
-            continue;
+        match budget {
+            SideBudget::Standard => {}
+            SideBudget::IntLoop => {
+                if total_weight > MAX_LOOP_DIAMOND_COST {
+                    continue;
+                }
+            }
+            SideBudget::FloatLoop => {
+                if !is_float || total_weight > MAX_LOOP_DIAMOND_COST {
+                    continue;
+                }
+            }
         }
         // Note: cloning a shared side only replaces values defined inside that
         // side (so two operands equal in preview stay distinct after cloning,
         // while differing types/vectors remain identical). Check the upper bound
         // on selects and vector selects conservatively.
         let nsel = targs_preview.iter().zip(&eargs_preview).filter(|(a, b)| a != b).count();
-        let max_sel = if nsel > MAX_SELECTS && is_float && is_in_loop(f, h, &mut loop_blocks) {
+        let max_sel = if nsel > MAX_SELECTS && is_in_loop(f, h, &mut loop_blocks) {
             MAX_LOOP_SELECTS
         } else {
             MAX_SELECTS
@@ -854,6 +933,8 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         npreds[join.index()] = (npreds[join.index()] as i32 + join_delta).max(0) as u32;
         changed = true;
         an = None;
+        alias_cache = None;
+        roots_cache = None;
         uses_cache = None;
         loop_blocks = None;
         sw_defaults = None;
@@ -863,6 +944,671 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         crate::util::resolve_aliases(f);
     }
     changed
+}
+
+/// Returns true if instruction `j` may write memory aliasing `(base, off, size)`.
+fn write_may_alias(
+    f: &Function,
+    roots: Option<&[crate::vectorize::Root]>,
+    j: Inst,
+    target_base: crate::alias::Base,
+    target_off: i64,
+    target_size: i64,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    use crate::vectorize::Root;
+    let d = *f.inst(j);
+    if !d.writes_memory() {
+        return false;
+    }
+    let InstData::Store { value, flags, addr, offset } = d else {
+        return true;
+    };
+    if flags.contains(MemFlags::VOLATILE) {
+        return true;
+    }
+    let (wb, wo) = decompose(f, addr, offset as i64);
+    let ws = f.value_type(f.resolve(value)).bytes() as i64;
+    if wb == target_base && !matches!(wb, Base::Unknown) {
+        let disjoint = wo.checked_add(ws).is_some_and(|we| we <= target_off)
+            || target_off.checked_add(target_size).is_some_and(|te| te <= wo);
+        if disjoint {
+            return false;
+        }
+    }
+    if let (Base::Slot(s1), Base::Slot(s2)) = (wb, target_base)
+        && s1 != s2
+    {
+        return false;
+    }
+    if let (Some(r), Base::Val(wa), Base::Val(ta)) = (roots, wb, target_base)
+        && let (Root::Param(a), Root::Param(b)) = (r[wa.index()], r[ta.index()])
+        && a != b
+    {
+        return false;
+    }
+    true
+}
+
+/// Path A: look for a dominating non-volatile `Load` of exact `(target_base, target_off, ty)`
+/// in `h` (or a dominator of `h`) with zero intervening calls, sync barriers, or
+/// may-aliasing memory writes along any path from that load to the end of `h`.
+#[allow(clippy::too_many_arguments)]
+fn find_dominating_reusable_load(
+    f: &Function,
+    h: Block,
+    ty: Type,
+    target_base: crate::alias::Base,
+    target_off: i64,
+    roots: Option<&[crate::vectorize::Root]>,
+    an: &mut Option<Analyses>,
+) -> Option<(Value, MemFlags)> {
+    use crate::alias::{Base, decompose};
+    if matches!(target_base, Base::Unknown) {
+        return None;
+    }
+    let target_size = ty.bytes() as i64;
+    let blocks_reuse = |j: Inst| {
+        let d = f.inst(j);
+        d.is_call()
+            || d.is_sync_barrier()
+            || write_may_alias(f, roots, j, target_base, target_off, target_size)
+    };
+    // Fast path: scan backward in `h` before its terminator.
+    let h_insts = f.block_insts(h);
+    let h_body = &h_insts[..h_insts.len().saturating_sub(1)];
+    for &j in h_body.iter().rev() {
+        if let InstData::Load { ty: lty, flags, addr, offset } = *f.inst(j)
+            && !flags.contains(MemFlags::VOLATILE)
+            && lty == ty
+            && decompose(f, addr, offset as i64) == (target_base, target_off)
+        {
+            return Some((f.first_result(j), flags));
+        }
+        if blocks_reuse(j) {
+            return None;
+        }
+    }
+    // Slow path: walk up immediate dominators, ensuring no path from `db` to `h`
+    // has any call, sync barrier, or may-aliasing write.
+    let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut d = dt.idom(h);
+    for _ in 0..16 {
+        let db = d?;
+        let ins = f.block_insts(db);
+        let body = &ins[..ins.len().saturating_sub(1)];
+        let mut found = None;
+        for (idx, &j) in body.iter().enumerate().rev() {
+            if let InstData::Load { ty: lty, flags, addr, offset } = *f.inst(j)
+                && !flags.contains(MemFlags::VOLATILE)
+                && lty == ty
+                && decompose(f, addr, offset as i64) == (target_base, target_off)
+            {
+                found = Some((idx, j, flags));
+                break;
+            }
+            if blocks_reuse(j) {
+                return None;
+            }
+        }
+        if let Some((_, load_inst, flags)) = found {
+            // Check every block strictly between `db` and `h` (inclusive of `h`, already checked).
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work: SmallVec<[Block; 8]> = SmallVec::new();
+            seen[h.index()] = true;
+            for &p in cfg.preds(h) {
+                if p != db && !seen[p.index()] {
+                    seen[p.index()] = true;
+                    work.push(p);
+                }
+            }
+            while let Some(b) = work.pop() {
+                if f.block_insts(b).iter().any(|&j| blocks_reuse(j)) {
+                    return None;
+                }
+                for &p in cfg.preds(b) {
+                    if p != db && !seen[p.index()] {
+                        seen[p.index()] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            return Some((f.first_result(load_inst), flags));
+        }
+        d = dt.idom(db);
+    }
+    None
+}
+
+/// Checks if a dominating `icmp ult idx, limit_const` proves `idx < limit_const`
+/// at `h`, returning the tightest constant upper bound found.
+fn dominating_ult_const_bound(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    idx: Value,
+    h: Block,
+) -> Option<u128> {
+    let idx = f.resolve(idx);
+    let idx_ty = f.value_type(idx);
+    if !idx_ty.is_int() || idx_ty.bits() > 64 {
+        return None;
+    }
+    let mut cur = h;
+    let mut best: Option<u128> = None;
+    for _ in 0..32 {
+        let Some(dom) = dt.idom(cur) else { break };
+        if let Some(t) = f.terminator(dom)
+            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && then_dest.block != else_dest.block
+            && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+        {
+            let took_then = dt.dominates(then_dest.block, h) && cfg.preds(then_dest.block).len() == 1;
+            let took_else = dt.dominates(else_dest.block, h) && cfg.preds(else_dest.block).len() == 1;
+            let eff_cc = if took_then && !took_else {
+                Some(cc)
+            } else if took_else && !took_then {
+                Some(cc.inverse())
+            } else {
+                None
+            };
+            if let Some(eff_cc) = eff_cc {
+                let (x, y) = (f.resolve(x), f.resolve(y));
+                let bound = if x == idx {
+                    iconst_of(f, y).and_then(|(_, c)| match eff_cc {
+                        IntCC::Ult => Some(mask(idx_ty, c)),
+                        IntCC::Ule => mask(idx_ty, c).checked_add(1),
+                        _ => None,
+                    })
+                } else if y == idx {
+                    iconst_of(f, x).and_then(|(_, c)| match eff_cc.swap() {
+                        IntCC::Ult => Some(mask(idx_ty, c)),
+                        IntCC::Ule => mask(idx_ty, c).checked_add(1),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                if let Some(b) = bound {
+                    best = Some(best.map_or(b, |prev| prev.min(b)));
+                }
+            }
+        }
+        cur = dom;
+    }
+    best
+}
+
+/// Checks if `addr + offset` (of `size` bytes) is proven in-bounds of a fixed-size
+/// `StackSlot` or `deref_args` parameter via a dominating `idx <u const_bound`.
+fn indexed_deref_proven(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    addr: Value,
+    offset: i64,
+    size: i64,
+    h: Block,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    if offset < 0 || size <= 0 {
+        return false;
+    }
+    let addr = f.resolve(addr);
+    let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = f.value_inst_data(addr) else {
+        return false;
+    };
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    let Some(entry) = f.entry_block() else { return false };
+    let params = f.block_params(entry);
+    let limit_of = |base_val: Value| -> Option<(i64, i64)> {
+        let (b, o) = decompose(f, base_val, 0);
+        match b {
+            Base::Slot(s) => Some((o, f.slots[s.index()].size as i64)),
+            Base::Val(p) => f
+                .deref_args
+                .iter()
+                .find(|&&(k, n)| n > 0 && params.get(k as usize).is_some_and(|&ep| f.resolve(ep) == p))
+                .map(|&(_, n)| (o, i64::from(n))),
+            _ => None,
+        }
+    };
+    let extract_scaled = |v: Value| -> Option<(Value, u128)> {
+        let v = f.resolve(v);
+        match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Ishl, args: [a, sh] }) => {
+                let (_, k) = iconst_of(f, sh)?;
+                (k < 60).then_some((f.resolve(a), 1u128 << k))
+            }
+            Some(&InstData::Binary { op: BinaryOp::Imul, args: [a, b] }) => {
+                if let Some((_, c)) = iconst_of(f, b) {
+                    Some((f.resolve(a), mask(f.value_type(v), c)))
+                } else if let Some((_, c)) = iconst_of(f, a) {
+                    Some((f.resolve(b), mask(f.value_type(v), c)))
+                } else {
+                    None
+                }
+            }
+            _ => Some((v, 1)),
+        }
+    };
+    for (base_v, idx_v) in [(x, y), (y, x)] {
+        let Some((base_off, limit)) = limit_of(base_v) else { continue };
+        let Some(total_off) = base_off.checked_add(offset) else { continue };
+        if total_off < 0 {
+            continue;
+        }
+        let Some((idx, stride)) = extract_scaled(idx_v) else { continue };
+        let Some(bound) = dominating_ult_const_bound(f, cfg, dt, idx, h) else { continue };
+        if bound == 0 {
+            // Unreachable / 0-trip range; cannot fault on empty range, wait: don't speculate if bound == 0!
+            continue;
+        }
+        let Some(max_end) = (bound - 1)
+            .checked_mul(stride)
+            .and_then(|m| m.checked_add(total_off as u128))
+            .and_then(|m| m.checked_add(size as u128))
+        else {
+            continue;
+        };
+        if max_end <= limit as u128 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks if `(base, off, size)` was already loaded or stored on every path to `h`
+/// with no intervening call or sync barrier (proving dereferenceability at `h`).
+fn accessed_before_in(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    b1: crate::alias::Base,
+    o1: i64,
+    s1: i64,
+    h: Block,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    if matches!(b1, Base::Unknown) {
+        return false;
+    }
+    let is_call = |j: &Inst| f.inst(*j).is_call() || f.inst(*j).is_sync_barrier();
+    let mut d = Some(h);
+    for _ in 0..64 {
+        let Some(db) = d else { return false };
+        let ins = f.block_insts(db);
+        let cover = ins.iter().rposition(|&j| match *f.inst(j) {
+            InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                let (b2, o2) = decompose(f, a2, off2 as i64);
+                b2 == b1 && within(o1, s1, o2, t2.bytes() as i64)
+            }
+            InstData::Store { value, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                let (b2, o2) = decompose(f, a2, off2 as i64);
+                let s2 = f.value_type(f.resolve(value)).bytes() as i64;
+                b2 == b1 && within(o1, s1, o2, s2)
+            }
+            _ => false,
+        });
+        if let Some(k) = cover {
+            if ins[k + 1..].iter().any(is_call) {
+                return false;
+            }
+            if db == h {
+                return true;
+            }
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![h];
+            seen[h.index()] = true;
+            while let Some(b) = work.pop() {
+                if f.block_insts(b).iter().any(is_call) {
+                    return false;
+                }
+                for &p in cfg.preds(b) {
+                    if p != db && !seen[p.index()] {
+                        seen[p.index()] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            return true;
+        }
+        d = dt.idom(db);
+    }
+    false
+}
+
+/// Checks if `join` unconditionally loads (or copies from) a range covering
+/// `(b1, o1, s1)` before any side effect.
+fn covered_access_at_join(f: &Function, b1: crate::alias::Base, o1: i64, s1: i64, join: Block) -> bool {
+    use crate::alias::{Base, decompose};
+    if matches!(b1, Base::Unknown) {
+        return false;
+    }
+    let mut blk = join;
+    for _ in 0..4 {
+        let insts = f.block_insts(blk);
+        let Some((&last, body)) = insts.split_last() else { return false };
+        for &j in body {
+            match *f.inst(j) {
+                InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                    let (b2, o2) = decompose(f, a2, off2 as i64);
+                    if b2 == b1 && within(o1, s1, o2, t2.bytes() as i64) {
+                        return true;
+                    }
+                }
+                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, src, n] } => {
+                    let (b2, o2) = decompose(f, src, 0);
+                    return crate::util::iconst_of(f, n)
+                        .and_then(|(_, len)| i64::try_from(len).ok())
+                        .is_some_and(|len| b2 == b1 && within(o1, s1, o2, len));
+                }
+                ref d if d.is_pure() => {}
+                _ => return false,
+            }
+        }
+        match *f.inst(last) {
+            InstData::Jump { dest } if dest.block != blk => blk = dest.block,
+            InstData::Brif { then_dest, else_dest, .. } if then_dest.block == else_dest.block && then_dest.block != blk => {
+                blk = then_dest.block
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Conditional-store triangle if-conversion (Wave 31 Pillar 31B, Lean-proved in
+/// `wave31_ifconv_cond_store.lean`):
+///
+/// ```text
+/// h:    brif cond, side, join(jargs)     =>  h: ...pure side insts...
+/// side: ...pure...                              [old = load addr]  (or reused dominating load)
+///       store new_val, addr+off                 sel = select cond, new_val, old
+///       jump join(sargs)                        store sel, addr+off
+///                                               jump join(select...)
+/// ```
+///
+/// Enforces all 4 Lean-proved soundness guards:
+/// 1. Exclusivity + writability (in-bounds unseen stack slot, OR `noalias` non-`ro_args` non-`ro_slices` param).
+/// 2. Dereferenceability at `h` (dominating load, in-bounds slot, `deref_args`, indexed `deref_args`, prior access, or join coverage).
+/// 3. Zero intervening calls, sync barriers, or may-aliasing writes when reusing a dominating load.
+/// 4. Non-atomic, non-volatile scalar `InstData::Store` only.
+#[allow(clippy::too_many_arguments)]
+fn try_cond_store_ifconv(
+    f: &mut Function,
+    h: Block,
+    cond: Value,
+    then_dest: BlockCall,
+    else_dest: BlockCall,
+    entry: Block,
+    npreds: &mut [u32],
+    an: &mut Option<Analyses>,
+    alias_cache: &mut Option<crate::alias::AliasInfo>,
+    roots_cache: &mut Option<Option<Vec<crate::vectorize::Root>>>,
+    loop_blocks: &mut Option<Option<BitSet>>,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    use crate::vectorize::Root;
+
+    for (side_is_then, side_bc, join_bc) in [(true, then_dest, else_dest), (false, else_dest, then_dest)] {
+        let side = side_bc.block;
+        let join = join_bc.block;
+        if side == h || side == entry || join == h || join == entry || side == join {
+            continue;
+        }
+        if npreds[side.index()] != 1 || f.blocks[side.index()].cold || !f.block_params(side).is_empty() {
+            continue;
+        }
+        let side_insts = f.block_insts(side);
+        let Some((&last, body)) = side_insts.split_last() else { continue };
+        let InstData::Jump { dest: side_jump } = *f.inst(last) else { continue };
+        if side_jump.block != join {
+            continue;
+        }
+        // Must have exact single scalar non-volatile non-atomic Store.
+        let mut store_pos = None;
+        let mut bad_body = false;
+        let mut non_const_other = 0usize;
+        for (pos, &i) in body.iter().enumerate() {
+            match *f.inst(i) {
+                InstData::Store { flags, value, .. } => {
+                    if store_pos.is_some()
+                        || flags.contains(MemFlags::VOLATILE)
+                        || f.value_type(f.resolve(value)).is_vector()
+                    {
+                        bad_body = true;
+                        break;
+                    }
+                    store_pos = Some(pos);
+                }
+                InstData::Load { flags, ty, .. } => {
+                    // Reject volatile, vector, or loads occurring AFTER the store.
+                    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() || store_pos.is_some() {
+                        bad_body = true;
+                        break;
+                    }
+                    non_const_other += 1;
+                }
+                ref d if speculatable_pure(d) => {
+                    if !matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                        non_const_other += 1;
+                    }
+                }
+                _ => {
+                    bad_body = true;
+                    break;
+                }
+            }
+        }
+        let Some(store_idx) = store_pos else { continue };
+        if bad_body || non_const_other > MAX_PURE_SIDE_INSTS {
+            continue;
+        }
+        let store_inst = body[store_idx];
+        let InstData::Store { flags: store_flags, value: new_val, addr, offset } = *f.inst(store_inst) else {
+            unreachable!()
+        };
+        let addr = f.resolve(addr);
+        let new_val = f.resolve(new_val);
+        let ty = f.value_type(new_val);
+        let size = ty.bytes() as i64;
+        let (base, off) = decompose(f, addr, offset as i64);
+
+        // Check join args select limits before doing alias/dom work.
+        let sargs: SmallVec<[Value; 4]> = f.list(side_jump.args).iter().map(|&v| f.resolve(v)).collect();
+        let jargs: SmallVec<[Value; 4]> = f.list(join_bc.args).iter().map(|&v| f.resolve(v)).collect();
+        let nsel = sargs.iter().zip(&jargs).filter(|(a, b)| a != b).count();
+        let in_loop = is_in_loop(f, h, loop_blocks);
+        let max_sel = if in_loop { MAX_LOOP_SELECTS } else { MAX_SELECTS };
+        if nsel > max_sel || needs_vector_select(f, &sargs, &jargs) {
+            continue;
+        }
+
+        // Guard 1: Exclusivity + Writability (`neg1`, `neg2a`).
+        let alias = alias_cache.get_or_insert_with(|| crate::alias::AliasInfo::compute(f));
+        let mut is_in_bounds_slot = false;
+        let mut exclusive_writable = false;
+        let mut roots_opt: Option<&[Root]> = None;
+
+        if let Base::Slot(s) = base
+            && within(off, size, 0, f.slots[s.index()].size as i64)
+            && alias.slot_unseen_in(s, &[h, side])
+        {
+            is_in_bounds_slot = true;
+            exclusive_writable = true;
+        } else if in_loop {
+            if let Ok(Some(s)) = alias.private_slot_of(f, addr)
+                && alias.slot_unseen_in(s, &[h, side])
+            {
+                exclusive_writable = true;
+            } else if !f.noalias_args.is_empty() {
+                let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+                let cfg = &ana.cfg;
+                let roots = roots_cache.get_or_insert_with(|| crate::vectorize::noalias_roots(f, cfg));
+                if let Some(roots_vec) = roots.as_deref() {
+                    roots_opt = Some(roots_vec);
+                    if let Some(&Root::Param(k)) = roots_vec.get(addr.index())
+                        && f.noalias_args.contains(&k)
+                        && !f.ro_args.iter().any(|&(idx, _)| idx == k)
+                        && !f.ro_slices.iter().any(|&(ptr_idx, _, _)| ptr_idx == k)
+                    {
+                        exclusive_writable = true;
+                    }
+                }
+            }
+        }
+        if !exclusive_writable {
+            continue;
+        }
+        // Populate roots if we didn't yet (helpful for Path A disjoint-param write checks).
+        if roots_opt.is_none() && !f.noalias_args.is_empty() {
+            let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+            let cfg = &ana.cfg;
+            let roots = roots_cache.get_or_insert_with(|| crate::vectorize::noalias_roots(f, cfg));
+            roots_opt = roots.as_deref();
+        }
+        // Copy roots slice reference out of borrow so `an` can be mutably borrowed below.
+        let roots_owned: Option<Vec<Root>> = roots_opt.map(|s| s.to_vec());
+
+        // Guard 2: Dereferenceability at `h` + obtaining `old` (`neg2b`, `neg3`).
+        // Path A: reuse a dominating non-volatile Load of exact `(base, off, ty)`.
+        let dom_load = find_dominating_reusable_load(f, h, ty, base, off, roots_owned.as_deref(), an);
+
+        // Determine if dereferenceability is independently proven for Path B.
+        let mut deref_proven = dom_load.is_some() || is_in_bounds_slot;
+        let mut proven_notrap = is_in_bounds_slot || dom_load.is_some_and(|(_, fl)| fl.contains(MemFlags::NOTRAP));
+        if !deref_proven {
+            // Check direct `deref_args` on `(base, off, size)`.
+            if let Base::Val(p) = base
+                && let Some(&ep_idx) = f.block_params(entry).iter().position(|&ep| f.resolve(ep) == p).as_ref()
+                && f.deref_args.iter().any(|&(k, dsize)| k as usize == ep_idx && within(off, size, 0, i64::from(dsize)))
+            {
+                deref_proven = true;
+                proven_notrap = true;
+            }
+        }
+        if !deref_proven {
+            let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+            let (cfg, dt) = (&ana.cfg, ana.dt());
+            if indexed_deref_proven(f, cfg, dt, addr, offset as i64, size, h) {
+                deref_proven = true;
+                proven_notrap = true;
+            } else if accessed_before_in(f, cfg, dt, base, off, size, h)
+                || covered_access_at_join(f, base, off, size, join)
+            {
+                deref_proven = true;
+            }
+        }
+        if !deref_proven {
+            continue;
+        }
+
+        // Verify every Load in `side` is safe to speculate into `h`, and check if `side`
+        // already loads `(base, off, ty)` before the store (e.g. `conditional_add_i32`).
+        let mut side_old_load: Option<Value> = None;
+        let mut loads_ok = true;
+        for &i in &body[..store_idx] {
+            let InstData::Load { ty: lty, addr: laddr, offset: loff, .. } = *f.inst(i) else { continue };
+            let (lb, lo) = decompose(f, laddr, loff as i64);
+            if lb == base && lo == off && lty == ty {
+                // Exact same address already proven dereferenceable at `h`!
+                side_old_load = Some(f.first_result(i));
+            } else if !(dereferenceable_load(f, i)
+                || covered_load(f, i, join)
+                || loaded_before_cached(f, i, h, an))
+            {
+                loads_ok = false;
+                break;
+            }
+        }
+        if !loads_ok {
+            continue;
+        }
+
+        // All guards passed! Perform the rewrite:
+        // Move `side`'s body (excluding the original conditional Store) into `h`.
+        let side_owned = std::mem::take(&mut f.blocks[side.index()].insts);
+        let (&side_term, side_body) = side_owned.split_last().unwrap();
+        let mut moved: Vec<Inst> = Vec::with_capacity(side_body.len() + nsel + 3);
+        for (pos, &ins) in side_body.iter().enumerate() {
+            if pos != store_idx {
+                moved.push(ins);
+            }
+        }
+        // Keep unreachable `side` well-formed until `remove_unreachable_blocks`.
+        f.blocks[side.index()].insts = vec![side_term];
+        npreds[side.index()] = 0;
+
+        // Drop speculation-unsafe flags (`BOOL`, `ALIGN16`) on moved loads.
+        crate::util::drop_speculation_unsafe_flags(f, &moved);
+        // Also drop `NOTRAP` on moved loads whose address was not statically proven notrap.
+        if !proven_notrap {
+            for &ins in &moved {
+                if let InstData::Load { flags, .. } = &mut f.insts[ins.index()] {
+                    *flags = flags.without(MemFlags::NOTRAP);
+                }
+            }
+        }
+
+        // Obtain `old` value: reuse Path A dominating load, or `side`'s matching load,
+        // or emit a speculated Load in `h`.
+        let old_val = if let Some((dom_v, _)) = dom_load {
+            dom_v
+        } else if let Some(side_v) = side_old_load {
+            side_v
+        } else {
+            let mut lflags = store_flags
+                .without(MemFlags::BOOL)
+                .without(MemFlags::ALIGN16)
+                .without(MemFlags::READONLY);
+            if !proven_notrap {
+                lflags = lflags.without(MemFlags::NOTRAP);
+            }
+            let (li, lv) = make1(f, InstData::Load { ty, flags: lflags, addr, offset }, ty);
+            moved.push(li);
+            lv
+        };
+
+        let cond = f.resolve(cond);
+        let sel_args = if side_is_then { [new_val, old_val] } else { [old_val, new_val] };
+        let (si, sel_val) = make1(f, InstData::Select { cond, args: sel_args }, ty);
+        moved.push(si);
+
+        let mut clean_store_flags = store_flags.without(MemFlags::BOOL).without(MemFlags::ALIGN16);
+        if !proven_notrap {
+            clean_store_flags = clean_store_flags.without(MemFlags::NOTRAP);
+        }
+        let st = f.make_inst(
+            InstData::Store { flags: clean_store_flags, value: sel_val, addr, offset },
+            &[],
+        );
+        moved.push(st);
+
+        // Select any differing join arguments.
+        let (targs, eargs) = if side_is_then { (&sargs, &jargs) } else { (&jargs, &sargs) };
+        let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+        for (&a, &b) in targs.iter().zip(eargs) {
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            if a == b {
+                vals.push(a);
+            } else {
+                let (jsi, jsv) = make1(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
+                moved.push(jsi);
+                vals.push(jsv);
+            }
+        }
+        let dest = f.block_call(join, &vals);
+        let h_insts = &mut f.blocks[h.index()].insts;
+        h_insts.pop();
+        h_insts.extend(moved);
+        let j = f.make_inst(InstData::Jump { dest }, &[]);
+        f.append_inst(h, j);
+        npreds[join.index()] = npreds[join.index()].saturating_sub(1);
+        return true;
+    }
+    false
 }
 
 /// At least one return must be private: it moves into the head. A shared
@@ -1730,5 +2476,463 @@ block6(out: i64):
             !ifconv(m2.bodies[0].as_mut().unwrap()),
             "in-loop switch-default range check must not speculate its saturating_add arm"
         );
+    }
+
+    #[test]
+    fn cond_store_relu_f32_and_ascii_lower_reuse_dominating_load_bit_exact() {
+        use forge_interp::{Interpreter, Val};
+
+        // ReLU f32: `if *x < 0.0 { *x = 0.0 }` on writable exclusive `noalias` slice.
+        let relu = r#"
+func @relu_f32(ptr, i64) export {
+  noalias_args 0
+block0(a: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  fz = fconst.f32 0x0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  addr = iadd a, off
+  x = load.f32 addr
+  neg = fcmp lt x, fz
+  brif neg, block3, block4
+block3:
+  store fz, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let orig = forge_ir::parse::parse_module(relu).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(ifconv(opt.bodies[0].as_mut().unwrap()), "relu_f32 conditional store must if-convert");
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let f_opt = opt.bodies[0].as_ref().unwrap();
+        assert!(
+            f_opt.layout_insts().any(|(_, i)| matches!(f_opt.inst(i), InstData::Select { .. })),
+            "expected select in relu_f32:\n{f_opt}"
+        );
+        // Must reuse dominating load (only 1 load in loop, no extra load emitted).
+        let load_cnt = f_opt
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_opt.inst(i), InstData::Load { .. }))
+            .count();
+        assert_eq!(load_cnt, 1, "relu_f32 must reuse dominating load:\n{f_opt}");
+
+        // Verify bit-exact preservation of -0.0, qNaN, sNaN, negative, positive, +0.0.
+        let cases: [u32; 7] = [
+            0x8000_0000, // -0.0f32 (must stay -0.0!)
+            0x7fc1_2345, // quiet NaN payload (must stay identical!)
+            0x7f80_0001, // signaling NaN payload (must stay identical!)
+            (-3.5f32).to_bits(),
+            0x0000_0000, // +0.0f32
+            4.25f32.to_bits(),
+            (-0.0001f32).to_bits(),
+        ];
+        let mut vm0 = Interpreter::new(&orig);
+        let mut vm1 = Interpreter::new(&opt);
+        let bytes = (cases.len() * 4) as u64;
+        let p0 = vm0.mem.malloc(bytes).unwrap();
+        let p1 = vm1.mem.malloc(bytes).unwrap();
+        for (idx, &bits) in cases.iter().enumerate() {
+            let off = (idx as u64) * 4;
+            vm0.mem.slice_mut(p0 + off, 4).unwrap().copy_from_slice(&bits.to_le_bytes());
+            vm1.mem.slice_mut(p1 + off, 4).unwrap().copy_from_slice(&bits.to_le_bytes());
+        }
+        vm0.call("relu_f32", &[Val::ptr(p0), Val::u64(cases.len() as u64)]).unwrap();
+        vm1.call("relu_f32", &[Val::ptr(p1), Val::u64(cases.len() as u64)]).unwrap();
+        assert_eq!(vm0.mem.slice(p0, bytes).unwrap(), vm1.mem.slice(p1, bytes).unwrap());
+        // Explicitly verify -0.0 and NaN payloads survived bit-for-bit!
+        for idx in [0usize, 1, 2] {
+            let got = u32::from_le_bytes(vm1.mem.slice(p1 + (idx as u64) * 4, 4).unwrap().try_into().unwrap());
+            assert_eq!(got, cases[idx], "bit pattern at idx {idx} must be preserved");
+        }
+
+        // ASCII lowercase with multi-block short-circuit `b >= 'A' && b <= 'Z'` (reuses dominating load across idom).
+        let ascii = r#"
+func @ascii_lower(ptr, i64) export {
+  noalias_args 0
+block0(s: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  kA = iconst.i8 65
+  kZ = iconst.i8 90
+  k32 = iconst.i8 32
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  addr = iadd s, i
+  b = load.i8 addr
+  ge = icmp uge b, kA
+  brif ge, block3, block5
+block3:
+  le = icmp ule b, kZ
+  brif le, block4, block5
+block4:
+  lo = bor b, k32
+  store lo, addr
+  jump block5
+block5:
+  ni = iadd i, one
+  jump block1(ni)
+block6:
+  return
+}
+"#;
+        let orig_a = forge_ir::parse::parse_module(ascii).unwrap();
+        forge_ir::verify::verify_module(&orig_a).unwrap();
+        let mut opt_a = orig_a.clone();
+        assert!(ifconv(opt_a.bodies[0].as_mut().unwrap()), "ascii_lower conditional store must if-convert");
+        forge_ir::verify::verify_module(&opt_a).unwrap();
+        let mut vma0 = Interpreter::new(&orig_a);
+        let mut vma1 = Interpreter::new(&opt_a);
+        let input = b"Hello, WORLD! 0123 @AZ[az`";
+        let ilen = input.len() as u64;
+        let pa0 = vma0.mem.malloc(ilen).unwrap();
+        let pa1 = vma1.mem.malloc(ilen).unwrap();
+        vma0.mem.slice_mut(pa0, ilen).unwrap().copy_from_slice(input);
+        vma1.mem.slice_mut(pa1, ilen).unwrap().copy_from_slice(input);
+        vma0.call("ascii_lower", &[Val::ptr(pa0), Val::u64(ilen)]).unwrap();
+        vma1.call("ascii_lower", &[Val::ptr(pa1), Val::u64(ilen)]).unwrap();
+        assert_eq!(vma0.mem.slice(pa0, ilen).unwrap(), vma1.mem.slice(pa1, ilen).unwrap());
+        assert_eq!(vma1.mem.slice(pa1, ilen).unwrap(), b"hello, world! 0123 @az[az`");
+    }
+
+    #[test]
+    fn cond_store_conditional_add_i32_and_private_slot_path_b() {
+        use forge_interp::{Interpreter, Val};
+
+        // Path B: `*x` is only loaded inside `side`, with proven indexed `deref_args 0 32` (`8 * i32`).
+        let cond_add = r#"
+func @conditional_add_i32(ptr, ptr) export {
+  noalias_args 0 1
+  deref_args 0 32 1 32
+  ro_args 1 32
+block0(a: ptr, b: ptr):
+  z = iconst.i64 0
+  n = iconst.i64 8
+  one = iconst.i64 1
+  two = iconst.i64 2
+  iz = iconst.i32 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  pb = iadd b, off
+  y = load.i32 pb
+  pos = icmp sgt y, iz
+  brif pos, block3, block4
+block3:
+  pa = iadd a, off
+  x = load.i32 pa
+  nx = iadd x, y
+  store nx, pa
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let orig = forge_ir::parse::parse_module(cond_add).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(ifconv(opt.bodies[0].as_mut().unwrap()), "conditional_add_i32 must if-convert via Path B");
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let f_opt = opt.bodies[0].as_ref().unwrap();
+        assert!(
+            f_opt.layout_insts().any(|(_, i)| matches!(f_opt.inst(i), InstData::Select { .. })),
+            "expected select in conditional_add_i32:\n{f_opt}"
+        );
+        // Should reuse `side`'s own load of `pa` (total 2 loads: `pb` and `pa`, NOT 3).
+        let load_cnt = f_opt
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_opt.inst(i), InstData::Load { .. }))
+            .count();
+        assert_eq!(load_cnt, 2, "must not duplicate side load:\n{f_opt}");
+
+        let a_init: [i32; 8] = [10, 20, -5, 100, i32::MAX, 0, -1, 42];
+        let b_init: [i32; 8] = [3, -2, 0, 7, 1, -99, 5, 0];
+        let mut vm0 = Interpreter::new(&orig);
+        let mut vm1 = Interpreter::new(&opt);
+        let (pa0, pb0) = (vm0.mem.malloc(32).unwrap(), vm0.mem.malloc(32).unwrap());
+        let (pa1, pb1) = (vm1.mem.malloc(32).unwrap(), vm1.mem.malloc(32).unwrap());
+        for i in 0..8usize {
+            let off = (i as u64) * 4;
+            vm0.mem.slice_mut(pa0 + off, 4).unwrap().copy_from_slice(&a_init[i].to_le_bytes());
+            vm0.mem.slice_mut(pb0 + off, 4).unwrap().copy_from_slice(&b_init[i].to_le_bytes());
+            vm1.mem.slice_mut(pa1 + off, 4).unwrap().copy_from_slice(&a_init[i].to_le_bytes());
+            vm1.mem.slice_mut(pb1 + off, 4).unwrap().copy_from_slice(&b_init[i].to_le_bytes());
+        }
+        vm0.call("conditional_add_i32", &[Val::ptr(pa0), Val::ptr(pb0)]).unwrap();
+        vm1.call("conditional_add_i32", &[Val::ptr(pa1), Val::ptr(pb1)]).unwrap();
+        assert_eq!(vm0.mem.slice(pa0, 32).unwrap(), vm1.mem.slice(pa1, 32).unwrap());
+
+        // Non-loop private stack slot conditional store (Path B in-bounds `Base::Slot`).
+        let slot_store = r#"
+func @slot_cond(i32, i32) -> i32 export {
+  ss0 = slot 4 align 4
+block0(c: i32, v: i32):
+  p = stack_addr ss0
+  init = iconst.i32 7
+  store init, p
+  z = iconst.i32 0
+  ok = icmp ne c, z
+  brif ok, block1, block2
+block1:
+  store v, p
+  jump block2
+block2:
+  out = load.i32 p
+  return out
+}
+"#;
+        let orig_s = forge_ir::parse::parse_module(slot_store).unwrap();
+        let mut opt_s = orig_s.clone();
+        assert!(ifconv(opt_s.bodies[0].as_mut().unwrap()), "private stack slot cond store must if-convert");
+        forge_ir::verify::verify_module(&opt_s).unwrap();
+        let mut vms0 = Interpreter::new(&orig_s);
+        let mut vms1 = Interpreter::new(&opt_s);
+        for (c, v) in [(0, 99), (1, 99), (-1, 123)] {
+            assert_eq!(
+                vms0.call("slot_cond", &[Val::i32(c), Val::i32(v)]).unwrap(),
+                vms1.call("slot_cond", &[Val::i32(c), Val::i32(v)]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn cond_store_rejects_all_four_lean_negative_counterexamples() {
+        // Neg1: missing `noalias_args` -> data race with concurrent reader.
+        let neg1 = r#"
+func @neg1(ptr, i64) export {
+block0(a: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  fz = fconst.f32 0x0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  addr = iadd a, off
+  x = load.f32 addr
+  neg = fcmp lt x, fz
+  brif neg, block3, block4
+block3:
+  store fz, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let mut m1 = forge_ir::parse::parse_module(neg1).unwrap();
+        assert!(!ifconv(m1.bodies[0].as_mut().unwrap()), "neg1: must reject missing noalias_args");
+
+        // Neg2a: unsized immutable slice in `.rodata` (`noalias_args 0` + `ro_args 0 0`).
+        let neg2a_ro_args = neg1.replace("block0(", "  noalias_args 0\n  ro_args 0 0\nblock0(");
+        let mut m2a = forge_ir::parse::parse_module(&neg2a_ro_args).unwrap();
+        assert!(!ifconv(m2a.bodies[0].as_mut().unwrap()), "neg2a: must reject ro_args (idx, 0)");
+
+        // Neg2a (ro_slices variant): `noalias_args 0` + `ro_slices 0 1 4`.
+        let neg2a_ro_slices = neg1.replace("block0(", "  noalias_args 0\n  ro_slices 0 1 4\nblock0(");
+        let mut m2a_s = forge_ir::parse::parse_module(&neg2a_ro_slices).unwrap();
+        assert!(!ifconv(m2a_s.bodies[0].as_mut().unwrap()), "neg2a: must reject ro_slices");
+
+        // Neg2b: unmapped/unguarded pointer without deref proof, even with `store notrap` inside `side`.
+        let neg2b = r#"
+func @neg2b(ptr, i64, i64) export {
+  noalias_args 0
+block0(a: ptr, n: i64, lim: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  val = iconst.i32 42
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  inb = icmp ult i, lim
+  brif inb, block3, block4
+block3:
+  off = ishl i, two
+  addr = iadd a, off
+  store notrap val, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let mut m2b = forge_ir::parse::parse_module(neg2b).unwrap();
+        assert!(!ifconv(m2b.bodies[0].as_mut().unwrap()), "neg2b: must reject unguarded pointer even with store notrap");
+
+        // Neg3: intervening aliasing store between dominating load and `brif` must NOT reuse stale `old`.
+        let neg3 = r#"
+func @neg3(ptr, ptr, i64) export {
+  noalias_args 0
+block0(a: ptr, other: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  k99 = iconst.i32 99
+  k7 = iconst.i32 7
+  k10 = iconst.i32 10
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  addr = iadd a, off
+  old = load.i32 addr
+  store k99, addr
+  c = icmp eq old, k10
+  brif c, block3, block4
+block3:
+  store k7, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let orig3 = forge_ir::parse::parse_module(neg3).unwrap();
+        let mut opt3 = orig3.clone();
+        // Even if Path B runs (because `addr` IS dereferenceable via the dominating load/store),
+        // it MUST NOT reuse stale `old` — it must reload fresh `99`!
+        let _ = ifconv(opt3.bodies[0].as_mut().unwrap());
+        forge_ir::verify::verify_module(&opt3).unwrap();
+        let mut vm0 = forge_interp::Interpreter::new(&orig3);
+        let mut vm1 = forge_interp::Interpreter::new(&opt3);
+        let p0 = vm0.mem.malloc(4).unwrap();
+        let p1 = vm1.mem.malloc(4).unwrap();
+        // Start with 5 (!= 10), so `c` is false; intervening store wrote 99 -> final value MUST be 99 (NOT stale 5!).
+        vm0.mem.slice_mut(p0, 4).unwrap().copy_from_slice(&5i32.to_le_bytes());
+        vm1.mem.slice_mut(p1, 4).unwrap().copy_from_slice(&5i32.to_le_bytes());
+        vm0.call("neg3", &[forge_interp::Val::ptr(p0), forge_interp::Val::ptr(p0), forge_interp::Val::u64(1)]).unwrap();
+        vm1.call("neg3", &[forge_interp::Val::ptr(p1), forge_interp::Val::ptr(p1), forge_interp::Val::u64(1)]).unwrap();
+        let got0 = i32::from_le_bytes(vm0.mem.slice(p0, 4).unwrap().try_into().unwrap());
+        let got1 = i32::from_le_bytes(vm1.mem.slice(p1, 4).unwrap().try_into().unwrap());
+        assert_eq!((got0, got1), (99, 99), "neg3: intervening store must not be clobbered with stale old");
+
+        // Neg4: atomic store must NEVER be if-converted.
+        let neg4 = r#"
+func @neg4(ptr, i64) export {
+  noalias_args 0
+  deref_args 0 64
+block0(a: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  k42 = iconst.i32 42
+  k0 = iconst.i32 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  x = load.i32 a
+  c = icmp eq x, k0
+  brif c, block3, block4
+block3:
+  atomic_store release k42, a
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let mut m4 = forge_ir::parse::parse_module(neg4).unwrap();
+        assert!(!ifconv(m4.bodies[0].as_mut().unwrap()), "neg4: must reject atomic_store");
+    }
+
+    #[test]
+    fn widened_integer_loop_diamonds_handle_argmax_and_4_selects_without_heavy_ops() {
+        use forge_interp::{Interpreter, Val};
+
+        // 4-select integer loop diamond with 5 cheap pure ops (no imul/div/overflow).
+        let quad = r#"
+func @quad_argmax(i64, i32) -> i32 export {
+block0(n: i64, seed: i32):
+  z = iconst.i64 0
+  iz = iconst.i32 0
+  jump block1(z, iz, iz, iz, iz)
+block1(i: i64, a: i32, b: i32, c: i32, d: i32):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  ti = trunc.i32 i
+  v = bxor ti, seed
+  gt = icmp ugt v, a
+  brif gt, block3, block4
+block3:
+  k1 = iconst.i32 1
+  k3 = iconst.i32 3
+  nb = iadd b, k1
+  nc = ishl v, k1
+  nd1 = bxor d, nc
+  nd2 = iadd nd1, k3
+  nd = bor nd2, k1
+  jump block5(v, nb, nc, nd)
+block4:
+  jump block5(a, b, c, d)
+block5(na: i32, nb2: i32, nc2: i32, nd3: i32):
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, na, nb2, nc2, nd3)
+block6:
+  s1 = iadd a, b
+  s2 = iadd c, d
+  res = iadd s1, s2
+  return res
+}
+"#;
+        let orig = forge_ir::parse::parse_module(quad).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(ifconv(opt.bodies[0].as_mut().unwrap()), "4-select cheap integer loop diamond must flatten");
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let f_opt = opt.bodies[0].as_ref().unwrap();
+        let sel_cnt = f_opt
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_opt.inst(i), InstData::Select { .. }))
+            .count();
+        assert_eq!(sel_cnt, 4, "expected 4 selects:\n{f_opt}");
+
+        let mut vm0 = Interpreter::new(&orig);
+        let mut vm1 = Interpreter::new(&opt);
+        for (n, seed) in [(0u64, 0u32), (1, 7), (25, 0x5a5a_1234), (100, 0xffff_0001)] {
+            assert_eq!(
+                vm0.call("quad_argmax", &[Val::u64(n), Val::i32(seed as i32)]).unwrap(),
+                vm1.call("quad_argmax", &[Val::u64(n), Val::i32(seed as i32)]).unwrap(),
+                "n={n}, seed={seed}"
+            );
+        }
     }
 }

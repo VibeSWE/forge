@@ -1234,9 +1234,9 @@ fn mark_pointer_params<'tcx>(
         }
         if facts.dereferenceable > 0 {
             func.deref_args.push((idx, facts.dereferenceable));
-            if facts.readonly {
-                func.ro_args.push((idx, facts.dereferenceable));
-            }
+        }
+        if facts.readonly {
+            func.ro_args.push((idx, facts.dereferenceable));
         }
     });
     crate::abi::for_each_ro_slice(tcx, fn_abi, num_params, |ptr_idx, len_idx, elem_bytes| {
