@@ -16804,16 +16804,23 @@ block8: cold
     let m2 = passes_at(&stride2, &["range_version"], OptLevel::O3);
     assert_ne!(text(&m2, "mix"), text(&parse(&stride2), "mix"), "stride 2 should version");
     check_runs(&stride2, &m2, &runs);
+    let stride3 = src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iconst.i64 3\n  v31 = imul v9, v30\n  v10 = icmp ult v31, v1\n");
+    let m3 = passes_at(&stride3, &["range_version"], OptLevel::O3);
+    assert_ne!(text(&m3, "mix"), text(&parse(&stride3), "mix"), "stride 3 should version");
+    check_runs(&stride3, &m3, &runs);
+    // Dynamic-trip loops with live-out header params now version soundly.
+    let live_out = src.replace("block6:\n  return v4\n", "block6:\n  return v6\n");
+    let m_lo = passes_at(&live_out, &["range_version"], OptLevel::O3);
+    assert_ne!(text(&m_lo, "mix"), text(&parse(&live_out), "mix"), "dynamic live-out should version");
+    check_runs(&live_out, &m_lo, &runs);
+    // Negative non-unit stride (-2) must stay unversioned.
     let unchanged = |s: &str, what: &str| {
         let before = text(&parse(s), "mix");
         let m = passes_at(s, &["range_version"], OptLevel::O3);
         assert_eq!(text(&m, "mix"), before, "{what}");
         check_runs(s, &m, &runs);
     };
-    unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iconst.i64 3\n  v31 = imul v9, v30\n  v10 = icmp ult v31, v1\n"), "stride 3");
-    // Unknown-trip loops with live-out header params stay unversioned so short
-    // calls do not pay guard overhead.
-    unchanged(&src.replace("block6:\n  return v4\n", "block6:\n  return v6\n"), "unknown-trip live-out");
+    unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iconst.i64 -2\n  v31 = imul v9, v30\n  v10 = icmp ult v31, v1\n"), "negative stride -2");
     // `i32` indexes: `x = i + (k << 32)` is `i + k`, not `i`.
     let narrow = r#"
 decl @panic_bounds(i32, i32) import cold noreturn

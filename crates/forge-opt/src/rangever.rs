@@ -25,33 +25,45 @@
 //!
 //! The loop qualifies when:
 //! * it is an innermost non-cold loop of at most [`MAX_BODY`] instructions
-//!   and [`MAX_BLOCKS`] blocks, with no calls, invokes, landing pads, or
-//!   switches inside the loop body;
+//!   and [`MAX_BLOCKS`] blocks, with no invokes, landing pads, switches, or
+//!   indirect calls inside the loop body, and only pure backend intrinsic
+//!   calls (`is_pure_backend_intrinsic`, such as SSE4.2 `crc32`);
 //! * it has one outside entry edge (not an `invoke`; a `brif` or `switch`
 //!   edge is split into a fresh guard block) and one latch;
 //! * its header ends with its exit test, with one side out of the loop and
-//!   the other in it: `q == e` (or `!=`) for a parameter `q` (or a sum of
-//!   parameters and invariants) that moves by `+/- 2^k` (`k <= MAX_EXIT_SHIFT`)
-//!   each trip, so the body runs for trips `0 .. n` with `n = dist >> k`
-//!   (guarded on `dist` being aligned to `2^k`); or `q < e` (unsigned or
-//!   signed) with a positive step `2^k`, with `q0 <= e` and alignment added
-//!   to the guard;
+//!   the other in it:
+//!   - `NePow2`: `q == e` (or `!=`) for an affine expression `q` moving by
+//!     `+/- 2^k` (`k <= MAX_EXIT_SHIFT`, `k < W`) each trip, running trips
+//!     `0 .. n` with `n = dist >> k` (guarded on alignment unless statically
+//!     aligned via `shift_base` or `always_aligned`); or
+//!   - `Ordered`: any of the 8 ordered comparisons (`<`, `<=`, `>`, `>=`,
+//!     unsigned or signed, ascending or descending) with constant step
+//!     `1 <= s <= MAX_EXIT_STEP`, guarded by the exact no-wrap condition
+//!     (`nowrap_spec`) and either weak start (`v0 <= bound` / `v0 >= bound`,
+//!     for strict unit-step headers) or trip-0 `Enter`;
 //! * every exit edge from a loop block other than the header goes to a
 //!   trap/panic exit (`Trap` or `noreturn` call), so early-exit search loops
 //!   (such as DFA state machines) are never cloned;
 //! * each check is a `brif` of an unsigned `x < len` (any of its four
 //!   spellings) in a block of the loop other than the header, whose failing
-//!   side leaves the loop, with `len` defined before it and `x` a sum of the
-//!   header's parameters and invariants that moves by `+2^k`
-//!   (`k <= MAX_CHECK_SHIFT`) or `-1` each trip, of the test's type;
+//!   side leaves the loop, with `len` defined before it and `x` an affine
+//!   expression of the header's parameters and invariants (of the test's
+//!   width `8 <= W <= 64`) moving by constant forward stride `1 <= a < 2^(W-1)`
+//!   (`CheckStep::Forward(a)`) or `-1` (`CheckStep::BackwardUnit`) each trip
+//!   (with non-pow2 ordered headers additionally requiring `s | a`); checks
+//!   statically implied by an unsigned ordered header (`check_implied_by_header`)
+//!   and smaller constant-`x0` checks subsumed by a larger constant-`x0` check
+//!   with the same `(a, len)` emit no separate runtime guard;
 //! * every value of the loop used after it is either behind the failing side
 //!   of one of those checks (the panic that reports the index, which the copy
 //!   never reaches), or defined in the header and used only in blocks dominated
-//!   by the normal exit (forwarded as block parameters across the exit merge,
-//!   when the loop has a statically known trip count of at least
-//!   [`MIN_LIVE_OUT_TRIPS`]);
+//!   by the normal exit (forwarded as block parameters across the exit merge;
+//!   dynamic and guard-free live-out loops always qualify, while guarded
+//!   constant-trip live-out loops below [`MIN_CONST_LIVE_OUT_TRIPS`] are skipped);
 //! * the loop is not the scalar tail of a SIMD loop or fully-unrolled vector
 //!   body emitted by `loop_vectorize`.
+//!
+//! Proof: `wave28_affine_range_bce.lean` (`range_version_refines`).
 //!
 //! The sums are those of [`crate::carry`] (wrapping, at most 64 bits wide,
 //! with the parameters' steps from what the latch passes them). Only at
@@ -74,14 +86,16 @@ const MAX_LOOPS: usize = 8;
 const MAX_CHAIN: usize = 8;
 /// Checks versioned per loop.
 const MAX_CHECKS: usize = 8;
-/// Maximum power-of-two shift for exit steps (up to 64-byte element stride).
+/// Maximum power-of-two shift for equality exit steps (up to 64-byte element stride).
 const MAX_EXIT_SHIFT: u32 = 6;
-/// Maximum power-of-two shift for forward check strides (up to 16x).
-const MAX_CHECK_SHIFT: u32 = 4;
+/// Maximum step magnitude for ordered exit headers (`<`, `<=`, `>`, `>=`).
+/// Strictly less than `2^(W-1)` for all integer widths `W >= 8`, so `+s` and `-s`
+/// are disjoint modulo `2^W` and `MAX - s` / `MIN + s` never overflow `W` bits.
+const MAX_EXIT_STEP: u64 = 64;
 /// Minimum statically known trip count required to version a loop whose
-/// header values are live-out (amortizing entry guard overhead on loops
-/// that `loop_vectorize` declined).
-const MIN_LIVE_OUT_TRIPS: u64 = 32;
+/// header values are live-out when a runtime guard is emitted (dynamic-trip
+/// loops and loops whose guard is statically true always qualify).
+const MIN_CONST_LIVE_OUT_TRIPS: u64 = 4;
 
 /// Whether `b` contains vector memory or arithmetic ops emitted by
 /// `loop_vectorize`.
@@ -198,31 +212,44 @@ fn is_vector_tail(
     })
 }
 
-/// Statically known trip count of the loop when `dist` folds to a constant
-/// aligned to `1 << step_shift` and any ordered start guard always holds.
-fn constant_trips(
-    f: &Function,
-    ty: Type,
-    dist: &Lin,
-    step_shift: u32,
-    start: &Option<(Lin, Value, bool)>,
-) -> Option<u64> {
-    if let Some((lo0, hi, signed)) = start
-        && start_truth(f, ty, lo0, *hi, *signed) != Some(true)
-    {
-        return None;
+/// Statically known trip count of the loop when all header bounds fold to
+/// constants and any no-wrap / alignment guard holds statically.
+fn constant_trips(f: &Function, ty: Type, exit: &ExitKind) -> Option<u64> {
+    let eval_const = |l: &Lin| -> Option<u128> {
+        let mut raw = u128::from(l.k);
+        for &(v, c) in &l.terms {
+            let (_, bits) = iconst_of(f, v)?;
+            raw = raw.wrapping_add(bits.wrapping_mul(u128::from(c)));
+        }
+        Some(mask(ty, raw))
+    };
+    match exit {
+        ExitKind::NePow2 { dist, step_shift } => {
+            let d = eval_const(dist)? as u64;
+            let step_mask = (1u64 << *step_shift) - 1;
+            if (d & step_mask) != 0 {
+                return None;
+            }
+            Some(d >> *step_shift)
+        }
+        ExitKind::Ordered { dir, signed, inclusive, v0, bound, step } => {
+            if nowrap_truth(f, ty, *dir, *signed, *inclusive, *bound, *step) != Some(true) {
+                return None;
+            }
+            let v0_bits = eval_const(v0)?;
+            let (_, b_bits) = iconst_of(f, *bound)?;
+            let cc = enter_cc(*dir, *signed, *inclusive);
+            if !crate::fold::icmp(cc, ty, v0_bits, b_bits) {
+                return Some(0);
+            }
+            let diff = match dir {
+                OrderedDir::Asc => mask(ty, b_bits.wrapping_sub(v0_bits)),
+                OrderedDir::Desc => mask(ty, v0_bits.wrapping_sub(b_bits)),
+            };
+            let d = if *inclusive { diff } else { diff - 1 };
+            Some((d / u128::from(*step) + 1) as u64)
+        }
     }
-    let mut raw = u128::from(dist.k);
-    for &(v, c) in &dist.terms {
-        let (_, bits) = iconst_of(f, v)?;
-        raw = raw.wrapping_add(bits.wrapping_mul(u128::from(c)));
-    }
-    let d = mask(ty, raw) as u64;
-    let step_mask = (1u64 << step_shift) - 1;
-    if (d & step_mask) != 0 {
-        return None;
-    }
-    Some(d >> step_shift)
 }
 
 /// If `dd` (mod `ty`'s width) is `+2^sh` or `-2^sh` with `sh <= max_shift`
@@ -244,6 +271,40 @@ fn pow2_step(ty: Type, dd: u64, max_shift: u32) -> Option<(u32, bool)> {
         }
     }
     None
+}
+
+/// Extracts a constant step magnitude `1 <= s <= MAX_EXIT_STEP` from `dx`
+/// (`expect_pos == true` for `+s`, `false` for `-s`) on widths `8 <= W <= 64`.
+fn ordered_step(ty: Type, dx: u64, expect_pos: bool) -> Option<u64> {
+    let bits = ty.bits();
+    if !(8..=64).contains(&bits) {
+        return None;
+    }
+    let raw = if expect_pos { dx } else { dx.wrapping_neg() };
+    let m = mask(ty, u128::from(raw)) as u64;
+    (1..=MAX_EXIT_STEP).contains(&m).then_some(m)
+}
+
+/// Classifies a check index step `dx` (mod `ty`'s width `8 <= W <= 64`):
+/// * `1 <= m < 2^(W-1)` -> `CheckStep::Forward(m)` (affine positive constant stride);
+/// * `m == 2^W - 1` (`-1 mod 2^W`) -> `CheckStep::BackwardUnit`;
+/// * `0` or any other negative/high-bit stride -> `None`.
+///
+/// Matches `wave28_affine_range_bce.lean`: `fitsCheckStep`.
+fn classify_check_step(ty: Type, dx: u64) -> Option<CheckStep> {
+    let bits = ty.bits();
+    if !(8..=64).contains(&bits) {
+        return None;
+    }
+    let m = mask(ty, u128::from(dx)) as u64;
+    let half = 1u64 << (bits - 1);
+    if m >= 1 && m < half {
+        Some(CheckStep::Forward(m))
+    } else if mask(ty, u128::from(dx.wrapping_neg())) == 1 {
+        Some(CheckStep::BackwardUnit)
+    } else {
+        None
+    }
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -289,12 +350,36 @@ fn is_trap_exit(f: &Function, decls: &ModuleDecls, mut b: Block) -> bool {
     false
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum CheckStep {
-    /// Forward by `1 << sh` per trip (`sh == 0` is unit stride).
-    Forward(u32),
+    /// Forward by constant `a` per trip (`1 <= a < 2^(W-1)`).
+    Forward(u64),
     /// Backward by `1` per trip (`x0 - t`).
     BackwardUnit,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum OrderedDir {
+    /// `v(t) < bound` or `v(t) <= bound` with `v(t) = (v0 + t * step) mod 2^W`.
+    Asc,
+    /// `v(t) > bound` or `v(t) >= bound` with `v(t) = (v0 - t * step) mod 2^W`.
+    Desc,
+}
+
+enum ExitKind {
+    /// `d(t) != 0` with `d(t) = (d0 + t * (+/- 2^step_shift)) mod 2^W`.
+    NePow2 { dist: Lin, step_shift: u32 },
+    /// Ordered header test (`<`, `<=`, `>`, `>=`, unsigned or signed) with
+    /// invariant `bound` and constant step magnitude `1 <= step <= MAX_EXIT_STEP`.
+    /// Matches `wave28_affine_range_bce.lean`: `HeaderKind`.
+    Ordered {
+        dir: OrderedDir,
+        signed: bool,
+        inclusive: bool,
+        v0: Lin,
+        bound: Value,
+        step: u64,
+    },
 }
 
 struct Check {
@@ -323,12 +408,7 @@ struct Candidate {
     /// paired with their outside user blocks dominated by `out`.
     live_outs: SmallVec<[(Value, SmallVec<[Block; 2]>); 4]>,
     ty: Type,
-    /// Raw distance `dist` before dividing by `1 << step_shift` to obtain `n`.
-    dist: Lin,
-    /// Power-of-two shift of the exit induction step (`0` means step +/-1).
-    step_shift: u32,
-    /// `lo0 <= hi` (unsigned or signed), for an ordered `<` exit test.
-    start: Option<(Lin, Value, bool /* signed */)>,
+    exit: ExitKind,
     checks: SmallVec<[Check; 4]>,
 }
 
@@ -393,16 +473,16 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             in_loop.insert(b.index());
             // Refuse invokes/landing pads (cannot be cloned safely) and
             // calls/switches (state-machine / search loops that will not
-            // vectorize and regress I-cache when cloned).
-            if f.block_insts(b).iter().any(|&i| {
-                matches!(
-                    *f.inst(i),
-                    InstData::LandingPad
-                        | InstData::Invoke { .. }
-                        | InstData::Switch { .. }
-                        | InstData::Call { .. }
-                        | InstData::CallIndirect { .. }
-                )
+            // vectorize and regress I-cache when cloned). Pure register-to-register
+            // backend intrinsics (such as SSE4.2 `crc32_*`) have no memory or
+            // control effects and are allowed.
+            if f.block_insts(b).iter().any(|&i| match *f.inst(i) {
+                InstData::LandingPad
+                | InstData::Invoke { .. }
+                | InstData::Switch { .. }
+                | InstData::CallIndirect { .. } => true,
+                InstData::Call { callee, .. } => !is_pure_backend_intrinsic(decls.func(callee)),
+                _ => false,
             }) {
                 continue 'loops;
             }
@@ -447,7 +527,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         }
         let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else { continue };
         let ty = f.value_type(a);
-        if !ty.is_int() || ty.bits() > 64 || f.value_type(b) != ty {
+        if !ty.is_int() || ty.bits() < 8 || ty.bits() > 64 || f.value_type(b) != ty {
             continue;
         }
         // Range checks must live in a loop block other than the header, and
@@ -479,8 +559,10 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         let latch_args: SmallVec<[Value; 8]> = f.list(edge(f, lt, be).args).iter().copied().collect();
         let iblock = iblock.get_or_insert_with(|| inst_blocks(f));
         let invariant = |v: Value| match f.value_def(v) {
-            ValueDef::Param(b, _) => !in_loop.contains(b.index()),
-            ValueDef::Result(i, _) => iblock.get(i.index()).is_some_and(|b| b.is_valid() && !in_loop.contains(b.index())),
+            ValueDef::Param(b, _) => !in_loop.contains(b.index()) && dt.dominates(b, ph),
+            ValueDef::Result(i, _) => iblock
+                .get(i.index())
+                .is_some_and(|&b| b.is_valid() && !in_loop.contains(b.index()) && dt.dominates(b, ph)),
             ValueDef::Alias(_) => false,
         };
         // Each parameter's step: what the latch passes it, less itself.
@@ -497,7 +579,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         // The condition that keeps the body running.
         let cc = if body_on_true { cc } else { cc.inverse() };
         let trip = |v: &Lin| at_trip(f, v, h, &entry_args, &steps, &invariant);
-        let (dist, step_shift, start) = match cc {
+        let exit = match cc {
             IntCC::Ne => {
                 let Some(mut d) = value_lin(f, a) else { continue };
                 let Some(lb) = value_lin(f, b) else { continue };
@@ -509,31 +591,64 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
                 // `d0 + t * dd == 0 (mod 2^W)` first at `t = dist >> sh`
                 // provided `dist & ((1 << sh) - 1) == 0`.
                 let dist = if pos { d0.scaled(u64::MAX).sorted() } else { d0 };
-                (dist, sh, None)
+                ExitKind::NePow2 { dist, step_shift: sh }
             }
-            IntCC::Ult | IntCC::Ugt | IntCC::Slt | IntCC::Sgt => {
-                let signed = matches!(cc, IntCC::Slt | IntCC::Sgt);
-                let (lo, hi) = if matches!(cc, IntCC::Ult | IntCC::Slt) { (a, b) } else { (b, a) };
-                let hi = f.resolve(hi);
-                let hi_const = iconst_of(f, hi);
-                if !invariant(hi) && hi_const.is_none() {
+            IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge | IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge => {
+                let signed = matches!(cc, IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge);
+                let inclusive = matches!(cc, IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge);
+                let (lo_v, hi_v) = if matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle) {
+                    (f.resolve(a), f.resolve(b))
+                } else {
+                    (f.resolve(b), f.resolve(a))
+                };
+                // Try ascending (`lo(t) = v0 + t*step <(=) hi_inv`) first, then
+                // descending (`hi(t) = v0 - t*step >(=) lo_inv`).
+                let asc = (invariant(hi_v) || iconst_of(f, hi_v).is_some())
+                    .then(|| value_lin(f, lo_v).and_then(|x| trip(&x)))
+                    .flatten()
+                    .and_then(|(v0, dx)| ordered_step(ty, dx, true).map(|step| (OrderedDir::Asc, v0, hi_v, step)));
+                let desc = || {
+                    (invariant(lo_v) || iconst_of(f, lo_v).is_some())
+                        .then(|| value_lin(f, hi_v).and_then(|x| trip(&x)))
+                        .flatten()
+                        .and_then(|(v0, dx)| ordered_step(ty, dx, false).map(|step| (OrderedDir::Desc, v0, lo_v, step)))
+                };
+                let Some((dir, v0, bound, step)) = asc.or_else(desc) else { continue };
+                // Reject headers whose no-wrap guard or start condition is statically false.
+                if nowrap_truth(f, ty, dir, signed, inclusive, bound, step) == Some(false) {
                     continue;
                 }
-                let Some((lo0, dx)) = value_lin(f, lo).and_then(|x| trip(&x)) else { continue };
-                let Some((sh, true)) = pow2_step(ty, dx, MAX_EXIT_SHIFT) else { continue };
-                let mut dist = if let Some((_, bits)) = hi_const {
+                if !inclusive && step == 1 {
+                    if weak_start_truth(f, ty, dir, signed, &v0, bound) == Some(false) {
+                        continue;
+                    }
+                } else if enter_truth(f, ty, dir, signed, inclusive, &v0, bound) == Some(false) {
+                    continue;
+                }
+                // Ensure `|bound - v0|` fits within `Lin::MAX_TERMS` before committing.
+                let b_lin = if let Some((_, bits)) = iconst_of(f, bound) {
                     Lin { terms: SmallVec::new(), k: bits as u64 }
                 } else {
-                    Lin::atom(hi)
+                    Lin::atom(bound)
                 };
-                if dist.add_scaled(&lo0, u64::MAX).is_none() {
-                    continue;
-                }
-                let start = (lo0, hi, signed);
-                if start_truth(f, ty, &start.0, start.1, signed) == Some(false) {
-                    continue;
-                }
-                (dist.sorted(), sh, Some(start))
+                let mut diff_check = match dir {
+                    OrderedDir::Asc => {
+                        let mut d = b_lin;
+                        if d.add_scaled(&v0, u64::MAX).is_none() {
+                            continue;
+                        }
+                        d
+                    }
+                    OrderedDir::Desc => {
+                        let mut d = v0.clone();
+                        if d.add_scaled(&b_lin, u64::MAX).is_none() {
+                            continue;
+                        }
+                        d
+                    }
+                };
+                let _ = &mut diff_check;
+                ExitKind::Ordered { dir, signed, inclusive, v0, bound, step }
             }
             _ => continue,
         };
@@ -562,11 +677,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
                 continue;
             }
             let Some((x0, dx)) = value_lin(f, x).and_then(|x| trip(&x)) else { continue };
-            let step = match pow2_step(ty, dx, MAX_CHECK_SHIFT) {
-                Some((sh, true)) => CheckStep::Forward(sh),
-                Some((0, false)) => CheckStep::BackwardUnit,
-                _ => continue,
-            };
+            let Some(step) = classify_check_step(ty, dx) else { continue };
             if checks.len() == MAX_CHECKS {
                 break;
             }
@@ -579,10 +690,26 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         if checks.is_empty() || checks.len() != body_trap_brifs {
             continue;
         }
+        // For non-power-of-two ordered header steps, every check not statically
+        // implied by the header must have a forward stride divisible by `step`
+        // so the guard stays division-free (`a * (D / step) <= (a / step) * D`).
+        if let ExitKind::Ordered { step, .. } = &exit
+            && !step.is_power_of_two()
+            && checks.iter().any(|ch| {
+                !check_implied_by_header(f, ty, &exit, ch)
+                    && !matches!(ch.step, CheckStep::Forward(a) if a % *step == 0)
+            })
+        {
+            continue;
+        }
         // What the guard computes is made of values of the preheader's
         // type.
         let typed = |l: &Lin| l.terms.iter().all(|&(v, _)| f.value_type(v) == ty);
-        if !typed(&dist) || !checks.iter().all(|c| typed(&c.x0)) || start.as_ref().is_some_and(|s| !typed(&s.0)) {
+        let exit_typed = match &exit {
+            ExitKind::NePow2 { dist, .. } => typed(dist),
+            ExitKind::Ordered { v0, .. } => typed(v0),
+        };
+        if !exit_typed || !checks.iter().all(|c| typed(&c.x0)) {
             continue;
         }
         // Values of the loop used after it: either behind the failing side of
@@ -636,12 +763,18 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             }
         }
         // Live-out header forwarding versions loops that `loop_vectorize`
-        // declined (such as serial accumulator chains). On unknown or short
-        // trip counts, the entry guard and exit merge cost more than the
-        // removed bounds checks; require a statically known trip count that
-        // amortizes the guard.
+        // declined (such as affine/stepped slice reductions and `crc32c`).
+        // Unconditionally proven loops (zero guard overhead, original loop dies)
+        // and dynamic-trip loops always qualify; only tiny constant-trip loops
+        // that require a runtime guard are skipped.
+        let trivial_guard = matches!(
+            &exit,
+            ExitKind::Ordered { dir, signed, inclusive, bound, step, .. }
+                if nowrap_truth(f, ty, *dir, *signed, *inclusive, *bound, *step) == Some(true)
+        ) && checks.iter().all(|ch| check_implied_by_header(f, ty, &exit, ch));
         if !live_outs.is_empty()
-            && constant_trips(f, ty, &dist, step_shift, &start).is_none_or(|n| n < MIN_LIVE_OUT_TRIPS)
+            && !trivial_guard
+            && constant_trips(f, ty, &exit).is_some_and(|n| n < MIN_CONST_LIVE_OUT_TRIPS)
         {
             continue;
         }
@@ -655,9 +788,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             out_sole_pred,
             live_outs,
             ty,
-            dist,
-            step_shift,
-            start,
+            exit,
             checks,
         });
     }
@@ -682,25 +813,164 @@ fn outside_users(f: &Function) -> Vec<SmallVec<[Block; 2]>> {
     users
 }
 
-/// Whether the ordered start guard `lo0 <= hi` is already decided by
-/// constants: `Some(true)` if it always holds (omit it), `Some(false)` if
-/// it never holds (do not version), `None` if it depends on entry values.
-fn start_truth(f: &Function, ty: Type, lo0: &Lin, hi: Value, signed: bool) -> Option<bool> {
-    let cc = if signed { IntCC::Sle } else { IntCC::Ule };
-    let lo = lo0.terms.is_empty().then(|| mask(ty, u128::from(lo0.k)));
-    let hi_bits = iconst_of(f, hi).map(|(_, bits)| bits);
-    if let (Some(a), Some(b)) = (lo, hi_bits) {
+/// Header comparison condition (`v0 <cc> bound`) that enters the body on trip 0.
+fn enter_cc(dir: OrderedDir, signed: bool, inclusive: bool) -> IntCC {
+    match (dir, signed, inclusive) {
+        (OrderedDir::Asc, false, false) => IntCC::Ult,
+        (OrderedDir::Asc, false, true) => IntCC::Ule,
+        (OrderedDir::Asc, true, false) => IntCC::Slt,
+        (OrderedDir::Asc, true, true) => IntCC::Sle,
+        (OrderedDir::Desc, false, false) => IntCC::Ugt,
+        (OrderedDir::Desc, false, true) => IntCC::Uge,
+        (OrderedDir::Desc, true, false) => IntCC::Sgt,
+        (OrderedDir::Desc, true, true) => IntCC::Sge,
+    }
+}
+
+/// No-wrap guard `(cc, limit_bits)` on `bound` for an ordered header so that
+/// stepping past the final trip cannot wrap around `2^W` (unsigned) or
+/// `SMIN`/`SMAX` (signed). `None` when `step == 1 && !inclusive` (tautological).
+/// Matches `wave28_affine_range_bce.lean`: `orderedNowrapGuard`.
+fn nowrap_spec(ty: Type, dir: OrderedDir, signed: bool, inclusive: bool, step: u64) -> Option<(IntCC, u128)> {
+    let adj = if inclusive { u128::from(step) } else { u128::from(step - 1) };
+    if adj == 0 {
+        return None;
+    }
+    let bits = ty.bits();
+    match (dir, signed) {
+        (OrderedDir::Asc, false) => {
+            let umax = mask(ty, u128::MAX);
+            Some((IntCC::Ule, mask(ty, umax - adj)))
+        }
+        (OrderedDir::Asc, true) => {
+            let smax = (1i128 << (bits - 1)) - 1;
+            Some((IntCC::Sle, mask(ty, (smax - adj as i128) as u128)))
+        }
+        (OrderedDir::Desc, false) => Some((IntCC::Uge, mask(ty, adj))),
+        (OrderedDir::Desc, true) => {
+            let smin = -(1i128 << (bits - 1));
+            Some((IntCC::Sge, mask(ty, (smin + adj as i128) as u128)))
+        }
+    }
+}
+
+/// Constant-folded truth value of the ordered no-wrap guard on `bound`.
+fn nowrap_truth(
+    f: &Function,
+    ty: Type,
+    dir: OrderedDir,
+    signed: bool,
+    inclusive: bool,
+    bound: Value,
+    step: u64,
+) -> Option<bool> {
+    let Some((cc, lim)) = nowrap_spec(ty, dir, signed, inclusive, step) else {
+        return Some(true);
+    };
+    let (_, b_bits) = iconst_of(f, bound)?;
+    Some(crate::fold::icmp(cc, ty, b_bits, lim))
+}
+
+/// Constant-folded truth value of the weak start guard (`v0 <= bound` for `Asc`,
+/// `v0 >= bound` for `Desc`) used by unit-step strict ordered headers.
+fn weak_start_truth(
+    f: &Function,
+    ty: Type,
+    dir: OrderedDir,
+    signed: bool,
+    v0: &Lin,
+    bound: Value,
+) -> Option<bool> {
+    let cc = enter_cc(dir, signed, true);
+    let v0_c = v0.terms.is_empty().then(|| mask(ty, u128::from(v0.k)));
+    let b_c = iconst_of(f, bound).map(|(_, bits)| bits);
+    if let (Some(a), Some(b)) = (v0_c, b_c) {
         return Some(crate::fold::icmp(cc, ty, a, b));
     }
     let full = mask(ty, u128::MAX);
-    let taut = if signed {
-        let smin = -(1i128 << (ty.bits() - 1));
-        let smax = (1i128 << (ty.bits() - 1)) - 1;
-        lo.is_some_and(|a| sext(ty, a) == smin) || hi_bits.is_some_and(|b| sext(ty, b) == smax)
-    } else {
-        lo == Some(0) || hi_bits == Some(full)
+    let smin = -(1i128 << (ty.bits() - 1));
+    let smax = (1i128 << (ty.bits() - 1)) - 1;
+    let taut = match (dir, signed) {
+        (OrderedDir::Asc, false) => v0_c == Some(0) || b_c == Some(full),
+        (OrderedDir::Asc, true) => {
+            v0_c.is_some_and(|a| sext(ty, a) == smin) || b_c.is_some_and(|b| sext(ty, b) == smax)
+        }
+        (OrderedDir::Desc, false) => b_c == Some(0) || v0_c == Some(full),
+        (OrderedDir::Desc, true) => {
+            b_c.is_some_and(|b| sext(ty, b) == smin) || v0_c.is_some_and(|a| sext(ty, a) == smax)
+        }
     };
     taut.then_some(true)
+}
+
+/// Constant-folded truth value of the trip-0 entry condition `enter_cc(v0, bound)`.
+fn enter_truth(
+    f: &Function,
+    ty: Type,
+    dir: OrderedDir,
+    signed: bool,
+    inclusive: bool,
+    v0: &Lin,
+    bound: Value,
+) -> Option<bool> {
+    if inclusive {
+        return weak_start_truth(f, ty, dir, signed, v0, bound);
+    }
+    let cc = enter_cc(dir, signed, false);
+    let v0_c = v0.terms.is_empty().then(|| mask(ty, u128::from(v0.k)));
+    let b_c = iconst_of(f, bound).map(|(_, bits)| bits);
+    if let (Some(a), Some(b)) = (v0_c, b_c) {
+        return Some(crate::fold::icmp(cc, ty, a, b));
+    }
+    let full = mask(ty, u128::MAX);
+    let smin = -(1i128 << (ty.bits() - 1));
+    let smax = (1i128 << (ty.bits() - 1)) - 1;
+    let impossible = match (dir, signed) {
+        (OrderedDir::Asc, false) => v0_c == Some(full) || b_c == Some(0),
+        (OrderedDir::Asc, true) => {
+            v0_c.is_some_and(|a| sext(ty, a) == smax) || b_c.is_some_and(|b| sext(ty, b) == smin)
+        }
+        (OrderedDir::Desc, false) => v0_c == Some(0) || b_c == Some(full),
+        (OrderedDir::Desc, true) => {
+            v0_c.is_some_and(|a| sext(ty, a) == smin) || b_c.is_some_and(|b| sext(ty, b) == smax)
+        }
+    };
+    impossible.then_some(false)
+}
+
+/// Whether `ch` (`x0 + a * t <u len`) is statically implied on every executed
+/// trip whenever the header's `NoWrap` guard holds (on 0-trip inputs no check
+/// runs, and on `>= 1`-trip inputs `Enter && NoWrap` proves `x0 + a * t < len`).
+/// Matches `wave28_affine_range_bce.lean`: `ordered_header_implies_check`.
+fn check_implied_by_header(f: &Function, ty: Type, exit: &ExitKind, ch: &Check) -> bool {
+    let ExitKind::Ordered { dir, signed: false, inclusive, v0, bound, step } = exit else {
+        return false;
+    };
+    let CheckStep::Forward(a) = ch.step else {
+        return false;
+    };
+    if a != *step || !ch.x0.terms.is_empty() {
+        return false;
+    }
+    let c = mask(ty, u128::from(ch.x0.k));
+    match dir {
+        OrderedDir::Asc => {
+            if *bound != ch.len || !v0.terms.is_empty() {
+                return false;
+            }
+            let k0 = mask(ty, u128::from(v0.k));
+            if *inclusive { c < k0 } else { c <= k0 }
+        }
+        OrderedDir::Desc => {
+            if *v0 != Lin::atom(ch.len) {
+                return false;
+            }
+            let Some((_, k_lo)) = iconst_of(f, *bound) else {
+                return false;
+            };
+            if *inclusive { c < k_lo } else { c <= k_lo }
+        }
+    }
 }
 
 /// If `dist` is exactly `base << shift` and that shift cannot lose any
@@ -902,13 +1172,12 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
         gb
     };
     let ty = c.ty;
+    let umax = mask(ty, u128::MAX);
     let emit = |f: &mut Function, d: InstData, t: Type| {
         let (i, v) = make1(f, d, t);
         f.append_inst(guard_blk, i);
         v
     };
-    let folded_n = shift_base(f, ty, &c.dist, c.step_shift);
-    let emitted_dist = folded_n.is_none().then(|| emit_lin(f, guard_blk, &c.dist, ty));
     let mut ok: Option<Value> = None;
     let mut and = |f: &mut Function, x: Value| match iconst_of(f, x).map(|(_, bits)| bits) {
         Some(0) => ok = Some(x),
@@ -923,92 +1192,360 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
             });
         }
     };
-    if let Some((lo0, hi, signed)) = &c.start
-        && start_truth(f, ty, lo0, *hi, *signed) != Some(true)
-    {
-        let lo0 = emit_lin(f, guard_blk, lo0, ty);
-        let hi_val = if let Some((_, bits)) = iconst_of(f, *hi) {
-            emit(f, const_data(ty, bits).expect("integer constant"), ty)
-        } else {
-            *hi
+    // Filter out checks statically implied by an unsigned ordered header, and
+    // subsume smaller constant-offset forward checks sharing `(a, len)`.
+    let mut active_indices: SmallVec<[usize; 8]> = (0..c.checks.len())
+        .filter(|&i| !check_implied_by_header(f, ty, &c.exit, &c.checks[i]))
+        .collect();
+    active_indices.retain(|&mut i| {
+        let ci = &c.checks[i];
+        let CheckStep::Forward(ai) = ci.step else {
+            return true;
         };
-        let cc = if *signed { IntCC::Sle } else { IntCC::Ule };
-        let ge = emit(f, InstData::Icmp { cc, args: [lo0, hi_val] }, Type::I8);
-        and(f, ge);
-    }
-    let n = if let Some(base) = folded_n {
-        base
-    } else {
-        let dist = emitted_dist.expect("distance emitted when not folded");
-        if c.step_shift == 0 {
-            dist
-        } else {
-            let step_mask = (1u64 << c.step_shift) - 1;
-            let always_aligned =
-                (c.dist.k & step_mask) == 0 && c.dist.terms.iter().all(|&(_, coef)| (coef & step_mask) == 0);
-            if !always_aligned {
-                let m = emit(f, const_data(ty, u128::from(step_mask)).expect("integer constant"), ty);
-                let rem = emit(f, InstData::Binary { op: BinaryOp::Band, args: [dist, m] }, ty);
-                let zero = emit(f, const_data(ty, 0).expect("integer constant"), ty);
-                let aligned = emit(f, InstData::Icmp { cc: IntCC::Eq, args: [rem, zero] }, Type::I8);
-                and(f, aligned);
-            }
-            let sh = emit(f, const_data(ty, u128::from(c.step_shift)).expect("integer constant"), ty);
-            emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [dist, sh] }, ty)
+        if !ci.x0.terms.is_empty() {
+            return true;
         }
-    };
-    let mut n_zero: Option<Value> = None;
-    let mut n_minus_one: Option<Value> = None;
+        let ki = mask(ty, u128::from(ci.x0.k));
+        !c.checks.iter().enumerate().any(|(j, cj)| {
+            j != i
+                && !check_implied_by_header(f, ty, &c.exit, cj)
+                && cj.step == CheckStep::Forward(ai)
+                && cj.len == ci.len
+                && cj.x0.terms.is_empty()
+                && {
+                    let kj = mask(ty, u128::from(cj.x0.k));
+                    kj > ki || (kj == ki && j > i)
+                }
+        })
+    });
+
+    // Helper: emit a check guard given `bound_trips` (`t_last` when `step_divisor == 1`,
+    // or `D` when scaling by `q = a / header_step` on a non-pow2 header step) for
+    // `x0 + eff_step * t <u len` across `0 <= t <= bound_trips`.
+    // Matches `wave28_affine_range_bce.lean`: `affine_check_guard_sound`,
+    // `pow2_shift_guard_sound`, `unit_count_guard_sound`,
+    // `divisible_step_guard_sound`, `const_x0_subsumption`, `range_version_refines`.
     let mut one_val: Option<Value> = None;
-    for ch in &c.checks {
-        let x0_zero = ch.x0.terms.is_empty() && mask(ty, u128::from(ch.x0.k)) == 0;
-        if matches!(ch.step, CheckStep::Forward(0)) && x0_zero {
-            let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, ch.len] }, Type::I8);
-            and(f, all);
-            continue;
-        }
-        let x0 = emit_lin(f, guard_blk, &ch.x0, ty);
-        match ch.step {
-            CheckStep::Forward(0) => {
-                let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [x0, ch.len] }, Type::I8);
-                and(f, fits);
-                let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, x0] }, ty);
-                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, room] }, Type::I8);
-                and(f, all);
+    let mut mul_cache: SmallVec<[(Value, u64, Value); 4]> = SmallVec::new();
+    let emit_tlast_check = |f: &mut Function,
+                            bound_trips: Value,
+                            x0_lin: &Lin,
+                            eff_step: CheckStep,
+                            len: Value,
+                            one_val: &mut Option<Value>,
+                            mul_cache: &mut SmallVec<[(Value, u64, Value); 4]>,
+                            and: &mut dyn FnMut(&mut Function, Value)| {
+        let x0_const = x0_lin.terms.is_empty().then(|| mask(ty, u128::from(x0_lin.k)));
+        match eff_step {
+            CheckStep::Forward(1) => {
+                if x0_const == Some(0) {
+                    let fits = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [bound_trips, len] }, Type::I8);
+                    and(f, fits);
+                } else {
+                    let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                    let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
+                    and(f, in0);
+                    let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
+                    let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, ty);
+                    let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty);
+                    let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, room] }, Type::I8);
+                    and(f, fits);
+                }
             }
-            CheckStep::Forward(k) => {
-                let nz = *n_zero.get_or_insert_with(|| {
-                    let z = emit(f, const_data(ty, 0).expect("integer constant"), ty);
-                    emit(f, InstData::Icmp { cc: IntCC::Eq, args: [n, z] }, Type::I8)
-                });
+            CheckStep::Forward(a) if a.is_power_of_two() => {
+                let k = a.trailing_zeros();
+                let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
+                and(f, in0);
                 let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
-                let nm1 = *n_minus_one.get_or_insert_with(|| emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty));
-                let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, ch.len] }, Type::I8);
-                let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, one] }, ty);
-                let room = if x0_zero {
+                let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, ty);
+                let room = if x0_const == Some(0) {
                     len_m1
                 } else {
                     emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty)
                 };
                 let sh = emit(f, const_data(ty, u128::from(k)).expect("integer constant"), ty);
                 let max_steps = emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [room, sh] }, ty);
-                let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [nm1, max_steps] }, Type::I8);
-                let both = emit(f, InstData::Binary { op: BinaryOp::Band, args: [in0, fits] }, Type::I8);
-                let pass = emit(f, InstData::Binary { op: BinaryOp::Bor, args: [nz, both] }, Type::I8);
-                and(f, pass);
+                let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, max_steps] }, Type::I8);
+                and(f, fits);
+            }
+            CheckStep::Forward(a) => {
+                // Constant non-power-of-two affine stride `a > 1` (e.g. `3*i + c`):
+                // * constant `x0 = c`: `t_last <= (UMAX - c) / a && (a * t_last + c) < len`;
+                // * general `x0`: `t_last <= UMAX / a && x0 < len && a * t_last <= (len - 1) - x0`.
+                let prod = if let Some(&(_, _, p)) = mul_cache.iter().find(|&&(bt, k, _)| bt == bound_trips && k == a) {
+                    p
+                } else {
+                    let av = emit(f, const_data(ty, u128::from(a)).expect("integer constant"), ty);
+                    let p = emit(f, InstData::Binary { op: BinaryOp::Imul, args: [bound_trips, av] }, ty);
+                    mul_cache.push((bound_trips, a, p));
+                    p
+                };
+                if let Some(c_bits) = x0_const {
+                    let lim = (umax - c_bits) / u128::from(a);
+                    let lim_v = emit(f, const_data(ty, lim).expect("integer constant"), ty);
+                    let no_ov = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, lim_v] }, Type::I8);
+                    and(f, no_ov);
+                    let last = if c_bits == 0 {
+                        prod
+                    } else {
+                        let cv = emit(f, const_data(ty, c_bits).expect("integer constant"), ty);
+                        emit(f, InstData::Binary { op: BinaryOp::Iadd, args: [prod, cv] }, ty)
+                    };
+                    let in_b = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [last, len] }, Type::I8);
+                    and(f, in_b);
+                } else {
+                    let lim = umax / u128::from(a);
+                    let lim_v = emit(f, const_data(ty, lim).expect("integer constant"), ty);
+                    let no_ov = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, lim_v] }, Type::I8);
+                    and(f, no_ov);
+                    let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                    let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
+                    and(f, in0);
+                    let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
+                    let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, ty);
+                    let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty);
+                    let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [prod, room] }, Type::I8);
+                    and(f, fits);
+                }
             }
             CheckStep::BackwardUnit => {
-                let nz = *n_zero.get_or_insert_with(|| {
-                    let z = emit(f, const_data(ty, 0).expect("integer constant"), ty);
-                    emit(f, InstData::Icmp { cc: IntCC::Eq, args: [n, z] }, Type::I8)
-                });
+                let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
+                and(f, in0);
+                let no_underflow = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, x0] }, Type::I8);
+                and(f, no_underflow);
+            }
+        }
+    };
+
+    let bound_value = |f: &mut Function, bound: Value| -> Value {
+        if let Some((_, bits)) = iconst_of(f, bound) {
+            emit(f, const_data(ty, bits).expect("integer constant"), ty)
+        } else {
+            bound
+        }
+    };
+
+    match &c.exit {
+        ExitKind::NePow2 { dist, step_shift } => {
+            let folded_n = shift_base(f, ty, dist, *step_shift);
+            let emitted_dist = folded_n.is_none().then(|| emit_lin(f, guard_blk, dist, ty));
+            let n = if let Some(base) = folded_n {
+                base
+            } else {
+                let dist_v = emitted_dist.expect("distance emitted when not folded");
+                if *step_shift == 0 {
+                    dist_v
+                } else {
+                    let step_mask = (1u64 << *step_shift) - 1;
+                    let always_aligned =
+                        (dist.k & step_mask) == 0 && dist.terms.iter().all(|&(_, coef)| (coef & step_mask) == 0);
+                    if !always_aligned {
+                        let m = emit(f, const_data(ty, u128::from(step_mask)).expect("integer constant"), ty);
+                        let rem = emit(f, InstData::Binary { op: BinaryOp::Band, args: [dist_v, m] }, ty);
+                        let zero = emit(f, const_data(ty, 0).expect("integer constant"), ty);
+                        let aligned = emit(f, InstData::Icmp { cc: IntCC::Eq, args: [rem, zero] }, Type::I8);
+                        and(f, aligned);
+                    }
+                    let sh = emit(f, const_data(ty, u128::from(*step_shift)).expect("integer constant"), ty);
+                    emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [dist_v, sh] }, ty)
+                }
+            };
+            let needs_tlast = active_indices.iter().any(|&i| !matches!(c.checks[i].step, CheckStep::Forward(1)));
+            let t_last = needs_tlast.then(|| {
+                let z = emit(f, const_data(ty, 0).expect("integer constant"), ty);
+                let nonempty = emit(f, InstData::Icmp { cc: IntCC::Ne, args: [n, z] }, Type::I8);
+                and(f, nonempty);
                 let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
-                let nm1 = *n_minus_one.get_or_insert_with(|| emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty));
-                let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, ch.len] }, Type::I8);
-                let no_underflow = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [nm1, x0] }, Type::I8);
-                let both = emit(f, InstData::Binary { op: BinaryOp::Band, args: [in0, no_underflow] }, Type::I8);
-                let pass = emit(f, InstData::Binary { op: BinaryOp::Bor, args: [nz, both] }, Type::I8);
-                and(f, pass);
+                emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty)
+            });
+            for &i in &active_indices {
+                let ch = &c.checks[i];
+                if matches!(ch.step, CheckStep::Forward(1)) {
+                    let x0_zero = ch.x0.terms.is_empty() && mask(ty, u128::from(ch.x0.k)) == 0;
+                    if x0_zero {
+                        let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, ch.len] }, Type::I8);
+                        and(f, all);
+                    } else {
+                        let x0 = emit_lin(f, guard_blk, &ch.x0, ty);
+                        let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [x0, ch.len] }, Type::I8);
+                        and(f, fits);
+                        let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, x0] }, ty);
+                        let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, room] }, Type::I8);
+                        and(f, all);
+                    }
+                } else {
+                    emit_tlast_check(
+                        f,
+                        t_last.unwrap(),
+                        &ch.x0,
+                        ch.step,
+                        ch.len,
+                        &mut one_val,
+                        &mut mul_cache,
+                        &mut and,
+                    );
+                }
+            }
+        }
+        ExitKind::Ordered { dir, signed, inclusive, v0, bound, step } => {
+            // 1. No-wrap guard (always required unless statically true).
+            if nowrap_truth(f, ty, *dir, *signed, *inclusive, *bound, *step) != Some(true)
+                && let Some((nw_cc, lim)) = nowrap_spec(ty, *dir, *signed, *inclusive, *step)
+            {
+                let bv = bound_value(f, *bound);
+                let lv = emit(f, const_data(ty, lim).expect("integer constant"), ty);
+                let nw = emit(f, InstData::Icmp { cc: nw_cc, args: [bv, lv] }, Type::I8);
+                and(f, nw);
+            }
+            // 2. If all checks were statically implied by `Enter && NoWrap`,
+            // no further guard is needed (0-trip inputs exit at the header).
+            if !active_indices.is_empty() {
+                if !*inclusive && *step == 1 {
+                    // Unit-step strict ordered header: exact trip count `n = |bound - v0|`
+                    // under the weak start guard (`v0 <= bound` or `v0 >= bound`).
+                    if weak_start_truth(f, ty, *dir, *signed, v0, *bound) != Some(true) {
+                        let v0_v = emit_lin(f, guard_blk, v0, ty);
+                        let bv = bound_value(f, *bound);
+                        let cc = enter_cc(*dir, *signed, true);
+                        let ge = emit(f, InstData::Icmp { cc, args: [v0_v, bv] }, Type::I8);
+                        and(f, ge);
+                    }
+                    let mut dist_lin = if let Some((_, bits)) = iconst_of(f, *bound) {
+                        Lin { terms: SmallVec::new(), k: bits as u64 }
+                    } else {
+                        Lin::atom(*bound)
+                    };
+                    match dir {
+                        OrderedDir::Asc => {
+                            dist_lin.add_scaled(v0, u64::MAX).expect("distance fits Lin");
+                        }
+                        OrderedDir::Desc => {
+                            let mut d = v0.clone();
+                            d.add_scaled(&dist_lin, u64::MAX).expect("distance fits Lin");
+                            dist_lin = d;
+                        }
+                    }
+                    let n = emit_lin(f, guard_blk, &dist_lin.sorted(), ty);
+                    let needs_tlast =
+                        active_indices.iter().any(|&i| !matches!(c.checks[i].step, CheckStep::Forward(1)));
+                    let t_last = needs_tlast.then(|| {
+                        if let Some((_, bits)) = iconst_of(f, n) {
+                            if bits == 0 {
+                                let z = emit(f, const_data(Type::I8, 0).expect("integer constant"), Type::I8);
+                                and(f, z);
+                            }
+                        } else {
+                            let z = emit(f, const_data(ty, 0).expect("integer constant"), ty);
+                            let nonempty = emit(f, InstData::Icmp { cc: IntCC::Ne, args: [n, z] }, Type::I8);
+                            and(f, nonempty);
+                        }
+                        let one =
+                            *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
+                        emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty)
+                    });
+                    for &i in &active_indices {
+                        let ch = &c.checks[i];
+                        if matches!(ch.step, CheckStep::Forward(1)) {
+                            let x0_zero = ch.x0.terms.is_empty() && mask(ty, u128::from(ch.x0.k)) == 0;
+                            if x0_zero {
+                                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, ch.len] }, Type::I8);
+                                and(f, all);
+                            } else {
+                                let x0 = emit_lin(f, guard_blk, &ch.x0, ty);
+                                let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [x0, ch.len] }, Type::I8);
+                                and(f, fits);
+                                let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, x0] }, ty);
+                                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, room] }, Type::I8);
+                                and(f, all);
+                            }
+                        } else {
+                            emit_tlast_check(
+                                f,
+                                t_last.unwrap(),
+                                &ch.x0,
+                                ch.step,
+                                ch.len,
+                                &mut one_val,
+                                &mut mul_cache,
+                                &mut and,
+                            );
+                        }
+                    }
+                } else {
+                    // Stepped or inclusive ordered header: require `Enter` (`n >= 1`),
+                    // so `D = |bound - v0| - (!inclusive)` does not underflow.
+                    if enter_truth(f, ty, *dir, *signed, *inclusive, v0, *bound) != Some(true) {
+                        let v0_v = emit_lin(f, guard_blk, v0, ty);
+                        let bv = bound_value(f, *bound);
+                        let cc = enter_cc(*dir, *signed, *inclusive);
+                        let ent = emit(f, InstData::Icmp { cc, args: [v0_v, bv] }, Type::I8);
+                        and(f, ent);
+                    }
+                    let mut d_lin = if let Some((_, bits)) = iconst_of(f, *bound) {
+                        Lin { terms: SmallVec::new(), k: bits as u64 }
+                    } else {
+                        Lin::atom(*bound)
+                    };
+                    match dir {
+                        OrderedDir::Asc => {
+                            d_lin.add_scaled(v0, u64::MAX).expect("distance fits Lin");
+                        }
+                        OrderedDir::Desc => {
+                            let mut d = v0.clone();
+                            d.add_scaled(&d_lin, u64::MAX).expect("distance fits Lin");
+                            d_lin = d;
+                        }
+                    }
+                    if !*inclusive {
+                        d_lin.k = d_lin.k.wrapping_sub(1);
+                    }
+                    let d_val = emit_lin(f, guard_blk, &d_lin.sorted(), ty);
+                    if step.is_power_of_two() {
+                        let t_last = if *step == 1 {
+                            d_val
+                        } else {
+                            let sh = emit(
+                                f,
+                                const_data(ty, u128::from(step.trailing_zeros())).expect("integer constant"),
+                                ty,
+                            );
+                            emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [d_val, sh] }, ty)
+                        };
+                        for &i in &active_indices {
+                            let ch = &c.checks[i];
+                            emit_tlast_check(
+                                f,
+                                t_last,
+                                &ch.x0,
+                                ch.step,
+                                ch.len,
+                                &mut one_val,
+                                &mut mul_cache,
+                                &mut and,
+                            );
+                        }
+                    } else {
+                        for &i in &active_indices {
+                            let ch = &c.checks[i];
+                            let CheckStep::Forward(a) = ch.step else {
+                                unreachable!("non-pow2 ordered header only accepts divisible forward checks");
+                            };
+                            let q = a / *step;
+                            emit_tlast_check(
+                                f,
+                                d_val,
+                                &ch.x0,
+                                CheckStep::Forward(q),
+                                ch.len,
+                                &mut one_val,
+                                &mut mul_cache,
+                                &mut and,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1758,11 +2295,12 @@ block7:
         }
     }
 
-    /// Unknown-trip or short constant-trip loops with live-out header values
-    /// (such as serial hash/polynomial chains) and scalar tails of SIMD loops
-    /// must not be versioned.
+    /// Dynamic-trip live-out reductions (`poly`) and medium constant-trip loops
+    /// (`poly16`) now version cleanly and refine; tiny constant-trip loops
+    /// (`poly3` < `MIN_CONST_LIVE_OUT_TRIPS`) and scalar tails of SIMD loops
+    /// stay unversioned.
     #[test]
-    fn skips_short_or_unknown_live_out_and_vector_tail_loops() {
+    fn live_out_threshold_and_vector_tail_loops() {
         let unknown_live_out = r#"
 decl @panic_bounds(i64, i64) import cold noreturn
 func @poly(i64, i64, i64, i64) -> i64 export {
@@ -1797,9 +2335,9 @@ block5: cold
   trap 1
 }
 "#;
-        let short_const_live_out = unknown_live_out
-            .replace("func @poly(i64, i64, i64, i64)", "func @poly16(i64, i64, i64)")
-            .replace("block0(a: i64, n: i64, b: i64, len: i64):", "block0(a: i64, b: i64, len: i64):\n  n = iconst.i64 16");
+        let tiny_const_live_out = unknown_live_out
+            .replace("func @poly(i64, i64, i64, i64)", "func @poly3(i64, i64, i64)")
+            .replace("block0(a: i64, n: i64, b: i64, len: i64):", "block0(a: i64, b: i64, len: i64):\n  n = iconst.i64 3");
         let vector_tail = r#"
 decl @panic_bounds(i64, i64) import cold noreturn
 func @tail(i64, i64, i64, i64) export {
@@ -1847,10 +2385,526 @@ block8: cold
   trap 1
 }
 "#;
+        // Dynamic-trip live-out loop versions cleanly.
+        {
+            let mut m = parse_module(unknown_live_out).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("poly").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&m).unwrap();
+        }
+        // Tiny constant-trip live-out loop and vector tail stay unversioned.
+        for (name, src) in [("poly3", tiny_const_live_out.as_str()), ("tail", vector_tail)] {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name(name).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(
+                !run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
+                "{name} must not be versioned"
+            );
+            verify_module(&m).unwrap();
+        }
+    }
+
+    /// Affine headers (`i + 4 <= len`, `len - i >= 4`, `i + 1 < len`) and
+    /// non-power-of-two affine checks (`3*i + c < len`) version soundly across
+    /// the entire `i8` domain `0..=255` (including wrap at `u8::MAX`).
+    #[test]
+    fn affine_headers_and_non_pow2_stride_refine_across_wrap_boundaries() {
+        // 1. `while i + 4 <= len { sum += a[i]+a[i+1]+a[i+2]+a[i+3]; i += 4 }` on `i8`:
+        //    wraps at `len >= 252` (`u8::MAX - 3`); guard `len <= 251` catches it.
+        let chunks4_i8 = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @chunks4_i8(i8) -> i8 export {
+block0(len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  four = iconst.i8 4
+  i4 = iadd i, four
+  go = icmp ule i4, len
+  brif go, block2, block7
+block2:
+  ok0 = icmp ult i, len
+  brif ok0, block3, block8
+block3:
+  one = iconst.i8 1
+  i1 = iadd i, one
+  ok1 = icmp ult i1, len
+  brif ok1, block4, block9
+block4:
+  two = iconst.i8 2
+  i2 = iadd i, two
+  ok2 = icmp ult i2, len
+  brif ok2, block5, block10
+block5:
+  three = iconst.i8 3
+  i3 = iadd i, three
+  ok3 = icmp ult i3, len
+  brif ok3, block6, block11
+block6:
+  s1 = iadd acc, i
+  s2 = iadd s1, i3
+  jump block1(i4, s2)
+block7:
+  return acc
+block8: cold
+  call @panic_bounds(i, len)
+  trap 1
+block9: cold
+  call @panic_bounds(i1, len)
+  trap 1
+block10: cold
+  call @panic_bounds(i2, len)
+  trap 1
+block11: cold
+  call @panic_bounds(i3, len)
+  trap 1
+}
+"#;
+        // 2. `while len - i >= 4 { ... i += 4 }` on `i8`:
+        //    never wraps even at `len = 255` (`4 >= 4`), guard is trivially true!
+        let unrolled_i8 = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @unrolled_i8(i8) -> i8 export {
+block0(len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  rem = isub len, i
+  four = iconst.i8 4
+  go = icmp uge rem, four
+  brif go, block2, block7
+block2:
+  ok0 = icmp ult i, len
+  brif ok0, block3, block8
+block3:
+  one = iconst.i8 1
+  i1 = iadd i, one
+  ok1 = icmp ult i1, len
+  brif ok1, block4, block9
+block4:
+  two = iconst.i8 2
+  i2 = iadd i, two
+  ok2 = icmp ult i2, len
+  brif ok2, block5, block10
+block5:
+  three = iconst.i8 3
+  i3 = iadd i, three
+  ok3 = icmp ult i3, len
+  brif ok3, block6, block11
+block6:
+  s1 = iadd acc, i
+  s2 = iadd s1, i3
+  inext = iadd i, four
+  jump block1(inext, s2)
+block7:
+  return acc
+block8: cold
+  call @panic_bounds(i, len)
+  trap 1
+block9: cold
+  call @panic_bounds(i1, len)
+  trap 1
+block10: cold
+  call @panic_bounds(i2, len)
+  trap 1
+block11: cold
+  call @panic_bounds(i3, len)
+  trap 1
+}
+"#;
+        // 3. `while i + 1 < len { ... i += 1 }` on `i8`:
+        //    never wraps even at `len = 255`, guard is trivially true!
+        let pairs_i8 = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @pairs_i8(i8) -> i8 export {
+block0(len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  one = iconst.i8 1
+  i1 = iadd i, one
+  go = icmp ult i1, len
+  brif go, block2, block5
+block2:
+  ok0 = icmp ult i, len
+  brif ok0, block3, block6
+block3:
+  ok1 = icmp ult i1, len
+  brif ok1, block4, block7
+block4:
+  s = iadd acc, i1
+  jump block1(i1, s)
+block5:
+  return acc
+block6: cold
+  call @panic_bounds(i, len)
+  trap 1
+block7: cold
+  call @panic_bounds(i1, len)
+  trap 1
+}
+"#;
+        // 4. `for i in 0..n { a[3*i], a[3*i+1], a[3*i+2] }` on `i8`:
+        //    tests wrap overflow when `3*(n-1)+2 >= 256` (e.g. `n = 86, len = 255`).
+        let three_i8 = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @three_i8(i8, i8) -> i8 export {
+block0(n: i8, len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  three = iconst.i8 3
+  i3 = imul i, three
+  ok0 = icmp ult i3, len
+  brif ok0, block3, block7
+block3:
+  one = iconst.i8 1
+  i3_1 = iadd i3, one
+  ok1 = icmp ult i3_1, len
+  brif ok1, block4, block8
+block4:
+  two = iconst.i8 2
+  i3_2 = iadd i3, two
+  ok2 = icmp ult i3_2, len
+  brif ok2, block5, block9
+block5:
+  s = iadd acc, i3_2
+  inext = iadd i, one
+  jump block1(inext, s)
+block6:
+  return acc
+block7: cold
+  call @panic_bounds(i3, len)
+  trap 1
+block8: cold
+  call @panic_bounds(i3_1, len)
+  trap 1
+block9: cold
+  call @panic_bounds(i3_2, len)
+  trap 1
+}
+"#;
+        // 5. Non-pow2 header step `while i + 3 <= m { a[i], a[i+1], a[i+2] < len; i += 3 }` on `i8`.
+        let step3_i8 = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @step3_i8(i8, i8) -> i8 export {
+block0(m: i8, len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  three = iconst.i8 3
+  i3 = iadd i, three
+  go = icmp ule i3, m
+  brif go, block2, block6
+block2:
+  ok0 = icmp ult i, len
+  brif ok0, block3, block7
+block3:
+  one = iconst.i8 1
+  i1 = iadd i, one
+  ok1 = icmp ult i1, len
+  brif ok1, block4, block8
+block4:
+  two = iconst.i8 2
+  i2 = iadd i, two
+  ok2 = icmp ult i2, len
+  brif ok2, block5, block9
+block5:
+  s = iadd acc, i2
+  jump block1(i3, s)
+block6:
+  return acc
+block7: cold
+  call @panic_bounds(i, len)
+  trap 1
+block8: cold
+  call @panic_bounds(i1, len)
+  trap 1
+block9: cold
+  call @panic_bounds(i2, len)
+  trap 1
+}
+"#;
+        for (name, src, trivial_jump) in [
+            ("chunks4_i8", chunks4_i8, false),
+            ("unrolled_i8", unrolled_i8, true),
+            ("pairs_i8", pairs_i8, true),
+        ] {
+            let orig = parse_module(src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name(name).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx), "{name} must version");
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            let entry = &ir[..ir.find("\nblock1(").unwrap()];
+            if trivial_jump {
+                assert!(!entry.contains("brif "), "{name}: expected unconditional jump to check-free copy:\n{ir}");
+            } else {
+                // `chunks4_i8`: single `len <=u 251` guard!
+                assert_eq!(entry.matches("icmp ule").count(), 1, "{name}:\n{ir}");
+            }
+            // Exhaustive over all 256 u8 lengths (including wrap boundaries 251..=255).
+            for len in 0u8..=255 {
+                let args = [Val::i8(len as i8)];
+                check_refines(&run_outcome(&orig, id, &args, 50_000), &run_outcome(&m, id, &args, 50_000))
+                    .unwrap_or_else(|e| panic!("{name} len={len}: {e}"));
+            }
+        }
+        // `three_i8`: test full range around `255 / 3 = 85` (overflow at `n = 86`!).
+        {
+            let orig = parse_module(three_i8).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("three_i8").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            // Constant x0 subsumption: 3 checks share (a=3, len), so only 1 `imul` in guard!
+            let entry = &ir[..ir.find("\nblock1(").unwrap()];
+            assert_eq!(entry.matches("imul ").count(), 1, "expected 1 imul in guard:\n{ir}");
+            for n in [0u8, 1, 2, 10, 84, 85, 86, 87, 127, 255] {
+                for len in [0u8, 1, 2, 3, 4, 29, 30, 252, 253, 254, 255] {
+                    let args = [Val::i8(n as i8), Val::i8(len as i8)];
+                    check_refines(&run_outcome(&orig, id, &args, 50_000), &run_outcome(&m, id, &args, 50_000))
+                        .unwrap_or_else(|e| panic!("three_i8 n={n} len={len}: {e}"));
+                }
+            }
+        }
+        // `step3_i8`: non-pow2 header step `3` with distinct bound `m` and slice `len`.
+        {
+            let orig = parse_module(step3_i8).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("step3_i8").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&m).unwrap();
+            for m_val in [0u8, 2, 3, 4, 6, 7, 251, 252, 253, 255] {
+                for len in [0u8, 2, 3, 5, 6, 7, 251, 252, 255] {
+                    let args = [Val::i8(m_val as i8), Val::i8(len as i8)];
+                    check_refines(&run_outcome(&orig, id, &args, 50_000), &run_outcome(&m, id, &args, 50_000))
+                        .unwrap_or_else(|e| panic!("step3_i8 m={m_val} len={len}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Pure register-to-register backend intrinsics (like SSE4.2 `crc32_64`) do
+    /// not block versioning, enabling 3-way parallel CRC loops to eliminate all
+    /// in-loop bounds checks.
+    #[test]
+    fn pure_backend_intrinsic_crc32_loop_versions_cleanly() {
+        let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+decl @__forge_x86_crc32_64(i64, i64) -> i64 import
+func @crc_par3(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(p0: i64, l0: i64, p1: i64, l1: i64, p2: i64, l2: i64, c0: i64):
+  z = iconst.i64 0
+  jump block1(z, c0, z, z)
+block1(i: i64, a0: i64, a1: i64, a2: i64):
+  n = iconst.i64 1024
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  ok0 = icmp ult i, l0
+  brif ok0, block3, block7
+block3:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  q0 = iadd p0, off
+  w0 = load.i64 notrap q0
+  na0 = call @__forge_x86_crc32_64(a0, w0)
+  ok1 = icmp ult i, l1
+  brif ok1, block4, block8
+block4:
+  q1 = iadd p1, off
+  w1 = load.i64 notrap q1
+  na1 = call @__forge_x86_crc32_64(a1, w1)
+  ok2 = icmp ult i, l2
+  brif ok2, block5, block9
+block5:
+  q2 = iadd p2, off
+  w2 = load.i64 notrap q2
+  na2 = call @__forge_x86_crc32_64(a2, w2)
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, na0, na1, na2)
+block6:
+  t = bxor a0, a1
+  r = bxor t, a2
+  return r
+block7: cold
+  call @panic_bounds(i, l0)
+  trap 1
+block8: cold
+  call @panic_bounds(i, l1)
+  trap 1
+block9: cold
+  call @panic_bounds(i, l2)
+  trap 1
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("crc_par3").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Original keeps 3 panic calls; fast copy has 0 panic calls and 3 crc32_64 calls.
+        assert_eq!(ir.matches("call @panic_bounds").count(), 3, "{ir}");
+        assert_eq!(ir.matches("call @__forge_x86_crc32_64").count(), 6, "{ir}");
+    }
+
+    /// Negative guard controls: non-constant scale, negative non-unit stride,
+    /// zero stride, and statically wrap-unsafe headers must be rejected.
+    #[test]
+    fn negative_guards_reject_unsafe_affine_and_wrap_shapes() {
+        let non_const_scale = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @neg_scale(i64, i64, i64) -> i64 export {
+block0(n: i64, k: i64, len: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  idx = imul i, k
+  ok = icmp ult idx, len
+  brif ok, block3, block5
+block3:
+  one = iconst.i64 1
+  inext = iadd i, one
+  acc2 = iadd acc, idx
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(idx, len)
+  trap 1
+}
+"#;
+        let neg_stride_2 = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @neg_stride(i64, i64, i64) -> i64 export {
+block0(n: i64, base: i64, len: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  two = iconst.i64 2
+  off = imul i, two
+  idx = isub base, off
+  ok = icmp ult idx, len
+  brif ok, block3, block5
+block3:
+  one = iconst.i64 1
+  inext = iadd i, one
+  acc2 = iadd acc, idx
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(idx, len)
+  trap 1
+}
+"#;
+        let wrap_unsafe_desc = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @bad_desc(i8) -> i8 export {
+block0(len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  rem = isub len, i
+  three = iconst.i8 3
+  go = icmp uge rem, three
+  brif go, block2, block4
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block5
+block3:
+  four = iconst.i8 4
+  inext = iadd i, four
+  acc2 = iadd acc, i
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(i, len)
+  trap 1
+}
+"#;
+        let wrap_unsafe_incl_umax = r#"
+decl @panic_bounds(i8, i8) import cold noreturn
+func @bad_incl(i8) -> i8 export {
+block0(len: i8):
+  z = iconst.i8 0
+  jump block1(z, z)
+block1(i: i8, acc: i8):
+  umax = iconst.i8 -1
+  go = icmp ule i, umax
+  brif go, block2, block4
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block5
+block3:
+  one = iconst.i8 1
+  inext = iadd i, one
+  acc2 = iadd acc, i
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(i, len)
+  trap 1
+}
+"#;
+        let impure_call = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+decl @side_effect(i64) -> i64 import
+func @impure_call(i64, i64) -> i64 export {
+block0(n: i64, len: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block5
+block3:
+  v = call @side_effect(i)
+  one = iconst.i64 1
+  inext = iadd i, one
+  acc2 = iadd acc, v
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(i, len)
+  trap 1
+}
+"#;
         for (name, src) in [
-            ("poly", unknown_live_out),
-            ("poly16", short_const_live_out.as_str()),
-            ("tail", vector_tail),
+            ("neg_scale", non_const_scale),
+            ("neg_stride", neg_stride_2),
+            ("bad_desc", wrap_unsafe_desc),
+            ("bad_incl", wrap_unsafe_incl_umax),
+            ("impure_call", impure_call),
         ] {
             let mut m = parse_module(src).unwrap();
             verify_module(&m).unwrap();
