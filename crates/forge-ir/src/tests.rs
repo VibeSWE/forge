@@ -2543,3 +2543,172 @@ fn creating_instructions_and_tables_gives_each_edge_its_own_list() {
     assert!(!lists_overlap(a.default.args, b.default.args));
     assert!(a.cases.iter().zip(&b.cases).all(|(p, q)| p.0 == q.0 && p.1.block == q.1.block && !lists_overlap(p.1.args, q.1.args)));
 }
+
+/// One walk has to reach ownership: here a call's list is also a table's
+/// default, and two switches share that table. Copying the default's list
+/// through the shared table, before the second switch got a table of its
+/// own, left both switches reading the copy.
+#[test]
+fn unsharing_gives_each_switch_its_table_before_copying_lists() {
+    let mut m = pool_fn(
+        r#"
+decl @g(i64) -> i64 import
+func @f(i8, i64) -> i64 export {
+block0(s: i8, x: i64):
+  r = call @g(x)
+  brif s, block1, block2
+block1:
+  switch s, block3(x) [1: block4]
+block2:
+  switch s, block3(x) [1: block4]
+block3(v: i64):
+  return v
+block4:
+  return x
+}
+"#,
+    );
+    let f = m.bodies[1].as_mut().unwrap();
+    let insts: Vec<Inst> = f.layout_insts().map(|(_, i)| i).collect();
+    let call = insts.iter().copied().find(|&i| matches!(f.inst(i), InstData::Call { .. })).unwrap();
+    let sws: Vec<Inst> = insts.iter().copied().filter(|&i| matches!(f.inst(i), InstData::Switch { .. })).collect();
+    let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
+    let InstData::Switch { table, .. } = *f.inst(sws[0]) else { unreachable!() };
+    let InstData::Switch { arg, .. } = *f.inst(sws[1]) else { unreachable!() };
+    f.insts[sws[1].index()] = InstData::Switch { arg, table };
+    f.switches[table.index()].default.args = args;
+    let before = operand_lists(f);
+    assert!(f.unshare_pool_entries());
+    assert_eq!(f.first_shared_pool_entry(), None, "{f}");
+    assert_eq!(operand_lists(f), before);
+    assert!(!f.unshare_pool_entries(), "a second walk finds nothing");
+    verify_module(&m).unwrap();
+}
+
+/// `unshare_pool_entries` reaches ownership in one call whatever the
+/// sharing: random list handles (overlapping, nested, repeated) on every
+/// edge cell, random tables on every switch. Operands keep their values.
+#[test]
+fn unsharing_random_sharing_reaches_ownership_in_one_walk() {
+    const SRC: &str = r#"
+decl @g(i64, i64) -> i64 import
+func @f(i8, i64, i64) -> i64 export {
+block0(s: i8, x: i64, y: i64):
+  c0 = call @g(x, y)
+  brif s, block1(x, y), block2(y, x)
+block1(a: i64, b: i64):
+  c1 = call @g(a, b)
+  switch s, block3(a) [1: block4(b, a), 2: block3(b)]
+block2(p: i64, q: i64):
+  switch s, block3(q) [1: block4(p, q), 2: block3(p), 3: block4(q, q)]
+block3(v: i64):
+  return v
+block4(u: i64, w: i64):
+  switch s, block3(u) [1: block3(w)]
+}
+"#;
+    let base = pool_fn(SRC);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..4000 {
+        let mut m = base.clone();
+        let f = m.bodies[1].as_mut().unwrap();
+        let n = f.pool.len();
+        let rand_list = |next: &mut dyn FnMut(usize) -> usize| {
+            let start = next(n);
+            ValueList { start: start as u32, len: next(n - start + 1).min(3) as u32 }
+        };
+        let tables = f.switches.len();
+        let insts: Vec<Inst> = f.layout_insts().map(|(_, i)| i).collect();
+        for &i in &insts {
+            let mut d = *f.inst(i);
+            match &mut d {
+                InstData::Call { args, .. } | InstData::Return { args } if next(2) == 0 => *args = rand_list(&mut next),
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    for e in [then_dest, else_dest] {
+                        if next(2) == 0 {
+                            e.args = rand_list(&mut next);
+                        }
+                    }
+                }
+                InstData::Switch { table, .. } if next(2) == 0 => *table = SwitchRef::new(next(tables)),
+                _ => {}
+            }
+            f.insts[i.index()] = d;
+        }
+        for t in f.switches.iter_mut() {
+            for k in 0..=t.cases.len() {
+                if next(2) == 0 {
+                    let l = rand_list(&mut next);
+                    match t.cases.get_mut(k) {
+                        Some(c) => c.1.args = l,
+                        None => t.default.args = l,
+                    }
+                }
+            }
+        }
+        let before = operand_lists(f);
+        f.unshare_pool_entries();
+        assert_eq!(f.first_shared_pool_entry(), None, "{f}");
+        assert_eq!(operand_lists(f), before, "{f}");
+        assert!(!f.unshare_pool_entries());
+    }
+}
+
+/// Two returns share one list `[v]` (a body recorded before pool
+/// ownership). Each reader gives them a list each, so it verifies.
+fn shared_returns_module() -> Module {
+    let mut m = pool_fn(
+        r#"
+func @f(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  v = select c, x, y
+  brif c, block1, block2
+block1:
+  return v
+block2:
+  return v
+}
+"#,
+    );
+    let f = m.bodies[0].as_mut().unwrap();
+    let rets: Vec<Inst> = f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(f.inst(i), InstData::Return { .. })).collect();
+    f.insts[rets[1].index()] = f.insts[rets[0].index()];
+    assert!(verify_module(&m).unwrap_err().msg.contains("shares value-list pool slot"));
+    m
+}
+
+#[test]
+fn sidecar_readers_give_old_shared_bodies_owners() {
+    let m = shared_returns_module();
+    let wire = crate::sidecar::decode_wire_module(&crate::sidecar::encode_wire_module(&m).unwrap()).unwrap();
+    let binary = crate::sidecar::decode_binary_module(&crate::sidecar::encode_binary_module(&m).unwrap()).unwrap();
+    for d in [wire, binary] {
+        verify_module(&d).unwrap_or_else(|e| panic!("{e}\n{d}"));
+        assert_eq!(operand_lists(d.bodies[0].as_ref().unwrap()), operand_lists(m.bodies[0].as_ref().unwrap()));
+    }
+}
+
+/// A 10,000-case table whose cases all name one list: `create_switch`
+/// copies all but one, in time linear in the table.
+#[test]
+fn create_switch_privatizes_a_large_table_linearly() {
+    let mut m = pool_fn(TWO_SWITCHES);
+    let f = m.bodies[0].as_mut().unwrap();
+    let x = f.block_params(f.layout[0])[2];
+    let b3 = f.layout[3];
+    let l = f.make_list(&[x]);
+    let cases: Vec<(u64, BlockCall)> = (0..10_000).map(|k| (k, BlockCall { block: b3, args: l })).collect();
+    let t = f.create_switch(SwitchData { cases, default: BlockCall { block: b3, args: l } });
+    let d = &f.switches[t.index()];
+    let mut slots = std::collections::HashSet::new();
+    for bc in d.cases.iter().map(|c| c.1).chain([d.default]) {
+        assert_eq!(f.list(bc.args), [x]);
+        assert!(slots.insert(bc.args.start), "two edges share slot {}", bc.args.start);
+    }
+}

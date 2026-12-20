@@ -218,6 +218,16 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
                 let ns = slot_map.iter().find(|&&(s, _)| s == slot).unwrap().1;
                 InstData::StackAddr { slot: ns, offset }
             }
+            // An operand list or a table of `f` means nothing in `helper`
+            // (and `map_args` below would rewrite `f`'s slots in place).
+            // Region selection keeps indirect calls and terminators out
+            // (`bad_call`): never outline one if that changes.
+            InstData::CallIndirect { .. }
+            | InstData::Return { .. }
+            | InstData::Jump { .. }
+            | InstData::Brif { .. }
+            | InstData::Switch { .. }
+            | InstData::Invoke { .. } => return None,
             d => d,
         };
         cost += inst_cost(data);

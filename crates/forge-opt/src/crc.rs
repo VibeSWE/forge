@@ -1,6 +1,6 @@
 //! Fold eight reflected CRC feedback steps over a byte to two nibble lookups.
 //! A 16-entry table occupies 64 bytes. The polynomial comes from the IR.
-use crate::{OptLevel, PassCtx, dce, util::make1};
+use crate::{OptLevel, PassCtx, util::make1};
 use forge_ir::*;
 
 fn byte_step(f: &Function, args: [Value; 2]) -> Option<(Value, u32)> {
@@ -210,9 +210,11 @@ pub fn run(m: &mut Module, level: OptLevel) {
         }
         f.resolve_all_aliases();
         let cx = PassCtx { decls: &m.decls, level, attrs: None };
-        dce::run(f, &cx);
+        // Through `run_pass`: the pool-ownership checks see what `replace`
+        // and `dce` leave before the next pass rewrites it.
+        crate::run_pass("dce", f, &cx);
         // The late rewrite introduces a symbol address after the usual LICM pass.
-        crate::licm::run(f, &cx);
+        crate::run_pass("licm", f, &cx);
     }
 }
 

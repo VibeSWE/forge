@@ -758,7 +758,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         if d.is_terminator() {
                             crate::util::pipe_fast_mark_cfg_dirty();
                         }
-                        f.insts[inst.index()] = d;
+                        // Edges taken from one table entry get a list each.
+                        f.insts[inst.index()] = f.privatize_edges(d);
                         count_new_uses(f, &mut uses, inst);
                         changed = true;
                         iters += 1;
@@ -768,7 +769,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         }
                     }
                     Act::RewriteOperand(i, d) => {
-                        f.insts[i.index()] = d;
+                        f.insts[i.index()] = f.privatize_edges(d);
                         count_new_uses(f, &mut uses, i);
                         changed = true;
                         iters += 1;
@@ -2798,6 +2799,17 @@ pub(crate) fn guarded_switch(f: &Function, arg: Value, table: SwitchRef) -> Opti
     None
 }
 
+/// The switch's two possible destinations as a `brif`, or a `jump` when
+/// both values pick the same table entry (one edge, one list: a `brif`
+/// would give both of its edges that list, see
+/// [`forge_ir::Function::first_shared_pool_entry`]).
+fn two_way(cond: Value, t: BlockCall, e: BlockCall) -> Act {
+    if t == e {
+        return Act::Rewrite(InstData::Jump { dest: t });
+    }
+    Act::Rewrite(InstData::Brif { cond, then_dest: t, else_dest: e })
+}
+
 fn simplify_switch(c: &mut Cx, inst: Inst, arg: Value, table: SwitchRef) -> Act {
     let dest_for = |c: &Cx, k: u128| -> BlockCall {
         let t = &c.f.switches[table.index()];
@@ -2807,14 +2819,14 @@ fn simplify_switch(c: &mut Cx, inst: Inst, arg: Value, table: SwitchRef) -> Act 
         && let (Some(kx), Some(ky)) = (c.ic(x), c.ic(y))
     {
         let (t, e) = (dest_for(c, kx), dest_for(c, ky));
-        return Act::Rewrite(InstData::Brif { cond, then_dest: t, else_dest: e });
+        return two_way(cond, t, e);
     }
     if let Some(term) = guarded_switch(c.f, arg, table) {
         return Act::Rewrite(term);
     }
     if c.umax(arg) <= 1 {
         let (t, e) = (dest_for(c, 1), dest_for(c, 0));
-        return Act::Rewrite(InstData::Brif { cond: arg, then_dest: t, else_dest: e });
+        return two_way(arg, t, e);
     }
     if let Some(InstData::Unary { op: UnaryOp::Uext, arg: y, .. }) = c.def(arg) {
         let m = mask(c.ty(y), u128::MAX);

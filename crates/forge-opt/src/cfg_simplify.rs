@@ -789,12 +789,16 @@ fn absorb_u8_switch_default(f: &mut Function, b: Block, t: Inst, arg: Value, tab
         }
     }
     let new_default = counts.iter().max_by_key(|(_, c)| *c).unwrap().0;
+    // Many values take one edge of the absorbed `brif`s (or of the old
+    // table), and those `brif`s stay laid out until they are found dead:
+    // every new edge gets a list of its own (pool ownership).
     let mut new_cases: Vec<(u64, BlockCall)> = Vec::new();
     for (x, &bc) in map.iter().enumerate() {
         if !same_args(f, &bc, &new_default) {
-            new_cases.push((x as u64, bc));
+            new_cases.push((x as u64, f.copy_block_call(bc)));
         }
     }
+    let new_default = f.copy_block_call(new_default);
     let sw = crate::util::switch_mut(f, t);
     sw.default = new_default;
     sw.cases = new_cases;

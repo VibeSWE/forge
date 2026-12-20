@@ -1248,7 +1248,8 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         let passes: [&[&str]; 2] = [if *slots { &["sroa", "dce", "cfg_simplify", "layout", "compact"] } else { &["layout", "compact"] }, &["dce", "cfg_simplify", "layout", "compact"]];
         for (func, list) in [g, f].into_iter().zip(passes) {
             for name in list {
-                (crate::pass_by_name(name).unwrap().run)(func, &cx);
+                // With the pool-ownership checks around each pass.
+                crate::run_pass(name, func, &cx);
             }
         }
     };

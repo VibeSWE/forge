@@ -10,9 +10,12 @@
 //! guarantees. Debugging knobs (environment variables, read once):
 //! * `FORGE_VERIFY_EACH_PASS=1`: run the verifier after every pass and panic
 //!   naming the offending pass.
-//! * `FORGE_POOL_REPORT=<file>`: append `phase<TAB>function` to the file
-//!   whenever a release build gives a shared operand list or switch table a
-//!   private copy after a phase (debug builds panic instead).
+//! * `FORGE_POOL_REPORT=<file>`: append `phase<TAB>function<TAB>last phase`
+//!   to the file whenever a shared operand list or switch table gets a
+//!   private copy: in release builds before or after a pass, a pipeline or
+//!   a module phase (debug builds panic there instead), and in every build
+//!   for input from outside (`module input`, `function input`). A clean
+//!   build writes nothing.
 //! * `FORGE_OPT_DISABLE=pass1,pass2`: skip passes (bisecting miscompiles).
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
@@ -1030,6 +1033,7 @@ fn run_pass_at(
     let name = PASSES[idx].name;
     if run_body {
         own_pass_input(func, name, cx.decls);
+        LAST_PHASE.with(|c| c.set(name));
     }
     let t0 = opts.time.then(Instant::now);
     let mut changed = run_body && (PASSES[idx].run)(func, cx);
@@ -1057,7 +1061,7 @@ fn run_pass_at(
     }
     // Release builds give the next pass's input owners instead
     // (`own_pass_input`), and the pipeline's output ([`run_pipeline`]).
-    if changed && (cfg!(debug_assertions) || opts.verify_each) {
+    if changed && pool_checks_strict() {
         own_pool_entries(func, name, cx.decls);
     }
     if opts.verify_each {
@@ -1083,9 +1087,9 @@ fn run_pass_at(
 /// copies their own lists, see [`Function::copy_inst_data`]); release
 /// builds give such an entry a private copy, which leaves every operand's
 /// value unchanged (`wave28_pools_no_sharing.lean`:
-/// `unshare_preserves_denote`).
-pub(crate) fn own_pool_entries(func: &mut Function, phase: &str, decls: &ModuleDecls) {
-    if cfg!(debug_assertions) || options().verify_each {
+/// `unshare_preserves_denote`, `unshare2_preserves_denote`).
+pub(crate) fn own_pool_entries(func: &mut Function, phase: &'static str, decls: &ModuleDecls) {
+    if pool_checks_strict() {
         if let Some(msg) = func.first_shared_pool_entry() {
             panic!(
                 "forge-opt: `{phase}` left a shared pool entry in {}: {msg}\n{}",
@@ -1094,50 +1098,93 @@ pub(crate) fn own_pool_entries(func: &mut Function, phase: &str, decls: &ModuleD
             );
         }
     } else {
-        own_pipeline_input(func, phase);
+        repair_pool_entries(func, phase);
     }
+    LAST_PHASE.with(|c| c.set(phase));
 }
 
-/// Gives every shared pool entry of `func` a private copy, in every build:
-/// what a pipeline starts from (the frontend's, the text and binary
-/// readers', a module phase's bodies) need not have been checked yet. The
-/// values every operand reads are unchanged
-/// (`wave28_pools_no_sharing.lean`: `unshare_preserves_denote`,
-/// `unshare_owned`).
-pub(crate) fn own_pipeline_input(func: &mut Function, phase: &str) {
-    if func.unshare_pool_entries()
-        && let Some(path) = &options().pool_report
-    {
-        use std::io::Write;
-        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(out, "{phase}\t{}", func.name);
-        }
-    }
-}
-
-/// Pool ownership of what pass `name` is about to rewrite. A pass may run
-/// another one in its body (`loop_unswitch` and `peel` run `cfg_simplify`,
-/// `loop_vectorize` runs `instcombine`), and code between passes may change
-/// the function too: the check after a pass does not see what such code
-/// left. Debug builds and `FORGE_VERIFY_EACH_PASS` panic; release builds
-/// give every shared entry a copy of its own, so no pass ever rewrites a
-/// list or a table another instruction reads.
-pub(crate) fn own_pass_input(func: &mut Function, name: &str, decls: &ModuleDecls) {
-    if cfg!(debug_assertions) || options().verify_each {
+/// Pool ownership of what `what` (a pass, or a pipeline) is about to
+/// rewrite. Everything that feeds a pass or a pipeline was made by this
+/// crate (a pass may run another one in its body: `loop_unswitch` and
+/// `peel` run `cfg_simplify`, `loop_vectorize` runs `instcombine`; inlining
+/// and the module phases feed pipelines), so debug builds and
+/// `FORGE_VERIFY_EACH_PASS` panic, naming the last phase that ran on this
+/// thread. Release builds give every shared entry a copy of its own, so no
+/// pass ever rewrites a list or a table another instruction reads. Input
+/// from outside goes through [`own_external_input`] first.
+pub(crate) fn own_pass_input(func: &mut Function, what: &str, decls: &ModuleDecls) {
+    if pool_checks_strict() {
         if let Some(msg) = func.first_shared_pool_entry() {
             panic!(
-                "forge-opt: pass `{name}` was handed a shared pool entry in {} (left by the pass that runs it, or by code between passes): {msg}\n{}",
+                "forge-opt: {what} was handed a shared pool entry in {} (last phase on this thread: `{}`): {msg}\n{}",
                 func.name,
+                LAST_PHASE.with(|c| c.get()),
                 forge_ir::print::function_to_string(func, Some(decls))
             );
         }
     } else {
-        own_pipeline_input(func, name);
+        repair_pool_entries(func, what);
+    }
+}
+
+/// Gives every shared pool entry of a body from outside the optimizer (the
+/// frontend's, a reader's: [`optimize_module`] and friends, and
+/// [`optimize_function`], call it on their input) a private copy, in every
+/// build; such input need not have been checked. The values every operand
+/// reads are unchanged (`wave28_pools_no_sharing.lean`:
+/// `unshare2_preserves_denote`, `unshare2_owned`). The binary and wire
+/// readers and the body cache repair what they decode the same way.
+pub(crate) fn own_external_input(func: &mut Function, phase: &str) {
+    repair_pool_entries(func, phase);
+}
+
+/// [`own_external_input`] on every body of `module`.
+fn own_module_input(module: &mut Module) {
+    for f in module.bodies.iter_mut().flatten() {
+        own_external_input(f, "module input");
+    }
+}
+
+fn pool_checks_strict() -> bool {
+    cfg!(debug_assertions) || options().verify_each
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Repairs made on this thread: a creator test asserts that a pass,
+    /// release builds included (which repair instead of panicking), needed
+    /// none.
+    pub(crate) static POOL_REPAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// The last pass or module phase that ran on this thread, for
+    /// `FORGE_POOL_REPORT` lines and the pool-ownership panics.
+    static LAST_PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("-") };
+}
+
+/// Unshares `func`'s pool entries; with `FORGE_POOL_REPORT=<file>`, appends
+/// `phase<TAB>function<TAB>last phase` for every repair, as one write (so
+/// the lines of parallel workers do not interleave).
+fn repair_pool_entries(func: &mut Function, phase: &str) {
+    let repaired = func.unshare_pool_entries();
+    #[cfg(test)]
+    if repaired {
+        POOL_REPAIRS.with(|c| c.set(c.get() + 1));
+    }
+    if repaired
+        && let Some(path) = &options().pool_report
+    {
+        use std::io::Write;
+        let line = format!("{phase}\t{}\t{}\n", func.name, LAST_PHASE.with(|c| c.get()));
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = out.write_all(line.as_bytes());
+        }
     }
 }
 
 /// [`own_pool_entries`] on every body of `module` after a module phase.
-pub(crate) fn own_module_pool_entries(module: &mut Module, phase: &str) {
+pub(crate) fn own_module_pool_entries(module: &mut Module, phase: &'static str) {
     let decls = &module.decls;
     for f in module.bodies.iter_mut().flatten() {
         own_pool_entries(f, phase, decls);
@@ -1197,7 +1244,7 @@ fn run_pipeline(
     if opts.time {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
-    own_pipeline_input(func, "pipeline input");
+    own_pass_input(func, "a pipeline", cx.decls);
     let mut epoch = 0u32;
     let mut non_dce_epoch = 0u32;
     let mut cse_clean_non_dce = u32::MAX;
@@ -1536,7 +1583,7 @@ fn run_pipeline(
         }
     }
     // What the last pass left (release builds check pass inputs only).
-    own_pipeline_input(func, "pipeline output");
+    own_pool_entries(func, "pipeline output", cx.decls);
     out_clean
 }
 
@@ -1618,6 +1665,8 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
     module.decls.x86_64 = triple.starts_with("x86_64-");
     module.decls.aarch64 = triple.starts_with("aarch64-") || triple.starts_with("arm64-");
     module.decls.msvc_eh = triple.ends_with("-windows-msvc");
+    // Bodies from outside: every phase below sees owned lists and tables.
+    own_module_input(module);
     if level == OptLevel::O0 {
         inline::inline_always(module);
         return;
@@ -1801,6 +1850,7 @@ pub fn optimize_module_early_with_policy(
     after_inline: &mut dyn FnMut(&Module),
 ) {
     debug_assert!(level != OptLevel::O0);
+    own_module_input(module);
     inline::optimize_module_staged(module, level, Some(after_inline), true, policy);
     if options().time {
         print_timings();
@@ -1809,6 +1859,7 @@ pub fn optimize_module_early_with_policy(
 
 /// Runs the per-function pipeline on one function.
 pub fn optimize_function(func: &mut Function, decls: &ModuleDecls, level: OptLevel) {
+    own_external_input(func, "function input");
     let cx = PassCtx { decls, level, attrs: None };
     let (early, late) = pipeline_indices(level);
     run_pass_indices(early.iter().chain(late).copied(), func, &cx);
