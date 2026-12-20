@@ -1721,9 +1721,51 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_vicmp128(&mut self, inst: Inst, cc: IntCC, shape: VecShape, args: [Value; 2], rd: Reg) {
+        let s = size_of(shape) as usize;
+        // Lean Wave 29 T17–T19: rewrite strict unsigned constant bounds (`a >u k`, `a <u k`,
+        // and swapped constant-left equivalents) on 8/16/32-bit lanes to zero (saturated) or
+        // inclusive `Uge`/`Ule` (`PMAXU`/`PMINU` + `PCMPEQ`, 2 insns, 0 sign-flip constants).
+        if s < 3 && matches!(cc, IntCC::Ugt | IntCC::Ult) {
+            let const_side = if let Some(k) = self.splat_const(args[1], shape) {
+                Some((args[0], args[1], cc, k))
+            } else {
+                self.splat_const(args[0], shape).map(|k| (args[1], args[0], cc.swap(), k))
+            };
+            if let Some((var_arg, c_arg, eff_cc, k)) = const_side {
+                let lane_max = shape.lane_ty().mask();
+                match eff_cc {
+                    IntCC::Ugt if k == lane_max => {
+                        self.consume(args[0]);
+                        self.consume(args[1]);
+                        self.emit(MInst::VConst { rd, bits: [0, 0] });
+                        return;
+                    }
+                    IntCC::Ult if k == 0 => {
+                        self.consume(args[0]);
+                        self.consume(args[1]);
+                        self.emit(MInst::VConst { rd, bits: [0, 0] });
+                        return;
+                    }
+                    IntCC::Ugt => {
+                        self.consume(c_arg);
+                        let rn = self.reg(var_arg);
+                        let rm = self.vconst(Self::lane_splat(shape, k + 1));
+                        self.vicmp(IntCC::Uge, shape, rd, rn, rm);
+                        return;
+                    }
+                    IntCC::Ult => {
+                        self.consume(c_arg);
+                        let rn = self.reg(var_arg);
+                        let rm = self.vconst(Self::lane_splat(shape, k - 1));
+                        self.vicmp(IntCC::Ule, shape, rd, rn, rm);
+                        return;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
         // VEX 128-bit vpcmpeq*/vpcmpgt* accept unaligned memory operands.
         if self.c.avx {
-            let s = size_of(shape) as usize;
             let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
             let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
             let folded = match cc {
@@ -1762,6 +1804,46 @@ impl<'a> Lower<'a> {
     fn lower_vicmp256(&mut self, inst: Inst, cc: IntCC, shape: VecShape, args: [Value; 2], rd: Reg) {
         debug_assert!(self.c.avx2 && shape.bits() == 256);
         let s = size_of(shape) as usize;
+        // Lean Wave 29 T17–T19: strict unsigned constant-bound rewrite on 8/16/32-bit AVX2 lanes.
+        if s < 3 && matches!(cc, IntCC::Ugt | IntCC::Ult) {
+            let const_side = if let Some(k) = self.splat_const_256(args[1], shape) {
+                Some((args[0], args[1], cc, k))
+            } else {
+                self.splat_const_256(args[0], shape).map(|k| (args[1], args[0], cc.swap(), k))
+            };
+            if let Some((var_arg, c_arg, eff_cc, k)) = const_side {
+                let lane_max = shape.lane_ty().mask();
+                match eff_cc {
+                    IntCC::Ugt if k == lane_max => {
+                        self.consume(args[0]);
+                        self.consume(args[1]);
+                        self.emit(MInst::VConst256 { rd, bits: [0; 4] });
+                        return;
+                    }
+                    IntCC::Ult if k == 0 => {
+                        self.consume(args[0]);
+                        self.consume(args[1]);
+                        self.emit(MInst::VConst256 { rd, bits: [0; 4] });
+                        return;
+                    }
+                    IntCC::Ugt => {
+                        self.consume(c_arg);
+                        let rn = self.reg(var_arg);
+                        let rm = self.vconst256(Self::lane_splat256(shape, k + 1));
+                        self.vicmp256(IntCC::Uge, shape, rd, rn, rm);
+                        return;
+                    }
+                    IntCC::Ult => {
+                        self.consume(c_arg);
+                        let rn = self.reg(var_arg);
+                        let rm = self.vconst256(Self::lane_splat256(shape, k - 1));
+                        self.vicmp256(IntCC::Ule, shape, rd, rn, rm);
+                        return;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
         let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
         let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
         let folded = match cc {
@@ -1801,6 +1883,19 @@ impl<'a> Lower<'a> {
         let s = size_of(shape) as usize;
         let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
         let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
+        // Lean Wave 29 T15/T16/T19: a <=u b <-> min_u(a, b) == a; a >=u b <-> max_u(a, b) == a.
+        // Baseline x86-64-v2 provides PMINUB/PMAXUB (SSE2) and PMINUW/PMAXUW/PMINUD/PMAXUD (SSE4.1).
+        if matches!(cc, IntCC::Ule | IntCC::Uge) && s < 3 {
+            let mm = if cc == IntCC::Ule {
+                [sse::PMINUB, sse::PMINUW, sse::PMINUD][s]
+            } else {
+                [sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s]
+            };
+            let t = self.new_vec();
+            self.emit(MInst::VAlu { op: mm, comm: true, rd: t, rn, rm });
+            self.emit(MInst::VAlu { op: eq, comm: true, rd, rn: t, rm: rn });
+            return;
+        }
         let (mut a, mut b) = (rn, rm);
         if !matches!(cc, IntCC::Eq | IntCC::Ne) && !cc.is_signed() {
             // Unsigned: flip the sign bits, then compare signed.
@@ -1844,6 +1939,18 @@ impl<'a> Lower<'a> {
         let s = size_of(shape) as usize;
         let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
         let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
+        // Lean Wave 29 T15/T16/T19: AVX2 8/16/32-bit unsigned <= / >= via VPMINU/VPMAXU + VPCMPEQ.
+        if matches!(cc, IntCC::Ule | IntCC::Uge) && s < 3 {
+            let mm = if cc == IntCC::Ule {
+                [sse::PMINUB, sse::PMINUW, sse::PMINUD][s]
+            } else {
+                [sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s]
+            };
+            let t = self.new_vec();
+            self.emit(MInst::VexAlu256 { op: mm, rd: t, rn, rm });
+            self.emit(MInst::VexAlu256 { op: eq, rd, rn: t, rm: rn });
+            return;
+        }
         let (mut a, mut b) = (rn, rm);
         if !matches!(cc, IntCC::Eq | IntCC::Ne) && !cc.is_signed() {
             let sign = self.vconst256(Self::lane_splat256(shape, 1 << (shape.lane_bits() - 1)));
@@ -1868,6 +1975,115 @@ impl<'a> Lower<'a> {
         } else {
             self.emit(MInst::VexAlu256 { op, rd, rn: x, rm: y });
         }
+    }
+
+    /// Wave 29.2 (Lean T7, T9–T12): Fuse `VReduce(Umin, shape, arg) == 0` into `PTEST`/`VPTEST`.
+    /// Returns the condition code for `result == 0` (`Cc::Ae` on CF fast path, `Cc::Ne` on general
+    /// `PCMPEQ 0` + `PTEST` path). Fuses nothing when returning `None`.
+    pub(super) fn ptest_umin_zero(&mut self, d: Inst, shape: VecShape, arg: Value) -> Option<Cc> {
+        if shape.is_float() || !matches!(shape.bits(), 128 | 256) || self.ty(arg) != shape.vec_type() {
+            return None;
+        }
+        let wide = shape.bits() == 256;
+        if wide && !self.c.avx {
+            return None;
+        }
+        let is_splat_one = |v: Value| -> bool {
+            if wide {
+                self.splat_const_256(v, shape) == Some(1)
+            } else {
+                self.splat_const(v, shape) == Some(1)
+            }
+        };
+        // Fast path A (Lean T9–T11): certified low-bit lane equivalence (`x != 0 <-> (x & 1) != 0`),
+        // strictly requiring matching lane width and vector width (`bs.lane_bits() == shape.lane_bits()`).
+        // `PTEST(rn, rm=splat(1))` sets `CF = ((~rn) & 1) == 0`, so `CF == 0` (`Cc::Ae`) iff any lane is 0.
+        let arg_r = self.f.resolve(arg);
+        if let Some(data) = self.f.value_inst_data(arg_r).copied() {
+            match data {
+                InstData::VBinary { op: BinaryOp::Band, shape: bs, args: [p, q] }
+                    if bs.lane_bits() == shape.lane_bits() && bs.bits() == shape.bits() =>
+                {
+                    let pair = if is_splat_one(q) {
+                        Some((p, q))
+                    } else if is_splat_one(p) {
+                        Some((q, p))
+                    } else {
+                        None
+                    };
+                    if let Some((src, ones)) = pair {
+                        // T9: `(~(src & ones)) & ones == (~src) & ones`, so a fusable `Band` can be elided.
+                        if let Some(band_i) = self.fusable(arg, d) {
+                            self.fuse(d);
+                            self.fuse(band_i);
+                            let rn = self.reg(src);
+                            let rm = self.reg(ones);
+                            self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+                            return Some(Cc::Ae);
+                        }
+                        self.fuse(d);
+                        let rn = self.reg(arg);
+                        let rm = if wide {
+                            self.vconst256(Self::lane_splat256(shape, 1))
+                        } else {
+                            self.vconst(Self::lane_splat(shape, 1))
+                        };
+                        self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+                        return Some(Cc::Ae);
+                    }
+                }
+                InstData::VBinary { op: BinaryOp::Umin, shape: bs, args: [p, q] }
+                    if bs.lane_bits() == shape.lane_bits()
+                        && bs.bits() == shape.bits()
+                        && (is_splat_one(q) || is_splat_one(p)) =>
+                {
+                    // T9/T10: `Umin(x, 1)` satisfies `lowBitCert`, but MUST NOT elide `Umin` (`x = 2` counterexample).
+                    self.fuse(d);
+                    let rn = self.reg(arg);
+                    let rm = if wide {
+                        self.vconst256(Self::lane_splat256(shape, 1))
+                    } else {
+                        self.vconst(Self::lane_splat(shape, 1))
+                    };
+                    self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+                    return Some(Cc::Ae);
+                }
+                InstData::VIcmp { shape: cs, .. } | InstData::VFcmp { shape: cs, .. }
+                    if cs.lane_bits() == shape.lane_bits() && cs.bits() == shape.bits() =>
+                {
+                    self.fuse(d);
+                    let rn = self.reg(arg);
+                    let rm = if wide {
+                        self.vconst256(Self::lane_splat256(shape, 1))
+                    } else {
+                        self.vconst(Self::lane_splat(shape, 1))
+                    };
+                    self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+                    return Some(Cc::Ae);
+                }
+                _ => {}
+            }
+        }
+        // General path B (Lean T12): arbitrary integer vector via `PCMPEQ(arg, 0)` + `PTEST(eq0, eq0)`.
+        // `ZF == 0` (`Cc::Ne`) iff some lane equals 0 (`VReduce(Umin) == 0`).
+        // 256-bit `VPCMPEQ*` requires AVX2; 128-bit `PCMPEQ{B,W,D,Q}` + `PTEST` are baseline x86-64-v2.
+        if wide && !self.c.avx2 {
+            return None;
+        }
+        self.fuse(d);
+        let rn = self.reg(arg);
+        let s = size_of(shape) as usize;
+        let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
+        let eq0 = self.new_vec();
+        if wide {
+            let z = self.vconst256([0; 4]);
+            self.emit(MInst::VexAlu256 { op: eq, rd: eq0, rn, rm: z });
+        } else {
+            let z = self.vconst([0, 0]);
+            self.emit(MInst::VAlu { op: eq, comm: true, rd: eq0, rn, rm: z });
+        }
+        self.emit(MInst::VTest { op: sse::PTEST, wide, rn: eq0, rm: eq0 });
+        Some(Cc::Ne)
     }
 
     /// Lowers a `VSelect` whose mask is a single-use float comparison: the
@@ -3629,6 +3845,230 @@ block0(a: v128, p: i64):
                 i16.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count(),
                 0,
                 "{op_ir} should fuse align16 load.v128 on SSE2:\n{i16:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave29_ucmp_pmin_pmax_and_ptest_umin() {
+        // 1. Pillar 29.3 (Lean T15–T19): Ule/Uge on 8/16/32-bit V128 and V256 use PMINU/PMAXU + PCMPEQ
+        //    with ZERO PXOR sign-flip/inversion instructions; I64x2/I64x4 keep PXOR fallback.
+        for (shape, cc, mm_op, eq_op, wide) in [
+            ("i8x16", "ule", sse::PMINUB, sse::PCMPEQB, false),
+            ("i8x16", "uge", sse::PMAXUB, sse::PCMPEQB, false),
+            ("i16x8", "ule", sse::PMINUW, sse::PCMPEQW, false),
+            ("i16x8", "uge", sse::PMAXUW, sse::PCMPEQW, false),
+            ("i32x4", "ule", sse::PMINUD, sse::PCMPEQD, false),
+            ("i32x4", "uge", sse::PMAXUD, sse::PCMPEQD, false),
+            ("i8x32", "ule", sse::PMINUB, sse::PCMPEQB, true),
+            ("i8x32", "uge", sse::PMAXUB, sse::PCMPEQB, true),
+            ("i16x16", "ule", sse::PMINUW, sse::PCMPEQW, true),
+            ("i16x16", "uge", sse::PMAXUW, sse::PCMPEQW, true),
+            ("i32x8", "ule", sse::PMINUD, sse::PCMPEQD, true),
+            ("i32x8", "uge", sse::PMAXUD, sse::PCMPEQD, true),
+        ] {
+            let body = format!("  r = vicmp.{shape} {cc} a, b");
+            let insts = if wide { f256(&body) } else { f128(&body) };
+            assert_eq!(count(&insts, mm_op), 1, "{shape} {cc}: expected 1 min/max:\n{insts:#?}");
+            assert_eq!(count(&insts, eq_op), 1, "{shape} {cc}: expected 1 pcmpeq:\n{insts:#?}");
+            assert_eq!(count(&insts, sse::PXOR), 0, "{shape} {cc}: expected 0 pxor:\n{insts:#?}");
+        }
+        // I64x2 and I64x4 retain sign-flip PXOR fallback.
+        assert!(count(&f128("  r = vicmp.i64x2 ule a, b"), sse::PXOR) >= 2);
+        assert!(count(&f256("  r = vicmp.i64x4 uge a, b"), sse::PXOR) >= 2);
+
+        // Constant-bound strict Ugt/Ult (right and left constant) + saturated endpoints (0 and MAX).
+        let ugt_100 = f256("  k = iconst.i8 100\n  s = splat.i8x32 k\n  r = vicmp.i8x32 ugt a, s");
+        assert_eq!((count(&ugt_100, sse::PMAXUB), count(&ugt_100, sse::PCMPEQB), count(&ugt_100, sse::PXOR)), (1, 1, 0), "{ugt_100:#?}");
+        let ult_left = f128("  k = iconst.i16 100\n  s = splat.i16x8 k\n  r = vicmp.i16x8 ult s, a");
+        assert_eq!((count(&ult_left, sse::PMAXUW), count(&ult_left, sse::PCMPEQW), count(&ult_left, sse::PXOR)), (1, 1, 0), "{ult_left:#?}");
+        let ult_50 = f128("  k = iconst.i32 50\n  s = splat.i32x4 k\n  r = vicmp.i32x4 ult a, s");
+        assert_eq!((count(&ult_50, sse::PMINUD), count(&ult_50, sse::PCMPEQD), count(&ult_50, sse::PXOR)), (1, 1, 0), "{ult_50:#?}");
+        let sat_max = f128("  k = iconst.i8 255\n  s = splat.i8x16 k\n  r = vicmp.i8x16 ugt a, s");
+        assert_eq!((count(&sat_max, sse::PMAXUB), count(&sat_max, sse::PCMPGTB)), (0, 0), "{sat_max:#?}");
+        assert!(sat_max.iter().any(|i| matches!(i, MInst::VConst { bits: [0, 0], .. })), "{sat_max:#?}");
+        let sat_zero = f256("  k = iconst.i32 0\n  s = splat.i32x8 k\n  r = vicmp.i32x8 ult a, s");
+        assert_eq!((count(&sat_zero, sse::PMINUD), count(&sat_zero, sse::PCMPGTD)), (0, 0), "{sat_zero:#?}");
+        assert!(sat_zero.iter().any(|i| matches!(i, MInst::VConst256 { bits: [0, 0, 0, 0], .. })), "{sat_zero:#?}");
+        // Shared splat constant: second use still compiles cleanly without refcount underflow.
+        let shared = f128("  k = iconst.i8 10\n  s = splat.i8x16 k\n  m = vicmp.i8x16 ugt a, s\n  r = vbor.i8x16 m, s");
+        assert_eq!((count(&shared, sse::PMAXUB), count(&shared, sse::POR)), (1, 1), "{shared:#?}");
+
+        // 2. Pillar 29.2 x86-64 (Lean T7, T9–T12): VReduce(Umin) zero tests via PTEST.
+        // Helper to inspect the emitted VTest operand order and CondBr condition code.
+        let vtest_and_cc = |insts: &[MInst]| -> (Option<(bool, Reg, Reg)>, Option<Cc>) {
+            let vt = insts.iter().find_map(|i| match *i {
+                MInst::VTest { op: sse::PTEST, wide, rn, rm } => Some((wide, rn, rm)),
+                _ => None,
+            });
+            let cc = insts.iter().find_map(|i| match *i {
+                MInst::CondBr { cc, .. } => Some(cc),
+                _ => None,
+            });
+            (vt, cc)
+        };
+        let vconst_reg = |insts: &[MInst], b0: u64, b1: u64| -> Option<Reg> {
+            insts.iter().find_map(|i| match *i {
+                MInst::VConst { rd, bits } if bits == [b0, b1] => Some(rd),
+                _ => None,
+            })
+        };
+
+        // Fast path A1: fusable `Band(x, splat(1))` elides `PAND`, puts `splat(1)` in `rm`,
+        // and branches on CF (`Cc::B` for `brif x` nonzero, `Cc::Ae` for `icmp eq x, 0`).
+        let band_umin = zero_test(
+            "v128",
+            "",
+            "  c1 = iconst.i8 1\n  ones = splat.i8x16 c1\n  m = vband.i8x16 a, ones\n  x = vreduce_umin.i8x16 m",
+            "",
+        );
+        assert_eq!(ptests(&band_umin), (1, 0, false), "{band_umin:#?}");
+        assert_eq!((count(&band_umin, sse::PAND), count(&band_umin, sse::PCMPEQB)), (0, 0), "{band_umin:#?}");
+        let (vt_b, cc_b) = vtest_and_cc(&band_umin);
+        let ones_r = vconst_reg(&band_umin, 0x0101_0101_0101_0101, 0x0101_0101_0101_0101).unwrap();
+        let (w_b, rn_b, rm_b) = vt_b.unwrap();
+        assert!(!w_b && rm_b == ones_r && rn_b != rm_b, "PTEST must put splat(1) in rm and src in rn:\n{band_umin:#?}");
+        assert_eq!(cc_b, Some(Cc::B), "brif(vreduce_umin) must branch on CF=1 (Cc::B):\n{band_umin:#?}");
+
+        // Inverted polarity (`icmp eq x, 0` -> `brif`): branches on CF=0 (`Cc::Ae`).
+        let band_umin_eq0 = lower(
+            "func @f(v128) -> i32 export {\nblock0(a: v128):\n  c1 = iconst.i8 1\n  ones = splat.i8x16 c1\n  m = vband.i8x16 a, ones\n  x = vreduce_umin.i8x16 m\n  z = iconst.i8 0\n  c = icmp eq x, z\n  brif c, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n}\n",
+        );
+        assert_eq!(vtest_and_cc(&band_umin_eq0).1, Some(Cc::Ae), "icmp eq 0 must branch on CF=0 (Cc::Ae):\n{band_umin_eq0:#?}");
+
+        // Shared `Band` producer (second use): must NOT elide `PAND`, still emits CF `PTEST` on `m`.
+        let shared_band_src = "func @f(v128, i64) -> i32 export {\nblock0(a: v128, dst: i64):\n  c1 = iconst.i8 1\n  ones = splat.i8x16 c1\n  m = vband.i8x16 a, ones\n  store m, dst\n  x = vreduce_umin.i8x16 m\n  brif x, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n}\n";
+        let m_sb = forge_ir::parse::parse_module(shared_band_src).unwrap();
+        let (_, f_sb) = m_sb.defined_funcs().next().unwrap();
+        let mut c_sb = LowerCtx::default();
+        Lower { f: f_sb, decls: &m_sb.decls, c: &mut c_sb, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(ptests(&c_sb.insts), (1, 0, false), "{:#?}", c_sb.insts);
+        assert_eq!(count(&c_sb.insts, sse::PAND), 1, "shared vband must not be elided:\n{:#?}", c_sb.insts);
+        assert_eq!(vtest_and_cc(&c_sb.insts).1, Some(Cc::B), "{:#?}", c_sb.insts);
+
+        // Fast path A2: `Umin(x, splat(1))` uses CF `PTEST` WITHOUT eliding `PMINUB` (`x = 2` soundness!).
+        let umin_one = zero_test(
+            "v128",
+            "",
+            "  c1 = iconst.i8 1\n  ones = splat.i8x16 c1\n  m = vumin.i8x16 a, ones\n  x = vreduce_umin.i8x16 m",
+            "",
+        );
+        assert_eq!(ptests(&umin_one), (1, 0, false), "{umin_one:#?}");
+        assert_eq!((count(&umin_one, sse::PMINUB), count(&umin_one, sse::PCMPEQB)), (1, 0), "{umin_one:#?}");
+        assert_eq!(vtest_and_cc(&umin_one).1, Some(Cc::B), "{umin_one:#?}");
+
+        // Fast path A3: matching `VIcmp` and `VFcmp` (including NaN-producing float compares) use CF `PTEST`.
+        let vcmp_umin = zero_test(
+            "v128, v128",
+            "",
+            "  m = vicmp.i8x16 eq a, b\n  x = vreduce_umin.i8x16 m",
+            "",
+        );
+        assert_eq!(ptests(&vcmp_umin), (1, 0, false), "{vcmp_umin:#?}");
+        assert_eq!(count(&vcmp_umin, sse::PCMPEQB), 1, "only the original vicmp eq:\n{vcmp_umin:#?}");
+        assert_eq!(vtest_and_cc(&vcmp_umin).1, Some(Cc::B), "{vcmp_umin:#?}");
+
+        let vfcmp_umin = zero_test(
+            "v128, v128",
+            "",
+            "  m = vfcmp.f32x4 eq a, b\n  x = vreduce_umin.i32x4 m",
+            "",
+        );
+        assert_eq!(ptests(&vfcmp_umin), (1, 0, false), "{vfcmp_umin:#?}");
+        assert_eq!(count(&vfcmp_umin, sse::PCMPEQD), 0, "vfcmp mask needs no extra PCMPEQD:\n{vfcmp_umin:#?}");
+        assert_eq!(vtest_and_cc(&vfcmp_umin).1, Some(Cc::B), "{vfcmp_umin:#?}");
+
+        // General path B: arbitrary vector uses `PCMPEQ 0` + `PTEST(eq0, eq0)` with ZF polarity (`Cc::E` / `Cc::Ne`).
+        let gen_umin = zero_test("v128", "", "  x = vreduce_umin.i32x4 a", "");
+        assert_eq!(ptests(&gen_umin), (1, 0, false), "{gen_umin:#?}");
+        assert_eq!(count(&gen_umin, sse::PCMPEQD), 1, "{gen_umin:#?}");
+        let (vt_g, cc_g) = vtest_and_cc(&gen_umin);
+        let (_, rn_g, rm_g) = vt_g.unwrap();
+        assert_eq!(rn_g, rm_g, "general path must emit PTEST(eq0, eq0):\n{gen_umin:#?}");
+        assert_eq!(cc_g, Some(Cc::E), "brif(vreduce_umin) general path must branch on ZF=1 (Cc::E):\n{gen_umin:#?}");
+
+        let gen_umin_eq0 = lower(
+            "func @f(v128) -> i32 export {\nblock0(a: v128):\n  x = vreduce_umin.i32x4 a\n  z = iconst.i32 0\n  c = icmp eq x, z\n  brif c, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n}\n",
+        );
+        assert_eq!(vtest_and_cc(&gen_umin_eq0).1, Some(Cc::Ne), "icmp eq 0 general path must branch on ZF=0 (Cc::Ne):\n{gen_umin_eq0:#?}");
+
+        // Mismatched producer lane width: `I8x16` `VIcmp` reduced as `I32x4` MUST NOT take CF fast path!
+        let mismatch = zero_test(
+            "v128, v128",
+            "",
+            "  m = vicmp.i8x16 eq a, b\n  x = vreduce_umin.i32x4 m",
+            "",
+        );
+        assert_eq!(ptests(&mismatch), (1, 0, false), "{mismatch:#?}");
+        assert_eq!(count(&mismatch, sse::PCMPEQD), 1, "mismatched lane width must use general PCMPEQD:\n{mismatch:#?}");
+        assert_eq!(vtest_and_cc(&mismatch).1, Some(Cc::E), "{mismatch:#?}");
+
+        // AVX2 256-bit general path emits wide `VPTEST` + `VPCMPEQ`; AVX-only (no AVX2) must NOT emit wide VPCMPEQ!
+        let avx2_gen = zero_test("v256", " target_features \"avx2\"", "  x = vreduce_umin.i8x32 a", "");
+        assert_eq!(ptests(&avx2_gen), (0, 1, false), "{avx2_gen:#?}");
+        assert_eq!(count(&avx2_gen, sse::PCMPEQB), 1, "{avx2_gen:#?}");
+
+        let avx_only_src = "func @f(v256) -> i32 export target_features \"avx\" {\nblock0(a: v256):\n  x = vreduce_umin.i8x32 a\n  brif x, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n}\n";
+        let m_ao = forge_ir::parse::parse_module(avx_only_src).unwrap();
+        let (_, f_ao) = m_ao.defined_funcs().next().unwrap();
+        let mut c_ao = LowerCtx { avx: true, ymm: true, avx2: false, ..Default::default() };
+        Lower { f: f_ao, decls: &m_ao.decls, c: &mut c_ao, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(!c_ao.insts.iter().any(|i| matches!(i, MInst::VexAlu256 { op: sse::PCMPEQB, .. })), "AVX-only must not emit 256-bit VPCMPEQB");
+
+        // P0 regression: V512 `vreduce_umin.i32x16` (both general and with V512 splat-1 `vband`)
+        // MUST NOT enter `ptest_umin_zero` (would silently discard upper 384 bits or panic in `splat_const`).
+        // Verify all 4 128-bit quarters (`q0` + `VEXTRACTI32X4` imm=1,2,3) and all 4 distinct lane
+        // indices `{0,1,2,3}` per quarter are extracted and combined via 15 conditional moves.
+        for (lbl, body) in [
+            ("v512_general", "  x = vreduce_umin.i32x16 a"),
+            ("v512_band_splat1", "  c1 = iconst.i32 1\n  ones = splat.i32x16 c1\n  m = vband.i32x16 a, ones\n  x = vreduce_umin.i32x16 m"),
+        ] {
+            let src = format!(
+                "func @f(v512) -> i32 export target_features \"avx512f\" {{\nblock0(a: v512):\n{body}\n  brif x, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n}}\n"
+            );
+            let insts = lower(&src);
+            assert_eq!(ptests(&insts), (0, 0, true), "{lbl}: V512 must not take V128/V256 PTEST:\n{insts:#?}");
+            let mut quarters: [Option<Reg>; 4] = [None; 4];
+            for i in &insts {
+                if let MInst::Evex { op, rd, rn, imm, .. } = *i
+                    && op.name == super::evex::VEXTRACTI32X4.name
+                    && (1..=3).contains(&imm)
+                {
+                    quarters[0].get_or_insert(rn);
+                    quarters[imm as usize] = Some(rd);
+                }
+            }
+            let q_regs = [
+                quarters[0].unwrap_or_else(|| panic!("{lbl}: missing quarter 0:\n{insts:#?}")),
+                quarters[1].unwrap_or_else(|| panic!("{lbl}: missing quarter 1:\n{insts:#?}")),
+                quarters[2].unwrap_or_else(|| panic!("{lbl}: missing quarter 2:\n{insts:#?}")),
+                quarters[3].unwrap_or_else(|| panic!("{lbl}: missing quarter 3:\n{insts:#?}")),
+            ];
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert_ne!(q_regs[i], q_regs[j], "{lbl}: quarters {i} and {j} must be distinct regs");
+                }
+            }
+            for (q_idx, &q_reg) in q_regs.iter().enumerate() {
+                let mut lanes_seen = [false; 4];
+                for i in &insts {
+                    match *i {
+                        MInst::XmmToGpr { rn, .. } if rn == q_reg => lanes_seen[0] = true,
+                        MInst::VExtr { rn, lane, .. } if rn == q_reg && (lane as usize) < 4 => {
+                            lanes_seen[lane as usize] = true;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    lanes_seen, [true; 4],
+                    "{lbl}: quarter {q_idx} ({q_reg:?}) did not extract all 4 distinct lanes:\n{insts:#?}"
+                );
+            }
+            assert_eq!(
+                insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(),
+                15,
+                "{lbl}: V512 i32x16 reduction must combine all 16 lanes with 15 cmovs:\n{insts:#?}"
             );
         }
     }

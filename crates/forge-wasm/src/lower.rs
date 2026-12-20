@@ -1400,6 +1400,48 @@ impl<'a> LowerCx<'a> {
                     continue;
                 }
                 let Some(is_load) = self.deferrable(i) else {
+                    if let InstData::VReduce { op: BinaryOp::Umin | BinaryOp::Umax, shape, .. } = *f.inst(i)
+                        && !shape.is_float()
+                        && shape.bits() == 128
+                    {
+                        let v = f.first_result(i);
+                        if f.resolve(v) == v
+                            && !hidden_read[v.index()]
+                            && uses[v.index()] - folded[v.index()] == 1
+                        {
+                            let u = user[v.index()] as usize;
+                            if u != u32::MAX as usize {
+                                let ui = Inst::new(u);
+                                let (ub, uk) = pos[u];
+                                let uk = uk as usize;
+                                let is_zero_user = match *f.inst(ui) {
+                                    InstData::Brif { cond, .. } => f.resolve(cond) == v,
+                                    InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [a, b] } => {
+                                        let ty = f.value_type(v);
+                                        let is_z = |w: Value| {
+                                            f.iconst_value(f.resolve(w))
+                                                .is_some_and(|c| c as u64 & ty.mask() == 0)
+                                        };
+                                        (f.resolve(a) == v && is_z(b)) || (f.resolve(b) == v && is_z(a))
+                                    }
+                                    _ => false,
+                                };
+                                if is_zero_user
+                                    && ub == bi as u32
+                                    && uk > k
+                                    && (!self.skip[u] || self.deferred[u])
+                                    && !self.reads_halves(ui)
+                                    && self.terminator_reads_value(ui, v)
+                                    && depth[uk] < MAX_DEFER_DEPTH
+                                {
+                                    self.skip[i.index()] = true;
+                                    self.deferred[i.index()] = true;
+                                    root[k] = root[uk];
+                                    depth[k] = depth[uk] + 1;
+                                }
+                            }
+                        }
+                    }
                     // Defer a direct scalar call (no sret/varargs scratch) into
                     // its immediately following user when every operand evaluated
                     // before the call result is pure and does not read memory.
@@ -4372,11 +4414,49 @@ impl<'a> LowerCx<'a> {
         Some((cc == IntCC::Eq, x))
     }
 
+    /// If `v` is a pending single-use `VReduce(Umin | Umax, shape, arg)` on a 128-bit
+    /// integer vector, returns `(op, shape, arg)` for direct `all_true`/`v128.any_true`
+    /// fusion (Lean Wave 29 T7–T8, T13).
+    fn pending_vreduce_zero(&self, v: Value) -> Option<(BinaryOp, VecShape, Value)> {
+        let local = self.slot(v).lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return None };
+        if self.multi_use[inst.index()] {
+            return None;
+        }
+        let InstData::VReduce { op: op @ (BinaryOp::Umin | BinaryOp::Umax), shape, arg } = *self.func.inst(inst) else {
+            return None;
+        };
+        (!shape.is_float() && shape.bits() == 128).then_some((op, shape, arg))
+    }
+
+    /// Consumes a pending `VReduce(Umin | Umax)` and pushes an `i32` truth value:
+    /// `1` iff the reduction is `== 0` (when `invert_zero`) or `!= 0` (when `!invert_zero`).
+    fn push_vreduce_truth_i32(&mut self, v: Value, op: BinaryOp, shape: VecShape, arg: Value, invert_zero: bool) {
+        let local = self.slot(v).lo;
+        self.local_src[local as usize] = LocalSrc::Local;
+        self.emit_local_get(self.slot(arg).lo);
+        let subop = match (op, shape) {
+            (BinaryOp::Umin, VecShape::I8x16) => op::FD_I8X16_ALL_TRUE,
+            (BinaryOp::Umin, VecShape::I16x8) => op::FD_I16X8_ALL_TRUE,
+            (BinaryOp::Umin, VecShape::I32x4) => op::FD_I32X4_ALL_TRUE,
+            (BinaryOp::Umin, VecShape::I64x2) => op::FD_I64X2_ALL_TRUE,
+            (BinaryOp::Umax, _) => op::FD_V128_ANY_TRUE,
+            _ => unreachable!("non-128-bit or non-unsigned pending vreduce"),
+        };
+        self.emit_fd(subop);
+        if invert_zero {
+            self.emit_eqz(op::I32_EQZ);
+        }
+    }
+
     /// Consumes the comparison [`Self::pending_zero_test`] found and pushes
     /// `x == 0` (`zero`) or a value that is non-zero when `x` is.
     fn push_zero_test(&mut self, v: Value, x: Value, zero: bool) {
         let local = self.slot(v).lo;
         self.local_src[local as usize] = LocalSrc::Local;
+        if let Some((vop, shape, arg)) = self.pending_vreduce_zero(x) {
+            return self.push_vreduce_truth_i32(x, vop, shape, arg, zero);
+        }
         match self.val_ty(x) {
             Type::I64 => {
                 self.emit_local_get(self.slot(x).lo);
@@ -4397,6 +4477,9 @@ impl<'a> LowerCx<'a> {
     fn push_cond_i32(&mut self, v: Value) {
         if let Some((eq, x)) = self.pending_zero_test(v) {
             return self.push_zero_test(v, x, eq);
+        }
+        if let Some((vop, shape, arg)) = self.pending_vreduce_zero(v) {
+            return self.push_vreduce_truth_i32(v, vop, shape, arg, false);
         }
         match self.val_ty(v) {
             Type::I8 | Type::I16 if self.is_zero_extended(v) => {
@@ -4436,6 +4519,10 @@ impl<'a> LowerCx<'a> {
     fn push_not_cond_i32(&mut self, v: Value) -> Result<(), CodegenError> {
         if let Some((eq, x)) = self.pending_zero_test(v) {
             self.push_zero_test(v, x, !eq);
+            return Ok(());
+        }
+        if let Some((vop, shape, arg)) = self.pending_vreduce_zero(v) {
+            self.push_vreduce_truth_i32(v, vop, shape, arg, true);
             return Ok(());
         }
         // A comparison waiting for this use is emitted inverted.
@@ -7755,6 +7842,17 @@ impl<'a> LowerCx<'a> {
 
     fn push_icmp(&mut self, cc: IntCC, a: Value, b: Value) -> Result<(), CodegenError> {
         let ty = self.val_ty(a);
+        // `vreduce_{umin,umax}(v) ==/!= 0`: native SIMD128 `all_true` / `v128.any_true` (Lean W29 T13).
+        if matches!(cc, IntCC::Eq | IntCC::Ne) && matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            let zero = |v: Value| self.func.iconst_value(self.func.resolve(v)).is_some_and(|c| c as u64 & ty.mask() == 0);
+            let x = if zero(b) { Some(a) } else if zero(a) { Some(b) } else { None };
+            if let Some(x) = x
+                && let Some((vop, shape, arg)) = self.pending_vreduce_zero(x)
+            {
+                self.push_vreduce_truth_i32(x, vop, shape, arg, cc == IntCC::Eq);
+                return Ok(());
+            }
+        }
         // `x == 0`: `eqz`.
         if cc == IntCC::Eq && matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
             let zero = |v: Value| self.func.iconst_value(self.func.resolve(v)).is_some_and(|c| c as u64 & ty.mask() == 0);
@@ -8475,6 +8573,43 @@ impl<'a> LowerCx<'a> {
             }
         };
         let lanes = shape.lanes() as u8;
+        if matches!(bop, BinaryOp::Umin | BinaryOp::Umax) && !shape.is_float() {
+            // Exact numerical unsigned reduction fallback (Stage A, Wave 29.2).
+            let (s0, s1, cmp_op) = match shape {
+                VecShape::I64x2 => (
+                    self.scratch_i64(0),
+                    self.scratch_i64(1),
+                    if bop == BinaryOp::Umin { op::I64_LT_U } else { op::I64_GT_U },
+                ),
+                VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4 => (
+                    self.scratch_i32(0),
+                    self.scratch_i32(1),
+                    if bop == BinaryOp::Umin { op::I32_LT_U } else { op::I32_GT_U },
+                ),
+                _ => return Err(CodegenError::Unsupported(format!("vreduce {bop:?} on {shape}"))),
+            };
+            self.emit_local_get(src.lo);
+            self.emit_fd(extract);
+            self.code.push(0);
+            self.emit_local_set(s0);
+            for lane in 1..lanes {
+                self.emit_local_get(src.lo);
+                self.emit_fd(extract);
+                self.code.push(lane);
+                self.emit_local_set(s1);
+                // select(s0, s1, s0 <u s1) for Umin; select(s0, s1, s0 >u s1) for Umax.
+                self.emit_local_get(s0);
+                self.emit_local_get(s1);
+                self.emit_local_get(s0);
+                self.emit_local_get(s1);
+                self.emit_op(cmp_op);
+                self.emit_op(op::SELECT);
+                self.emit_local_set(s0);
+            }
+            self.emit_local_get(s0);
+            self.emit_local_set(dst.lo);
+            return Ok(());
+        }
         self.emit_local_get(src.lo);
         self.emit_fd(extract);
         self.code.push(0);
