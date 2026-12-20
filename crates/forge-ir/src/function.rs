@@ -202,6 +202,13 @@ pub struct Function {
     /// arguments, values passed by reference, the return slot): a load from
     /// it cannot fault wherever it is placed.
     pub deref_args: Vec<(u32, u32)>,
+    /// Entry param triples `(ptr_idx, len_idx, elem_bytes)` for immutable,
+    /// initialized, non-aliasing, non-freeable slices (`&[T]` of primitive
+    /// integer/`bool`/`char` elements, or `&str`): `[ptr, ptr + len * elem_bytes)`
+    /// stays readable and unchanged for the entire function call, with
+    /// `len <= isize::MAX / elem_bytes` and `elem_bytes > 0`.
+    #[serde(skip)]
+    pub ro_slices: Vec<(u32, u32, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.
     pub emit_order: Vec<Block>,

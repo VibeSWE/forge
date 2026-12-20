@@ -53,6 +53,7 @@ pub mod ipcp;
 pub mod instcombine;
 pub mod layout;
 pub mod licm;
+pub mod search_vec;
 pub mod magic;
 mod merge_funcs;
 pub mod memcpyopt;
@@ -330,6 +331,11 @@ impl FuncFlags {
                             } else if bits & Self::DEALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_dealloc") {
                                 bits |= Self::DEALLOC;
                             }
+                        } else if last == b'd'
+                            && bits & Self::ALLOC == 0
+                            && heapfwd::callee_is(cx.decls, callee, "__rust_alloc_zeroed")
+                        {
+                            bits |= Self::ALLOC;
                         }
                     }
                     _ => {}

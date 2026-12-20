@@ -780,6 +780,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
     g.ro_args.clear();
     g.noalias_args.clear();
     g.deref_args.clear();
+    g.ro_slices.clear();
     let e = g.create_block();
     let ep: Vec<Value> = p.params.iter().map(|a| g.append_block_param(e, a.ty)).collect();
     let sel = (p.targets.len() > 1).then(|| g.append_block_param(e, Type::I32));

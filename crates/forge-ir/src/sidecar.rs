@@ -232,6 +232,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
     }
+    if module.defined_funcs().any(|(_, f)| !f.ro_slices.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support ro_slices"));
+    }
     if module.decls.datas.iter().any(|d| d.used || d.compiler_used) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support used statics"));
     }
@@ -1427,16 +1430,38 @@ block0(v0: i64):
         // Legacy forge-lto 3 rejects non-None opt_size.
         assert!(encode_binary_module(&m).is_err());
 
-        // Wire byte[1] holds opt_cap (bits 0..2) | opt_size (bits 4..6); reserved bits and opt_size=3 fail decode.
+        // Wire byte[1] holds opt_cap (bits 0..2) | has_ro_slices (bit 2, requires has_tail) | opt_size (bits 4..6);
+        // reserved bits (0x08, 0x40, 0x80), orphan has_ro_slices (0x04 without tail), and opt_size=3 fail decode.
         let mut bytes = Vec::new();
         crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), m.body(f_none).unwrap(), false);
         assert_eq!(bytes[1], 3);
-        for bad_opt_byte in [0x04u8, 0x30, 0x40, 0x80] {
+        for bad_opt_byte in [0x04u8, 0x08, 0x30, 0x40, 0x80] {
             let mut bad = bytes.clone();
             bad[1] = bad_opt_byte;
             let entry = BinFuncEntry { id: f_none, offset: 0, len: bad.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
             assert!(decode_wire_func(&bad, &entry, &m.decls, &mut WireDecodeScratch::default()).is_err(), "{bad_opt_byte:#x}");
         }
+    }
+
+    #[test]
+    fn wire_sidecar_roundtrips_ro_slices() {
+        let src = r#"
+func @scan(i64, i64) -> i64 export {
+  ro_slices 0 1 4
+block0(v0: i64, v1: i64):
+  return v1
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let fid = m.decls.func_by_name("scan").unwrap();
+        assert_eq!(m.body(fid).unwrap().ro_slices, vec![(0, 1, 4)]);
+        let text = crate::print::module_to_string(&m);
+        let parsed = crate::parse::parse_module(&text).unwrap();
+        assert_eq!(parsed.body(parsed.decls.func_by_name("scan").unwrap()).unwrap().ro_slices, vec![(0, 1, 4)]);
+        let payload = encode_wire_module(&m).unwrap();
+        let wire = decode_wire_module(&payload).unwrap();
+        assert_eq!(wire.body(wire.decls.func_by_name("scan").unwrap()).unwrap().ro_slices, vec![(0, 1, 4)]);
+        assert!(encode_binary_module(&m).is_err());
     }
 
     #[test]

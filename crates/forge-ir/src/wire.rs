@@ -1553,6 +1553,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         || !f.ro_args.is_empty()
         || !f.noalias_args.is_empty()
         || !f.deref_args.is_empty()
+        || !f.ro_slices.is_empty()
         || !f.emit_order.is_empty()
         || !f.locs.is_empty()
         || f.heap_promoted != 0;
@@ -1563,7 +1564,8 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
     debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
-    w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4));
+    let has_ro_slices = !f.ro_slices.is_empty();
+    w.u8((f.opt_cap & 0x03) | ((has_ro_slices as u8) << 2) | ((f.opt_size.bits() & 0x03) << 4));
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1714,6 +1716,14 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
             w.varu64(l ^ prev_l);
             prev_l = l;
         }
+        if has_ro_slices {
+            w.len(f.ro_slices.len());
+            for &(p, l, e) in &f.ro_slices {
+                w.varu32(p);
+                w.varu32(l);
+                w.varu32(e);
+            }
+        }
     }
 }
 
@@ -1741,11 +1751,15 @@ pub(crate) fn read_function(
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
     let opt_byte = r.u8()?;
-    if (opt_byte & !0x33) != 0 {
+    if (opt_byte & !0x37) != 0 {
         return Err(invalid());
     }
     let opt_cap = opt_byte & 0x03;
+    let has_ro_slices = (opt_byte & 0x04) != 0;
     let opt_size = crate::OptSize::from_bits((opt_byte >> 4) & 0x03).ok_or_else(invalid)?;
+    if has_ro_slices && !has_tail {
+        return Err(invalid());
+    }
 
     let (n_insts, mut insts) = r.vec(1)?;
     for _ in 0..n_insts {
@@ -1858,7 +1872,7 @@ pub(crate) fn read_function(
         prev_b = id.wrapping_add(1);
     }
 
-    let (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, emit_order, locs) =
+    let (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, ro_slices, emit_order, locs) =
         if has_tail {
             let heap_promoted = r.varu32()?;
 
@@ -1918,9 +1932,18 @@ pub(crate) fn read_function(
                 }
                 locs
             };
-            (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, emit_order, locs)
+            let ro_slices = if has_ro_slices {
+                let (n_rs, mut rs) = r.vec(3)?;
+                for _ in 0..n_rs {
+                    rs.push((r.varu32()?, r.varu32()?, r.varu32()?));
+                }
+                rs
+            } else {
+                Vec::new()
+            };
+            (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, ro_slices, emit_order, locs)
         } else {
-            (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
     Ok((
@@ -1942,6 +1965,7 @@ pub(crate) fn read_function(
             ro_args,
             noalias_args,
             deref_args,
+            ro_slices,
             emit_order,
             heap_promoted,
             opt_cap,

@@ -331,6 +331,13 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         }
         out.push('\n');
     }
+    if !f.ro_slices.is_empty() {
+        out.push_str("  ro_slices");
+        for &(p, l, e) in &f.ro_slices {
+            write!(out, " {p} {l} {e}")?;
+        }
+        out.push('\n');
+    }
     for (i, s) in f.slots.iter().enumerate() {
         writeln!(out, "  ss{} = slot {} align {}", i, s.size, s.align)?;
     }
