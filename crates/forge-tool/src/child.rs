@@ -54,6 +54,19 @@ pub(crate) fn status(cmd: &mut Command) -> io::Result<ExitStatus> {
     retry_busy(|| cmd.status())
 }
 
+/// The code a command ended with, as the shells report it: its own, or 128
+/// plus the number of the signal that killed it.
+pub(crate) fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    1
+}
+
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 

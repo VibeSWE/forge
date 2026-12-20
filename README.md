@@ -166,6 +166,7 @@ In any Rust project:
 ```sh
 forge build --release          # cargo build, with the Forge backend and the shared store
 forge test --fast              # each test in its own process, in parallel
+forge test --fast --minimal    # silent on success, diagnostics on failure
 forge watch                    # re-runs `forge check` whenever a source file changes
 ```
 

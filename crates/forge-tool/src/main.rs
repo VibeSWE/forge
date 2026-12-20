@@ -58,6 +58,7 @@ mod fuzz;
 mod hash;
 mod install;
 mod macro_scan;
+mod minimal;
 #[cfg(unix)]
 mod native_cache;
 #[cfg(unix)]
@@ -117,6 +118,7 @@ struct Args {
 fn usage_text() -> &'static str {
     "forge: cargo, with the Forge backend and a shared build store\n\n\
          usage:\n  forge build | run | test | check | install | doc | clippy ... [cargo args]\n\
+         \x20     --minimal    show only errors and a private log path on failure\n\
          \x20     --llvm       compile with LLVM instead of the Forge backend\n\
          \x20     --unwind     compile the units without panic=abort with Forge too (the default\n\
          \x20                  unless the profile says panic = \"abort\"; wasm32 units that unwind\n\
@@ -1045,6 +1047,16 @@ fn main() -> ExitCode {
     // `forge <workspace-wrapper> <rustc> <args>` during a `forge build`.
     if std::env::var_os("__FORGE_WRAPPER").is_some() && wrapped_invocation(&argv) {
         return child_exit_code(wrapper::run(&argv));
+    }
+    let mut argv = argv;
+    if let Some(mode) = minimal::take(&mut argv) {
+        return match minimal::run(&argv, mode) {
+            Ok(code) => child_exit_code(code),
+            Err(err) => {
+                eprintln!("forge: --minimal: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let argv = help_for_forge_command(&argv).unwrap_or(argv);
     if let Some((cmd, args)) = dist_or_cross_args(&argv) {

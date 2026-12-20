@@ -1406,7 +1406,7 @@ impl<'a> Run<'a> {
                 self.child = None;
                 match status {
                     Ok(status) if status.success() => self.index += 1,
-                    Ok(status) => self.code = Some(exit_code(status)),
+                    Ok(status) => self.code = Some(child::exit_code(status)),
                     Err(_) => self.code = Some(1),
                 }
                 continue;
@@ -1445,19 +1445,6 @@ impl<'a> Run<'a> {
         }
         child::set_busy(false);
     }
-}
-
-/// The code a command ended with, as the shells report it: its own, or 128
-/// plus the number of the signal that killed it.
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    1
 }
 
 fn colors() -> bool {
