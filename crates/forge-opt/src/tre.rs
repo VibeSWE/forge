@@ -109,7 +109,7 @@ fn bypass_leaf(f: &mut Function, head: Block, me: FuncId, site: &mut Site, uses:
     }
     let Some(pos) = f.block_insts(site.block).iter().position(|&i| i == call) else { return };
     let &[limit, test, branch] = f.block_insts(head) else { return };
-    let InstData::Iconst { .. } = *f.inst(limit) else { return };
+    let InstData::Iconst { ty: limit_ty, imm: bound_imm } = *f.inst(limit) else { return };
     let InstData::Icmp { cc, args: [x, bound] } = *f.inst(test) else { return };
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(branch) else { return };
     if f.resolve(cond) != f.first_result(test) || f.resolve(bound) != f.first_result(limit) {
@@ -123,17 +123,126 @@ fn bypass_leaf(f: &mut Function, head: Block, me: FuncId, site: &mut Site, uses:
     let leaf = |b| {
         let &[ret] = f.block_insts(b) else { return None };
         let InstData::Return { args } = *f.inst(ret) else { return None };
-        argument(f.list(args)[0])
+        let rv = f.resolve(f.list(args)[0]);
+        argument(rv).map(|v| (v, rv))
     };
-    let (cc, value) = match (leaf(then_dest.block), leaf(else_dest.block)) {
-        (Some(v), None) => (cc, v),
-        (None, Some(v)) => (cc.inverse(), v),
+    let (cc, value, leaf_ret_param, non_leaf_block) = match (leaf(then_dest.block), leaf(else_dest.block)) {
+        (Some((v, rv)), None) => (cc, v, rv, else_dest.block),
+        (None, Some((v, rv))) => (cc.inverse(), v, rv, then_dest.block),
         _ => return,
     };
 
+    // Direct-exit leaf bypass (`gap_closure_proofs.lean` §1):
+    // When `head` tests unsigned `x < bound` (`bound >= 2`), the base arm returns `x`,
+    // `site.block` is entered solely from the non-leaf arm (`x >= bound`), and
+    // `input = x - j`, `tail_x = x - k` with `0 < j <= k <= bound`, then `input < bound`
+    // guarantees `tail_x <= input < bound` with zero wraparound. Exit directly with
+    // `comb = op(input, tail_x)` (which TRE combines with `acc`) instead of bouncing
+    // through a 2-predecessor `join` block, eliminating `mov rax, rdi` + `jmp` on
+    // every recursive call and the redundant header check at every leaf.
+    let b = site.block;
+    let direct_exit_info = (|| -> Option<(BinaryOp, u64, u64, u64)> {
+        if cc != IntCC::Ult || !matches!(limit_ty, Type::I32 | Type::I64) || leaf_ret_param != f.resolve(x) || b != non_leaf_block {
+            return None;
+        }
+        let mask: u64 = if limit_ty == Type::I32 { u32::MAX as u64 } else { u64::MAX };
+        let bound_u = (bound_imm as u64) & mask;
+        if bound_u < 2 {
+            return None;
+        }
+        let op_inst = site.op?;
+        let InstData::Binary { op: bop, .. } = *f.inst(op_inst) else { return None };
+        let InstData::Call { args: tail_args, .. } = *f.inst(site.call) else { return None };
+        let ValueDef::Param(_, x_idx) = f.value_def(f.resolve(x)) else { return None };
+        let tail_x = f.resolve(f.list(tail_args)[x_idx as usize]);
+        // `b` must only be entered from `head` so `x >= bound` holds unconditionally.
+        let mut pred_edges = 0u32;
+        for &blk in &f.layout {
+            for t in f.successors(blk) {
+                if t == b {
+                    pred_edges += 1;
+                }
+            }
+        }
+        if pred_edges != 1 {
+            return None;
+        }
+        // Every instruction after `call` in `b` other than `site.call` must be pure.
+        let insts_b = f.block_insts(b);
+        for &inst in &insts_b[pos + 1..] {
+            if inst != site.call && !f.inst(inst).is_pure() && !matches!(f.inst(inst), InstData::Return { .. }) {
+                return None;
+            }
+        }
+        // Match `v = isub x, c` or `v = iadd x, -c` with positive `c <= bound_u`.
+        let sub_const = |v: Value| -> Option<u64> {
+            let vi = f.value_inst(f.resolve(v))?;
+            let InstData::Binary { op, args: [a, rhs] } = *f.inst(vi) else { return None };
+            let (a, rhs) = (f.resolve(a), f.resolve(rhs));
+            let const_u = |val: Value| -> Option<u64> {
+                let ci = f.value_inst(val)?;
+                let InstData::Iconst { imm, .. } = *f.inst(ci) else { return None };
+                Some((imm as u64) & mask)
+            };
+            match op {
+                BinaryOp::Isub if a == f.resolve(x) => const_u(rhs),
+                BinaryOp::Iadd if a == f.resolve(x) => const_u(rhs).map(|c| c.wrapping_neg() & mask),
+                BinaryOp::Iadd if rhs == f.resolve(x) => const_u(a).map(|c| c.wrapping_neg() & mask),
+                _ => None,
+            }
+        };
+        let j = sub_const(input)?;
+        let k = sub_const(tail_x)?;
+        if j > 0 && j <= k && k <= bound_u {
+            Some((bop, bound_u, j, k))
+        } else {
+            None
+        }
+    })();
+
+    if let Some((bop, bound_u, j, k)) = direct_exit_info {
+        let leaf_exit = f.append_block();
+        let slow = f.append_block();
+        let rest = f.blocks[b.index()].insts.split_off(pos + 1);
+        f.blocks[b.index()].insts.pop();
+        let (cmp, cond) = crate::util::make1(f, InstData::Icmp { cc, args: [input, bound] }, Type::I8);
+        f.append_inst(b, cmp);
+        let then_dest = f.block_call(leaf_exit, &[]);
+        let else_dest = f.block_call(slow, &[]);
+        let br = f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
+        f.append_inst(b, br);
+        // Leaf exit: return `bop(input, x - k)` (TRE appends `acc` combine).
+        // For the unique `bound == 2, j == 1, k == 2` case (`x == 2`, `input == 1`, `next_x == 0`),
+        // `bop(1, 0)` folds to a single constant (`gap_closure_proofs.lean` `tre_fib_leaf_uniquely_two`).
+        let ret_val = if bound_u == 2 && j == 1 && k == 2 {
+            let imm = match bop {
+                BinaryOp::Iadd | BinaryOp::Bor | BinaryOp::Bxor => 1i64,
+                BinaryOp::Imul | BinaryOp::Band => 0i64,
+                _ => unreachable!(),
+            };
+            let (ci, cv) = crate::util::make1(f, InstData::Iconst { ty: limit_ty, imm }, limit_ty);
+            f.append_inst(leaf_exit, ci);
+            cv
+        } else {
+            let (ki, kv) = crate::util::make1(f, InstData::Iconst { ty: limit_ty, imm: k as i64 }, limit_ty);
+            f.append_inst(leaf_exit, ki);
+            let (subi, next_x) = crate::util::make1(f, InstData::Binary { op: BinaryOp::Isub, args: [f.resolve(x), kv] }, limit_ty);
+            f.append_inst(leaf_exit, subi);
+            let (combi, combv) = crate::util::make1(f, InstData::Binary { op: bop, args: [input, next_x] }, limit_ty);
+            f.append_inst(leaf_exit, combi);
+            combv
+        };
+        let rargs = f.make_list(&[ret_val]);
+        let rinst = f.make_inst(InstData::Return { args: rargs }, &[]);
+        f.append_inst(leaf_exit, rinst);
+        f.append_inst(slow, call);
+        f.blocks[slow.index()].insts.extend(rest);
+        site.block = slow;
+        return;
+    }
+
     // The call's only use is the combine that TRE will replace. Thread the
     // selected result through the continuation to that new combine instead.
-    let b = site.block;
     let slow = f.append_block();
     let join = f.append_block();
     let rest = f.blocks[b.index()].insts.split_off(pos + 1);

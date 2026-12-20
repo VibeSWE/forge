@@ -25,6 +25,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let resolved = crate::util::pipe_operands_resolved(f);
     let has_slots = !f.slots.is_empty();
     let mut may_half = false;
+    let mut may_byte_merge = false;
     let mut may_storeback = false;
     let mut need_full = false;
     let mut written_slots = BitSet::new(f.slots.len());
@@ -35,6 +36,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let exits = has_slots
             && matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
         later.clear();
+        let mut i8_trunc_stores = 0u32;
         // The block's last write, which nothing after it can overwrite: its
         // location is only worked out once an earlier write needs it.
         let mut first_write: Option<Inst> = None;
@@ -43,7 +45,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             let l = match *f.inst(i) {
                 InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
                     let mut cached_l: Option<Loc> = None;
-                    if !may_half || !may_storeback {
+                    if !may_half || !may_storeback || (!may_byte_merge && !cx.decls.ptr_32) {
                         let mut v = if resolved { value } else { f.resolve(value) };
                         if !may_half
                             && matches!(
@@ -52,6 +54,19 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                             )
                         {
                             may_half = true;
+                        }
+                        if !may_byte_merge
+                            && !cx.decls.ptr_32
+                            && f.value_type(v) == Type::I8
+                            && flags.contains(MemFlags::NOTRAP)
+                            && !flags.contains(MemFlags::READONLY)
+                            && !flags.contains(MemFlags::SCOPED)
+                            && matches!(f.value_inst_data(v), Some(InstData::Unary { op: UnaryOp::Trunc, .. }))
+                        {
+                            i8_trunc_stores += 1;
+                            if i8_trunc_stores >= 2 {
+                                may_byte_merge = true;
+                            }
                         }
                         if !may_storeback {
                             while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
@@ -70,7 +85,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         }
                     }
                     if need_full {
-                        if may_half && may_storeback {
+                        if may_half && may_storeback && (may_byte_merge || cx.decls.ptr_32) {
                             break 'scan;
                         }
                         continue;
@@ -139,6 +154,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     let mut merged = if may_half { merge_half_stores(f) } else { false };
+    if may_byte_merge {
+        merged |= merge_shifted_byte_stores(f, cx);
+    }
     if may_storeback {
         merged |= remove_store_backs(f, cx, !merged);
     }
@@ -498,6 +516,275 @@ fn merge_half_stores(f: &mut Function) -> bool {
             });
             changed = true;
         }
+    }
+    changed
+}
+
+/// Match `trunc.i8(x)`, `trunc.i8(x & c)` (where `c & 0xff == 0xff`),
+/// `trunc.i8(ushr/sshr(x, 8*k))`, or `trunc.i8(ushr/sshr(x, 8*k) & c)` where
+/// `x` is an `i16`/`i32`/`i64` integer and `8*k + 8 <= width(x)`.
+/// Returns `(resolved_src, src_bytes, byte_lane)`.
+fn match_byte_lane(f: &Function, v: Value) -> Option<(Value, u8, u8)> {
+    let v = f.resolve(v);
+    if f.value_type(v) != Type::I8 {
+        return None;
+    }
+    let &InstData::Unary { op: UnaryOp::Trunc, arg, .. } = f.value_inst_data(v)? else {
+        return None;
+    };
+    let mut inner = f.resolve(arg);
+    if let Some(&InstData::Binary { op: BinaryOp::Band, args: [a0, a1] }) = f.value_inst_data(inner) {
+        let a0 = f.resolve(a0);
+        let a1 = f.resolve(a1);
+        if f.iconst_value(a1).is_some_and(|c| (c & 0xff) == 0xff) {
+            inner = a0;
+        } else if f.iconst_value(a0).is_some_and(|c| (c & 0xff) == 0xff) {
+            inner = a1;
+        }
+    }
+    let int_bytes = |ty: Type| -> Option<u8> {
+        match ty {
+            Type::I16 => Some(2),
+            Type::I32 => Some(4),
+            Type::I64 => Some(8),
+            _ => None,
+        }
+    };
+    if let Some(&InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [x, sh] }) = f.value_inst_data(inner) {
+        let x = f.resolve(x);
+        let src_bytes = int_bytes(f.value_type(x))?;
+        let imm = f.iconst_value(f.resolve(sh))?;
+        let bits = u64::from(src_bytes) * 8;
+        let sh_amt = (imm as u64) & (bits - 1);
+        if sh_amt % 8 == 0 && sh_amt + 8 <= bits {
+            return Some((x, src_bytes, (sh_amt / 8) as u8));
+        }
+        return None;
+    }
+    let src_bytes = int_bytes(f.value_type(inner))?;
+    Some((inner, src_bytes, 0))
+}
+
+/// Wave 25.2 (`wave25_regalloc_store_bmi1.lean` T9–T17): coalesce contiguous
+/// `notrap` `i8` byte stores of shifted slices of a single integer `x` into
+/// one little-endian or big-endian `i16`/`i32`/`i64` store (inserting `trunc`
+/// before `bswap` when `width(x) > 8*N`).
+fn merge_shifted_byte_stores(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.decls.ptr_32 {
+        return false;
+    }
+    let in_single_object = |f: &Function, addr: Value, min_off: i32, width: usize| -> bool {
+        match crate::alias::decompose(f, addr, i64::from(min_off)) {
+            (Base::Slot(slot), off) => {
+                off >= 0
+                    && off
+                        .checked_add(width as i64)
+                        .is_some_and(|end| (end as u64) <= u64::from(f.slots[slot.index()].size))
+            }
+            (Base::Sym(Symbol::Data(id)) | Base::Tls(id), off) => {
+                let d = &cx.decls.datas[id.index()];
+                d.linkage == Linkage::Import
+                    || (off >= 0
+                        && off
+                            .checked_add(width as i64)
+                            .is_some_and(|end| (end as u64) <= d.bytes.len() as u64))
+            }
+            (Base::Sym(Symbol::Func(_)) | Base::Unknown, _) => false,
+            // Pointer value (`Base::Val`): under Rust / Forge IR's single-object pointer
+            // provenance contract (identical to `merge_half_stores` and `slp.rs:254`),
+            // contiguous `NOTRAP` offsets derived from a single SSA pointer lie within one
+            // allocated object.
+            (Base::Val(_), _) => true,
+        }
+    };
+    #[derive(Copy, Clone)]
+    struct ByteStore {
+        pos: usize,
+        inst: Inst,
+        src: Value,
+        src_bytes: u8,
+        lane: u8,
+        addr: Value,
+        offset: i32,
+        flags: MemFlags,
+    }
+    struct MergePlan {
+        last_pos: usize,
+        last_inst: Inst,
+        dead_pos: SmallVec<[usize; 7]>,
+        src: Value,
+        src_bytes: u8,
+        width: u8,
+        is_be: bool,
+        addr: Value,
+        base_off: i32,
+        flags: MemFlags,
+    }
+    let flush_run = |f: &Function, run: &[ByteStore], plans: &mut SmallVec<[MergePlan; 4]>| {
+        let mut i = 0usize;
+        while i < run.len() {
+            let src_bytes = run[i].src_bytes as usize;
+            let mut matched = false;
+            for n in [8usize, 4, 2] {
+                if n > src_bytes || i + n > run.len() {
+                    continue;
+                }
+                let seg = &run[i..i + n];
+                let min_off = seg.iter().map(|s| s.offset).min().unwrap();
+                if min_off.checked_add((n - 1) as i32).is_none() {
+                    continue;
+                }
+                if !in_single_object(f, seg[0].addr, min_off, n) {
+                    continue;
+                }
+                let mut seen: u8 = 0;
+                let mut lanes = [0u8; 8];
+                let mut contig = true;
+                for s in seg {
+                    let Some(delta) = s.offset.checked_sub(min_off) else {
+                        contig = false;
+                        break;
+                    };
+                    if delta < 0 || (delta as usize) >= n {
+                        contig = false;
+                        break;
+                    }
+                    let j = delta as usize;
+                    let bit = 1u8 << j;
+                    if (seen & bit) != 0 {
+                        contig = false;
+                        break;
+                    }
+                    seen |= bit;
+                    lanes[j] = s.lane;
+                }
+                if !contig || seen != ((1u16 << n) - 1) as u8 {
+                    continue;
+                }
+                let is_le = (0..n).all(|j| lanes[j] as usize == j);
+                let is_be = !is_le && (0..n).all(|j| lanes[j] as usize == n - 1 - j);
+                if !is_le && !is_be {
+                    continue;
+                }
+                let mut flags = seg[0].flags;
+                for s in &seg[1..] {
+                    flags = flags.common(s.flags);
+                }
+                flags = flags.widened();
+                let mut dead_pos = SmallVec::new();
+                for s in &seg[..n - 1] {
+                    dead_pos.push(s.pos);
+                }
+                let last = seg[n - 1];
+                plans.push(MergePlan {
+                    last_pos: last.pos,
+                    last_inst: last.inst,
+                    dead_pos,
+                    src: last.src,
+                    src_bytes: last.src_bytes,
+                    width: n as u8,
+                    is_be,
+                    addr: last.addr,
+                    base_off: min_off,
+                    flags,
+                });
+                i += n;
+                matched = true;
+                break;
+            }
+            if !matched {
+                i += 1;
+            }
+        }
+    };
+
+    let mut changed = false;
+    let mut run: SmallVec<[ByteStore; 16]> = SmallVec::new();
+    let mut plans: SmallVec<[MergePlan; 4]> = SmallVec::new();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        run.clear();
+        plans.clear();
+        let n_insts = f.block_insts(b).len();
+        for k in 0..n_insts {
+            let inst = f.block_insts(b)[k];
+            let d = *f.inst(inst);
+            if let InstData::Store { flags, value, addr, offset } = d {
+                if flags.contains(MemFlags::NOTRAP)
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && !flags.contains(MemFlags::READONLY)
+                    && !flags.contains(MemFlags::SCOPED)
+                    && let Some((src, src_bytes, lane)) = match_byte_lane(f, value)
+                {
+                    let addr = f.resolve(addr);
+                    if !run.is_empty() && (run[0].addr != addr || run[0].src != src || run.len() >= 64) {
+                        flush_run(f, &run, &mut plans);
+                        run.clear();
+                    }
+                    run.push(ByteStore { pos: k, inst, src, src_bytes, lane, addr, offset, flags });
+                    continue;
+                }
+                if !run.is_empty() {
+                    flush_run(f, &run, &mut plans);
+                    run.clear();
+                }
+                continue;
+            }
+            if !run.is_empty() && (d.reads_memory() || d.writes_memory() || d.is_call() || !d.is_pure()) {
+                flush_run(f, &run, &mut plans);
+                run.clear();
+            }
+        }
+        if !run.is_empty() {
+            flush_run(f, &run, &mut plans);
+            run.clear();
+        }
+        if plans.is_empty() {
+            continue;
+        }
+        let mut dead = vec![false; n_insts];
+        let mut prefix_insts: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); n_insts];
+        for p in &plans {
+            for &dp in &p.dead_pos {
+                dead[dp] = true;
+            }
+            let wide_ty = match p.width {
+                2 => Type::I16,
+                4 => Type::I32,
+                8 => Type::I64,
+                _ => unreachable!(),
+            };
+            let mut val = p.src;
+            if p.src_bytes > p.width {
+                let ti = f.make_inst(InstData::Unary { op: UnaryOp::Trunc, ty: wide_ty, arg: val }, &[wide_ty]);
+                f.copy_loc(p.last_inst, ti);
+                val = f.first_result(ti);
+                prefix_insts[p.last_pos].push(ti);
+            }
+            if p.is_be {
+                let bi_inst = f.make_inst(InstData::Unary { op: UnaryOp::Bswap, ty: wide_ty, arg: val }, &[wide_ty]);
+                f.copy_loc(p.last_inst, bi_inst);
+                val = f.first_result(bi_inst);
+                prefix_insts[p.last_pos].push(bi_inst);
+            }
+            f.insts[p.last_inst.index()] = InstData::Store {
+                flags: p.flags,
+                value: val,
+                addr: p.addr,
+                offset: p.base_off,
+            };
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut new_insts = Vec::with_capacity(old.len());
+        for (k, inst) in old.into_iter().enumerate() {
+            if dead[k] {
+                continue;
+            }
+            new_insts.extend_from_slice(&prefix_insts[k]);
+            new_insts.push(inst);
+        }
+        f.blocks[b.index()].insts = new_insts;
+        changed = true;
     }
     changed
 }
@@ -1346,5 +1633,304 @@ block0(lo: i32, hi: i32):
         let want = forge_interp::run_outcome(&orig_e2e, orig_e2e.decls.func_by_name("harness").unwrap(), &args, 10_000);
         let got = forge_interp::run_outcome(&opt_e2e, opt_e2e.decls.func_by_name("harness").unwrap(), &args, 10_000);
         forge_interp::check_refines(&want, &got).unwrap();
+    }
+
+    #[test]
+    fn merge_shifted_byte_stores_wave25_and_guards() {
+        let store_types = |f: &Function| -> Vec<(Type, i32, MemFlags)> {
+            f.layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Store { flags, value, offset, .. } => Some((f.value_type(value), offset, flags)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. i64 LE (arrow_row::fixed::encode_not_null::<f64> pattern: 8 byte stores -> 1 i64 store,
+        //    with interleaved pure ops, sshr, and band 0xff).
+        let src_i64_le = r#"
+func @enc_le64(i64, i64) export {
+block0(p: i64, x: i64):
+  m = iconst.i64 255
+  x0 = band x, m
+  b0 = trunc.i8 x0
+  store notrap aligned b0, p+1
+  k8 = iconst.i64 8
+  s1 = ushr x, k8
+  b1 = trunc.i8 s1
+  store notrap b1, p+2
+  k16 = iconst.i64 16
+  s2 = sshr x, k16
+  b2 = trunc.i8 s2
+  store notrap b2, p+3
+  k24 = iconst.i64 24
+  s3 = ushr x, k24
+  s3m = band s3, m
+  b3 = trunc.i8 s3m
+  store notrap b3, p+4
+  k32 = iconst.i64 32
+  s4 = ushr x, k32
+  b4 = trunc.i8 s4
+  store notrap b4, p+5
+  k40 = iconst.i64 40
+  s5 = sshr x, k40
+  b5 = trunc.i8 s5
+  store notrap b5, p+6
+  k48 = iconst.i64 48
+  s6 = ushr x, k48
+  b6 = trunc.i8 s6
+  store notrap b6, p+7
+  k56 = iconst.i64 56
+  s7 = ushr x, k56
+  b7 = trunc.i8 s7
+  store notrap b7, p+8
+  return
+}
+func @harness(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  call @enc_le64(p, x)
+  r = load.i64 notrap p+1
+  return r
+}
+"#;
+        let orig_le64 = forge_ir::parse::parse_module(src_i64_le).unwrap();
+        let mut opt_le64 = orig_le64.clone();
+        {
+            let decls = &opt_le64.decls;
+            let f = opt_le64.bodies[0].as_mut().unwrap();
+            let cx = PassCtx { decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(f, &cx));
+            forge_ir::verify::verify_function(f, Some(decls)).unwrap();
+            let st = store_types(f);
+            assert_eq!(st.len(), 1, "expected 1 merged i64 store:\n{f}");
+            assert_eq!((st[0].0, st[0].1), (Type::I64, 1));
+            assert!(st[0].2.contains(MemFlags::NOTRAP) && !st[0].2.contains(MemFlags::ALIGNED));
+        }
+        let args = [forge_interp::Val::i64(0x8172_6354_4536_2718u64 as i64)];
+        let want = forge_interp::run_outcome(&orig_le64, orig_le64.decls.func_by_name("harness").unwrap(), &args, 10_000);
+        let got = forge_interp::run_outcome(&opt_le64, opt_le64.decls.func_by_name("harness").unwrap(), &args, 10_000);
+        forge_interp::check_refines(&want, &got).unwrap();
+
+        // 2. i64 BE, i32 LE/BE, i16 LE/BE, and wider i64 -> i32 BE (must trunc BEFORE bswap!).
+        let src_combos = r#"
+func @enc_be64(i64, i64) export {
+block0(p: i64, x: i64):
+  k56 = iconst.i64 56
+  s7 = ushr x, k56
+  b7 = trunc.i8 s7
+  store notrap b7, p+0
+  k48 = iconst.i64 48
+  s6 = ushr x, k48
+  b6 = trunc.i8 s6
+  store notrap b6, p+1
+  k40 = iconst.i64 40
+  s5 = ushr x, k40
+  b5 = trunc.i8 s5
+  store notrap b5, p+2
+  k32 = iconst.i64 32
+  s4 = ushr x, k32
+  b4 = trunc.i8 s4
+  store notrap b4, p+3
+  k24 = iconst.i64 24
+  s3 = ushr x, k24
+  b3 = trunc.i8 s3
+  store notrap b3, p+4
+  k16 = iconst.i64 16
+  s2 = ushr x, k16
+  b2 = trunc.i8 s2
+  store notrap b2, p+5
+  k8 = iconst.i64 8
+  s1 = ushr x, k8
+  b1 = trunc.i8 s1
+  store notrap b1, p+6
+  b0 = trunc.i8 x
+  store notrap b0, p+7
+  return
+}
+func @enc_wide64_to_be32(i64, i64) export {
+block0(p: i64, x: i64):
+  k24 = iconst.i64 24
+  s3 = ushr x, k24
+  b3 = trunc.i8 s3
+  store notrap b3, p+8
+  k16 = iconst.i64 16
+  s2 = ushr x, k16
+  b2 = trunc.i8 s2
+  store notrap b2, p+9
+  k8 = iconst.i64 8
+  s1 = ushr x, k8
+  b1 = trunc.i8 s1
+  store notrap b1, p+10
+  b0 = trunc.i8 x
+  store notrap b0, p+11
+  return
+}
+func @enc_le16_be16(i64, i16, i16) export {
+block0(p: i64, a: i16, b: i16):
+  k8 = iconst.i16 8
+  a1 = ushr a, k8
+  ab1 = trunc.i8 a1
+  store notrap ab1, p+13
+  ab0 = trunc.i8 a
+  store notrap ab0, p+12
+  b1 = ushr b, k8
+  bb1 = trunc.i8 b1
+  store notrap bb1, p+14
+  bb0 = trunc.i8 b
+  store notrap bb0, p+15
+  return
+}
+func @harness(i64, i16, i16) -> i64 export {
+  ss0 = slot 16 align 8
+block0(x: i64, a: i16, b: i16):
+  p = stack_addr ss0
+  call @enc_be64(p, x)
+  call @enc_wide64_to_be32(p, x)
+  call @enc_le16_be16(p, a, b)
+  lo = load.i64 notrap p+0
+  hi = load.i64 notrap p+8
+  r = bxor lo, hi
+  return r
+}
+"#;
+        let orig_c = forge_ir::parse::parse_module(src_combos).unwrap();
+        let mut opt_c = orig_c.clone();
+        for fi in 0..3 {
+            let decls = &opt_c.decls;
+            let f = opt_c.bodies[fi].as_mut().unwrap();
+            let cx = PassCtx { decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(f, &cx), "func {fi} must merge");
+            forge_ir::verify::verify_function(f, Some(decls)).unwrap();
+        }
+        assert_eq!(store_types(opt_c.bodies[0].as_ref().unwrap()).len(), 1);
+        assert_eq!(store_types(opt_c.bodies[0].as_ref().unwrap())[0].0, Type::I64);
+        assert_eq!(store_types(opt_c.bodies[1].as_ref().unwrap()).len(), 1);
+        assert_eq!(store_types(opt_c.bodies[1].as_ref().unwrap())[0].0, Type::I32);
+        let st16 = store_types(opt_c.bodies[2].as_ref().unwrap());
+        assert_eq!(st16.len(), 2);
+        assert_eq!((st16[0].0, st16[0].1), (Type::I16, 12));
+        assert_eq!((st16[1].0, st16[1].1), (Type::I16, 14));
+        let args_c = [
+            forge_interp::Val::i64(0x1122_3344_5566_7788u64 as i64),
+            forge_interp::Val::i16(0x1234),
+            forge_interp::Val::i16(0x5678),
+        ];
+        let want_c = forge_interp::run_outcome(&orig_c, orig_c.decls.func_by_name("harness").unwrap(), &args_c, 10_000);
+        let got_c = forge_interp::run_outcome(&opt_c, opt_c.decls.func_by_name("harness").unwrap(), &args_c, 10_000);
+        forge_interp::check_refines(&want_c, &got_c).unwrap();
+
+        // 3. Negative guards: missing notrap, volatile, readonly, scoped, ptr_32,
+        //    intervening aliasing load, and i32::MAX offset overflow must NOT merge.
+        let neg_cases = [
+            // Missing notrap on second store
+            "func @no_notrap(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap b0, p+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store b1, p+1\n  return\n}\n",
+            // Volatile store
+            "func @no_vol(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap volatile b0, p+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+1\n  return\n}\n",
+            // Readonly / scoped store flags
+            "func @no_ro(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap readonly b0, p+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+1\n  return\n}\n",
+            "func @no_scoped(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap scoped b0, p+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+1\n  return\n}\n",
+            // Intervening load barrier
+            "func @no_barrier(i64, i64, i16) -> i8 export {\nblock0(p: i64, q: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap b0, p+0\n  v = load.i8 notrap q+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+1\n  return v\n}\n",
+            // i32::MAX offset overflow
+            "func @no_ovf(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap b0, p+2147483647\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+-2147483648\n  return\n}\n",
+            // Duplicate offset
+            "func @no_dup(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap b0, p+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+0\n  return\n}\n",
+            // Masked non-byte-aligned shift (20 mod 16 = 4)
+            "func @no_shift(i64, i16) export {\nblock0(p: i64, x: i16):\n  b0 = trunc.i8 x\n  store notrap b0, p+0\n  k20 = iconst.i16 20\n  s1 = ushr x, k20\n  b1 = trunc.i8 s1\n  store notrap b1, p+1\n  return\n}\n",
+        ];
+        for src in neg_cases {
+            let mut m = forge_ir::parse::parse_module(src).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            if src.contains("@no_dup") {
+                // Full DSE may eliminate the dead first store at p+0, but must never widen to i16!
+                let _ = run(f, &cx);
+                assert!(store_types(f).iter().all(|(ty, _, _)| *ty == Type::I8), "duplicate offset must not widen:\n{f}");
+            } else {
+                assert!(!run(f, &cx), "negative case must not merge:\n{src}");
+                assert_eq!(store_types(f).len(), 2);
+            }
+        }
+
+        // Cross-object StackSlot guard: two adjacent 1-byte stack slots; p = stack_addr ss0;
+        // storing at p+0 and p+1 must NOT widen into a 2-byte store (would trap StackProvenance!).
+        let src_cross_slot = r#"
+func @no_cross_slot(i16) -> i8 export {
+  ss0 = slot 1 align 1
+  ss1 = slot 1 align 1
+block0(x: i16):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  b0 = trunc.i8 x
+  store notrap b0, p+0
+  k8 = iconst.i16 8
+  s1 = ushr x, k8
+  b1 = trunc.i8 s1
+  store notrap b1, p+1
+  r0 = load.i8 notrap p+0
+  r1 = load.i8 notrap q+0
+  r = iadd r0, r1
+  return r
+}
+"#;
+        let orig_cs = forge_ir::parse::parse_module(src_cross_slot).unwrap();
+        let mut opt_cs = orig_cs.clone();
+        {
+            let decls = &opt_cs.decls;
+            let f = opt_cs.bodies[0].as_mut().unwrap();
+            let cx = PassCtx { decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(!run(f, &cx), "cross-slot byte stores must not widen past slot size:\n{f}");
+            assert!(store_types(f).iter().all(|(ty, _, _)| *ty == Type::I8));
+        }
+        let args_cs = [forge_interp::Val::i16(0x1234)];
+        let want_cs = forge_interp::run_outcome(&orig_cs, orig_cs.decls.func_by_name("no_cross_slot").unwrap(), &args_cs, 10_000);
+        let got_cs = forge_interp::run_outcome(&opt_cs, opt_cs.decls.func_by_name("no_cross_slot").unwrap(), &args_cs, 10_000);
+        forge_interp::check_refines(&want_cs, &got_cs).unwrap();
+
+        // Masked byte-aligned shift (24 mod 16 = 8): valid and must refine!
+        let src_masked_sh = r#"
+func @masked_sh(i64, i16) export {
+block0(p: i64, x: i16):
+  b0 = trunc.i8 x
+  store notrap b0, p+0
+  k24 = iconst.i16 24
+  s1 = ushr x, k24
+  b1 = trunc.i8 s1
+  store notrap b1, p+1
+  return
+}
+func @harness(i16) -> i16 export {
+  ss0 = slot 4 align 2
+block0(x: i16):
+  p = stack_addr ss0
+  call @masked_sh(p, x)
+  r = load.i16 notrap p+0
+  return r
+}
+"#;
+        let orig_ms = forge_ir::parse::parse_module(src_masked_sh).unwrap();
+        let mut opt_ms = orig_ms.clone();
+        {
+            let decls = &opt_ms.decls;
+            let f = opt_ms.bodies[0].as_mut().unwrap();
+            let cx = PassCtx { decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(f, &cx), "24 mod 16 = 8 must merge:\n{f}");
+            assert_eq!(store_types(f).len(), 1);
+            assert_eq!(store_types(f)[0].0, Type::I16);
+        }
+        let want_ms = forge_interp::run_outcome(&orig_ms, orig_ms.decls.func_by_name("harness").unwrap(), &args_cs, 10_000);
+        let got_ms = forge_interp::run_outcome(&opt_ms, opt_ms.decls.func_by_name("harness").unwrap(), &args_cs, 10_000);
+        forge_interp::check_refines(&want_ms, &got_ms).unwrap();
+
+        // ptr_32 guard: must reject even when all flags & offsets are valid.
+        let src_p32 = "func @p32(i32, i16) export {\nblock0(p: i32, x: i16):\n  b0 = trunc.i8 x\n  store notrap b0, p+0\n  k8 = iconst.i16 8\n  s1 = ushr x, k8\n  b1 = trunc.i8 s1\n  store notrap b1, p+1\n  return\n}\n";
+        let mut m_p32 = forge_ir::parse::parse_module(src_p32).unwrap();
+        m_p32.decls.ptr_32 = true;
+        let f_p32 = m_p32.bodies[0].as_mut().unwrap();
+        let cx_p32 = PassCtx { decls: &m_p32.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(!run(f_p32, &cx_p32), "ptr_32 must not merge shifted byte stores");
+        assert_eq!(store_types(f_p32).len(), 2);
     }
 }

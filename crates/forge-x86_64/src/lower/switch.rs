@@ -366,7 +366,7 @@ impl Lower<'_> {
         (if sz == Sz::Q { self.reg(arg) } else { self.ext32(arg, false) }, sz)
     }
 
-    pub(super) fn lower_switch(&mut self, arg: Value, table: SwitchRef) {
+    pub(super) fn lower_switch(&mut self, inst: Inst, arg: Value, table: SwitchRef) {
         let f = self.f;
         let data = &f.switches[table.index()];
         let default = data.default;
@@ -386,6 +386,79 @@ impl Lower<'_> {
             return;
         };
         let exhaustive = self.unreachable_default(default);
+        // Single-case switch (`x == k ? taken : default`): avoid `ext32` widening
+        // on `i8`/`i16` selectors and fuse `Load` / `uext(i8|i16)` directly into
+        // `CmpMemImm` / `CmpImm` / `Test` (`wave8_narrow_forward_and_bits.lean` §1).
+        if !exhaustive && pow2.is_none() && ranges.len() == 1 && first.lo == first.hi {
+            let ty = self.ty(arg);
+            let k = first.lo;
+            if ty.is_int() && ty.bits() <= 64 {
+                let sz = nat_sz(ty);
+                let fits_imm = sz != Sz::Q || (k as i64) == i64::from(k as i32);
+                if fits_imm {
+                    if let Some(d) = self.fusable(arg, inst)
+                        && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(d)
+                        && lty == ty
+                        && self.c.inst_color[d.index()] == self.c.inst_color[inst.index()]
+                    {
+                        self.fuse(d);
+                        let mem = self.amode(addr, offset as i64, d);
+                        let taken = self.edge_target(first.dest);
+                        let not_taken = self.edge_target(default);
+                        self.emit(MInst::CmpMemImm { sz, mem, imm: k as i32 });
+                        self.emit(MInst::CondBr { cc: Cc::E, taken, not_taken });
+                        return;
+                    }
+                    if matches!(ty, Type::I16 | Type::I32 | Type::I64)
+                        && let Some(ext_d) = self.fusable(arg, inst)
+                        && let InstData::Unary { op: UnaryOp::Uext, arg: src, .. } = *self.f.inst(ext_d)
+                        && let src_ty = self.ty(src)
+                        && matches!(src_ty, Type::I8 | Type::I16)
+                        && src_ty.bits() < ty.bits()
+                        && k <= src_ty.mask()
+                    {
+                        let nsz = nat_sz(src_ty);
+                        if let Some(load_d) = self.fusable(src, ext_d)
+                            && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(load_d)
+                            && lty == src_ty
+                            && self.c.inst_color[load_d.index()] == self.c.inst_color[inst.index()]
+                        {
+                            self.fuse(ext_d);
+                            self.fuse(load_d);
+                            let mem = self.amode(addr, offset as i64, load_d);
+                            let taken = self.edge_target(first.dest);
+                            let not_taken = self.edge_target(default);
+                            self.emit(MInst::CmpMemImm { sz: nsz, mem, imm: k as i32 });
+                            self.emit(MInst::CondBr { cc: Cc::E, taken, not_taken });
+                            return;
+                        }
+                        self.fuse(ext_d);
+                        let rn = self.reg(src);
+                        let taken = self.edge_target(first.dest);
+                        let not_taken = self.edge_target(default);
+                        if k == 0 {
+                            self.emit(MInst::Test { sz: nsz, rn, rm: rn });
+                        } else {
+                            self.emit(MInst::CmpImm { sz: nsz, rn, imm: k as i32 });
+                        }
+                        self.emit(MInst::CondBr { cc: Cc::E, taken, not_taken });
+                        return;
+                    }
+                    if matches!(ty, Type::I8 | Type::I16) {
+                        let rn = self.reg(arg);
+                        let taken = self.edge_target(first.dest);
+                        let not_taken = self.edge_target(default);
+                        if k == 0 {
+                            self.emit(MInst::Test { sz, rn, rm: rn });
+                        } else {
+                            self.emit(MInst::CmpImm { sz, rn, imm: k as i32 });
+                        }
+                        self.emit(MInst::CondBr { cc: Cc::E, taken, not_taken });
+                        return;
+                    }
+                }
+            }
+        }
         let (sel, sz) = match pow2 {
             Some(Pow2Sel::Count(count)) => {
                 // `1 << n` is `2^k` exactly when `n` modulo the width is `k`.

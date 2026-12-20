@@ -113,7 +113,7 @@ fn rewrite_amode(mem: &mut AMode, callee_saved: PRegSet, alias: &AliasMap, defer
             }
             true
         }
-        AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => false,
+        AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_) => false,
     }
 }
 
@@ -129,7 +129,7 @@ fn rewrite_pre_inst(
 ) -> bool {
     match mi {
         MInst::Call { .. }
-        | MInst::CallInd { .. }
+        | MInst::CallInd { .. } | MInst::CallIndMem { .. }
         | MInst::RawCall { .. }
         | MInst::Asm { .. }
         | MInst::Invoke { .. }
@@ -147,7 +147,7 @@ fn rewrite_pre_inst(
         | MInst::AluMemReg { mem, .. }
         | MInst::ImulMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
-        | MInst::CmpMem { mem, .. }
+        | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
         | MInst::FCmpMem { mem, .. }
         | MInst::TestMem { mem, .. }
         | MInst::TestMemImm { mem, .. }
@@ -574,7 +574,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
         let mut mi = lc.insts[i as usize];
         match mi {
             MInst::Call { .. }
-            | MInst::CallInd { .. }
+            | MInst::CallInd { .. } | MInst::CallIndMem { .. }
             | MInst::RawCall { .. }
             | MInst::Asm { .. }
             | MInst::Invoke { .. }
@@ -590,7 +590,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::AluMemReg { mem, .. }
             | MInst::ImulMemImm { mem, .. }
             | MInst::CmpMemImm { mem, .. }
-            | MInst::CmpMem { mem, .. }
+            | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
             | MInst::FCmpMem { mem, .. }
             | MInst::TestMem { mem, .. }
             | MInst::TestMemImm { mem, .. }
@@ -616,7 +616,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Xchg { mem, .. }
             | MInst::AtomicRmwLoop { mem, .. }
             | MInst::Prefetch { mem, .. }
-                if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. }) =>
+                if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_)) =>
             {
                 return false;
             }
@@ -690,7 +690,7 @@ pub(super) fn plan(
         for i in entry_mb.start..entry_mb.end {
             match lc.insts[i as usize] {
                 MInst::Call { .. }
-                | MInst::CallInd { .. }
+                | MInst::CallInd { .. } | MInst::CallIndMem { .. }
                 | MInst::RawCall { .. }
                 | MInst::Asm { .. }
                 | MInst::Invoke { .. }
@@ -706,7 +706,7 @@ pub(super) fn plan(
                 | MInst::AluMemReg { mem, .. }
                 | MInst::ImulMemImm { mem, .. }
                 | MInst::CmpMemImm { mem, .. }
-                | MInst::CmpMem { mem, .. }
+                | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
                 | MInst::FCmpMem { mem, .. }
                 | MInst::TestMem { mem, .. }
                 | MInst::TestMemImm { mem, .. }
@@ -732,7 +732,7 @@ pub(super) fn plan(
                 | MInst::Xchg { mem, .. }
                 | MInst::AtomicRmwLoop { mem, .. }
                 | MInst::Prefetch { mem, .. }
-                    if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. }) =>
+                    if matches!(mem, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::Spill(_)) =>
                 {
                     return None;
                 }

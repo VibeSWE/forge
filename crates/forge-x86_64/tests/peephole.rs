@@ -31,8 +31,9 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
-/// Scalar 64-bit constant stores: `mov qword ptr [..], imm32` (`48 c7`) or
-/// cached-zero `mov qword ptr [..], r11` (`4c 89` with ModRM reg=3, mod!=3).
+/// Scalar 64-bit constant/zero-reg stores: `mov qword ptr [..], imm32` (`48 c7`),
+/// cached-zero `mov qword ptr [..], r11` (`4c 89` reg=3), or known-zero GPR
+/// `mov qword ptr [..], r0..r7` (`48 89` mod!=3).
 fn imm_q_stores(f: &CompiledFunction) -> usize {
     let imm = count(&f.code, &[0x48, 0xc7]);
     let r11 = f
@@ -40,7 +41,12 @@ fn imm_q_stores(f: &CompiledFunction) -> usize {
         .windows(3)
         .filter(|w| w[0] == 0x4c && w[1] == 0x89 && (w[2] & 0xc0) != 0xc0 && ((w[2] >> 3) & 7) == 3)
         .count();
-    imm + r11
+    let zreg = f
+        .code
+        .windows(3)
+        .filter(|w| w[0] == 0x48 && w[1] == 0x89 && (w[2] & 0xc0) != 0xc0)
+        .count();
+    imm + r11 + zreg
 }
 /// `movups [..], xmm` (also the tail of `movss` / `movsd` stores).
 fn sse_stores(f: &CompiledFunction) -> usize {
@@ -342,7 +348,7 @@ fn volatile_and_atomic_zero_stores_keep_their_width() {
     let volatile = on_buffer(" store volatile z, p+8\n store volatile z, p+16\n store z, p+32\n store z, p+40\n return z\n");
     assert_eq!((sse_stores(&volatile), xorps(&volatile)), (1, 1), "{:02x?}", volatile.code);
     let barrier = on_buffer(" store z, p+8\n store volatile z, p+32\n store z, p+16\n return z\n");
-    assert_eq!((imm_q_stores(&barrier), sse_stores(&barrier)), (2, 0), "{:02x?}", barrier.code);
+    assert_eq!((imm_q_stores(&barrier), sse_stores(&barrier)), (3, 0), "{:02x?}", barrier.code);
     let atomic = on_buffer(" k = iconst.i64 8\n a = iadd p, k\n b = iadd a, k\n atomic_store relaxed z, a\n atomic_store relaxed z, b\n return z\n");
     assert_eq!((sse_stores(&atomic), xorps(&atomic)), (0, 0), "{:02x?}", atomic.code);
     run(
@@ -506,15 +512,19 @@ fn adding_an_unsigned_comparison_preserves_carry_operand_order() {
 fn a_zero_extension_only_tested_tests_the_narrow_register() {
     // (narrow type, compare, constant, the `movzx` goes, model)
     type Model = fn(u64) -> bool;
-    let cases: [(&str, &str, u64, bool, Model); 7] = [
+    let cases: [(&str, &str, i64, bool, Model); 9] = [
         ("i8", "eq", 0, true, |x| x as u8 == 0),
         ("i8", "ne", 0, true, |x| x as u8 != 0),
         ("i8", "ult", 200, true, |x| (x as u8) < 200),
         ("i8", "ugt", 0x7f, true, |x| x as u8 > 0x7f),
         ("i16", "uge", 0x8000, true, |x| x as u16 >= 0x8000),
-        // Signed readers see SF and OF, which differ between the widths.
-        ("i8", "slt", 100, false, |x| ((x as u8) as i32) < 100),
-        ("i8", "sgt", 0, false, |x| ((x as u8) as i32) > 0),
+        // Signed compare on uext(u8) against `0..=255` narrows to unsigned compare
+        // (`wave8_narrow_forward_and_bits.lean` §1.2).
+        ("i8", "slt", 100, true, |x| ((x as u8) as i32) < 100),
+        ("i8", "sgt", 0, true, |x| ((x as u8) as i32) > 0),
+        // Out-of-range immediate for `u8`: `movzx` stays.
+        ("i8", "slt", 300, false, |x| ((x as u8) as i32) < 300),
+        ("i8", "sgt", -1, false, |x| ((x as u8) as i32) > -1),
     ];
     let mut funcs = Vec::new();
     for (ty, cc, k, narrow, model) in cases {
@@ -3259,4 +3269,1469 @@ block0(c: i64, x: f64, y: f64):
     // `x` is already in `xmm0` (`rm`); `rd` reuses `xmm0`, so only ONE `movaps` (`0f 28`) is emitted!
     let movaps_count = cf.code.windows(2).filter(|w| *w == [0x0f, 0x28]).count();
     assert_eq!(movaps_count, 1, "expected 1 movaps when FCmov reuses rm (xmm0): {:02x?}", cf.code);
+}
+
+#[test]
+fn wave7_spill_zero_psadbw_and_bitwidth_opts() {
+    // 1. Wave 7.5: `test $-8, x; je/jne` rewrites to 4-byte `cmp $7, x; jbe/ja` (48 83 f? 07).
+    let neg_mask_ir = r#"
+func @test_neg8(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 -8
+  z = iconst.i64 0
+  a = band x, m
+  c = icmp eq a, z
+  r = select c, y, x
+  return r
+}
+"#;
+    let cf_mask = compile(neg_mask_ir);
+    assert!(
+        cf_mask.code.windows(4).any(|w| w[0] == 0x48 && w[1] == 0x83 && (w[2] & 0xf8) == 0xf8 && w[3] == 7),
+        "expected 4-byte `cmp r64, 7` from `test r64, -8`: {:02x?}",
+        cf_mask.code
+    );
+    assert!(
+        !cf_mask.code.windows(3).any(|w| w == [0x48, 0xf7, 0xc7]),
+        "7-byte `test rdi, -8` should be folded away: {:02x?}",
+        cf_mask.code
+    );
+
+    // 2. Wave 7.4: block-param bit-width fixed-point eliminates redundant `uext` (`mov r32, r32`).
+    let phi_u32_ir = r#"
+func @phi_u32(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  m = iconst.i64 255
+  z = iconst.i64 0
+  c = icmp ne a, z
+  brif c, block1, block2
+block1:
+  x1 = band a, m
+  jump block3(x1)
+block2:
+  x2 = band b, m
+  jump block3(x2)
+block3(p: i64):
+  t = trunc.i32 p
+  r = uext.i64 t
+  return r
+}
+"#;
+    let cf_phi = compile(phi_u32_ir);
+    // Neither `mov eax, eax` (`8b c0` / `89 c0`) nor `movzx` (`0f b6`) needed on return.
+    assert!(
+        !cf_phi.code.windows(2).any(|w| w == [0x8b, 0xc0] || w == [0x89, 0xc0]),
+        "redundant 32-bit self-zext after u8 block-param join should be elided: {:02x?}",
+        cf_phi.code
+    );
+
+    // 3. Wave 7.4 soundness: loop-carried `p = p + 1` MUST widen to 64 and NOT drop `uext`!
+    let loop_u32_ir = r#"
+func @loop_widen(i64, i64) -> i64 export {
+block0(n: i64, _y: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(p: i64):
+  c = icmp ult p, n
+  brif c, block2, block3
+block2:
+  one = iconst.i64 1
+  p2 = iadd p, one
+  jump block1(p2)
+block3:
+  t = trunc.i8 p
+  r = uext.i64 t
+  return r
+}
+"#;
+    let cf_loop = compile(loop_u32_ir);
+
+    // 4. Wave 7.2: zero_regs reuse for live-flag zero materialization & stores.
+    let zreg_ir = r#"
+func @zreg_store(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  z = iconst.i64 0
+  store z, p+0
+  store z, p+16
+  k = iconst.i64 42
+  c = icmp eq x, k
+  r = select c, z, x
+  return r
+}
+"#;
+    let cf_zreg = compile(zreg_ir);
+
+    // Execute compiled code against boundary inputs (including loop > 256 for widening soundness!).
+    let mask_cases: Vec<(u64, u64, u64)> = [0u64, 1, 7, 8, 9, 15, 16, u64::MAX, 1u64 << 63]
+        .into_iter()
+        .map(|x| (x, 999, if (x & !7u64) == 0 { 999 } else { x }))
+        .collect();
+    let phi_cases = vec![
+        (0u64, 0x1234_5678_9abc_def0, 0xf0),
+        (1, 0, 1),
+        (0x1ff, 0x2aa, 0xff),
+    ];
+    let loop_cases = vec![
+        (0u64, 0, 0),
+        (7, 0, 7),
+        (255, 0, 255),
+        (256, 0, 0),
+        (300, 0, 44),
+    ];
+    run(
+        "wave7",
+        &[
+            (&cf_mask, Run::Values(mask_cases)),
+            (&cf_phi, Run::Values(phi_cases)),
+            (&cf_loop, Run::Values(loop_cases)),
+            (&cf_zreg, Run::Buffer(buffer(&[(0, 0), (2, 0)]), None)),
+        ],
+    );
+}
+
+#[test]
+fn wave8_narrow_forward_bits_and_store_zero() {
+    // 1. Wave 8.1a: single-arm i8 switch fuses Load directly into `cmpb $imm, [mem]` (no `movzbl`).
+    let sw_ir = r#"
+func @sw_u8(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  b = load.i8 p+0
+  switch b, block2 [255: block1]
+block1:
+  r1 = iconst.i64 101
+  return r1
+block2:
+  r2 = iconst.i64 202
+  return r2
+}
+"#;
+    let cf_sw = compile(sw_ir);
+    assert_eq!(
+        count(&cf_sw.code, &[0x0f, 0xb6]),
+        0,
+        "single-arm i8 switch load should fuse into cmpb [mem], $255 without movzbl: {:02x?}",
+        cf_sw.code
+    );
+
+    // 2. Wave 8.1b: `icmp slt/sge uext.i32(load.i8), 200` fuses into `cmpb $200, [mem]` + unsigned jb/jae.
+    let uext_mem_ir = r#"
+func @uext_mem_slt(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  b = load.i8 p+0
+  z = uext.i32 b
+  k = iconst.i32 200
+  c = icmp slt z, k
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cf_uext_mem = compile(uext_mem_ir);
+    assert_eq!(
+        count(&cf_uext_mem.code, &[0x0f, 0xb6]),
+        0,
+        "uext(load.i8) slt 200 should fuse into cmpb [mem], $200 without movzbl: {:02x?}",
+        cf_uext_mem.code
+    );
+
+    // 3. Wave 8.3: `setcc` on a register already known u8 (from `load.i8` / `movzbl`) skips trailing `movzbl`.
+    let setcc_u8_ir = r#"
+func @setcc_on_u8(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  x = trunc.i8 a
+  z = uext.i32 x
+  k = iconst.i32 255
+  c = icmp eq z, k
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cf_setcc_u8 = compile(setcc_u8_ir);
+
+    // 4. Wave 8.4: `store.i64 0, [p]; return 0` hoists `xor eax, eax` before `mov [p], rax` (no `movq $0, [p]`).
+    let stz_ir = r#"
+func @store_zero_ret_zero(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  z = iconst.i64 0
+  store z, p+0
+  return z
+}
+"#;
+    let cf_stz = compile(stz_ir);
+    assert!(
+        !cf_stz.code.windows(3).any(|w| w == [0x48, 0xc7, 0x07]),
+        "store 0 followed by return 0 should hoist `xor eax, eax` instead of `movq $0, (%rdi)`: {:02x?}",
+        cf_stz.code
+    );
+
+    // Execute all compiled functions on hardware across edge inputs (0, 127, 128, 199, 200, 255).
+    let sw_cases: Vec<(u64, u64, u64)> = [0u64, 1, 127, 128, 254, 255, 0xdead_00ff, 0xdead_00fe]
+        .into_iter()
+        .map(|x| (x, 0, if (x as u8) == 255 { 101 } else { 202 }))
+        .collect();
+    let uext_mem_cases: Vec<(u64, u64, u64)> = [0u64, 1, 127, 128, 199, 200, 201, 255, 0xdead_00c7, 0xdead_00c8]
+        .into_iter()
+        .map(|x| (x, 0, u64::from((x as u8) < 200)))
+        .collect();
+    let setcc_cases: Vec<(u64, u64, u64)> = [0u64, 1, 127, 128, 254, 255, 0x1ff, 0xdead_00ff, 0xdead_00fe]
+        .into_iter()
+        .map(|x| (x, 0, u64::from((x as u8) == 255)))
+        .collect();
+    run(
+        "wave8",
+        &[
+            (&cf_sw, Run::MemValues(sw_cases)),
+            (&cf_uext_mem, Run::MemValues(uext_mem_cases)),
+            (&cf_setcc_u8, Run::Values(setcc_cases)),
+            (&cf_stz, Run::Buffer(buffer(&[(0, 0)]), Some(0))),
+        ],
+    );
+}
+
+#[test]
+fn wave9_bt_hoist_fallthrough_and_const_reuse() {
+    // 1. Wave 9.1: `((x >> k) & 1) != 0` and `(x & (1 << k)) != 0` lower to `bt` (`0f a3`),
+    //    without `shr`/`shrx` + `test $1`.
+    let bt_ushr_ir = r#"
+func @bt_ushr(i64, i64) -> i64 export {
+block0(x: i64, k: i64):
+  s = ushr x, k
+  one = iconst.i64 1
+  m = band s, one
+  z = iconst.i64 0
+  c = icmp ne m, z
+  brif c, block1, block2
+block1:
+  r1 = iconst.i64 111
+  return r1
+block2:
+  r2 = iconst.i64 222
+  return r2
+}
+"#;
+    let cf_bt_ushr = compile(bt_ushr_ir);
+    assert!(
+        cf_bt_ushr.code.windows(2).any(|w| w == [0x0f, 0xa3]),
+        "((x >> k) & 1) != 0 should emit `bt` (`0f a3`): {:02x?}",
+        cf_bt_ushr.code
+    );
+
+    let bt_shl_ir = r#"
+func @bt_shl(i64, i64) -> i64 export {
+block0(x: i64, k: i64):
+  one = iconst.i64 1
+  mask = ishl one, k
+  m = band x, mask
+  brif m, block1, block2
+block1:
+  r1 = iconst.i64 111
+  return r1
+block2:
+  r2 = iconst.i64 222
+  return r2
+}
+"#;
+    let cf_bt_shl = compile(bt_shl_ir);
+    assert!(
+        cf_bt_shl.code.windows(2).any(|w| w == [0x0f, 0xa3]),
+        "(x & (1 << k)) != 0 should emit `bt` (`0f a3`): {:02x?}",
+        cf_bt_shl.code
+    );
+
+    // 2. Wave 9.2: saturating-sub / cmov-zero hoists `xor z, z` before `cmp`/`sub`
+    //    instead of emitting 5-6B `mov $0, z32` (`b8..bf 00 00 00 00`) after `cmp`.
+    let cmov_zero_ir = r#"
+func @cmov_zero(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k = iconst.i64 6
+  z = iconst.i64 0
+  c = icmp ugt a, k
+  r = select c, z, b
+  return r
+}
+"#;
+    let cf_cmov_zero = compile(cmov_zero_ir);
+    assert!(
+        !cf_cmov_zero.code.windows(5).any(|w| (0xb8..=0xbf).contains(&w[0]) && w[1..5] == [0, 0, 0, 0]),
+        "cmov-zero should hoist `xor` before `cmp` instead of 5B `mov $0, r32`: {:02x?}",
+        cf_cmov_zero.code
+    );
+
+    // 3. Wave 9.3: three-way compare across single-predecessor fallthrough elides the duplicate `cmp`.
+    let cmp3_ir = r#"
+func @cmp3_ft(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c1 = icmp ult a, b
+  brif c1, block1, block2
+block1:
+  r1 = iconst.i64 10
+  return r1
+block2:
+  c2 = icmp eq a, b
+  brif c2, block3, block4
+block3:
+  r2 = iconst.i64 20
+  return r2
+block4:
+  r3 = iconst.i64 30
+  return r3
+}
+"#;
+    let cf_cmp3 = compile(cmp3_ir);
+    // `cmp %rsi, %rdi` (`48 39 f7` or `48 3b fe`) should appear only ONCE across block0 -> block2!
+    let cmp_count = count(&cf_cmp3.code, &[0x48, 0x39, 0xf7]) + count(&cf_cmp3.code, &[0x48, 0x3b, 0xfe]);
+    assert_eq!(
+        cmp_count, 1,
+        "duplicate `cmp` across unique-predecessor fallthrough should be elided: {:02x?}",
+        cf_cmp3.code
+    );
+
+    // 4. Wave 9.4: repeated non-zero 64-bit constant stores reuse cached GPR constant.
+    let const_store_ir = r#"
+func @const_reuse(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  k = iconst.i64 0x123456789abcdef0
+  store k, p+0
+  store k, p+8
+  return k
+}
+"#;
+    let cf_const = compile(const_store_ir);
+
+    // Execute all compiled functions on hardware across edge inputs!
+    let bt_cases: Vec<(u64, u64, u64)> = [
+        (0u64, 0u64),
+        (1, 0),
+        (1, 1),
+        (1u64 << 63, 63),
+        (1u64 << 63, 127), // k >= 64 wraps mod 64
+        (0x8000_0001_0000_0004, 2),
+        (0x8000_0001_0000_0004, 32),
+        (0x8000_0001_0000_0004, 33),
+        (0x8000_0001_0000_0004, 63),
+    ]
+    .into_iter()
+    .map(|(x, k)| (x, k, if ((x >> (k & 63)) & 1) != 0 { 111 } else { 222 }))
+    .collect();
+
+    let cmov_cases: Vec<(u64, u64, u64)> = [(0, 42), (6, 42), (7, 42), (u64::MAX, 99)]
+        .into_iter()
+        .map(|(a, b)| (a, b, if a > 6 { 0 } else { b }))
+        .collect();
+
+    let cmp3_cases: Vec<(u64, u64, u64)> = [(0, 1), (1, 1), (2, 1), (u64::MAX, 0), (u64::MAX, u64::MAX)]
+        .into_iter()
+        .map(|(a, b)| (a, b, if a < b { 10 } else if a == b { 20 } else { 30 }))
+        .collect();
+
+    run(
+        "wave9",
+        &[
+            (&cf_bt_ushr, Run::Values(bt_cases.clone())),
+            (&cf_bt_shl, Run::Values(bt_cases)),
+            (&cf_cmov_zero, Run::Values(cmov_cases)),
+            (&cf_cmp3, Run::Values(cmp3_cases)),
+            (
+                &cf_const,
+                Run::Buffer(
+                    buffer(&[(0, 0x123456789abcdef0), (1, 0x123456789abcdef0)]),
+                    Some(0x123456789abcdef0),
+                ),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn wave10_entry_test_continuity_cmov_u8_and_copy_fold() {
+    // 1. Wave 10.1: non-inlined 2-inst `[Cmp, CondBr]` entry-test block still
+    //    propagates `last_flags` across unique-predecessor edges, eliding the
+    //    duplicate `cmp` in the child block!
+    let chain_ir = r#"
+func @chain_cmp(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  zero = iconst.i64 0
+  c0 = icmp eq a, zero
+  brif c0, block1, block2
+block1:
+  r0 = iconst.i64 100
+  return r0
+block2:
+  ; 2-inst `[Cmp, CondBr]` block NOT inlined by any `Jump`:
+  c1 = icmp ult a, b
+  brif c1, block3, block4
+block3:
+  r1 = iconst.i64 10
+  return r1
+block4:
+  c2 = icmp eq a, b
+  brif c2, block5, block6
+block5:
+  r2 = iconst.i64 20
+  return r2
+block6:
+  r3 = iconst.i64 30
+  return r3
+}
+"#;
+    let cf_chain = compile(chain_ir);
+    // `cmp %rsi, %rdi` (`48 39 f7` or `48 3b fe`) must appear only ONCE across block2 -> block4!
+    let cmp_cnt = count(&cf_chain.code, &[0x48, 0x39, 0xf7]) + count(&cf_chain.code, &[0x48, 0x3b, 0xfe]);
+    assert_eq!(
+        cmp_cnt, 1,
+        "non-inlined 2-inst [Cmp, CondBr] block must propagate last_flags to unique child: {:02x?}",
+        cf_chain.code
+    );
+
+    // 2. Wave 10.3: `setbe` + `test esi, esi; cmove esi, eax` + `zext i8 -> i64`
+    //    must elide the trailing `movzbl` while matching exact hardware semantics.
+    let cmov_u8_ir = r#"
+func @cmov_u8(i64, i64) -> i64 export {
+block0(limit: i64, val: i64):
+  l32 = trunc.i32 limit
+  v32 = trunc.i32 val
+  le = icmp ule v32, l32
+  le8 = uext.i32 le
+  z32 = iconst.i32 0
+  is_z = icmp eq v32, z32
+  sel = select is_z, v32, le8
+  b = trunc.i8 sel
+  res = uext.i64 b
+  return res
+}
+"#;
+    let cf_cmov_u8 = compile(cmov_u8_ir);
+
+    // 3. Wave 10.3: `shr u64, 56` + `xor 1` + `uext.i64 (trunc.i8)` must keep `u8_regs`
+    //    and execute identically across edge 64-bit inputs (including high bits set).
+    let shr_xor_ir = r#"
+func @shr_xor_u8(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  k56 = iconst.i64 56
+  top = ushr x, k56
+  one = iconst.i64 1
+  flipped = bxor top, one
+  b = trunc.i8 flipped
+  res = uext.i64 b
+  return res
+}
+"#;
+    let cf_shr_xor = compile(shr_xor_ir);
+    // No `movzbl` (`0f b6`) needed after `shr $56; xor $1`!
+    assert_eq!(
+        count(&cf_shr_xor.code, &[0x0f, 0xb6]),
+        0,
+        "redundant movzbl after `shr $56; xor $1` should be elided: {:02x?}",
+        cf_shr_xor.code
+    );
+
+    let chain_cases: Vec<(u64, u64, u64)> = [
+        (0, 0),
+        (0, 5),
+        (1, 5),
+        (5, 5),
+        (9, 5),
+        (u64::MAX, 1),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .map(|(a, b)| {
+        let want = if a == 0 {
+            100
+        } else if a < b {
+            10
+        } else if a == b {
+            20
+        } else {
+            30
+        };
+        (a, b, want)
+    })
+    .collect();
+
+    let cmov_u8_cases: Vec<(u64, u64, u64)> = [
+        (10, 0),
+        (10, 0xFFFF_FFFF_0000_0000),
+        (10, 5),
+        (10, 10),
+        (10, 11),
+        (0, 0),
+        (0, 1),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .map(|(lim, val)| {
+        let l = lim as u32;
+        let v = val as u32;
+        let want = if v == 0 { 0 } else if v <= l { 1 } else { 0 };
+        (lim, val, want)
+    })
+    .collect();
+
+    let shr_xor_cases: Vec<(u64, u64, u64)> = [
+        0u64,
+        1,
+        0x00FF_FFFF_FFFF_FFFF,
+        0x0100_0000_0000_0000,
+        0xAA12_3456_789A_BCDE,
+        0xFF00_0000_0000_0000,
+        u64::MAX,
+    ]
+    .into_iter()
+    .map(|x| (x, 0, ((x >> 56) ^ 1) & 0xFF))
+    .collect();
+
+    run(
+        "wave10",
+        &[
+            (&cf_chain, Run::Values(chain_cases)),
+            (&cf_cmov_u8, Run::Values(cmov_u8_cases)),
+            (&cf_shr_xor, Run::Values(shr_xor_cases)),
+        ],
+    );
+}
+
+#[test]
+fn wave11_bitmut_memconst_and_edit_fwd() {
+    // 1. Wave 11.4: 64-bit single-bit `or`/`and`/`xor` and `add`/`sub i64::MIN`
+    //    lower to 5B `bts`/`btr`/`btc r64, imm8` without 10B `movabs`!
+    let bts_ir = r#"
+func @bts40(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x0000010000000000
+  r = bor x, m
+  return r
+}
+"#;
+    let btr_ir = r#"
+func @btr63(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x7fffffffffffffff
+  r = band x, m
+  return r
+}
+"#;
+    let btc_xor_ir = r#"
+func @btc55(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x0080000000000000
+  r = bxor x, m
+  return r
+}
+"#;
+    let btc_add_ir = r#"
+func @btc_add_min(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 -9223372036854775808
+  r = iadd x, m
+  return r
+}
+"#;
+    let btc_sub_ir = r#"
+func @btc_sub_min(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 -9223372036854775808
+  r = isub x, m
+  return r
+}
+"#;
+    // Negative check: `add (1 << 62)` MUST NOT lower to `btc 62` (carry propagates into bit 63!).
+    let add62_ir = r#"
+func @add_bit62(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  m = iconst.i64 0x4000000000000000
+  r = iadd x, m
+  return r
+}
+"#;
+    let cf_bts = compile(bts_ir);
+    let cf_btr = compile(btr_ir);
+    let cf_btc_xor = compile(btc_xor_ir);
+    let cf_btc_add = compile(btc_add_ir);
+    let cf_btc_sub = compile(btc_sub_ir);
+    let cf_add62 = compile(add62_ir);
+
+    for (name, cf) in [
+        ("bts40", &cf_bts),
+        ("btr63", &cf_btr),
+        ("btc55", &cf_btc_xor),
+        ("btc_add", &cf_btc_add),
+        ("btc_sub", &cf_btc_sub),
+    ] {
+        assert!(
+            count(&cf.code, &[0x0f, 0xba]) >= 1,
+            "{name} must emit 0F BA bts/btr/btc: {:02x?}",
+            cf.code
+        );
+    }
+    assert_eq!(
+        count(&cf_add62.code, &[0x0f, 0xba]),
+        0,
+        "add (1 << 62) must NOT lower to btc 62: {:02x?}",
+        cf_add62.code
+    );
+
+    // 2. Wave 11.2: `cmpq $0, [mem]` reuses known-zero GPR (`cmp %reg, [mem]`) with exact signed & unsigned flags.
+    let cmp_mem0_ir = r#"
+func @cmp_mem0(i64, i64) -> i64 export {
+block0(p: i64, _y: i64):
+  z = iconst.i64 0
+  store z, p+16
+  v = load.i64 p
+  lt = icmp slt v, z
+  brif lt, block1, block2
+block1:
+  r1 = iconst.i64 11
+  return r1
+block2:
+  eq = icmp eq v, z
+  brif eq, block3, block4
+block3:
+  r2 = iconst.i64 22
+  return r2
+block4:
+  r3 = iconst.i64 33
+  return r3
+}
+"#;
+    let cf_cmp_mem0 = compile(cmp_mem0_ir);
+
+    let vals = [
+        0u64,
+        1,
+        1u64 << 40,
+        1u64 << 55,
+        1u64 << 62,
+        1u64 << 63,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xDEAD_BEEF_CAFE_BABE,
+        u64::MAX,
+    ];
+    let mk = |f: fn(u64) -> u64| vals.iter().map(|&x| (x, 0u64, f(x))).collect::<Vec<_>>();
+
+    run(
+        "wave11",
+        &[
+            (&cf_bts, Run::Values(mk(|x| x | (1u64 << 40)))),
+            (&cf_btr, Run::Values(mk(|x| x & !(1u64 << 63)))),
+            (&cf_btc_xor, Run::Values(mk(|x| x ^ (1u64 << 55)))),
+            (&cf_btc_add, Run::Values(mk(|x| x.wrapping_add(1u64 << 63)))),
+            (&cf_btc_sub, Run::Values(mk(|x| x.wrapping_sub(1u64 << 63)))),
+            (&cf_add62, Run::Values(mk(|x| x.wrapping_add(1u64 << 62)))),
+            (&cf_cmp_mem0, Run::Buffer(buffer(&[(2, 0)]), Some(33))),
+        ],
+    );
+}
+
+/// Wave 12 hardware-executed tests:
+/// 1. Multi-return (3-value and 5-value) functions with an 8-byte stack local (`fr.locals == 8`)
+///    must NEVER clobber `INT_RETS[2] = RCX` in the epilogue (Parseable `FORGE_PGO_USE` fix).
+/// 2. Memory-indirect non-tail calls (`CallIndMem`, `call qword ptr [mem]`) fold single-use
+///    same-color loads and refuse to fold across an intervening aliased store.
+#[test]
+fn wave12_pgo_epilogue_and_callindmem_hardware() {
+    // 1. 3-return-value non-leaf helper with 2 callee-saved regs and 0 locals, forcing
+    //    `fr.locals == 8` alignment padding (exact shape of Parseable's `Builder::build.cold.0`!).
+    //    Before Wave 12.1, its epilogue emitted `pop rcx` (0x59) and clobbered `INT_RETS[2] = RCX`!
+    let multi_ret3_nonleaf_ir = r#"
+func @bump(i64) -> i64 local noinline {
+block0(x: i64):
+  k7 = iconst.i64 7
+  y = iadd x, k7
+  return y
+}
+func @callee3_nonleaf(i64, i64) -> i64, i64, i64 local noinline {
+block0(x: i64, z: i64):
+  y = call @bump(x)
+  w = call @bump(z)
+  a = iadd y, x
+  b = iadd w, z
+  k16 = iconst.i64 16
+  c = iadd x, k16
+  return a, b, c
+}
+func @caller3_nonleaf(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  r0, r1, r2 = call @callee3_nonleaf(x, y)
+  k10 = iconst.i64 10
+  k100 = iconst.i64 100
+  t1 = imul r1, k10
+  t2 = imul r2, k100
+  s1 = iadd r0, t1
+  s2 = iadd s1, t2
+  return s2
+}
+"#;
+    let module = forge_ir::parse::parse_module(multi_ret3_nonleaf_ir).expect("parse multi_ret3_nonleaf");
+    forge_ir::verify::verify_module(&module).expect("verify multi_ret3_nonleaf");
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let mut compiled = Vec::new();
+    for (id, body) in module.defined_funcs() {
+        let name = module.decls.func(id).name.clone();
+        let cf = isa.compile_function(&module.decls, body, &mut Default::default()).expect("compile");
+        if name == "callee3_nonleaf" {
+            // Confirm `callee3_nonleaf` emits `pop rdi` (0x5f), NEVER `pop rcx` (0x59) before `pop/ret`!
+            assert!(
+                !cf.code.windows(2).any(|w| w == [0x59, 0x5b] || w == [0x59, 0x5d] || w == [0x59, 0xc3]),
+                "callee3_nonleaf must NOT emit `pop rcx` before pop/ret: {:02x?}",
+                cf.code
+            );
+            assert!(
+                cf.code.contains(&0x5f),
+                "callee3_nonleaf with 8-byte stack local must emit `pop rdi` (0x5f): {:02x?}",
+                cf.code
+            );
+        }
+        compiled.push((name, cf));
+    }
+
+    // 2. `CallIndMem`: load function pointer from vtable `[rdi + 24]` and call non-tail;
+    //    must emit `ff 5? 18` (`call qword ptr [reg + 0x18]`).
+    let call_ind_mem_ir = r#"
+func @vtable_dispatch(i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(vtable: i64, arg: i64):
+  fp = load.i64 vtable+24
+  r = call_indirect sig0, fp(arg)
+  k5 = iconst.i64 5
+  out = iadd r, k5
+  return out
+}
+"#;
+    let cf_vtable = compile(call_ind_mem_ir);
+    assert!(
+        cf_vtable.code.windows(3).any(|w| w[0] == 0xFF && (w[1] & 0xF8) == 0x50 && w[2] == 0x18),
+        "vtable_dispatch must emit `call qword ptr [reg + 0x18]` (ff 5x 18): {:02x?}",
+        cf_vtable.code
+    );
+
+    // Negative aliasing test: store to `vtable+24` between load and call MUST NOT fold into `CallIndMem`!
+    let call_ind_alias_ir = r#"
+func @vtable_alias(i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(vtable: i64, arg: i64):
+  fp = load.i64 vtable+24
+  z = iconst.i64 0
+  store z, vtable+24
+  r = call_indirect sig0, fp(arg)
+  k5 = iconst.i64 5
+  out = iadd r, k5
+  return out
+}
+"#;
+    let cf_alias = compile(call_ind_alias_ir);
+    assert!(
+        !cf_alias.code.windows(3).any(|w| w[0] == 0xFF && (w[1] & 0xF8) == 0x50 && w[2] == 0x18),
+        "vtable_alias with intervening store must NOT fold into `call [reg + 0x18]`: {:02x?}",
+        cf_alias.code
+    );
+
+    // 3. Hardware-execute BOTH `caller3_nonleaf` (verifying `RCX` 3rd return value survives
+    //    `fr.locals == 8` epilogue) AND `vtable_dispatch` + `vtable_alias` on real x86-64!
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("forge_w12_hw_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let asm_path = dir.join("w12.s");
+    let c_path = dir.join("driver.c");
+    let bin_path = dir.join("driver");
+
+    let mut asm = String::from(".text\n");
+    let emit_fn = |asm: &mut String, name: &str, cf: &CompiledFunction, decls: Option<&forge_ir::Module>| {
+        writeln!(asm, ".p2align 4\n.globl {name}\n{name}:").unwrap();
+        let mut reloc_at: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        if let Some(m) = decls {
+            for r in &cf.relocs {
+                if let forge_codegen::RelocTarget::Func(fid) = r.target {
+                    reloc_at.insert(r.offset, m.decls.func(fid).name.clone());
+                }
+            }
+        }
+        let mut pos = 0usize;
+        while pos < cf.code.len() {
+            if let Some(target) = reloc_at.get(&(pos as u32)) {
+                writeln!(asm, "  .long {target} - . - 4").unwrap();
+                pos += 4;
+            } else {
+                writeln!(asm, "  .byte 0x{:02x}", cf.code[pos]).unwrap();
+                pos += 1;
+            }
+        }
+    };
+    for (name, cf) in &compiled {
+        emit_fn(&mut asm, name, cf, Some(&module));
+    }
+    emit_fn(&mut asm, "vtable_dispatch", &cf_vtable, None);
+    emit_fn(&mut asm, "vtable_alias", &cf_alias, None);
+    std::fs::write(&asm_path, &asm).unwrap();
+    std::fs::write(
+        &c_path,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+static uint64_t times3(uint64_t x) { return x * 3 + 1; }
+extern uint64_t caller3_nonleaf(uint64_t x, uint64_t y);
+extern uint64_t vtable_dispatch(uint64_t vtable, uint64_t arg);
+extern uint64_t vtable_alias(uint64_t vtable, uint64_t arg);
+int main(void) {
+    for (uint64_t x = 0; x < 20; x++) {
+        uint64_t got = caller3_nonleaf(x, x + 3);
+        uint64_t exp = (2 * x + 7) + 10 * (2 * (x + 3) + 7) + 100 * (x + 16);
+        if (got != exp) {
+            fprintf(stderr, "RET3 MISMATCH x=%llu got=%llu exp=%llu\n", (unsigned long long)x, (unsigned long long)got, (unsigned long long)exp);
+            return 1;
+        }
+        uint64_t vt[4] = {0, 0, 0, (uint64_t)(uintptr_t)times3};
+        uint64_t g1 = vtable_dispatch((uint64_t)(uintptr_t)vt, x);
+        if (g1 != x * 3 + 6) {
+            fprintf(stderr, "VTABLE MISMATCH x=%llu got=%llu\n", (unsigned long long)x, (unsigned long long)g1);
+            return 2;
+        }
+        uint64_t g2 = vtable_alias((uint64_t)(uintptr_t)vt, x);
+        if (g2 != x * 3 + 6 || vt[3] != 0) {
+            fprintf(stderr, "ALIAS MISMATCH x=%llu got=%llu vt3=%llu\n", (unsigned long long)x, (unsigned long long)g2, (unsigned long long)vt[3]);
+            return 3;
+        }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let status = Command::new("cc")
+        .args([c_path.to_str().unwrap(), asm_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .status()
+        .expect("cc link");
+    assert!(status.success(), "cc link failed");
+    let run_status = Command::new(&bin_path).status().expect("run driver");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run_status.success(), "Wave 12 hardware execution FAILED!");
+}
+
+/// Wave 13 hardware-executed tests:
+/// 1. Reverse memory compare (`CmpMemRev`, `cmp [mem], rm` = `0x39 /r`) preserves exact
+///    signed & unsigned ordered predicates (`slt`/`sgt`/`ult`/`ugt`) when a spilled/loaded
+///    value is on the LHS of `icmp`.
+/// 2. Dead `Load + Test(p, p)` folds cleanly into `CmpMemImm(0)` with exact zero/sign flags.
+#[test]
+fn wave13_cmpmemrev_and_loadfold_hardware() {
+    // Load `a` from `[p]` and compare `a <u q` (unsigned) and `a <s q` (signed) across
+    // values spanning negative, zero, positive, and `u64::MAX`.
+    let cmp_ult_ir = r#"
+func @cmp_mem_ult(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  a = load.i64 p
+  c = icmp ult a, q
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cmp_slt_ir = r#"
+func @cmp_mem_slt(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  a = load.i64 p
+  c = icmp slt a, q
+  r = uext.i64 c
+  return r
+}
+"#;
+    let cf_ult = compile(cmp_ult_ir);
+    let cf_slt = compile(cmp_slt_ir);
+    assert!(!cf_ult.code.is_empty() && !cf_slt.code.is_empty());
+
+    // Exhaustively verify ordered predicates (`ult`, `ugt`, `slt`, `sgt`) AND `test(v, v) == 0`
+    // on a loaded stack slot across 49 `(a, b)` edge-case pairs on real x86-64 hardware.
+    let cmp_pair_ir = r#"
+func @cmp_pair(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(a: i64, b: i64):
+  sp = stack_addr ss0
+  store a, sp
+  v = load.i64 sp
+  u1 = icmp ult v, b
+  u2 = icmp ugt v, b
+  s1 = icmp slt v, b
+  s2 = icmp sgt v, b
+  z = iconst.i64 0
+  eq0 = icmp eq v, z
+  e1 = uext.i64 u1
+  e2 = uext.i64 u2
+  e3 = uext.i64 s1
+  e4 = uext.i64 s2
+  e5 = uext.i64 eq0
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  k16 = iconst.i64 16
+  t2 = imul e2, k2
+  t3 = imul e3, k4
+  t4 = imul e4, k8
+  t5 = imul e5, k16
+  r1 = iadd e1, t2
+  r2 = iadd r1, t3
+  r3 = iadd r2, t4
+  r4 = iadd r3, t5
+  return r4
+}
+"#;
+    let cf_pair = compile(cmp_pair_ir);
+    let edge = [0u64, 1, 100, i64::MAX as u64, i64::MIN as u64, (-5i64) as u64, u64::MAX];
+    let mut cases = Vec::new();
+    for &a in &edge {
+        for &b in &edge {
+            let exp = u64::from(a < b)
+                + 2 * u64::from(a > b)
+                + 4 * u64::from((a as i64) < (b as i64))
+                + 8 * u64::from((a as i64) > (b as i64))
+                + 16 * u64::from(a == 0);
+            cases.push((a, b, exp));
+        }
+    }
+    run("wave13-pair", &[(&cf_pair, Run::Values(cases))]);
+}
+
+/// Wave 14 hardware-executed tests:
+/// 1. `Ext(U32Q) + Shl(32)` elides the redundant `mov r32, r32` and returns bit-exact
+///    results even when upper 32 bits of the input register contain garbage.
+/// 2. `Lea(base + d1)` folded into `[rd + d2]` produces exact memory loads/stores.
+#[test]
+fn wave14_extshl_and_leafold_hardware() {
+    let shl32_ir = r#"
+func @pack_hi32(i64, i64) -> i64 export {
+block0(x: i64, lo: i64):
+  t = trunc.i32 x
+  u = uext.i64 t
+  k32 = iconst.i64 32
+  hi = ishl u, k32
+  kff = iconst.i64 255
+  lom = band lo, kff
+  out = bor hi, lom
+  return out
+}
+"#;
+    let cf_shl32 = compile(shl32_ir);
+    // Must NOT emit a redundant `mov edi, edi` (`89 ff` / `8b ff`) before `shl $32`!
+    assert_eq!(count(&cf_shl32.code, &[0x89, 0xff]), 0, "redundant mov edi,edi before shl 32: {:02x?}", cf_shl32.code);
+    assert_eq!(count(&cf_shl32.code, &[0x8b, 0xff]), 0, "redundant mov edi,edi before shl 32: {:02x?}", cf_shl32.code);
+    let cases: Vec<(u64, u64, u64)> = [
+        (0xDEAD_BEEF_1234_5678u64, 0xABu64),
+        (0xFFFF_FFFF_8000_0001u64, 0xFFu64),
+        (0x1234_5678_0000_0000u64, 0x05u64),
+        (0u64, 0u64),
+    ]
+    .into_iter()
+    .map(|(x, lo)| (x, lo, ((x & 0xFFFF_FFFF) << 32) | (lo & 0xFF)))
+    .collect();
+    run("wave14-shl32", &[(&cf_shl32, Run::Values(cases))]);
+}
+
+/// Wave 15 hardware-executed tests:
+/// 1. `LoadOp::U8`/`U16` narrow `CmpImm` / `TestImm` / `Test self` folding preserves
+///    exact unsigned, equality, AND signed comparisons across boundary bytes (`0x00`, `0x7F`, `0x80`, `0xFF`).
+/// 2. Dead-destination retargeting & dead `MovImm` folding execute bit-exactly.
+#[test]
+fn wave15_narrow_u8_u16_cmp_and_retarget_hardware() {
+    let narrow_ir = r#"
+func @check_u8(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  ab = trunc.i8 a
+  store ab, p
+  v1 = load.i8 p
+  u1 = uext.i32 v1
+  k43 = iconst.i32 43
+  eq = icmp eq u1, k43
+  v2 = load.i8 p
+  u2 = uext.i32 v2
+  k128 = iconst.i32 128
+  ult = icmp ult u2, k128
+  v3 = load.i8 p
+  u3 = uext.i32 v3
+  slt = icmp slt u3, k128
+  v4 = load.i8 p
+  u4 = uext.i32 v4
+  k0 = iconst.i32 0
+  nz = icmp ne u4, k0
+  v5 = load.i8 p
+  u5 = uext.i32 v5
+  k64 = iconst.i32 64
+  m5 = band u5, k64
+  tb = icmp ne m5, k0
+  r1 = uext.i64 eq
+  r2 = uext.i64 ult
+  r3 = uext.i64 slt
+  r4 = uext.i64 nz
+  r5 = uext.i64 tb
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  k16 = iconst.i64 16
+  s2 = imul r2, k2
+  s3 = imul r3, k4
+  s4 = imul r4, k8
+  s5 = imul r5, k16
+  t1 = iadd r1, s2
+  t2 = iadd t1, s3
+  t3 = iadd t2, s4
+  t4 = iadd t3, s5
+  out = bxor t4, b
+  return out
+}
+"#;
+    let cf_u8 = compile(narrow_ir);
+    let bytes = [0u64, 1, 43, 64, 107, 127, 128, 192, 255];
+    let mut cases = Vec::new();
+    for &a in &bytes {
+        let bv = (a & 0xFF) as u32;
+        let exp = u64::from(bv == 43)
+            + 2 * u64::from(bv < 128)
+            + 4 * u64::from((bv as i32) < 128)
+            + 8 * u64::from(bv != 0)
+            + 16 * u64::from((bv & 64) != 0);
+        cases.push((a, 0x55, exp ^ 0x55));
+        cases.push((a | 0xDEAD_BEEF_0000_FF00, 0xAA, exp ^ 0xAA));
+    }
+    run("wave15-u8-narrow", &[(&cf_u8, Run::Values(cases))]);
+}
+
+/// Wave 16: algebraic identity ops (`x * 1`, `x + 0`, `x - 0`, `x | 0`, `x ^ 0`)
+/// surviving past late IR passes lower to coalescible `Mov`, emitting zero `shl $0`
+/// or `add/sub/or/xor $0` machine instructions.
+#[test]
+fn wave16_identity_mul_one_and_alu_zero_emit_no_noop_alu() {
+    let ir = r#"
+func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  k0 = iconst.i64 0
+  k1 = iconst.i64 1
+  t1 = imul a, k1
+  t2 = iadd t1, k0
+  t3 = isub t2, k0
+  t4 = bor t3, k0
+  t5 = bxor t4, k0
+  out = iadd t5, b
+  return out
+}
+"#;
+    let cf = compile(ir);
+    // Only `lea (%rdi,%rsi,1), %rax; ret` (or `add + mov + ret`) — <= 9 bytes, zero `shl $0` (c1 e0 00) or `add $0` (83 c0 00).
+    assert!(cf.code.len() <= 10, "expected coalesced identity ops, got {} bytes: {:02x?}", cf.code.len(), cf.code);
+    run(
+        "wave16-ident",
+        &[(
+            &cf,
+            Run::Values(vec![
+                (0, 0, 0),
+                (42, 100, 142),
+                (u64::MAX, 1, 0),
+                (0xDEAD_BEEF_CAFE_BABE, 0x1234_5678, 0xDEAD_BEEF_CAFE_BABEu64.wrapping_add(0x1234_5678)),
+            ]),
+        )],
+    );
+}
+
+/// Wave 17.3: cross-block `zero_xmms` propagation + AVX 3-op `vcvtsi2sd` elides
+/// the redundant loop-body `vxorps` on `U64ToF`/`IntToF` while keeping both
+/// `< 2^63` hot path and `>= 2^63` cold stub IEEE-754 bit-exact.
+#[test]
+fn wave17_avx_u64tof_reuses_cross_block_zero_xmm_and_matches_ieee754() {
+    let ir = r#"
+func @f(i64, i64) -> i64 export target_features "avx" {
+block0(base: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  f0 = fconst.f64 0x0
+  jump block1(z, f0)
+block1(i: i64, acc: f64):
+  v = iadd base, i
+  fv = utof.f64 v
+  acc2 = fadd acc, fv
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(res: f64):
+  out = bitcast.i64 res
+  return out
+}
+"#;
+    let cf = compile(ir);
+    let mut cases = Vec::new();
+    for &(base, n) in &[
+        (0u64, 5u64),
+        (100, 10),
+        ((1u64 << 63) - 2, 5), // crosses 2^63 boundary (exercises BOTH hot path and cold stub!)
+        (u64::MAX - 3, 3),     // high >= 2^63 rounding edge cases
+    ] {
+        let mut acc = 0.0f64;
+        for i in 0..n {
+            acc += (base.wrapping_add(i)) as f64;
+        }
+        cases.push((base, n, acc.to_bits()));
+    }
+    run("wave17-avx-u64tof", &[(&cf, Run::Values(cases))]);
+}
+
+/// Wave 18 bugfix (caught by Forge self-hosting `rustc_codegen_forge`):
+/// `fold_test_neg_pow2` (`test $-2^k, r -> cmp $(2^k - 1), r`) MUST remap
+/// `CondBr` (`Cc::E -> Cc::Be`, `Cc::Ne -> Cc::A`) even though `CondBr` has
+/// `!keeps_flags()`. Previously `stop = k` excluded `CondBr`, leaving `cmp $1, r; je`
+/// which miscompiled `x == 0` in `unroll::apply_with_origins`!
+#[test]
+fn wave18_fold_test_neg_pow2_remaps_condbr_cc() {
+    let mk_ir = |mask: i64, cc: &str| {
+        format!(
+            r#"
+func @f(i64, i64) -> i64 export {{
+block0(x: i64, _y: i64):
+  m = iconst.i64 {mask}
+  z = iconst.i64 0
+  t = band x, m
+  c = icmp {cc} t, z
+  brif c, block1, block2
+block1:
+  r1 = iconst.i64 111
+  return r1
+block2:
+  r2 = iconst.i64 222
+  return r2
+}}
+"#
+        )
+    };
+    let cf_eq2 = compile(&mk_ir(-2, "eq"));
+    let cf_ne2 = compile(&mk_ir(-2, "ne"));
+    let cf_eq8 = compile(&mk_ir(-8, "eq"));
+    let cf_ne128 = compile(&mk_ir(-128, "ne"));
+
+    let xs = [0u64, 1, 2, 3, 4, 7, 8, 9, 127, 128, 129, 255, 256, 1u64 << 63, u64::MAX];
+    let expect = |mask: i64, is_eq: bool| {
+        xs.iter()
+            .map(|&x| {
+                let hit = ((x & (mask as u64)) == 0) == is_eq;
+                (x, 0u64, if hit { 111u64 } else { 222u64 })
+            })
+            .collect::<Vec<_>>()
+    };
+    run(
+        "wave18-fold-test-neg-pow2-condbr",
+        &[
+            (&cf_eq2, Run::Values(expect(-2, true))),
+            (&cf_ne2, Run::Values(expect(-2, false))),
+            (&cf_eq8, Run::Values(expect(-8, true))),
+            (&cf_ne128, Run::Values(expect(-128, false))),
+        ],
+    );
+}
+
+/// Wave 19.2: BMI2 `bzhi` lowering for `x & ((1 << n) - 1)` (64-bit & 32-bit,
+/// direct when `n` proven `< bits` and masked `n & (bits - 1)` otherwise).
+/// Explicitly tests edge counts `n = 0, 31, 32, 63, 64, 65, 255` where raw
+/// unmasked `bzhi` would diverge (`wave19_edge_hoist_bzhi_xmm_eq.lean` T9–T16).
+#[test]
+fn wave19_bmi2_bzhi_64_and_32_hardware_exact() {
+    let ir_masked64 = r#"
+func @bzhi64_masked(i64, i64) -> i64 export target_features "bmi2" {
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  sh = ishl one, n
+  m = isub sh, one
+  r = band x, m
+  return r
+}
+"#;
+    let ir_direct64 = r#"
+func @bzhi64_direct(i64, i64) -> i64 export target_features "bmi2" {
+block0(x: i64, n: i64):
+  k63 = iconst.i64 63
+  nm = band n, k63
+  one = iconst.i64 1
+  sh = ishl one, nm
+  m = isub sh, one
+  r = band m, x
+  return r
+}
+"#;
+    let ir_masked32 = r#"
+func @bzhi32_masked(i64, i64) -> i64 export target_features "bmi2" {
+block0(x64: i64, n64: i64):
+  x = trunc.i32 x64
+  n = trunc.i32 n64
+  one = iconst.i32 1
+  neg1 = iconst.i32 -1
+  sh = ishl one, n
+  m = iadd sh, neg1
+  r = band x, m
+  out = uext.i64 r
+  return out
+}
+"#;
+    let cf_m64 = compile(ir_masked64);
+    let cf_d64 = compile(ir_direct64);
+    let cf_m32 = compile(ir_masked32);
+
+    // Every compiled function must emit the BMI2 `bzhi` VEX opcode (`0xC4 ... 0xF5`).
+    for (name, cf) in [("bzhi64_masked", &cf_m64), ("bzhi64_direct", &cf_d64), ("bzhi32_masked", &cf_m32)] {
+        let has_bzhi = cf.code.windows(4).any(|w| w[0] == 0xc4 && (w[1] & 0x1f) == 0x02 && w[3] == 0xf5);
+        assert!(has_bzhi, "{name} should emit BMI2 bzhi (0xC4 map2 0xF5): {:02x?}", cf.code);
+    }
+
+    let counts = [0u64, 1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 1000];
+    let xs = [0u64, 1, 0xFFFF_FFFF, 0xDEAD_BEEF_CAFE_BABE, u64::MAX];
+    let mut cases64 = Vec::new();
+    let mut cases32 = Vec::new();
+    for &x in &xs {
+        for &n in &counts {
+            let exp64 = x & ((1u64 << (n & 63)).wrapping_sub(1));
+            cases64.push((x, n, exp64));
+            let x32 = x as u32;
+            let n32 = n as u32;
+            let exp32 = x32 & ((1u32 << (n32 & 31)).wrapping_sub(1));
+            cases32.push((x, n, u64::from(exp32)));
+        }
+    }
+    run(
+        "wave19-bmi2-bzhi",
+        &[
+            (&cf_m64, Run::Values(cases64.clone())),
+            (&cf_d64, Run::Values(cases64)),
+            (&cf_m32, Run::Values(cases32)),
+        ],
+    );
+}
+
+/// Wave 19.1: Post-RA `edge_hoist::hoist_insts` eliminates 1-instruction
+/// pure backedge trampolines (like `ahash`'s `add $32, %rcx; jmp header`)
+/// while preserving exact loop execution on all lengths.
+#[test]
+fn wave19_edge_hoist_insts_loop_hardware_exact() {
+    let ir = r#"
+func @sum_stride32(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  k0 = iconst.i64 0
+  k32 = iconst.i64 32
+  go0 = icmp ugt n, k32
+  brif go0, block1(n, seed, k0), block3(seed)
+block1(rem: i64, ptr: i64, acc: i64):
+  rem2 = isub rem, k32
+  acc2 = iadd acc, ptr
+  go = icmp ugt rem2, k32
+  brif go, block2, block3(acc2)
+block2:
+  ptr2 = iadd ptr, k32
+  jump block1(rem2, ptr2, acc2)
+block3(res: i64):
+  return res
+}
+"#;
+    let cf = compile(ir);
+    let mut cases = Vec::new();
+    for &(n, seed) in &[(0u64, 7u64), (32, 11), (33, 13), (64, 17), (65, 19), (160, 23), (320, 100)] {
+        let mut rem = n;
+        let mut ptr = seed;
+        let mut acc = 0u64;
+        let expected = if rem <= 32 {
+            seed
+        } else {
+            loop {
+                rem -= 32;
+                acc = acc.wrapping_add(ptr);
+                if rem > 32 {
+                    ptr = ptr.wrapping_add(32);
+                } else {
+                    break acc;
+                }
+            }
+        };
+        cases.push((n, seed, expected));
+    }
+    run("wave19-edge-hoist-insts", &[(&cf, Run::Values(cases))]);
+}
+
+/// Wave 20.2: `bt` + `adc $0` / `sbb $0` bit-test-accumulate lowering across
+/// 64-bit, 32-bit, cross-width (`inflate` Form A & Form B), `sshr`, `isub`,
+/// and constant `BtImm` (`wave20_bt_adc_bmi2_loadext.lean` §2 T5–T15).
+#[test]
+fn wave20_bt_adc_sbb_hardware_exact() {
+    let ir_add64 = r#"
+func @bt_add64(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one = iconst.i64 1
+  sh = ushr bits, k
+  b = band sh, one
+  r = iadd bits, b
+  return r
+}
+"#;
+    let ir_sub64 = r#"
+func @bt_sub64(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one = iconst.i64 1
+  sh = sshr bits, k
+  b = band sh, one
+  r = isub bits, b
+  return r
+}
+"#;
+    // Form A (`inflate::decompress_fast`): `x32 + trunc.i32((bits64 >> k64) & 1)`
+    let ir_trunc_a = r#"
+func @bt_trunc_a(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one = iconst.i64 1
+  x = trunc.i32 bits
+  sh = ushr bits, k
+  b64 = band sh, one
+  b32 = trunc.i32 b64
+  r = iadd x, b32
+  out = uext.i64 r
+  return out
+}
+"#;
+    // Form B (`inflate::decompress_fast`): `x32 + (trunc.i32(bits64 >> k64) & 1)`
+    let ir_trunc_b = r#"
+func @bt_trunc_b(i64, i64) -> i64 export {
+block0(bits: i64, k: i64):
+  one32 = iconst.i32 1
+  x = trunc.i32 bits
+  sh = ushr bits, k
+  sh32 = trunc.i32 sh
+  b32 = band sh32, one32
+  r = iadd b32, x
+  out = uext.i64 r
+  return out
+}
+"#;
+    // Constant shift (`BtImm`): `x64 + ((bits64 >> 37) & 1)`
+    let ir_imm = r#"
+func @bt_imm(i64, i64) -> i64 export {
+block0(x: i64, bits: i64):
+  k = iconst.i64 37
+  one = iconst.i64 1
+  sh = ushr bits, k
+  b = band sh, one
+  r = iadd x, b
+  return r
+}
+"#;
+    let cf_add64 = compile(ir_add64);
+    let cf_sub64 = compile(ir_sub64);
+    let cf_tr_a = compile(ir_trunc_a);
+    let cf_tr_b = compile(ir_trunc_b);
+    let cf_imm = compile(ir_imm);
+
+    for (name, cf) in [("bt_add64", &cf_add64), ("bt_sub64", &cf_sub64), ("bt_trunc_a", &cf_tr_a), ("bt_trunc_b", &cf_tr_b)] {
+        assert!(cf.code.windows(2).any(|w| w == [0x0f, 0xa3]), "{name} should emit `bt r, r` (0F A3): {:02x?}", cf.code);
+    }
+    assert!(cf_imm.code.windows(2).any(|w| w == [0x0f, 0xba]), "bt_imm should emit `bt r, imm` (0F BA): {:02x?}", cf_imm.code);
+
+    let vals = [0u64, 1, 0x8000_0000_0000_0000, 0xDEAD_BEEF_CAFE_BABE, u64::MAX];
+    let counts = [0u64, 1, 7, 31, 32, 37, 63, 64, 65, 127, 255];
+    let (mut c_add, mut c_sub, mut c_tr, mut c_imm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &v in &vals {
+        for &k in &counts {
+            let bit = (v >> (k & 63)) & 1;
+            c_add.push((v, k, v.wrapping_add(bit)));
+            c_sub.push((v, k, v.wrapping_sub(bit)));
+            c_tr.push((v, k, u64::from((v as u32).wrapping_add(bit as u32))));
+        }
+        c_imm.push((0x100u64, v, 0x100u64.wrapping_add((v >> 37) & 1)));
+    }
+    run(
+        "wave20-bt-adc-sbb",
+        &[
+            (&cf_add64, Run::Values(c_add)),
+            (&cf_sub64, Run::Values(c_sub)),
+            (&cf_tr_a, Run::Values(c_tr.clone())),
+            (&cf_tr_b, Run::Values(c_tr)),
+            (&cf_imm, Run::Values(c_imm)),
+        ],
+    );
+}
+
+/// Wave 20.3: Post-RA `Load + Ext` fusion preserves exact signed/unsigned 32/64-bit
+/// semantics (`movswl`, `movswq`, `movsbl`, `movslq`) on negative & positive values.
+#[test]
+fn wave20_load_ext_fusion_hardware_exact() {
+    let ir = r#"
+func @sext_i16_to_i32(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(val: i64, _y: i64):
+  p = stack_addr ss0
+  w = trunc.i16 val
+  store w, p
+  ld = load.i16 p
+  ext = sext.i32 ld
+  out = uext.i64 ext
+  return out
+}
+"#;
+    let cf = compile(ir);
+    let cases = [0i16, 1, 127, 32767, -1, -2, -128, -32768]
+        .into_iter()
+        .map(|v| (u64::from(v as u16), 0u64, u64::from((v as i32) as u32)))
+        .collect();
+    run("wave20-load-ext", &[(&cf, Run::Values(cases))]);
+}
+
+/// Wave 21.3: Same-block multi-width `Uext` aliasing (`uext.i64 x` + `uext.i32 x`)
+/// emits a single `movzbl` (`0f b6`) and preserves exact zero-extension semantics
+/// on all byte values (while never aliasing `sext` across widths).
+#[test]
+fn wave21_multi_width_uext_dedup_hardware_exact() {
+    let ir_uext = r#"
+func @uext_dedup(i64, i64) -> i64 export {
+block0(bits: i64, cnt: i64):
+  b = trunc.i8 cnt
+  k1 = iconst.i8 1
+  b1 = isub b, k1
+  u64 = uext.i64 b1
+  u32 = uext.i32 b1
+  sh = ushr bits, u64
+  c32 = iconst.i32 100
+  rem = isub c32, u32
+  rem64 = uext.i64 rem
+  out = iadd sh, rem64
+  return out
+}
+"#;
+    let cf_uext = compile(ir_uext);
+    // Only ONE `movzbl` (`0f b6`) should be emitted for `b1`, not two.
+    assert_eq!(
+        count(&cf_uext.code, &[0x0f, 0xb6]),
+        1,
+        "expected exactly 1 movzbl for uext.i64 + uext.i32 of same i8: {:02x?}",
+        cf_uext.code
+    );
+
+    // Negative: `sext.i32` and `sext.i64` of the same i8 MUST NOT alias (T18).
+    let ir_sext = r#"
+func @sext_no_alias(i64, i64) -> i64 export {
+block0(x: i64, _y: i64):
+  b = trunc.i8 x
+  s32 = sext.i32 b
+  s64 = sext.i64 b
+  s32z = uext.i64 s32
+  out = bxor s32z, s64
+  return out
+}
+"#;
+    let cf_sext = compile(ir_sext);
+
+    let mut u_cases = Vec::new();
+    let mut s_cases = Vec::new();
+    for v in [0u64, 1, 2, 7, 13, 63, 127, 128, 255, 0xdead_beef_0000_0005] {
+        let b1 = (v as u8).wrapping_sub(1);
+        let bits = 0xfedc_ba98_7654_3210u64;
+        let expected_u = (bits >> ((b1 as u64) & 63))
+            .wrapping_add(u64::from(100u32.wrapping_sub(u32::from(b1))));
+        u_cases.push((bits, v, expected_u));
+
+        let sb = v as i8;
+        let expected_s = u64::from((sb as i32) as u32) ^ (sb as i64 as u64);
+        s_cases.push((v, 0u64, expected_s));
+    }
+    run(
+        "wave21-uext-dedup",
+        &[(&cf_uext, Run::Values(u_cases)), (&cf_sext, Run::Values(s_cases))],
+    );
 }

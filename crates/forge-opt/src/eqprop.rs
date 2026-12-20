@@ -24,7 +24,286 @@ use crate::util::*;
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let a = niche_eq_run(f) | niche_switch_run(f) | value_eq_run(f) | eq_run(f, cx);
     let b = neq_switch_run(f);
-    ult_run(f) | a | b
+    let c = uge_bound_run(f);
+    ult_run(f) | a | b | c
+}
+
+/// Unsigned lower-bound fact `(v, lb)` extracted from a `brif` on `icmp` against
+/// a constant, proving `v >= lb` on `target` (`lb > 0`).
+/// Verified in `wave22_eqprop_uge_and_sroa_inline.lean` §1 (T1, T11, T21).
+fn extract_uge_edge_fact(f: &Function, pred: Block, target: Block) -> Option<(Value, u128)> {
+    let term = f.terminator(pred)?;
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return None };
+    if then_dest.block == else_dest.block {
+        return None;
+    }
+    let taken = if then_dest.block == target {
+        true
+    } else if else_dest.block == target {
+        false
+    } else {
+        return None;
+    };
+    let &InstData::Icmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(cond))? else {
+        return None;
+    };
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    let (v, ty, c, norm_cc) = if let Some((ty, c)) = iconst_of(f, y) {
+        (x, ty, c, if taken { cc } else { cc.inverse() })
+    } else if let Some((ty, c)) = iconst_of(f, x) {
+        let eff = if taken { cc } else { cc.inverse() };
+        (y, ty, c, eff.swap())
+    } else {
+        return None;
+    };
+    if !ty.is_int() || ty.bits() > 64 {
+        return None;
+    }
+    let m = mask(ty, u128::MAX);
+    let c = c & m;
+    let lb = match norm_cc {
+        IntCC::Uge if c > 0 => c,
+        IntCC::Ugt if c < m => c + 1,
+        _ => return None,
+    };
+    Some((v, lb))
+}
+
+/// Wave 22.2: Acyclic unsigned lower-bound propagation (`uge_bound_run`).
+///
+/// Propagates proven unsigned lower bounds `v >= L` (`L > 0`) in RPO order:
+/// * branch guards (`icmp uge/ult/ugt/ule v, C`),
+/// * non-underflowing constant subtraction (`v - c` and `v + (-c)` with `c <= L`),
+/// * zero-extension (`uext v`), and
+/// * acyclic block-parameter joins (`min` across all incoming edges).
+///
+/// Folds dominated unsigned comparisons against constants (`uge`/`ult` when
+/// `L >= C`; `ugt`/`ule`/`ne`/`eq` when `L > C`), eliminating cascading slice
+/// bounds checks in decoders like `miniz_oxide::inflate::core::decompress`.
+/// Verified in `wave22_eqprop_uge_and_sroa_inline.lean` §1 & §3 (T1–T12, T19–T24).
+fn uge_bound_run(f: &mut Function) -> bool {
+    const MAX_BOUNDS_PER_BLOCK: usize = 16;
+
+    // Fast path: skip functions with no unsigned branch compare against a constant.
+    let mut any_guard = false;
+    for &b in &f.layout {
+        let Some(term) = f.terminator(b) else { continue };
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term) else { continue };
+        if then_dest.block == else_dest.block {
+            continue;
+        }
+        if extract_uge_edge_fact(f, b, then_dest.block).is_some()
+            || extract_uge_edge_fact(f, b, else_dest.block).is_some()
+        {
+            any_guard = true;
+            break;
+        }
+    }
+    if !any_guard {
+        return false;
+    }
+
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let nb = f.blocks.len();
+    let mut bounds: Vec<SmallVec<[(Value, u128); 8]>> = vec![SmallVec::new(); nb];
+
+    let lookup = |list: &[(Value, u128)], v: Value| -> Option<u128> {
+        list.iter().find_map(|&(k, lb)| (k == v).then_some(lb))
+    };
+    let set_max = |list: &mut SmallVec<[(Value, u128); 8]>, v: Value, lb: u128| {
+        if lb == 0 {
+            return;
+        }
+        if let Some(entry) = list.iter_mut().find(|(k, _)| *k == v) {
+            if lb > entry.1 {
+                entry.1 = lb;
+            }
+        } else if list.len() < MAX_BOUNDS_PER_BLOCK {
+            list.push((v, lb));
+        }
+    };
+
+    let mut changed = false;
+    let rpo: Vec<Block> = dt.rpo.clone();
+    for b in rpo {
+        let bi = b.index();
+        let mut cur: SmallVec<[(Value, u128); 8]> = SmallVec::new();
+        if let Some(idom) = dt.idom(b) {
+            cur.extend_from_slice(&bounds[idom.index()]);
+        }
+        let preds = cfg.preds(b);
+        if preds.len() == 1 {
+            if let Some((v, lb)) = extract_uge_edge_fact(f, preds[0], b) {
+                set_max(&mut cur, v, lb);
+            }
+        } else if preds.len() >= 2 && !f.block_params(b).is_empty() {
+            // Acyclic join: every predecessor precedes `b` in RPO.
+            let b_rpo = dt.rpo_index[bi];
+            if preds.iter().all(|&p| dt.is_reachable(p) && dt.rpo_index[p.index()] < b_rpo) {
+                let nparams = f.block_params(b).len();
+                let mut joined: SmallVec<[Option<u128>; 8]> = smallvec::smallvec![None; nparams];
+                let mut valid = true;
+                for &p in preds {
+                    let Some(term) = f.terminator(p) else {
+                        valid = false;
+                        break;
+                    };
+                    let mut edge_seen = false;
+                    let ne = num_edges(f, term);
+                    for ei in 0..ne {
+                        let bc = edge(f, term, ei);
+                        if bc.block != b {
+                            continue;
+                        }
+                        edge_seen = true;
+                        let args = f.list(bc.args);
+                        if args.len() != nparams {
+                            valid = false;
+                            break;
+                        }
+                        // Edge-specific branch bound (if `p` branches directly to `b`).
+                        let edge_fact = if ne == 2 { extract_uge_edge_fact(f, p, b) } else { None };
+                        for pi in 0..nparams {
+                            let param = f.block_params(b)[pi];
+                            let pty = f.value_type(param);
+                            if !pty.is_int() || pty.bits() > 64 {
+                                joined[pi] = Some(0);
+                                continue;
+                            }
+                            let arg = f.resolve(args[pi]);
+                            let mut lb = lookup(&bounds[p.index()], arg).unwrap_or(0);
+                            if let Some((ty, c)) = iconst_of(f, arg) {
+                                lb = lb.max(c & mask(ty, u128::MAX));
+                            }
+                            if let Some((fv, flb)) = edge_fact
+                                && fv == arg
+                            {
+                                lb = lb.max(flb);
+                            }
+                            joined[pi] = Some(match joined[pi] {
+                                None => lb,
+                                Some(prev) => prev.min(lb),
+                            });
+                        }
+                    }
+                    if !valid || !edge_seen {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    for (pi, lb_opt) in joined.into_iter().enumerate() {
+                        if let Some(lb) = lb_opt
+                            && lb > 0
+                        {
+                            let param = f.block_params(b)[pi];
+                            set_max(&mut cur, param, lb);
+                        }
+                    }
+                }
+            }
+        }
+
+        if cur.is_empty() {
+            continue;
+        }
+
+        let mut idx = 0;
+        while idx < f.blocks[bi].insts.len() {
+            let ins = f.blocks[bi].insts[idx];
+            idx += 1;
+            match *f.inst(ins) {
+                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                    let rx = f.resolve(x);
+                    if let Some(lb) = lookup(&cur, rx)
+                        && let Some((ty, c)) = iconst_of(f, y)
+                        && ty.is_int()
+                        && ty.bits() <= 64
+                    {
+                        let c = c & mask(ty, u128::MAX);
+                        if c <= lb && lb - c > 0 {
+                            set_max(&mut cur, f.first_result(ins), lb - c);
+                        }
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    // Two's-complement negative-constant add: `x + (-c) == x - c` (Lean T3).
+                    // Never propagate positive `L + c` (can wrap unsigned, Lean T22).
+                    let pair = if let Some((ty, c)) = iconst_of(f, y) {
+                        Some((f.resolve(x), ty, c))
+                    } else if let Some((ty, c)) = iconst_of(f, x) {
+                        Some((f.resolve(y), ty, c))
+                    } else {
+                        None
+                    };
+                    if let Some((rv, ty, c)) = pair
+                        && ty.is_int()
+                        && ty.bits() <= 64
+                        && let Some(lb) = lookup(&cur, rv)
+                    {
+                        let m = mask(ty, u128::MAX);
+                        let neg_c = (0u128.wrapping_sub(c)) & m;
+                        if neg_c > 0 && neg_c <= lb && lb - neg_c > 0 {
+                            set_max(&mut cur, f.first_result(ins), lb - neg_c);
+                        }
+                    }
+                }
+                InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
+                    let ra = f.resolve(arg);
+                    let r = f.first_result(ins);
+                    let rty = f.value_type(r);
+                    if rty.is_int()
+                        && rty.bits() <= 64
+                        && let Some(lb) = lookup(&cur, ra)
+                    {
+                        set_max(&mut cur, r, lb);
+                    }
+                }
+                InstData::Icmp { cc, args: [x, y] } => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    let pair = if let Some((ty, c)) = iconst_of(f, y) {
+                        Some((x, ty, c, cc))
+                    } else if let Some((ty, c)) = iconst_of(f, x) {
+                        Some((y, ty, c, cc.swap()))
+                    } else {
+                        None
+                    };
+                    if let Some((rv, ty, c, norm_cc)) = pair
+                        && ty.is_int()
+                        && ty.bits() <= 64
+                        && let Some(lb) = lookup(&cur, rv)
+                    {
+                        let c = c & mask(ty, u128::MAX);
+                        let folded = match norm_cc {
+                            IntCC::Uge if lb >= c => Some(true),
+                            IntCC::Ult if lb >= c => Some(false),
+                            IntCC::Ugt if lb > c => Some(true),
+                            IntCC::Ule if lb > c => Some(false),
+                            IntCC::Ne if lb > c => Some(true),
+                            IntCC::Eq if lb > c => Some(false),
+                            _ => None,
+                        };
+                        if let Some(want) = folded {
+                            let r = f.first_result(ins);
+                            if let Some((ci, cv)) = make_const(f, Type::I8, want as u128) {
+                                f.blocks[bi].insts[idx - 1] = ci;
+                                f.replace_uses(r, cv);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        bounds[bi] = cur;
+    }
+
+    if changed {
+        f.resolve_all_aliases();
+    }
+    changed
 }
 
 /// `x` as `(n - 1) - i` or `n - (i + 1)`: returns `(n, i)`.
@@ -762,5 +1041,101 @@ block5:
             let b = forge_interp::run_outcome(&m, id, &[forge_interp::Val::i8(x as i8)], 1000);
             forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}: {e}\n{text}"));
         }
+    }
+
+    #[test]
+    fn wave22_uge_bound_propagates_across_diamond_joins_and_neg_adds() {
+        // Mirrors `miniz_oxide::inflate::core::decompress` 3-refill pattern:
+        // entry checks `n >= 14`; optional refill1 subtracts 4 via `iadd -4` -> join >= 10 >= 4;
+        // optional refill2 subtracts 4 -> join >= 6 >= 4. Both `>= 4` checks fold to `1`!
+        let src = r#"
+func @f(i64, i8, i8) -> i64 export {
+block0(n: i64, take1: i8, take2: i8):
+  c14 = iconst.i64 14
+  too_small = icmp ult n, c14
+  brif too_small, block_exit, block1
+block1:
+  brif take1, block2, block3(n)
+block2:
+  cm4 = iconst.i64 -4
+  n1 = iadd n, cm4
+  jump block3(n1)
+block3(j1: i64):
+  c4 = iconst.i64 4
+  ok1 = icmp uge j1, c4
+  brif ok1, block4, block_fail
+block4:
+  brif take2, block5, block6(j1)
+block5:
+  cm4b = iconst.i64 -4
+  n2 = iadd j1, cm4b
+  jump block6(n2)
+block6(j2: i64):
+  ok2 = icmp uge j2, c4
+  brif ok2, block_ok, block_fail
+block_ok:
+  return j2
+block_fail:
+  c99 = iconst.i64 99
+  return c99
+block_exit:
+  c0 = iconst.i64 0
+  return c0
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        assert!(crate::cfg_simplify::run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!text.contains("99"), "both refill >= 4 checks must fold away:\n{text}");
+        for n in [0u64, 3, 13, 14, 15, 100, u64::MAX] {
+            for t1 in [0i8, 1] {
+                for t2 in [0i8, 1] {
+                    let args = [
+                        forge_interp::Val::i64(n as i64),
+                        forge_interp::Val::i8(t1),
+                        forge_interp::Val::i8(t2),
+                    ];
+                    let a = forge_interp::run_outcome(&orig, id, &args, 1000);
+                    let b = forge_interp::run_outcome(&m, id, &args, 1000);
+                    forge_interp::check_refines(&a, &b).unwrap();
+                }
+            }
+        }
+
+        // Negative: subtracting MORE than proven lower bound (`n >= 2`, `n - 3`) can wrap
+        // unsigned, and `n >= 4` must NOT fold `n > 4` (`ugt`) or `n + 1 >= 5`!
+        let neg_src = r#"
+func @g(i64) -> i8 export {
+block0(n: i64):
+  c4 = iconst.i64 4
+  ok = icmp uge n, c4
+  brif ok, block1, block2
+block1:
+  c5 = iconst.i64 5
+  u = isub n, c5
+  c1 = iconst.i64 1
+  p = iadd n, c1
+  gt4 = icmp ugt n, c4
+  ok_u = icmp uge u, c1
+  ok_p = icmp uge p, c5
+  r1 = bor gt4, ok_u
+  r2 = bor r1, ok_p
+  return r2
+block2:
+  z = iconst.i8 0
+  return z
+}
+"#;
+        let orig_neg = parse_module(neg_src).unwrap();
+        let mut m_neg = orig_neg.clone();
+        let id_neg = m_neg.decls.func_by_name("g").unwrap();
+        let cx_neg = PassCtx { decls: &m_neg.decls, level: OptLevel::O3, attrs: None };
+        let changed_neg = run(m_neg.bodies[id_neg.index()].as_mut().unwrap(), &cx_neg);
+        assert!(!changed_neg, "underflowing sub, wrapping add, and non-strict ugt must NOT fold:\n{}", m_neg.body(id_neg).unwrap());
     }
 }

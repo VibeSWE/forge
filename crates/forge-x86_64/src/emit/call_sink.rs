@@ -75,7 +75,9 @@ pub(super) fn sink(lc: &mut LowerCtx, forward: &[u32]) -> u32 {
     let loop_of = |li: u32| lc.loop_of.get(owner[li as usize] as usize).copied().unwrap_or(NONE);
     let calls = |li: u32| {
         let mb = &lc.mblocks[li as usize];
-        lc.insts[mb.start as usize..mb.end as usize].iter().any(|mi| matches!(mi, MInst::Call { .. } | MInst::CallInd { .. }))
+        lc.insts[mb.start as usize..mb.end as usize]
+            .iter()
+            .any(|mi| matches!(mi, MInst::Call { .. } | MInst::CallInd { .. } | MInst::CallIndMem { .. }))
     };
     let sinks = |x: u32, c: u32, j: u32| {
         hot_main(x)

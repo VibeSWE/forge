@@ -112,6 +112,9 @@ const MAX_GUARD: usize = 8;
 /// eight state words, loaded at the top of each block and stored at its
 /// end, took 53 more stack accesses on x86-64 that way (+1.2% on Zen 4).
 const MAX_KEPT: usize = 4;
+/// Vector locations (`v128`/`v256`) a loop may promote at once so promoted
+/// SIMD accumulators stay within the 16-register XMM/YMM budget.
+const MAX_VEC_PROMOTIONS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -290,6 +293,13 @@ fn promote_one(f: &mut Function, cx: &PassCtx, max_apply: usize) -> Option<(usiz
                     let ib = iblock[i.index()];
                     ib != l.header && matches!(f.inst(i), InstData::Call { .. }) && is_cold_call(i)
                 });
+            // Vector registers (XMM/YMM, upper half of AArch64 Q) are caller-saved
+            // across C ABI calls, so only promote vectors in loops free of non-cold calls.
+            let has_non_cold_vec_call = !keep_stores
+                && mem.iter().any(|&i| {
+                    matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
+                        && !is_rare_side_call(f, cx, cfg, l, in_loop, &iblock, i, on_every_turn(i), false)
+                });
             // Candidates: locations stored with an address made outside, plus
             // (with `keep_stores` and a cold call like `RawVec::grow_one`) hot
             // stack-slot loads whose only loop writes come from that cold call.
@@ -302,7 +312,8 @@ fn promote_one(f: &mut Function, cx: &PassCtx, max_apply: usize) -> Option<(usiz
                     }
                     _ => continue,
                 };
-                if flags.contains(MemFlags::VOLATILE) || ty.is_vector() || !(ty.is_int() || ty.is_float()) {
+                let vec_ok = !keep_stores && !has_non_cold_vec_call && matches!(ty, Type::V128 | Type::V256);
+                if flags.contains(MemFlags::VOLATILE) || !(ty.is_int() || ty.is_float() || vec_ok) {
                     continue;
                 }
                 let (base, off) = decompose(f, addr, i64::from(offset));
@@ -331,10 +342,17 @@ fn promote_one(f: &mut Function, cx: &PassCtx, max_apply: usize) -> Option<(usiz
             let rem = max_apply - total_applied;
             let mut plans: SmallVec<[Plan; 4]> = SmallVec::new();
             let mut too_many = false;
+            let mut vec_promoted = f.block_params(l.header).iter().filter(|&&p| f.value_type(p).is_vector()).count();
             for (base, off, ty) in cands {
+                if ty.is_vector() && vec_promoted >= MAX_VEC_PROMOTIONS {
+                    continue;
+                }
                 let Some(plan) = check(f, cx, cfg, dt, li, l, in_loop, &rpo_blocks, latches, ph, mem, &mem_locs, &iblock, a, base, off, ty, keep_stores) else {
                     continue;
                 };
+                if ty.is_vector() {
+                    vec_promoted += 1;
+                }
                 plans.push(plan);
                 if keep_stores {
                     // Each value kept is a register for the whole loop, next to
@@ -445,7 +463,17 @@ fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop, in_loop: &BitSet) -> Optio
         for &i in f.block_insts(b) {
             match *f.inst(i) {
                 InstData::Load { .. } | InstData::Store { .. } | InstData::MemOp { .. } | InstData::Lifetime { .. } => mem.push(i),
-                InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                InstData::Call { callee, .. } => {
+                    // Pure register-to-register backend intrinsics lower to a
+                    // single target instruction with no memory, unwind, or
+                    // call-clobber effects.
+                    if is_pure_backend_intrinsic(cx.decls.func(callee)) {
+                        continue;
+                    }
+                    unwinds |= cx.call_may_unwind(f, i);
+                    mem.push(i);
+                }
+                InstData::CallIndirect { .. } => {
                     unwinds |= cx.call_may_unwind(f, i);
                     mem.push(i);
                 }
@@ -870,9 +898,9 @@ fn check(
         };
         let safe = init_notrap
             || accesses.iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }) && crate::ifconv::loaded_before_in(f, cfg, dt, i, ph))
-            || accessed_every_turn(f, cfg, dt, li, l, in_loop, &exiting, &accesses);
+            || accessed_every_turn(f, cx, cfg, dt, li, l, in_loop, &exiting, &accesses);
         // The stores kept, the exits need nothing from the loop's values.
-        guard = !safe && keep_stores && guardable(f, l, in_loop, &accesses);
+        guard = !safe && keep_stores && guardable(f, cx, l, in_loop, &accesses);
         if !safe && !guard {
             return None;
         }
@@ -885,12 +913,12 @@ fn check(
 /// exit and latch of an innermost loop (where nothing cycles without the
 /// header), with nothing that may not continue on the way to it.
 #[allow(clippy::too_many_arguments)]
-fn accessed_every_turn(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &Loop, in_loop: &BitSet, exiting: &[Block], accesses: &[Inst]) -> bool {
+fn accessed_every_turn(f: &Function, cx: &PassCtx, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &Loop, in_loop: &BitSet, exiting: &[Block], accesses: &[Inst]) -> bool {
     if li.loops.iter().any(|o| o.header != l.header && in_loop.contains(o.header.index())) {
         return false;
     }
     let latches: SmallVec<[Block; 2]> = cfg.preds(l.header).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
-    let stops = |i: Inst| stops(f, i);
+    let stops = |i: Inst| stops(f, cx, i);
     for &b in &l.blocks {
         let insts = f.block_insts(b);
         let Some(k) = insts.iter().position(|i| accesses.contains(i)) else { continue };
@@ -986,9 +1014,10 @@ fn stored_before_read(f: &Function, cfg: &Cfg, in_loop: &BitSet, blocks: &[Block
 
 /// An instruction that may not go on to the next one: a call (which may not
 /// return), a trap or an operation that may trap.
-fn stops(f: &Function, i: Inst) -> bool {
+fn stops(f: &Function, cx: &PassCtx, i: Inst) -> bool {
     match *f.inst(i) {
-        InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Trap { .. } => true,
+        InstData::Call { callee, .. } => !is_pure_backend_intrinsic(cx.decls.func(callee)),
+        InstData::CallIndirect { .. } | InstData::Trap { .. } => true,
         InstData::Binary { op, .. } => op.can_trap(),
         _ => false,
     }
@@ -1000,7 +1029,7 @@ fn stops(f: &Function, i: Inst) -> bool {
 /// path from the side in the loop reaches one of `accesses` before it can
 /// leave, call anything, trap or come back to the header. A path that never
 /// reaches one (a cycle of the loop without an access) does not count.
-fn guardable(f: &Function, l: &Loop, in_loop: &BitSet, accesses: &[Inst]) -> bool {
+fn guardable(f: &Function, cx: &PassCtx, l: &Loop, in_loop: &BitSet, accesses: &[Inst]) -> bool {
     let h = l.header;
     let Some((&t, test)) = f.block_insts(h).split_last() else { return false };
     if test.len() > MAX_GUARD || !test.iter().all(|&i| f.inst(i).is_pure()) {
@@ -1043,7 +1072,7 @@ fn guardable(f: &Function, l: &Loop, in_loop: &BitSet, accesses: &[Inst]) -> boo
             let ok = f.block_insts(b).iter().find_map(|&i| {
                 if accesses.contains(&i) {
                     Some(true)
-                } else if stops(f, i) {
+                } else if stops(f, cx, i) {
                     Some(false)
                 } else {
                     None
@@ -1069,7 +1098,7 @@ fn guardable(f: &Function, l: &Loop, in_loop: &BitSet, accesses: &[Inst]) -> boo
 /// to the header becomes a `brif` to the exit or to a new block that jumps
 /// to the header, returned as the loop's preheader: what it holds runs only
 /// when the loop's first turn enters the body.
-fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
+pub(crate) fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
     let h = l.header;
     let t = f.terminator(ph).unwrap();
     let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };
@@ -1145,6 +1174,18 @@ fn apply(f: &mut Function, cfg: &Cfg, blocks: &[Block], l: &Loop, in_loop: &BitS
         let (i, v) = make1(f, InstData::Load { ty, flags, addr, offset: plan.off }, ty);
         pre.push(i);
         v
+    } else if ty == Type::V128 {
+        // Never read: the loop stores before every load and exit.
+        let (i, v) = make1(f, InstData::Vconst { bits: [0, 0] }, Type::V128);
+        pre.push(i);
+        v
+    } else if ty == Type::V256 {
+        // Never read: the loop stores before every load and exit (`vconst` is `v128`).
+        let (i0, z128) = make1(f, InstData::Vconst { bits: [0, 0] }, Type::V128);
+        let (i1, z256) = make1(f, InstData::VConcat { args: [z128, z128] }, Type::V256);
+        pre.push(i0);
+        pre.push(i1);
+        z256
     } else {
         // Never read: the loop stores before every load and exit.
         let d = if ty.is_float() { InstData::Fconst { ty, bits: 0 } } else { InstData::Iconst { ty, imm: 0 } };
@@ -2286,5 +2327,209 @@ block5:
         let b2_loads = f.block_insts(f.layout[2]).iter().filter(|&&i| matches!(f.inst(i), InstData::Load { .. })).count();
         assert_eq!(b2_loads, 0, "hot block2 load of cap must be promoted:
 {t}");
+    }
+
+    #[test]
+    fn promotes_v256_nested_loop_accumulators_with_scalar_postloop_merge() {
+        // Models `xxh3_64_long_default`: inner + outer loops update a `v256`
+        // accumulator in a stack slot, then post-loop code reads scalar `i64`
+        // lanes from the same slot.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 32 align 32
+block0(outer_n: i64, inner_n: i64):
+  p = stack_addr ss0
+  z128 = vconst 0x1, 0x2
+  z256 = vconcat z128, z128
+  store z256, p
+  c0 = iconst.i64 0
+  jump block1(c0)
+block1(ob: i64):
+  odone = icmp uge ob, outer_n
+  brif odone, block5, block2
+block2:
+  c0b = iconst.i64 0
+  jump block3(c0b)
+block3(ib: i64):
+  idone = icmp uge ib, inner_n
+  brif idone, block4, block6
+block6:
+  acc = load.v256 p
+  inc128 = vconst 0x3, 0x5
+  inc256 = vconcat inc128, inc128
+  acc2 = viadd.i64x4 acc, inc256
+  store acc2, p
+  k1 = iconst.i64 1
+  ib2 = iadd ib, k1
+  jump block3(ib2)
+block4:
+  sacc = load.v256 p
+  m128 = vconst 0xb, 0x7
+  m256 = vconcat m128, m128
+  sacc2 = vbxor.i64x4 sacc, m256
+  store sacc2, p
+  k1o = iconst.i64 1
+  ob2 = iadd ob, k1o
+  jump block1(ob2)
+block5:
+  l0 = load.i64 p+0
+  l1 = load.i64 p+8
+  l2 = load.i64 p+16
+  l3 = load.i64 p+24
+  s01 = iadd l0, l1
+  s23 = iadd l2, l3
+  res = iadd s01, s23
+  return res
+}
+func @main(i64) -> i64 export {
+block0(n: i64):
+  r = call @f(n, n)
+  return r
+}
+"#;
+        let (text, changed) = promote(src, &[0, 1, 2, 5]);
+        assert!(changed, "expected v256 inner and outer loops to be promoted:\n{text}");
+        // Both loops' `load.v256` should be gone (known_at_end reuses `z256` from preheader).
+        assert_eq!(text.matches("load.v256").count(), 0, "expected 0 v256 loads left:\n{text}");
+        // Only the preheader init store and the outer exit store should remain.
+        assert_eq!(text.matches("store ").count(), 2, "expected only preheader + exit store:\n{text}");
+    }
+
+    #[test]
+    fn promotes_v128_and_v256_write_first_loops_with_zero_init() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 48 align 32
+block0(n: i64, seed: i64):
+  p = stack_addr ss0
+  c0 = iconst.i64 0
+  jump block1(c0)
+block1(i: i64):
+  v128a = vconst 0x4, 0x9
+  v256a = vconcat v128a, v128a
+  store v256a, p+0
+  store v128a, p+32
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  more = icmp ult i2, n
+  brif more, block1(i2), block2
+block2:
+  a = load.i64 p+0
+  b = load.i64 p+32
+  r = iadd a, b
+  r2 = iadd r, seed
+  return r2
+}
+func @main(i64) -> i64 export {
+block0(n: i64):
+  r = call @f(n, n)
+  return r
+}
+"#;
+        let (text, changed) = promote(src, &[1, 2, 4]);
+        assert!(changed, "write-first v128/v256 loop should promote:\n{text}");
+        assert!(text.contains("vconst 0x0, 0x0"), "expected zero vconst init:\n{text}");
+    }
+
+    #[test]
+    fn refuses_v256_promotion_on_aliasing_scalar_write_or_hot_call() {
+        // Overlapping scalar write at p+8 inside the loop must block v256 promotion.
+        let alias_src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 32
+block0(n: i64):
+  p = stack_addr ss0
+  z128 = vconst 0x1, 0x1
+  z256 = vconcat z128, z128
+  store z256, p
+  c0 = iconst.i64 0
+  jump block1(c0)
+block1(i: i64):
+  done = icmp uge i, n
+  brif done, block3, block2
+block2:
+  acc = load.v256 p
+  store acc, p
+  k7 = iconst.i64 7
+  store k7, p+8
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2)
+block3:
+  r = load.i64 p+8
+  return r
+}
+func @main(i64) -> i64 export {
+block0(n: i64):
+  r = call @f(n)
+  return r
+}
+"#;
+        let (text, _) = promote(alias_src, &[0, 1, 3]);
+        assert!(text.contains("load.v256"), "aliasing scalar write must prevent v256 promotion:\n{text}");
+
+        // Hot call inside loop must prevent v256 promotion (YMMs are caller-saved).
+        let call_src = r#"
+decl @touch() import
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 32
+block0(n: i64):
+  p = stack_addr ss0
+  z128 = vconst 0x1, 0x1
+  z256 = vconcat z128, z128
+  store z256, p
+  c0 = iconst.i64 0
+  jump block1(c0)
+block1(i: i64):
+  done = icmp uge i, n
+  brif done, block3, block2
+block2:
+  acc = load.v256 p
+  call @touch()
+  store acc, p
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2)
+block3:
+  r = load.i64 p+0
+  return r
+}
+"#;
+        let (text, changed) = promote(call_src, &[]);
+        assert!(!changed, "hot call must prevent v256 promotion:\n{text}");
+
+        // Pure backend SIMD intrinsic (`__forge_x86_vpalignr_256_8`) is a single
+        // target instruction with no memory/unwind/clobber effects, so it MUST
+        // NOT block v256 loop promotion (as in `xxh3_64_long_default`).
+        let intrinsic_src = r#"
+decl @__forge_x86_vpalignr_256_8(v256, v256) -> v256 import
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 32
+block0(n: i64):
+  p = stack_addr ss0
+  z128 = vconst 0x1, 0x2
+  z256 = vconcat z128, z128
+  store z256, p
+  c0 = iconst.i64 0
+  jump block1(c0)
+block1(i: i64):
+  done = icmp uge i, n
+  brif done, block3, block2
+block2:
+  acc = load.v256 p
+  rot = call @__forge_x86_vpalignr_256_8(acc, acc)
+  acc2 = viadd.i64x4 acc, rot
+  store acc2, p
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2)
+block3:
+  r = load.i64 p+0
+  return r
+}
+"#;
+        let (text, changed) = promote(intrinsic_src, &[]);
+        assert!(changed, "pure backend intrinsic must not block v256 promotion:\n{text}");
+        assert_eq!(text.matches("load.v256").count(), 0, "loop v256 load must be promoted:\n{text}");
     }
 }

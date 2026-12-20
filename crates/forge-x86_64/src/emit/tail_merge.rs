@@ -82,6 +82,7 @@ fn same_inst(a: &MInst, b: &MInst, infos: &[CallInfo]) -> bool {
     match (*a, *b) {
         (MInst::Call { target: t1, info: i1 }, MInst::Call { target: t2, info: i2 }) => t1 == t2 && info(i1, i2),
         (MInst::CallInd { rn: r1, info: i1 }, MInst::CallInd { rn: r2, info: i2 }) => r1 == r2 && info(i1, i2),
+        (MInst::CallIndMem { mem: m1, info: i1 }, MInst::CallIndMem { mem: m2, info: i2 }) => m1 == m2 && info(i1, i2),
         // (Position-dependent, or the interface of a call without its
         // unwinding: left alone.)
         (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,

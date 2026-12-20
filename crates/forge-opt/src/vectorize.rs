@@ -2706,6 +2706,22 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             && rev.is_empty()
         {
             4
+        } else if nstores == 0
+            && nred > 0
+            && n_ordered_fp_red == 0
+            && vf >= 16
+            && an.nvec <= 12
+            && live(WIDE_UF) <= 14
+            && rev.is_empty()
+            && stride2_pairs.is_empty()
+            && stride2_store_pairs.is_empty()
+            && !kinds.values().any(|&kind| kind == Kind::PackedDwords)
+        {
+            // Narrow-lane (`u8`/`u16`, `vf >= 16`) AVX2 pure reductions get
+            // 4 accumulators (`WIDE_UF`) plus an automatic 1-vector epilogue,
+            // breaking latency chains and cutting loop overhead without
+            // sending 32..127-byte inputs to the scalar tail.
+            WIDE_UF as u32
         } else if vf <= 8 && an.nvec <= 12 && live(2) <= 14 && stride2_pairs.is_empty() && stride2_store_pairs.is_empty() {
             2
         } else {
@@ -9791,6 +9807,107 @@ block3:
             }).count()
         }).max().unwrap_or(0);
         assert_eq!(max_vstores, 4, "simple 1-store AVX2 transform should unroll 4x:\n{f}");
+    }
+
+    #[test]
+    fn vectorize_avx2_u8_sum_and_widening_sum_unroll_4x_with_epilogue() {
+        let mut data = String::new();
+        for i in 0..260u32 {
+            let b = ((i * 73 + 19) & 0xff) as u8;
+            data.push_str(&format!("\\{b:02x}"));
+        }
+        let sum_u8_src = format!(
+            r#"
+data @buf local rodata align 32 = "{data}"
+func @sum_u8(i64, i64) -> i8 export target_features "avx2" {{
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  a0 = iconst.i8 0
+  jump block1(z, a0)
+block1(i: i64, acc: i8):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  addr = iadd p, i
+  x = load.i8 notrap addr
+  acc2 = iadd acc, x
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+func @drive(i64) -> i64 export {{
+block0(n: i64):
+  p = symbol_addr @buf
+  r = call @sum_u8(p, n)
+  w = uext.i64 r
+  return w
+}}
+"#
+        );
+        let widen_u8_src = format!(
+            r#"
+data @buf local rodata align 32 = "{data}"
+func @sum_u8_widen(i64, i64) -> i32 export target_features "avx2" {{
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  a0 = iconst.i32 0
+  jump block1(z, a0)
+block1(i: i64, acc: i32):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  addr = iadd p, i
+  x = load.i8 notrap addr
+  xw = uext.i32 x
+  acc2 = iadd acc, xw
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+func @drive(i64) -> i64 export {{
+block0(n: i64):
+  p = symbol_addr @buf
+  r = call @sum_u8_widen(p, n)
+  w = uext.i64 r
+  return w
+}}
+"#
+        );
+        for (name, src) in [("sum_u8", sum_u8_src), ("sum_u8_widen", widen_u8_src)] {
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut opt = orig.clone();
+            opt.decls.x86_64 = true;
+            let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "{name} should vectorize");
+            verify_module(&opt).unwrap();
+            let f = opt.bodies[0].as_ref().unwrap();
+            let vload_counts: Vec<usize> = f
+                .layout
+                .iter()
+                .map(|&b| {
+                    f.block_insts(b)
+                        .iter()
+                        .filter(|&&i| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. }))
+                        .count()
+                })
+                .filter(|&c| c > 0)
+                .collect();
+            assert!(
+                vload_counts.contains(&4) && vload_counts.contains(&1),
+                "{name}: expected 4-vec main loop + 1-vec epilogue loop, got {vload_counts:?}:\n{f}"
+            );
+            let drv = orig.decls.func_by_name("drive").unwrap();
+            for &n in &[0i64, 1, 15, 16, 31, 32, 33, 63, 64, 95, 96, 127, 128, 129, 255, 256, 260] {
+                let a = run_outcome(&orig, drv, &[Val::i64(n)], 100_000);
+                let b = run_outcome(&opt, drv, &[Val::i64(n)], 100_000);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("{name}(n={n}): {e}"));
+            }
+        }
     }
 
 }

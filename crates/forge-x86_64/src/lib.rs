@@ -450,6 +450,7 @@ impl TargetIsa for X64Isa {
                                     inst::MInst::Call { .. }
                                         | inst::MInst::RawCall { .. }
                                         | inst::MInst::CallInd { .. }
+                                        | inst::MInst::CallIndMem { .. }
                                         | inst::MInst::Invoke { .. }
                                 )
                             })

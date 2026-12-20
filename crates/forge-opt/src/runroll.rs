@@ -235,6 +235,8 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         // x86-64 backend intrinsics, which lower in place without side effects
         // or call-clobber overhead.
         let mut has_intrinsic = false;
+        let mut loads = 0usize;
+        let mut pure_scalar_ok = true;
         for &x in [h, b].iter() {
             for &i in f.block_insts(x) {
                 let d = f.inst(i);
@@ -245,6 +247,18 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
                     || matches!(d, InstData::Binary { op: BinaryOp::Fdiv, .. } | InstData::Unary { op: UnaryOp::Sqrt, .. })
                 {
                     continue 'l;
+                } else if matches!(
+                    d,
+                    InstData::Store { .. }
+                        | InstData::MemOp { .. }
+                        | InstData::AtomicRmw { .. }
+                        | InstData::AtomicCas { .. }
+                        | InstData::Fence { .. }
+                        | InstData::Binary { op: BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem, .. }
+                ) {
+                    pure_scalar_ok = false;
+                } else if matches!(d, InstData::Load { .. }) {
+                    loads += 1;
                 }
             }
         }
@@ -295,9 +309,40 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         let exit = match cc {
             IntCC::Ne => Exit::NotEqual,
             IntCC::Ult if !down => {
-                // Range loops: keep to x86-64 loops with a pure intrinsic body,
-                // so scalar range loops do not grow broadly.
-                if !decls.x86_64 || !has_intrinsic {
+                // Range loops: allow x86-64 pure-intrinsic loops and tiny
+                // zero-start unit-step pure-compute loops (`0..n`, `size <= 12`,
+                // zero stores/div/rem, `<= 1` load) without broadly growing
+                // scalar code (`wave16_upstream_licm_guard_polyiv_runroll.lean` T17-T21).
+                let tiny_zero_start = step == 1
+                    && pure_scalar_ok
+                    && size <= 12
+                    && loads <= 1
+                    && {
+                        let mut has_entry = false;
+                        let mut all_zero = true;
+                        for &p in cfg.preds(h) {
+                            if p == b {
+                                continue;
+                            }
+                            let Some(pt) = f.terminator(p) else {
+                                all_zero = false;
+                                break;
+                            };
+                            for e in 0..num_edges(f, pt) {
+                                let bc = edge(f, pt, e);
+                                if bc.block != h {
+                                    continue;
+                                }
+                                has_entry = true;
+                                let arg = f.list(bc.args)[iv];
+                                if !iconst_of(f, arg).is_some_and(|(_, k)| k == 0) {
+                                    all_zero = false;
+                                }
+                            }
+                        }
+                        has_entry && all_zero
+                    };
+                if !decls.x86_64 || (!has_intrinsic && !tiny_zero_start) {
                     continue;
                 }
                 Exit::Less
@@ -1196,6 +1241,47 @@ block2:
 "#;
         let orig = forge_ir::parse::parse_module(src).unwrap();
         assert!(!unroll_named(&orig, "range", true).1, "bottom-tested ult self-loop is deferred");
+    }
+
+    #[test]
+    fn ult_tiny_zero_start_scalar_loop_unrolls_and_refines() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+func @tiny(i64, i64) -> i64 export {
+block0(k: i64, end: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  more = icmp ult i, end
+  brif more, block2, block3
+block2:
+  x = bxor i, k
+  acc2 = iadd acc, x
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let (m, changed) = unroll_named(&orig, "tiny", true);
+        assert!(changed, "tiny zero-start unit-step scalar ult loop should unroll on x86-64");
+        assert!(!unroll_named(&orig, "tiny", false).1, "non-x86-64 must not take x86-64 scalar ult path");
+        let oid = orig.decls.func_by_name("tiny").unwrap();
+        let id = m.decls.func_by_name("tiny").unwrap();
+        for end in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+            let args = [Val::u64(0x1234_5678), Val::u64(end)];
+            check_refines(&run_outcome(&orig, oid, &args, 20_000), &run_outcome(&m, id, &args, 20_000))
+                .unwrap_or_else(|e| panic!("end={end}: {e}"));
+        }
+        // Negative gate: a store in the body disables the scalar ult path.
+        let with_store = src
+            .replace("@tiny(i64, i64)", "@tiny(i64, i64, i64)")
+            .replace("block0(k: i64, end: i64):", "block0(k: i64, end: i64, p: i64):")
+            .replace("  x = bxor i, k\n", "  x = bxor i, k\n  store x, p\n");
+        let m_store = forge_ir::parse::parse_module(&with_store).unwrap();
+        assert!(!unroll_named(&m_store, "tiny", true).1, "loop with store must not take scalar ult path");
     }
 
 }

@@ -54,7 +54,7 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
 
 /// True if executing `d` is guaranteed to transfer control normally to the next
 /// instruction without trapping, unwinding, diverging, or synchronizing.
-fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
+pub(crate) fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
     match *d {
         InstData::Binary { op, args: [_, b] } if op.can_trap() => {
             iconst_of(f, b).is_some_and(|(ty, k)| k != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sext(ty, k) != -1))
@@ -74,18 +74,28 @@ fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
     }
 }
 
+/// True if executing `d` is transfer-safe AND performs no memory writes or
+/// lifetime clobbers (so a potentially trapping load after `d` can still be
+/// hoisted ahead of `d` without reordering a fault past a store).
+pub(crate) fn transfer_no_write_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
+    transfer_safe_inst(f, cx, d) && !d.writes_memory() && !matches!(*d, InstData::Lifetime { .. })
+}
+
 /// Marks every block in `blocks` (a loop's blocks in RPO, starting at its
 /// header `blocks[0]`) that is guaranteed to be entered on the first iteration
 /// before any loop exit, backedge/inner cycle, trap, unwind, call, or sync
-/// barrier.
-fn compute_must_exec(
+/// barrier. Also marks `must_exec_no_write` for the prefix of those blocks
+/// reached before any memory write or lifetime marker.
+pub(crate) fn compute_must_exec(
     f: &Function,
     cx: &PassCtx,
     blocks: &[Block],
     block_pos: &mut [usize],
     must_exec: &mut BitSet,
+    must_exec_no_write: &mut BitSet,
 ) {
     must_exec.clear();
+    must_exec_no_write.clear();
     let m = blocks.len();
     if m == 0 {
         return;
@@ -96,12 +106,16 @@ fn compute_must_exec(
     let mut reach = SmallVec::<[bool; 16]>::from_elem(false, m);
     reach[0] = true;
     let mut max_jump = 0usize;
+    let mut seen_write = false;
     for (idx, &b) in blocks.iter().enumerate() {
         if !reach[idx] {
             continue;
         }
         if max_jump <= idx {
             must_exec.insert(b.index());
+            if !seen_write {
+                must_exec_no_write.insert(b.index());
+            }
         }
         let insts = f.block_insts(b);
         let Some((&term, body)) = insts.split_last() else {
@@ -112,6 +126,9 @@ fn compute_must_exec(
             // Execution may stop inside `b`, so no strictly later block is
             // guaranteed to be reached before stopping.
             break;
+        }
+        if !seen_write && !body.iter().all(|&i| transfer_no_write_inst(f, cx, f.inst(i))) {
+            seen_write = true;
         }
         f.for_each_dest(term, |bc| {
             let sp = block_pos[bc.block.index()];
@@ -228,6 +245,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
     let mut must_exec = BitSet::new(f.blocks.len());
+    let mut must_exec_no_write = BitSet::new(f.blocks.len());
     let mut block_pos = vec![usize::MAX; f.blocks.len()];
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
@@ -313,7 +331,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         }
         let mut blocks: SmallVec<[Block; 16]> = l.blocks.iter().copied().filter(|b| dt.is_reachable(*b)).collect();
         blocks.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
-        compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec);
+        compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec, &mut must_exec_no_write);
         // A `readonly notrap` load cannot fault where it is, which may be
         // only because a test before it found its pointer valid (a vtable
         // entry behind `Option<&dyn T>`, `None` passing a null vtable) or
@@ -371,18 +389,23 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Keep at most one additional stack value live around a loop and
         // avoid adding liveness across a call.
         let mut stack_hoisted = false;
+        let mut guaranteed_hoisted = 0usize;
         for &b in &blocks {
             let n = f.blocks[b.index()].insts.len();
             let mut prefix_safe = must_exec.contains(b.index());
+            let mut prefix_no_write = must_exec_no_write.contains(b.index());
             for k in 0..n.saturating_sub(1) {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
                 let guaranteed = prefix_safe;
+                let no_prior_write = prefix_no_write;
                 prefix_safe &= transfer_safe_inst(f, cx, &d);
+                prefix_no_write &= transfer_no_write_inst(f, cx, &d);
                 let is_load = matches!(d, InstData::Load { .. });
                 if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b)) && !guaranteed {
                     continue;
                 }
+                let mut used_guaranteed_load = false;
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
                     false
                 } else if let InstData::Call { callee, .. } = d
@@ -424,7 +447,16 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                                 && (!flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && l.off % 16 == 0));
                             size <= 8 && aligned && l.off >= 0 && l.off <= i64::from(slot.size) - size
                         });
-                    let need_stack_proof = if in_arg || in_slot_notrap || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                    // Guaranteed must-exec non-slot scalar load: safe to hoist
+                    // when `notrap` or no write precedes it on iteration 0
+                    // (`wave16_upstream_licm_guard_polyiv_runroll.lean` T1-T6).
+                    let guaranteed_load = guaranteed
+                        && !ty.is_vector()
+                        && !matches!(l.base, crate::alias::Base::Slot(_))
+                        && (flags.contains(MemFlags::NOTRAP) || no_prior_write)
+                        && (!has_non_math_call || guaranteed_hoisted < 2);
+                    let need_stack_proof = if in_arg || in_slot_notrap || guaranteed_load || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                        used_guaranteed_load = guaranteed_load && !in_arg && !in_slot_notrap;
                         false
                     } else {
                         if b != h || stack_hoisted || !calls.is_empty() {
@@ -504,6 +536,220 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 hoisted_set.insert(i.index());
                 hoisted.push(i);
                 stack_hoisted |= stack_proof;
+                if used_guaranteed_load {
+                    guaranteed_hoisted += 1;
+                }
+            }
+        }
+        // Wave 17.2: Split `load(select(c, pa, pb))` into `select(c, load pa, load pb)`
+        // when BOTH arms are invariant, non-aliasing, and preheader-dereferenceable,
+        // then hoist single-use pure ops over invariant `select`s (`op(select(c, a, b))`
+        // -> `select(c, op(a), op(b))`; `wave17_devirt_select_licm_avx_inttof.lean` T6–T12).
+        if !f.blocks[h.index()].cold && !opaque && writes.len() <= 64 && calls.len() <= 16 {
+            let mut split_loads = 0usize;
+            for &b in &blocks {
+                if split_loads >= 2 {
+                    break;
+                }
+                let n = f.blocks[b.index()].insts.len();
+                for k in 0..n.saturating_sub(1) {
+                    if split_loads >= 2 {
+                        break;
+                    }
+                    let i = f.blocks[b.index()].insts[k];
+                    if hoisted_set.contains(i.index()) {
+                        continue;
+                    }
+                    let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { continue };
+                    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
+                        continue;
+                    }
+                    let ValueDef::Result(si, 0) = f.value_def(f.resolve(addr)) else { continue };
+                    let sb = iblock.get(si.index()).copied().unwrap_or(Block::INVALID);
+                    if !sb.is_valid() || !in_loop.contains(sb.index()) {
+                        continue;
+                    }
+                    let InstData::Select { cond, args: [pa, pb] } = *f.inst(si) else { continue };
+                    let (pa, pb) = (f.resolve(pa), f.resolve(pb));
+                    if pa == pb || !invariant(f, &iblock, pa) || !invariant(f, &iblock, pb) {
+                        continue;
+                    }
+                    let arm_safe = |ptr: Value| -> Option<crate::alias::Loc> {
+                        let loc = crate::alias::loc(f, ptr, offset as i64, ty.bytes() as u64);
+                        let in_arg = matches!(loc.base, crate::alias::Base::Val(v)
+                            if deref.iter().any(|&(p, n)| p == v && loc.off >= 0 && loc.off <= n - ty.bytes() as i64));
+                        let in_slot = matches!(loc.base, crate::alias::Base::Slot(s)
+                            if flags.contains(MemFlags::NOTRAP) && !has_call && {
+                                let slot = &f.slots[s.index()];
+                                let size = i64::from(ty.bytes());
+                                let aligned = (!flags.contains(MemFlags::ALIGNED) || (slot.align >= ty.bytes() && loc.off % size == 0))
+                                    && (!flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && loc.off % 16 == 0));
+                                size <= 8 && aligned && loc.off >= 0 && loc.off <= i64::from(slot.size) - size
+                            });
+                        (in_arg || in_slot).then_some(loc)
+                    };
+                    let (Some(la_loc), Some(lb_loc)) = (arm_safe(pa), arm_safe(pb)) else { continue };
+                    let mut overlaps = false;
+                    for loc in [&la_loc, &lb_loc] {
+                        if writes.iter().any(|&(w, _, _)| w.base == loc.base && w.base != crate::alias::Base::Unknown && w.overlaps(loc, f.ptr_32)) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if overlaps {
+                        continue;
+                    }
+                    if !writes.is_empty() || !calls.is_empty() {
+                        let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
+                        if [&la_loc, &lb_loc].iter().any(|loc| {
+                            writes.iter().any(|&(w, wb, wi)| a.may_alias_at(wb, wi, &w, loc))
+                                || calls.iter().any(|&c| a.call_may_write(f, cx, c, loc))
+                        }) {
+                            continue;
+                        }
+                    }
+                    let (la_i, va) = make1(f, InstData::Load { ty, flags, addr: pa, offset }, ty);
+                    let (lb_i, vb) = make1(f, InstData::Load { ty, flags, addr: pb, offset }, ty);
+                    // Both loads are speculative (untaken arm may hold arbitrary bit pattern).
+                    crate::util::drop_speculation_unsafe_flags(f, &[la_i, lb_i]);
+                    if iblock.len() <= lb_i.index() {
+                        iblock.resize(lb_i.index() + 1, Block::INVALID);
+                    }
+                    iblock[la_i.index()] = ph;
+                    iblock[lb_i.index()] = ph;
+                    hoisted.push(la_i);
+                    hoisted.push(lb_i);
+                    f.insts[i.index()] = InstData::Select { cond, args: [va, vb] };
+                    split_loads += 1;
+                }
+            }
+            // Hoist single-use non-trapping pure ops over invariant `select`s (`OptSize::None`).
+            if f.opt_size == OptSize::None && !has_non_math_call {
+                let mut select_ops_hoisted = 0usize;
+                for &b in &blocks {
+                    if select_ops_hoisted >= 2 {
+                        break;
+                    }
+                    let n = f.blocks[b.index()].insts.len();
+                    for k in 0..n.saturating_sub(1) {
+                        if select_ops_hoisted >= 2 {
+                            break;
+                        }
+                        let i = f.blocks[b.index()].insts[k];
+                        if hoisted_set.contains(i.index()) || f.num_results(i) != 1 {
+                            continue;
+                        }
+                        let d = *f.inst(i);
+                        let is_pure_op = match d {
+                            InstData::Unary { .. } => d.is_pure(),
+                            InstData::Binary { op, .. } => d.is_pure() && !op.can_trap(),
+                            _ => false,
+                        };
+                        if !is_pure_op {
+                            continue;
+                        }
+                        let inv_or_const = |f: &Function, iblock: &[Block], v: Value| {
+                            invariant(f, iblock, v) || const_of(f, v).is_some()
+                        };
+                        let inv_select = |f: &Function, iblock: &[Block], v: Value| -> Option<(Value, Value, Value, Value)> {
+                            let vr = f.resolve(v);
+                            let ValueDef::Result(si, 0) = f.value_def(vr) else { return None };
+                            let sb = iblock.get(si.index()).copied().unwrap_or(Block::INVALID);
+                            if !sb.is_valid() || !in_loop.contains(sb.index()) {
+                                return None;
+                            }
+                            let InstData::Select { cond, args: [sa, sb_v] } = *f.inst(si) else { return None };
+                            let (sa, sb_v) = (f.resolve(sa), f.resolve(sb_v));
+                            (inv_or_const(f, iblock, sa) && inv_or_const(f, iblock, sb_v))
+                                .then_some((vr, cond, sa, sb_v))
+                        };
+                        let plan: Option<(Value, Value, InstData, InstData, usize)> = match d {
+                            InstData::Unary { op, ty, arg } => inv_select(f, &iblock, arg).map(|(sv, cond, sa, sb_v)| {
+                                (sv, cond, InstData::Unary { op, ty, arg: sa }, InstData::Unary { op, ty, arg: sb_v }, 1)
+                            }),
+                            InstData::Binary { op, args: [x, y] } => {
+                                let (xr, yr) = (f.resolve(x), f.resolve(y));
+                                if xr == yr {
+                                    inv_select(f, &iblock, xr).map(|(sv, cond, sa, sb_v)| {
+                                        (sv, cond, InstData::Binary { op, args: [sa, sa] }, InstData::Binary { op, args: [sb_v, sb_v] }, 2)
+                                    })
+                                } else if let Some((sv, cond, sa, sb_v)) = inv_select(f, &iblock, xr)
+                                    && inv_or_const(f, &iblock, yr)
+                                {
+                                    Some((sv, cond, InstData::Binary { op, args: [sa, yr] }, InstData::Binary { op, args: [sb_v, yr] }, 1))
+                                } else if let Some((sv, cond, sa, sb_v)) = inv_select(f, &iblock, yr)
+                                    && inv_or_const(f, &iblock, xr)
+                                {
+                                    Some((sv, cond, InstData::Binary { op, args: [xr, sa] }, InstData::Binary { op, args: [xr, sb_v] }, 1))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        let Some((sv, cond, da, db, expected_uses)) = plan else { continue };
+                        // Only distribute when `sv` is used exclusively by `i` across the whole function.
+                        let mut total_uses = 0usize;
+                        for (_, ui) in f.layout_insts() {
+                            f.for_each_arg(ui, |a| {
+                                if f.resolve(a) == sv {
+                                    total_uses += 1;
+                                }
+                            });
+                            if total_uses > expected_uses {
+                                break;
+                            }
+                        }
+                        if total_uses != expected_uses {
+                            continue;
+                        }
+                        // Copy any in-loop constant operands into the preheader.
+                        let copy_const = |f: &mut Function, iblock: &mut Vec<Block>, hoisted: &mut Vec<Inst>, const_copies: &mut FxHashMap<Value, Value>, v: Value| -> Value {
+                            if invariant(f, iblock, v) {
+                                return v;
+                            }
+                            if let Some(&cv) = const_copies.get(&v) {
+                                return cv;
+                            }
+                            let cd = *f.value_inst_data(v).unwrap();
+                            let ty = f.value_type(v);
+                            let (ci, cv) = make1(f, cd, ty);
+                            if iblock.len() <= ci.index() {
+                                iblock.resize(ci.index() + 1, Block::INVALID);
+                            }
+                            iblock[ci.index()] = ph;
+                            hoisted.push(ci);
+                            const_copies.insert(v, cv);
+                            cv
+                        };
+                        let rty = f.value_type(f.first_result(i));
+                        let (ia, va) = make1(f, da, rty);
+                        let (ib, vb) = make1(f, db, rty);
+                        let mut fix_args = |inst_id: Inst| {
+                            let args: SmallVec<[Value; 2]> = f.inst_args(inst_id).iter().copied().collect();
+                            let mapped: SmallVec<[Value; 2]> = args
+                                .iter()
+                                .map(|&a| copy_const(f, &mut iblock, &mut hoisted, &mut const_copies, a))
+                                .collect();
+                            let mut idx = 0;
+                            f.map_args(inst_id, |_| {
+                                idx += 1;
+                                mapped[idx - 1]
+                            });
+                        };
+                        fix_args(ia);
+                        fix_args(ib);
+                        if iblock.len() <= ib.index() {
+                            iblock.resize(ib.index() + 1, Block::INVALID);
+                        }
+                        iblock[ia.index()] = ph;
+                        iblock[ib.index()] = ph;
+                        hoisted.push(ia);
+                        hoisted.push(ib);
+                        f.insts[i.index()] = InstData::Select { cond, args: [va, vb] };
+                        select_ops_hoisted += 1;
+                    }
+                }
             }
         }
         if hoisted.is_empty() {
@@ -1167,5 +1413,153 @@ block2(res: f32):
             });
             assert_eq!(in_entry, expect_hoisted, "{name}:\n{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
         }
+    }
+
+    #[test]
+    fn guaranteed_non_slot_load_hoists_only_when_notrap_or_no_prior_write() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Case 1: Rotated loop with `notrap` non-slot load + `imul`: both hoist.
+        let src_notrap = r#"
+data @vals local rodata align 8 = "0700000000000000"
+func @kernel(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  x = load.i64 notrap aligned p
+  sq = imul x, x
+  acc2 = iadd acc, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  p = symbol_addr @vals
+  r = call @kernel(p, n)
+  return r
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src_notrap).unwrap();
+        let mut opt = orig.clone();
+        let kid = opt.decls.func_by_name("kernel").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(licm(opt.bodies[kid.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let kf = opt.bodies[kid.index()].as_ref().unwrap();
+        let entry = kf.entry_block().unwrap();
+        assert!(kf.block_insts(entry).iter().any(|&i| matches!(*kf.inst(i), InstData::Load { .. })), "{kf}");
+        assert!(kf.block_insts(entry).iter().any(|&i| matches!(*kf.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })), "{kf}");
+        let did = orig.decls.func_by_name("drive").unwrap();
+        for n in [1i64, 2, 5] {
+            check_refines(&run_outcome(&orig, did, &[Val::i64(n)], 10_000), &run_outcome(&opt, did, &[Val::i64(n)], 10_000))
+                .unwrap_or_else(|e| panic!("notrap n={n}: {e}"));
+        }
+
+        // Case 2: Potentially trapping load (no `notrap`) AFTER a disjoint store
+        // MUST NOT hoist (would reorder fault ahead of store; Lean T4).
+        let src_trap_after_store = r#"
+func @f(i64, i64, i64) -> i64 export {
+  noalias_args 0 1
+block0(p: i64, q: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  store i, q
+  x = load.i64 p
+  acc2 = iadd acc, x
+  one = iconst.i64 1
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(src_trap_after_store).unwrap();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
+        licm(m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        forge_ir::verify::verify_module(&m2).unwrap();
+        let f2 = m2.bodies[id2.index()].as_ref().unwrap();
+        assert!(
+            !f2.block_insts(f2.entry_block().unwrap()).iter().any(|&i| matches!(*f2.inst(i), InstData::Load { .. })),
+            "trapping load after store must not hoist:\n{f2}"
+        );
+    }
+
+    #[test]
+    fn select_load_and_pure_op_hoist_only_when_both_arms_preheader_safe() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Case 1: Both arms are `deref_args` -> split `load(select)` and hoist `imul(s, s)`.
+        let src_ok = r#"
+data @a_val local rodata align 8 = "0700000000000000"
+data @b_val local rodata align 8 = "0b00000000000000"
+func @join_same(i64, i64, i64) -> i64 export {
+  ro_args 0 8 1 8
+  deref_args 0 8 1 8
+  noalias_args 0 1
+block0(a: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ugt n, i
+  brif go, block2, block3
+block2:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  mask = iconst.i64 3
+  rem = band i, mask
+  p = select rem, b, a
+  x = load.i64 notrap aligned p
+  sq = imul x, x
+  t = iadd i, sq
+  acc2 = bxor acc, t
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  a = symbol_addr @a_val
+  b = symbol_addr @b_val
+  r = call @join_same(a, b, n)
+  return r
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src_ok).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("join_same").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(licm(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let f = opt.bodies[id.index()].as_ref().unwrap();
+        let entry = f.entry_block().unwrap();
+        let entry_loads = f.block_insts(entry).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. })).count();
+        let entry_muls = f.block_insts(entry).iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })).count();
+        assert_eq!((entry_loads, entry_muls), (2, 2), "both loads and both imuls must hoist to entry:\n{f}");
+        let did = orig.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 2, 5, 10] {
+            check_refines(&run_outcome(&orig, did, &[Val::i64(n)], 20_000), &run_outcome(&opt, did, &[Val::i64(n)], 20_000))
+                .unwrap_or_else(|e| panic!("n={n}: {e}"));
+        }
+
+        // Case 2 (Lean T7): Second pointer NOT in `deref_args` (may be null) -> MUST NOT split!
+        let src_unsafe = src_ok.replace("ro_args 0 8 1 8\n  deref_args 0 8 1 8", "ro_args 0 8\n  deref_args 0 8");
+        let mut m2 = forge_ir::parse::parse_module(&src_unsafe).unwrap();
+        let id2 = m2.decls.func_by_name("join_same").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
+        licm(m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        forge_ir::verify::verify_module(&m2).unwrap();
+        let f2 = m2.bodies[id2.index()].as_ref().unwrap();
+        assert!(
+            !f2.block_insts(f2.entry_block().unwrap()).iter().any(|&i| matches!(*f2.inst(i), InstData::Load { .. })),
+            "must not speculatively load non-deref select arm:\n{f2}"
+        );
     }
 }

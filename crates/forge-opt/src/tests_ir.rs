@@ -16310,6 +16310,47 @@ fn tre_bypasses_only_trivial_recursive_leaves() {
 }
 
 #[test]
+fn tre_bypass_leaf_direct_exit_eliminates_join_block() {
+    // Direct-exit leaf bypass (`gap_closure_proofs.lean` §1):
+    // For `fib` (`bound = 2, j = 1, k = 2`), the leaf arm exits directly with
+    // `acc + 1` instead of jumping to a 2-predecessor join block.
+    let m = passes_at(TRE_FIB, &["tre"], OptLevel::O3);
+    check_runs(TRE_FIB, &m, &tre_runs("fib", &[0, 1, 2, 3, 4, 5, 10, 18]));
+    let t = text(&m, "fib");
+    assert_eq!(count(&t, "return"), 2, "base + direct leaf exit:\n{t}");
+    assert_eq!(count(&t, "call @fib"), 1, "{t}");
+
+    // Generalized `bound = 3, j = 1, k = 2` on `i32` (both `x = 3 -> (2, 1)` and
+    // `x = 4 -> (3, 2)` must preserve exact semantics).
+    let gen32 = r#"
+func @rec3(i32) -> i32 export {
+block0(v0: i32):
+  v1 = iconst.i32 3
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  v3 = iconst.i32 1
+  v4 = isub v0, v3
+  v5 = call @rec3(v4)
+  v6 = iconst.i32 2
+  v7 = isub v0, v6
+  v8 = call @rec3(v7)
+  v9 = iadd v5, v8
+  return v9
+}
+"#;
+    let m32 = passes_at(gen32, &["tre"], OptLevel::O3);
+    let runs32: Vec<(&'static str, Vec<Val>)> = [0, 1, 2, 3, 4, 5, 8, 12]
+        .iter()
+        .map(|&x| ("rec3", vec![Val::i32(x)]))
+        .collect();
+    check_runs(gen32, &m32, &runs32);
+    assert_eq!(count(&text(&m32, "rec3"), "return"), 2, "{}", text(&m32, "rec3"));
+}
+
+#[test]
 fn tre_loops_a_plain_tail_call_and_a_product() {
     // gcd: the call's result is returned as it is.
     let gcd = r#"

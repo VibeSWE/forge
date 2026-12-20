@@ -120,7 +120,7 @@ fn decided_chain(
     in_loop: &BitSet,
     h: Block,
     entry_args: &[Value],
-    guards: [Option<(Value, bool)>; 2],
+    guards: &[(Value, bool)],
 ) -> SmallVec<[(Block, bool); 3]> {
     let mut chain: SmallVec<[(Block, bool); 3]> = SmallVec::new();
     let mut known: Known = SmallVec::new();
@@ -147,7 +147,7 @@ fn decided_chain(
         let c = entry_const(f, h, entry_args, &known, cond).map(|(_, c)| c != 0);
         let Some(c) = c.or_else(|| {
             if cur == h {
-                guards.into_iter().flatten().find_map(|g| guarded(f, h, entry_args, cond, g))
+                guards.iter().copied().find_map(|g| guarded(f, h, entry_args, cond, g))
             } else {
                 None
             }
@@ -219,16 +219,53 @@ fn guarded(f: &Function, h: Block, entry_args: &[Value], cond: Value, (g, side):
     None
 }
 
-/// The condition of the branch that alone leads to `p`, and whether `p`
-/// is where it holds.
-fn guard_of(f: &Function, cfg: &forge_ir::analysis::Cfg, p: Block) -> Option<(Value, bool)> {
-    let &[g] = cfg.preds(p) else { return None };
-    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.terminator(g)?) else { return None };
-    match (then_dest.block == p, else_dest.block == p) {
-        (true, false) => Some((cond, true)),
-        (false, true) => Some((cond, false)),
-        _ => None,
+/// Conditions of single-predecessor guard branches leading exclusively to `p`
+/// (up to 4 chained guards, e.g. loop-entry guard + hoisted invariant exit guard).
+pub(crate) fn guards_of(f: &Function, cfg: &forge_ir::analysis::Cfg, mut p: Block) -> SmallVec<[(Value, bool); 4]> {
+    let mut out = SmallVec::new();
+    for _ in 0..4 {
+        let &[g] = cfg.preds(p) else { break };
+        if g == p {
+            break;
+        }
+        if let Some(t) = f.terminator(g)
+            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+        {
+            match (then_dest.block == p, else_dest.block == p) {
+                (true, false) => out.push((cond, true)),
+                (false, true) => out.push((cond, false)),
+                _ => {}
+            }
+        }
+        p = g;
     }
+    out
+}
+
+/// If `ph` (ending in `Jump(h(entry_args))`) is dominated by single-predecessor
+/// guard(s) that decide `h`'s pure `Icmp` header test to enter `body` on
+/// iteration 0, returns `Some(body)`.
+pub(crate) fn guarded_stay_body(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    in_loop: &BitSet,
+    h: Block,
+    ph: Block,
+) -> Option<Block> {
+    let pterm = f.terminator(ph)?;
+    let InstData::Jump { dest } = *f.inst(pterm) else { return None };
+    if dest.block != h {
+        return None;
+    }
+    let entry_args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(dest.args));
+    let pred_guards = guards_of(f, cfg, ph);
+    if pred_guards.is_empty() {
+        return None;
+    }
+    let chain = decided_chain(f, cfg, in_loop, h, &entry_args, &pred_guards);
+    let &(hk, hk_then) = chain.last()?;
+    let stay = edge(f, f.terminator(hk)?, if hk_then { 0 } else { 1 });
+    (stay.block != h && in_loop.contains(stay.block.index())).then_some(stay.block)
 }
 
 fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
@@ -258,18 +295,20 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
         }
         // The chain decided on every entry edge.
         let mut chain: Option<SmallVec<[(Block, bool); 3]>> = None;
-        let pred_guard = guard_of(f, cfg, p);
+        let pred_guards = guards_of(f, cfg, p);
         for e in 0..num_edges(f, pterm) {
             let bc = edge(f, pterm, e);
             if bc.block != h {
                 continue;
             }
             let args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-            let edge_guard = match *f.inst(pterm) {
-                InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => Some((cond, e == 0)),
-                _ => None,
-            };
-            let c = decided_chain(f, cfg, &in_loop, h, &args, [edge_guard, pred_guard]);
+            let mut guards = pred_guards.clone();
+            if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(pterm)
+                && then_dest.block != else_dest.block
+            {
+                guards.insert(0, (cond, e == 0));
+            }
+            let c = decided_chain(f, cfg, &in_loop, h, &args, &guards);
             chain = Some(match chain {
                 Some(prev) if prev.len() <= c.len() => prev,
                 _ => c,

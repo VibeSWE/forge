@@ -377,3 +377,251 @@ pub(crate) fn run(f: &mut Function, decls: &ModuleDecls) -> bool {
     }
     changed
 }
+
+/// Most 2-way guarded devirtualizations per function.
+const MAX_TWO_WAY: usize = 4;
+
+/// Exact 2-way closed-set guarded devirtualization inside non-cold loops
+/// (`wave17_devirt_select_licm_avx_inttof.lean` T1–T5).
+///
+/// When `Walk::resolve` proves a loop `call_indirect` can ONLY target two
+/// distinct functions `{g0, g1}` matching its signature (and at least one is
+/// small enough to inline), replaces the `call_indirect` with:
+/// ```text
+///   fp0 = symbol_addr @g0
+///   is0 = icmp eq callee, fp0
+///   brif is0, c0, c1
+/// c0: r0 = call @g0(args); jump cont(r0)
+/// c1: r1 = call @g1(args); jump cont(r1)
+/// cont(r): ...tail...
+/// ```
+/// Records `(fid, g0)` and `(fid, g1)` in `direct` so `inline_late_calls`
+/// immediately inlines both arms and downstream `jump_thread`/`licm` can
+/// specialize each path.
+pub(crate) fn speculate_two_way(
+    f: &mut Function,
+    fid: FuncId,
+    decls: &ModuleDecls,
+    small_callees: &BitSet,
+    direct: &mut Vec<(FuncId, FuncId)>,
+) -> bool {
+    if f.opt_size != OptSize::None || !util::may_have_loops(f) {
+        return false;
+    }
+    let mut changed = false;
+    for _ in 0..MAX_TWO_WAY {
+        let ana = util::analyses_loops(f);
+        if ana.li().loops.is_empty() {
+            break;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for l in &ana.li().loops {
+            if f.blocks[l.header.index()].cold {
+                continue;
+            }
+            for &b in &l.blocks {
+                if !f.blocks[b.index()].cold {
+                    in_loop.insert(b.index());
+                }
+            }
+        }
+        drop(ana);
+        let entry = f.entry_block();
+        let mut w = Walk { decls, entry, edges: None, memo: FxHashMap::default(), open: SmallVec::new(), visits: 0 };
+        let mut found: Option<(Block, usize, Inst, Value, ValueList, FuncId, FuncId)> = None;
+        'scan: for &b in &f.layout {
+            if !in_loop.contains(b.index()) {
+                continue;
+            }
+            let insts = f.block_insts(b);
+            let n = insts.len();
+            for k in 0..n {
+                let inst = insts[k];
+                // Never split a `call_indirect` paired with an `invoke` terminator.
+                if k + 2 == n && matches!(*f.inst(insts[k + 1]), InstData::Invoke { .. }) {
+                    continue;
+                }
+                let InstData::CallIndirect { sig, callee, args } = *f.inst(inst) else { continue };
+                let Some(set) = w.resolve(f, callee) else { continue };
+                let &[(Symbol::Func(g0), 0), (Symbol::Func(g1), 0)] = &set[..] else { continue };
+                if g0 == g1
+                    || g0.index() >= decls.funcs.len()
+                    || g1.index() >= decls.funcs.len()
+                    || decls.func(g0).sig != f.sigs[sig.index()]
+                    || decls.func(g1).sig != f.sigs[sig.index()]
+                {
+                    continue;
+                }
+                if !small_callees.contains(g0.index()) && !small_callees.contains(g1.index()) {
+                    continue;
+                }
+                found = Some((b, k, inst, f.resolve(callee), args, g0, g1));
+                break 'scan;
+            }
+        }
+        let Some((b, k, call_inst, callee, args, g0, g1)) = found else { break };
+        let ptr_ty = f.ptr_ty();
+        let cold = f.blocks[b.index()].cold;
+        let args_vec: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+        let res_tys: SmallVec<[Type; 2]> = f.inst_results(call_inst).map(|v| f.value_type(v)).collect();
+        let old_res: SmallVec<[Value; 2]> = f.inst_results(call_inst).collect();
+
+        let c0 = f.create_block();
+        let c1 = f.create_block();
+        let cont = f.create_block();
+        f.blocks[c0.index()].cold = cold;
+        f.blocks[c1.index()].cold = cold;
+        f.blocks[cont.index()].cold = cold;
+
+        let cont_params: SmallVec<[Value; 2]> = res_tys.iter().map(|&t| f.append_block_param(cont, t)).collect();
+        let tail: Vec<Inst> = f.blocks[b.index()].insts.split_off(k + 1);
+        f.blocks[b.index()].insts.pop(); // remove `call_inst`
+        f.blocks[cont.index()].insts.extend(tail);
+        for (&old, &new_p) in old_res.iter().zip(&cont_params) {
+            f.replace_uses(old, new_p);
+        }
+
+        let a0 = f.make_list(&args_vec);
+        let ci0 = f.make_inst(InstData::Call { callee: g0, args: a0 }, &res_tys);
+        f.copy_loc(call_inst, ci0);
+        let r0s: SmallVec<[Value; 2]> = f.inst_results(ci0).collect();
+        let j0_dest = f.block_call(cont, &r0s);
+        let j0 = f.make_inst(InstData::Jump { dest: j0_dest }, &[]);
+        f.append_inst(c0, ci0);
+        f.append_inst(c0, j0);
+
+        let a1 = f.make_list(&args_vec);
+        let ci1 = f.make_inst(InstData::Call { callee: g1, args: a1 }, &res_tys);
+        f.copy_loc(call_inst, ci1);
+        let r1s: SmallVec<[Value; 2]> = f.inst_results(ci1).collect();
+        let j1_dest = f.block_call(cont, &r1s);
+        let j1 = f.make_inst(InstData::Jump { dest: j1_dest }, &[]);
+        f.append_inst(c1, ci1);
+        f.append_inst(c1, j1);
+
+        // If `callee` is directly `load.ptr (select(cond, @vt_t, @vt_f) + off)` or
+        // `load.ptr (param_of_b + off)` whose incoming edges pass known read-only
+        // vtables for `{g0, g1}` (Lean T4/T5/T21), pass an `i8` selector directly
+        // so both vtable loads and function-pointer comparisons vanish completely
+        // (and `jump_thread` immediately specializes both arms!).
+        enum DispatchCond {
+            Direct(Value, bool),
+            BlockParam(SmallVec<[(Inst, usize, bool); 4]>),
+            CmpCallee,
+        }
+        let dispatch = (|| -> DispatchCond {
+            let ValueDef::Result(li, 0) = f.value_def(callee) else { return DispatchCond::CmpCallee };
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(li) else { return DispatchCond::CmpCallee };
+            if flags.contains(MemFlags::VOLATILE) || ty != ptr_ty {
+                return DispatchCond::CmpCallee;
+            }
+            let (crate::alias::Base::Val(root), off) = crate::alias::decompose(f, addr, i64::from(offset)) else {
+                return DispatchCond::CmpCallee;
+            };
+            let root = f.resolve(root);
+            let slot_fn = |v: Value| -> Option<FuncId> {
+                let (crate::alias::Base::Sym(Symbol::Data(d)), o) = crate::alias::decompose(f, v, off) else {
+                    return None;
+                };
+                let at = if f.ptr_32 { i64::from(o as i32) } else { o };
+                match read_slot(decls, f.ptr_32, d, at, ty)? {
+                    Slot::Addr(Symbol::Func(g), 0) => Some(g),
+                    _ => None,
+                }
+            };
+            match f.value_def(root) {
+                ValueDef::Result(si, 0) => {
+                    let InstData::Select { cond, args: [vt_t, vt_f] } = *f.inst(si) else {
+                        return DispatchCond::CmpCallee;
+                    };
+                    let (Some(gt), Some(gf)) = (slot_fn(vt_t), slot_fn(vt_f)) else {
+                        return DispatchCond::CmpCallee;
+                    };
+                    if gt == g0 && gf == g1 {
+                        DispatchCond::Direct(f.resolve(cond), true)
+                    } else if gf == g0 && gt == g1 {
+                        DispatchCond::Direct(f.resolve(cond), false)
+                    } else {
+                        DispatchCond::CmpCallee
+                    }
+                }
+                ValueDef::Param(pb, p_idx) if pb == b => {
+                    let mut edges_info: SmallVec<[(Inst, usize, bool); 4]> = SmallVec::new();
+                    for &pred in &f.layout {
+                        let Some(pt) = f.terminator(pred) else { continue };
+                        for e in 0..util::num_edges(f, pt) {
+                            let bc = util::edge(f, pt, e);
+                            if bc.block != b {
+                                continue;
+                            }
+                            let Some(&arg) = f.list(bc.args).get(p_idx as usize) else {
+                                return DispatchCond::CmpCallee;
+                            };
+                            let Some(g) = slot_fn(arg) else {
+                                return DispatchCond::CmpCallee;
+                            };
+                            if g == g0 {
+                                edges_info.push((pt, e, true));
+                            } else if g == g1 {
+                                edges_info.push((pt, e, false));
+                            } else {
+                                return DispatchCond::CmpCallee;
+                            }
+                        }
+                    }
+                    if !edges_info.is_empty() && f.block_params(b).len() < u16::MAX as usize {
+                        DispatchCond::BlockParam(edges_info)
+                    } else {
+                        DispatchCond::CmpCallee
+                    }
+                }
+                _ => DispatchCond::CmpCallee,
+            }
+        })();
+        let br = match dispatch {
+            DispatchCond::Direct(cond, then_is_c0) => {
+                let (t_blk, e_blk) = if then_is_c0 { (c0, c1) } else { (c1, c0) };
+                let then_dest = f.block_call(t_blk, &[]);
+                let else_dest = f.block_call(e_blk, &[]);
+                f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[])
+            }
+            DispatchCond::BlockParam(edges_info) => {
+                let sel_p = f.append_block_param(b, Type::I8);
+                let pred_blocks = util::inst_blocks(f);
+                for (pt, e, is_g0) in edges_info {
+                    let pred = pred_blocks[pt.index()];
+                    let (ci, cv) = util::make_const(f, Type::I8, u128::from(is_g0)).unwrap();
+                    let pos = f.blocks[pred.index()].insts.len() - 1;
+                    f.blocks[pred.index()].insts.insert(pos, ci);
+                    util::append_edge_args(f, pt, e, &[cv]);
+                }
+                let then_dest = f.block_call(c0, &[]);
+                let else_dest = f.block_call(c1, &[]);
+                f.make_inst(InstData::Brif { cond: sel_p, then_dest, else_dest }, &[])
+            }
+            DispatchCond::CmpCallee => {
+                let (fp_i, fp_v) = util::make1(f, InstData::SymbolAddr { sym: Symbol::Func(g0), offset: 0 }, ptr_ty);
+                let (cmp_i, cmp_v) = util::make1(f, InstData::Icmp { cc: IntCC::Eq, args: [callee, fp_v] }, Type::I8);
+                f.append_inst(b, fp_i);
+                f.append_inst(b, cmp_i);
+                let then_dest = f.block_call(c0, &[]);
+                let else_dest = f.block_call(c1, &[]);
+                f.make_inst(InstData::Brif { cond: cmp_v, then_dest, else_dest }, &[])
+            }
+        };
+        f.append_inst(b, br);
+
+        let pos = f.layout.iter().position(|&x| x == b).map_or(f.layout.len(), |p| p + 1);
+        f.layout.splice(pos..pos, [c0, c1, cont]);
+        util::resolve_aliases(f);
+        util::pipe_fast_mark_cfg_dirty();
+
+        for g in [g0, g1] {
+            if !direct.contains(&(fid, g)) {
+                direct.push((fid, g));
+            }
+        }
+        changed = true;
+    }
+    changed
+}

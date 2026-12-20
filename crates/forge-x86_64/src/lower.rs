@@ -199,6 +199,8 @@ pub struct LowerCtx {
     /// or a preferred emission order.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// IR block index of each natural loop's header (`li.loops[l].header`).
+    pub(crate) loop_header: Vec<u32>,
     /// Per-loop PGO execution count of the loop header (`empty` without PGO).
     pub(crate) loop_pgo: Vec<u64>,
     /// Function PGO entry count (`None` without PGO).
@@ -239,6 +241,8 @@ pub struct LowerCtx {
     pub outgoing_size: u32,
     pub outgoing_align: u32,
     pub has_calls: bool,
+    /// True if any IR load or store in this function is `MemFlags::VOLATILE`.
+    pub has_volatile: bool,
     pub has_stack_addr: bool,
     /// System V variadic definition that reads its arguments: the scratch
     /// slot holding the register save area and the initial `va_list`.
@@ -814,6 +818,7 @@ impl<'a> Lower<'a> {
         c.emit_seq.clear();
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_header.clear();
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
         c.opt_size = f.opt_size != forge_ir::OptSize::None;
@@ -843,6 +848,7 @@ impl<'a> Lower<'a> {
         c.outgoing_size = 0;
         c.outgoing_align = 16;
         c.has_calls = false;
+        c.has_volatile = false;
         c.asm_stack = false;
         c.has_v256_call_ret = false;
         c.has_v512_call_ret = false;
@@ -1124,17 +1130,54 @@ impl<'a> Lower<'a> {
         // Multi-use narrow integer loads already zero-extend to 64 bits via
         // `movzbl`/`movzwl`/`movl` and cannot fuse into a single `uext`.
         // Alias their `uext` directly to the load's vreg to avoid a copy.
+        //
+        // Wave 21.3: On x86-64, every `UnaryOp::Uext` of a narrow integer
+        // (`i8`/`i16`/`i32` -> `i16`/`i32`/`i64`) writes a 32-bit GPR and
+        // architecturally zero-extends all 64 bits (`movzbl`/`movzwl`/`movl`).
+        // Deduplicate same-block multi-width `Uext`s of the same source value
+        // (e.g., `uext.i64 x` followed by `uext.i32 x` in `inflate`) by aliasing
+        // the later `Uext` to the first and transferring its use counts so the
+        // first `Uext` is never fused away. Verified in
+        // `wave21_fsched_promote_uext_spill.lean` §3 (T13–T19).
+        let mut seen_uext: smallvec::SmallVec<[(Value, Value); 8]> = smallvec::SmallVec::new();
         for &b in &f.layout {
+            seen_uext.clear();
             for &inst in f.block_insts(b) {
                 if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(inst) {
                     let ra = f.resolve(arg);
+                    let r = f.first_result(inst);
                     if c.uses[ra.index()] > 1
                         && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32)
                     {
-                        let r = f.first_result(inst);
                         if c.alias[r.index()] == NONE {
                             c.alias[r.index()] = ra.0;
                         }
+                        continue;
+                    }
+                    let src_ty = f.value_type(ra);
+                    let dst_ty = f.value_type(r);
+                    if c.uses[r.index()] == 0
+                        || !src_ty.is_int()
+                        || src_ty.bits() > 32
+                        || !dst_ty.is_int()
+                        || dst_ty.bits() > 64
+                        || root_of(&c.const_root, ra).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(&(_, first_r)) = seen_uext.iter().find(|&&(k, _)| k == ra) {
+                        if c.alias[r.index()] == NONE && first_r != r {
+                            c.alias[r.index()] = first_r.0;
+                            c.uses[first_r.index()] = c.uses[first_r.index()].saturating_add(c.uses[r.index()]);
+                            c.non_cond_uses[first_r.index()] =
+                                c.non_cond_uses[first_r.index()].saturating_add(c.non_cond_uses[r.index()]);
+                            c.non_mask_uses[first_r.index()] =
+                                c.non_mask_uses[first_r.index()].saturating_add(c.non_mask_uses[r.index()]);
+                            c.non_scale_uses[first_r.index()] =
+                                c.non_scale_uses[first_r.index()].saturating_add(c.non_scale_uses[r.index()]);
+                        }
+                    } else {
+                        seen_uext.push((ra, r));
                     }
                 }
             }
@@ -1166,6 +1209,7 @@ impl<'a> Lower<'a> {
                 let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
                 self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
                 self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+                self.c.loop_header.extend(li.loops.iter().map(|l| l.header.index() as u32));
                 if !f.pgo_block_counts.is_empty() {
                     self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
                 }
@@ -2518,7 +2562,7 @@ impl<'a> Lower<'a> {
                 if let Some(k) = self.c.value_switches.iter().position(|p| p.inst == inst) {
                     return self.lower_value_switch(k);
                 }
-                self.lower_switch(arg, table);
+                self.lower_switch(inst, arg, table);
                 Ok(none)
             }
             InstData::Return { args } => {
@@ -2929,6 +2973,54 @@ impl<'a> Lower<'a> {
         let ty = self.ty(x);
         if let Some(bits) = self.iconst(m) {
             let mask_bits = bits & ty.mask();
+            // Wave 9.1: `((val >> cnt) & 1) != 0` (optionally through `trunc`) -> `bt val, cnt` (`Cc::B`)
+            // (`wave9_bt_hoist_fallthrough_const.lean` §1): replaces `shrx + test $1` (9B, 2 uOps)
+            // with 4B, 1 uOp `bt` and frees a temporary GPR.
+            if mask_bits == 1 && let Some(mu) = mask {
+                let mut shift_cand: Option<(Option<Inst>, Inst, Value, Value, Type)> = None;
+                if matches!(ty, Type::I32 | Type::I64)
+                    && let Some(sh_d) = self.fusable(x, mu)
+                    && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [val, cnt] } = *self.f.inst(sh_d)
+                {
+                    shift_cand = Some((None, sh_d, val, cnt, ty));
+                } else if let Some(tr_d) = self.fusable(x, mu)
+                    && let InstData::Unary { op: UnaryOp::Trunc, arg: wide, .. } = *self.f.inst(tr_d)
+                    && let wty = self.ty(wide)
+                    && matches!(wty, Type::I32 | Type::I64)
+                    && let Some(sh_d) = self.fusable(wide, tr_d)
+                    && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [val, cnt] } = *self.f.inst(sh_d)
+                {
+                    shift_cand = Some((Some(tr_d), sh_d, val, cnt, wty));
+                }
+                if let Some((tr_d, sh_d, val, cnt, wty)) = shift_cand {
+                    if let Some(td) = tr_d {
+                        self.fuse(td);
+                    }
+                    self.fuse(sh_d);
+                    self.consume(m);
+                    let count = self.shift_count(cnt, sh_d, wty.bits());
+                    if let Some(c) = self.iconst(count) {
+                        self.consume(count);
+                        let bit = (c % u64::from(wty.bits())) as u8;
+                        let rn = self.reg(val);
+                        if matches!(bit, 7 | 15 | 31 | 63) {
+                            self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
+                            return Cc::S;
+                        } else if bit < 7 {
+                            self.emit(MInst::TestImm { sz: Sz::B, rn, imm: 1 << bit });
+                            return Cc::Ne;
+                        } else {
+                            self.emit(MInst::BtImm { rn, bit });
+                            return Cc::B;
+                        }
+                    } else {
+                        let rn = self.reg(val);
+                        let rm = self.reg(count);
+                        self.emit(MInst::Bt { sz: nat_sz(wty), rn, rm });
+                        return Cc::B;
+                    }
+                }
+            }
             // Narrow `test [mem], imm` to a single byte lane `k ∈ 0..7` (`testb [mem+k], imm8`)
             // or the high 32-bit dword (`testl [mem+4], imm32`) when `ZF` is the only consumer.
             let mem_test = if mask_bits == 0 {
@@ -2977,6 +3069,40 @@ impl<'a> Lower<'a> {
                 let rn = self.reg(x);
                 self.emit(MInst::TestImm { sz, rn, imm });
                 return Cc::Ne;
+            }
+        }
+        // Wave 9.1: `(val & (1 << cnt)) != 0` -> `bt val, cnt` (`Cc::B`)
+        // (`wave9_bt_hoist_fallthrough_const.lean` §1).
+        if matches!(ty, Type::I32 | Type::I64) && let Some(mu) = mask {
+            for (val, shl_v) in [(x, m), (m, x)] {
+                if let Some(sh_d) = self.fusable(shl_v, mu)
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: [one, cnt] } = *self.f.inst(sh_d)
+                    && self.iconst(one) == Some(1)
+                {
+                    self.fuse(sh_d);
+                    self.consume(one);
+                    let count = self.shift_count(cnt, sh_d, ty.bits());
+                    if let Some(c) = self.iconst(count) {
+                        self.consume(count);
+                        let bit = (c % u64::from(ty.bits())) as u8;
+                        let rn = self.reg(val);
+                        if matches!(bit, 7 | 15 | 31 | 63) {
+                            self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
+                            return Cc::S;
+                        } else if bit < 7 {
+                            self.emit(MInst::TestImm { sz: Sz::B, rn, imm: 1 << bit });
+                            return Cc::Ne;
+                        } else {
+                            self.emit(MInst::BtImm { rn, bit });
+                            return Cc::B;
+                        }
+                    } else {
+                        let rn = self.reg(val);
+                        let rm = self.reg(count);
+                        self.emit(MInst::Bt { sz: nat_sz(ty), rn, rm });
+                        return Cc::B;
+                    }
+                }
             }
         }
         // Both are read where the flags are set, perhaps after the mask.
@@ -3114,6 +3240,19 @@ impl<'a> Lower<'a> {
                     return flags;
                 }
             }
+            // `(x & 1) ==/!= 1` is `(x & 1) !=/== 0` (`wave9_bt_hoist_fallthrough_const.lean` §1).
+            if matches!(cc, IntCC::Eq | IntCC::Ne)
+                && self.iconst(b) == Some(1)
+                && let Some(u) = user
+                && let Some(d) = self.fusable(a, u)
+                && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+                && (self.iconst(args[0]) == Some(1) || self.iconst(args[1]) == Some(1))
+            {
+                self.fuse(d);
+                self.consume(b);
+                let set = self.masked_nonzero(args, Some(d), at);
+                return if cc == IntCC::Eq { set } else { set.invert() };
+            }
             // (x & y) ==/!= 0: test
             if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
                 if let Some(u) = user
@@ -3170,6 +3309,75 @@ impl<'a> Lower<'a> {
         let sz = nat_sz(ty);
         if let Some(imm) = self.imm(b) {
             self.consume(b);
+            let for_cmov = matches!(self.f.inst(at), InstData::Select { .. } | InstData::Binary { op: BinaryOp::Iadd, .. });
+            // Narrow `icmp(uext(x: i8|i16) -> i16|i32|i64, imm)` when `0 <= imm <= mask(src_ty)`
+            // (`wave8_narrow_forward_and_bits.lean` §1): avoids `movzbl`/`movzwl` and
+            // unlocks `cmp [mem], imm8/imm16` load fusion.
+            if matches!(ty, Type::I16 | Type::I32 | Type::I64)
+                && imm >= 0
+                && let Some(u) = user
+                && let Some(ext_d) = self.fusable(a, u)
+                && let InstData::Unary { op: UnaryOp::Uext, arg: src, .. } = *self.f.inst(ext_d)
+                && let src_ty = self.ty(src)
+                && matches!(src_ty, Type::I8 | Type::I16)
+                && src_ty.bits() < ty.bits()
+                && (imm as u64) <= src_ty.mask()
+            {
+                let narrow_cc = match cc {
+                    IntCC::Eq | IntCC::Ne | IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge => Some(cc),
+                    IntCC::Slt if !need_cf => Some(IntCC::Ult),
+                    IntCC::Sle if !need_cf => Some(IntCC::Ule),
+                    IntCC::Sgt if !need_cf => Some(IntCC::Ugt),
+                    IntCC::Sge if !need_cf => Some(IntCC::Uge),
+                    _ => None,
+                };
+                if let Some(ncc) = narrow_cc {
+                    let nsz = nat_sz(src_ty);
+                    let (ncc, nimm) = if !need_cf && nsz == Sz::W {
+                        match (ncc, imm) {
+                            (IntCC::Ult, 128) if self.c.opt_size || !for_cmov => (IntCC::Ule, 127),
+                            (IntCC::Uge, 128) if self.c.opt_size || !for_cmov => (IntCC::Ugt, 127),
+                            _ => (ncc, imm),
+                        }
+                    } else {
+                        (ncc, imm)
+                    };
+                    if let Some(load_d) = self.fusable(src, ext_d)
+                        && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(load_d)
+                        && lty == src_ty
+                        && same_color(self, load_d)
+                    {
+                        self.fuse(ext_d);
+                        self.fuse(load_d);
+                        let mem = self.amode(addr, offset as i64, load_d);
+                        self.emit(MInst::CmpMemImm { sz: nsz, mem, imm: nimm });
+                        return int_cc(ncc);
+                    }
+                    self.fuse(ext_d);
+                    let rn = self.reg(src);
+                    if nimm == 0 {
+                        self.emit(MInst::Test { sz: nsz, rn, rm: rn });
+                        return match ncc {
+                            IntCC::Ule if !need_cf => Cc::E,
+                            IntCC::Ugt if !need_cf => Cc::Ne,
+                            _ => int_cc(ncc),
+                        };
+                    }
+                    if !need_cf {
+                        let test_cc = match (ncc, nimm) {
+                            (IntCC::Ult, 1) => Some(Cc::E),
+                            (IntCC::Uge, 1) => Some(Cc::Ne),
+                            _ => None,
+                        };
+                        if let Some(c) = test_cc {
+                            self.emit(MInst::Test { sz: nsz, rn, rm: rn });
+                            return c;
+                        }
+                    }
+                    self.emit(MInst::CmpImm { sz: nsz, rn, imm: nimm });
+                    return int_cc(ncc);
+                }
+            }
             let simm = match sz {
                 Sz::B => i32::from(imm as i8),
                 Sz::W => i32::from(imm as i16),
@@ -3179,7 +3387,6 @@ impl<'a> Lower<'a> {
             // imm32/imm16 into a sign-extended imm8. Don't cross the sign bit
             // of an i8 comparison (already a one-byte immediate), and skip when
             // the caller needs the exact carry flag (`add_with_carry`).
-            let for_cmov = matches!(self.f.inst(at), InstData::Select { .. } | InstData::Binary { op: BinaryOp::Iadd, .. });
             let (cc, imm, simm) = if !need_cf && sz != Sz::B {
                 match (cc, simm) {
                     (IntCC::Ult, 128) if self.c.opt_size || !for_cmov => (IntCC::Ule, 127, 127),
@@ -3553,11 +3760,14 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
             | MInst::EvexMem { mem, .. } => {
                 last.get_or_insert((i, mem));
             }
-            MInst::VAlu { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. }
-            | MInst::VexAlu256 { .. } | MInst::VexAluPool256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. }
+            MInst::VAlu { .. } | MInst::VUn { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. } | MInst::VMov { .. }
+            | MInst::VPsadbwZero { .. }
+            | MInst::VexAlu256 { .. } | MInst::VexAluImm256 { .. } | MInst::VexAluPool256 { .. }
+            | MInst::VexUn256 { .. } | MInst::VexUnImm256 { .. } | MInst::VexShiftImm256 { .. } | MInst::VexBlendv256 { .. }
+            | MInst::Evex { .. } | MInst::EvexTern { .. }
             | MInst::EvexPoolBcst { .. } | MInst::EvexTernPoolBcst { .. }
             | MInst::Store { .. } | MInst::StoreImm { .. } => {}
-            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd, rn, .. }
+            MInst::AluImm { op: AluOp::Add | AluOp::Sub, sz: Sz::Q, flags: false, rd, rn, .. }
                 if rd.is_virtual() && rn.is_virtual() => {
                 let Some((j, mem)) = last else { continue };
                 let used = match mem {
@@ -3610,6 +3820,7 @@ fn is_sinkable_pure(mi: &MInst) -> Option<VReg> {
             rd.as_vreg()
         }
         MInst::Mov { rd, rm } if rm.is_virtual() => rd.as_vreg(),
+        MInst::LeaIndex { rd, index, .. } if index.is_virtual() => rd.as_vreg(),
         MInst::Lea { rd, mem, .. } => {
             let ok = match mem {
                 AMode::Base { base, .. } => base.is_virtual(),

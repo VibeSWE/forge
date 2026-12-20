@@ -1207,14 +1207,14 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                         let takes = |t: u32| t != 0 && t as usize != b && npred[t as usize] == 1 && own_code(t);
                         let bw = block_weight.get(b).copied().unwrap_or(1);
                         let sinks_colder = succs.iter().all(|&t| !reads(t) || block_weight.get(t as usize).copied().unwrap_or(1) < bw);
-                        let pairs = |o: &Edit| {
+                        let phys_pairs = |o: &Edit| {
                             has_pairs
-                                && !sinks_colder
                                 && o.gap == e.gap
                                 && o.class != RegClass::Vector
                                 && e.class != RegClass::Vector
                                 && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
                         };
+                        let pairs = |o: &Edit| !sinks_colder && phys_pairs(o);
                         let block_preserves = |m: u32, r: PReg| -> bool {
                             let mi = m as usize;
                             if has_invoke[mi]
@@ -1381,9 +1381,10 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                             None
                         };
 
-                        let colder_boundary_targets = |r: PReg| -> Option<SmallVec<[u32; 8]>> {
+                        let colder_boundary_targets = |r: PReg, not_paired: bool| -> Option<SmallVec<[u32; 8]>> {
                             const MAX_PASS: usize = 64;
                             const MAX_TARGETS: usize = 8;
+                            const MAX_COLD: usize = 64;
                             if has_invoke[b] || block_weight.is_empty() || bw == 0 {
                                 return None;
                             }
@@ -1400,25 +1401,37 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                 };
                                 fronts.get(ui).is_some_and(|fr| has_w(fr)) || (ui < b && has_w(&next_edits[ui]))
                             };
-                            let target_restores_r = |t: u32| -> bool {
-                                let ti = t as usize;
-                                if has_invoke[ti]
-                                    || units(s, e.class).any(|x| get(&defs[ti * w..], x))
-                                    || slot_written_by_sunk(ti)
+                            let slot_clean = |u: u32| -> bool {
+                                let ui = u as usize;
+                                !has_invoke[ui]
+                                    && !units(s, e.class).any(|x| get(&defs[ui * w..], x))
+                                    && !slot_written_by_sunk(ui)
+                            };
+                            // Forward transfer of predicate `R` (`r` holds the same value as stack
+                            // slot `s` of class `e.class`) across block `u`, given `r_in` at entry
+                            // to `u` (assuming `slot_clean(u)` holds so `s` is never overwritten in `u`).
+                            let simulate_block_r = |u: u32, r_in: bool| -> bool {
+                                let ui = u as usize;
+                                let tb = &f.blocks[ui];
+                                let mut holds = r_in;
+                                let apply_edit = |ed: Edit, holds: &mut bool| {
+                                    if matches!(ed.to, Loc::Reg(q) if q == r) {
+                                        *holds = ed.from == Loc::Stack(s) && ed.class == e.class;
+                                    }
+                                };
+                                if ui > b
+                                    && let Some(fr) = fronts.get(ui)
                                 {
-                                    return false;
+                                    for &ed in fr {
+                                        apply_edit(ed, &mut holds);
+                                    }
                                 }
-                                let tb = &f.blocks[ti];
-                                let eds = &block_edits_vec[ti];
+                                let eds: &[Edit] = if ui < b { &next_edits[ui] } else { &block_edits_vec[ui] };
                                 let mut ei = 0usize;
-                                let mut holds = true;
                                 for inst_idx in tb.inst_start..tb.inst_end {
                                     while ei < eds.len() && eds[ei].gap <= inst_idx {
-                                        let ed = eds[ei];
+                                        apply_edit(eds[ei], &mut holds);
                                         ei += 1;
-                                        if matches!(ed.to, Loc::Reg(q) if q == r) {
-                                            holds = ed.from == Loc::Stack(s) && ed.class == e.class;
-                                        }
                                     }
                                     let inst = &f.insts[inst_idx as usize];
                                     for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
@@ -1434,11 +1447,8 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                     }
                                 }
                                 while ei < eds.len() {
-                                    let ed = eds[ei];
+                                    apply_edit(eds[ei], &mut holds);
                                     ei += 1;
-                                    if matches!(ed.to, Loc::Reg(q) if q == r) {
-                                        holds = ed.from == Loc::Stack(s) && ed.class == e.class;
-                                    }
                                 }
                                 holds
                             };
@@ -1465,8 +1475,11 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                     }
                                     targets.push(u);
                                 } else {
-                                    if uw > bw
-                                        || pass.len() >= MAX_PASS
+                                    // Wave 25.1a (`wave25_regalloc_store_bmi1.lean` T1–T8): allow
+                                    // hotter inner-loop `pass` blocks (`uw >= bw`) because no
+                                    // store is placed in `pass`; profitability is enforced on the
+                                    // aggregate weight of `targets` below.
+                                    if pass.len() >= MAX_PASS
                                         || !block_preserves(u, r)
                                         || slot_written_by_sunk(ui)
                                     {
@@ -1483,30 +1496,115 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                             if targets.is_empty() {
                                 return None;
                             }
-                            let mut target_ok: SmallVec<[Option<bool>; 8]> = SmallVec::from_elem(None, targets.len());
-                            let mut pred_ok = |p: u32| -> bool {
-                                if p as usize == b || pass.contains(&p) {
-                                    return true;
-                                }
-                                if let Some(idx) = targets.iter().position(|&t| t == p) {
-                                    if let Some(cached) = target_ok[idx] {
-                                        return cached;
-                                    }
-                                    let ok = target_restores_r(p);
-                                    target_ok[idx] = Some(ok);
-                                    return ok;
-                                }
-                                false
-                            };
-                            for &u in &pass {
-                                if !preds[u as usize].iter().all(|&p| pred_ok(p)) {
+                            let target_weight_sum: u64 = targets
+                                .iter()
+                                .map(|&t| u64::from(block_weight.get(t as usize).copied().unwrap_or(1)))
+                                .sum();
+                            if target_weight_sum >= u64::from(bw)
+                                || (!not_paired && target_weight_sum.saturating_mul(2) >= u64::from(bw))
+                            {
+                                return None;
+                            }
+
+                            // Wave 25.1b (`wave25_regalloc_store_bmi1.lean` `SinkCert` T5–T7):
+                            // collect external predecessors of `pass ∪ targets` (blocks outside
+                            // `{b} ∪ pass`). Any such predecessor must lie in a bounded cold
+                            // subgraph `cold_ok` structurally dominated by `targets_in_cold`
+                            // (guaranteeing slot `s` is initialized and never overwritten), and
+                            // must satisfy must-dataflow `r_out[p] == true` (`r == s` on exit).
+                            let mut ext_preds: SmallVec<[u32; 16]> = SmallVec::new();
+                            for &u in pass.iter().chain(targets.iter()) {
+                                if preds[u as usize].is_empty() {
                                     return None;
+                                }
+                                for &p in &preds[u as usize] {
+                                    if p as usize != b && !pass.contains(&p) && !ext_preds.contains(&p) {
+                                        if ext_preds.len() >= MAX_COLD + MAX_TARGETS {
+                                            return None;
+                                        }
+                                        ext_preds.push(p);
+                                    }
                                 }
                             }
-                            for &t in &targets {
-                                if !preds[t as usize].iter().all(|&p| pred_ok(p)) {
+                            if ext_preds.is_empty() {
+                                return Some(targets);
+                            }
+
+                            let mut targets_in_cold: SmallVec<[u32; 8]> = SmallVec::new();
+                            let mut cold_ok: SmallVec<[u32; 16]> = SmallVec::new();
+                            let mut back_work: SmallVec<[u32; 16]> = ext_preds.clone();
+                            while let Some(c) = back_work.pop() {
+                                if targets.contains(&c) {
+                                    if !targets_in_cold.contains(&c) {
+                                        if !slot_clean(c) {
+                                            return None;
+                                        }
+                                        targets_in_cold.push(c);
+                                    }
+                                    continue;
+                                }
+                                if c == 0 || c as usize == b || pass.contains(&c) {
                                     return None;
                                 }
+                                if cold_ok.contains(&c) {
+                                    continue;
+                                }
+                                let ci = c as usize;
+                                if cold_ok.len() >= MAX_COLD || preds[ci].is_empty() || !slot_clean(c) {
+                                    return None;
+                                }
+                                cold_ok.push(c);
+                                for &p in &preds[ci] {
+                                    back_work.push(p);
+                                }
+                            }
+
+                            let n_tgt = targets_in_cold.len();
+                            let n_nodes = n_tgt + cold_ok.len();
+                            let mut nodes: SmallVec<[u32; 24]> = SmallVec::with_capacity(n_nodes);
+                            nodes.extend_from_slice(&targets_in_cold);
+                            nodes.extend_from_slice(&cold_ok);
+
+                            // Precompute each `cold_ok` block's monotone transfer `(out_if_false, out_if_true)`.
+                            let mut cold_tf: SmallVec<[(bool, bool); 16]> = SmallVec::with_capacity(cold_ok.len());
+                            for &c in &cold_ok {
+                                cold_tf.push((simulate_block_r(c, false), simulate_block_r(c, true)));
+                            }
+
+                            let mut r_out: SmallVec<[bool; 24]> = SmallVec::with_capacity(n_nodes);
+                            for &t in &targets_in_cold {
+                                r_out.push(simulate_block_r(t, true));
+                            }
+                            r_out.resize(n_nodes, true);
+
+                            // Greatest fixed point over `cold_ok` (monotone decreasing, <= |cold_ok| + 1 iters).
+                            loop {
+                                let mut changed = false;
+                                for ci in 0..cold_ok.len() {
+                                    let idx = n_tgt + ci;
+                                    if !r_out[idx] {
+                                        continue;
+                                    }
+                                    let c = cold_ok[ci];
+                                    let r_in = preds[c as usize].iter().all(|&p| {
+                                        nodes.iter().position(|&x| x == p).is_some_and(|pi| r_out[pi])
+                                    });
+                                    let (out_f, out_t) = cold_tf[ci];
+                                    let new_out = if r_in { out_t } else { out_f };
+                                    if new_out != r_out[idx] {
+                                        r_out[idx] = new_out;
+                                        changed = true;
+                                    }
+                                }
+                                if !changed {
+                                    break;
+                                }
+                            }
+
+                            if !ext_preds.iter().all(|&p| {
+                                nodes.iter().position(|&x| x == p).is_some_and(|pi| r_out[pi])
+                            }) {
+                                return None;
                             }
                             Some(targets)
                         };
@@ -1518,6 +1616,8 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                         {
                             let not_paired = !(k > 0 && pairs(&list[k - 1]))
                                 && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]));
+                            let not_phys_paired = !(k > 0 && phys_pairs(&list[k - 1]))
+                                && !(k + 1 < list.len() && keep[k + 1] && phys_pairs(&list[k + 1]));
                             if not_paired {
                                 // Normal single-pred sink (skip branch, single-succ chain, or
                                 // hot-loop header where one arm is strictly colder and the
@@ -1565,7 +1665,7 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                     continue;
                                 }
                             }
-                            if let Some(targets) = colder_boundary_targets(r) {
+                            if let Some(targets) = colder_boundary_targets(r, not_phys_paired) {
                                 keep[k] = false;
                                 for t in targets {
                                     let ti = t as usize;
@@ -8544,6 +8644,392 @@ mod hotness_eviction_tests {
             "store must stay in B0 when B2 has a side entry outside B0's region: {:?}",
             out_side.edits
         );
+    }
+
+    #[test]
+    fn sink_spill_stores_wave25_hotter_pass_and_cold_subgraph() {
+        let r0 = PReg(0);
+        let r1 = PReg(1);
+        let v0 = PReg(16);
+        let env = RegEnv {
+            allocatable: [vec![r0, r1], vec![v0]],
+            callee_saved: PRegSet::EMPTY,
+            partially_saved: PRegSet::EMPTY.with(v0),
+            vector_units: 2,
+        };
+
+        // 1. Wave 25.1a: hotter nested inner loop `pass` (weight 64 > bw 16) +
+        //    cold exit target (weight 2 < 16) -> must sink from B0 into B2.
+        {
+            let mut f = RaFunc::default();
+            // B0 (row header, weight 16) -> B1 (hot probe loop, weight 64)
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            // B1 (inner probe loop, weight 64): preserves r0 -> B1, B2 (cold), B3 (hot exit)
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            f.add_succ(1);
+            f.add_succ(2);
+            f.add_succ(3);
+            // B2 (cold slow path, weight 2): reads Stack(0)
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(3);
+            // B3 (hot exit, weight 16): does not read Stack(0)
+            f.begin_block();
+            inst(&mut f, &[]);
+            let mut out = RaOutput {
+                allocs: vec![r0, r1, r0],
+                edits: vec![
+                    Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r0), to: Loc::Stack(0), class: RegClass::Int },
+                    Edit { gap: f.blocks[2].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                ],
+                used: PRegSet::EMPTY.with(r0).with(r1),
+                num_spill_slots: 1,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, 64, 2, 16], false, &mut out);
+            assert!(
+                out.edits.iter().any(|e| e.gap == f.blocks[2].inst_start && e.to == Loc::Stack(0))
+                    && !out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0)),
+                "expected store sunk through hotter inner loop B1 into cold B2: {:?}",
+                out.edits
+            );
+        }
+
+        // 2. Wave 25.1a aggregate weight guard: sum(target weights) = 10 + 8 = 18 >= 16 -> reject.
+        {
+            let mut f = RaFunc::default();
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            f.add_succ(2);
+            f.add_succ(3);
+            f.add_succ(4);
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(4);
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(4);
+            f.begin_block();
+            inst(&mut f, &[]);
+            let mut out = RaOutput {
+                allocs: vec![r0, r1, r0, r0],
+                edits: vec![
+                    Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r0), to: Loc::Stack(0), class: RegClass::Int },
+                    Edit { gap: f.blocks[2].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                    Edit { gap: f.blocks[3].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                ],
+                used: PRegSet::EMPTY.with(r0).with(r1),
+                num_spill_slots: 1,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, 32, 10, 8, 16], false, &mut out);
+            assert!(
+                out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0)),
+                "aggregate target weight >= bw must reject sinking: {:?}",
+                out.edits
+            );
+        }
+
+        // 3. Wave 25.1a paired-store cost guard (`has_pairs = true`):
+        //    paired adjacent stores require 2 * sum(target weights) < bw.
+        let run_paired = |target_w: u32| -> bool {
+            let mut f = RaFunc::default();
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Def), (r1.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            f.begin_block();
+            inst(&mut f, &[]);
+            f.add_succ(2);
+            f.add_succ(3);
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Use), (r1.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(3);
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            let mut out = RaOutput {
+                allocs: vec![r0, r1, r0, r1, r1],
+                edits: vec![
+                    Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r0), to: Loc::Stack(0), class: RegClass::Int },
+                    Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r1), to: Loc::Stack(1), class: RegClass::Int },
+                    Edit { gap: f.blocks[2].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                    Edit { gap: f.blocks[2].inst_start, from: Loc::Stack(1), to: Loc::Reg(r1), class: RegClass::Int },
+                    Edit { gap: f.blocks[3].inst_start, from: Loc::Stack(1), to: Loc::Reg(r1), class: RegClass::Int },
+                ],
+                used: PRegSet::EMPTY.with(r0).with(r1),
+                num_spill_slots: 2,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, 16, target_w, 16], true, &mut out);
+            !out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0))
+        };
+        assert!(!run_paired(9), "paired store must not split when 2 * target_w >= bw");
+        assert!(!run_paired(8), "paired store must not split at threshold 2 * target_w == bw");
+        assert!(run_paired(7), "paired store may sink when 2 * target_w < bw");
+
+        // 3b. Direct cold-successor paired-store regression (B0 -> B1 directly, with restoring
+        //     backedge B1 -> B2 -> B0; `sinks_colder` is true so `phys_pairs` must still enforce
+        //     `2 * target_w < bw`!).
+        let run_direct_paired = |target_w: u32| -> bool {
+            let mut f = RaFunc::default();
+            let clob = f.add_clobber_set(PRegSet::EMPTY.with(r0));
+            // B0 (hot, w=16): defines r0, r1; direct branches to B1 (cold) or B2 (hot)
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Def), (r1.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            f.add_succ(2);
+            // B1 (direct cold target, w=target_w, npred=2 via self-loop so only
+            // colder_boundary_targets applies): clobbers r0, reloads Stack(0) -> r0,
+            // loops to B1 or rejoins B2.
+            f.begin_block();
+            let op_s = f.operands.len() as u32;
+            f.add_inst(op_s, 0, clob);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            f.add_succ(2);
+            // B2 (hot exit, w=16): reads Stack(1) so Stack(1) stays live, does not read Stack(0)
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            let mut out = RaOutput {
+                allocs: vec![r0, r1, r1],
+                edits: vec![
+                    Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r0), to: Loc::Stack(0), class: RegClass::Int },
+                    Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r1), to: Loc::Stack(1), class: RegClass::Int },
+                    Edit { gap: f.blocks[1].inst_end - 1, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                    Edit { gap: f.blocks[2].inst_start, from: Loc::Stack(1), to: Loc::Reg(r1), class: RegClass::Int },
+                ],
+                used: PRegSet::EMPTY.with(r0).with(r1),
+                num_spill_slots: 2,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, target_w, 16], true, &mut out);
+            !out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0))
+        };
+        assert!(!run_direct_paired(9), "direct cold paired store must not bypass 2*w < bw guard");
+        assert!(!run_direct_paired(8), "direct cold paired store must reject threshold 2*8 == 16");
+        assert!(run_direct_paired(7), "direct cold paired store may sink when 2*7 < 16");
+
+        // 3c. Backward target sinking (`ti < b`): B1 (cold target) appears before B2 (hot source).
+        {
+            let mut f = RaFunc::default();
+            // B0 (entry, w=16) -> B2
+            f.begin_block();
+            inst(&mut f, &[]);
+            f.add_succ(2);
+            // B1 (cold target, w=1, index < B2!): reads Stack(0) -> B4
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(4);
+            // B2 (hot source, w=16): defines r0, stores r0 -> Stack(0) -> B3
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(3);
+            // B3 (hotter inner loop, w=64): preserves r0 -> B3, B1 (backward!), B4
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            f.add_succ(3);
+            f.add_succ(1);
+            f.add_succ(4);
+            // B4 (hot exit, w=16)
+            f.begin_block();
+            inst(&mut f, &[]);
+            let mut out = RaOutput {
+                allocs: vec![r0, r0, r1],
+                edits: vec![
+                    Edit { gap: f.blocks[1].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                    Edit { gap: f.blocks[2].inst_start + 1, from: Loc::Reg(r0), to: Loc::Stack(0), class: RegClass::Int },
+                ],
+                used: PRegSet::EMPTY.with(r0).with(r1),
+                num_spill_slots: 1,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, 1, 16, 64, 16], false, &mut out);
+            assert!(
+                out.edits.iter().any(|e| e.gap == f.blocks[1].inst_start && e.to == Loc::Stack(0))
+                    && !out.edits.iter().any(|e| e.gap == f.blocks[2].inst_start + 1 && e.to == Loc::Stack(0)),
+                "backward target ti < b must receive sunk store: {:?}",
+                out.edits
+            );
+        }
+
+        // 4. Wave 25.1b: multi-block cold diamond (B2 -> {B3, B4} -> B5 -> B1),
+        //    testing both-arms-reload (sinks), one-arm-missing (rejects),
+        //    pass->cold bypass (rejects), and invoke-in-cold (rejects).
+        let run_diamond = |b4_reloads: bool, bypass_to_b5: bool, invoke_in_b5: bool| -> bool {
+            let mut f = RaFunc::default();
+            let clob = f.add_clobber_set(PRegSet::EMPTY.with(r0));
+            // B0 (hot row entry, w=16) -> B1
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            // B1 (hot inner loop, w=64) -> B1, B2 (cold), B6 (cold exit), B7 (hot exit)
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            f.add_succ(1);
+            f.add_succ(2);
+            f.add_succ(6);
+            f.add_succ(7);
+            if bypass_to_b5 {
+                f.add_succ(5);
+            }
+            // B2 (cold entry target, w=1): call clobbering r0 -> B3, B4
+            f.begin_block();
+            let op_s = f.operands.len() as u32;
+            f.add_inst(op_s, 0, clob);
+            inst(&mut f, &[]);
+            f.add_succ(3);
+            f.add_succ(4);
+            // B3 (cold arm 1, w=1): reloads Stack(0) -> r0 -> B5
+            f.begin_block();
+            inst(&mut f, &[]);
+            inst(&mut f, &[]);
+            f.add_succ(5);
+            // B4 (cold arm 2, w=1): reloads Stack(0) -> r0 iff b4_reloads -> B5
+            f.begin_block();
+            inst(&mut f, &[]);
+            inst(&mut f, &[]);
+            f.add_succ(5);
+            // B5 (cold join, w=1): preserves r0 -> rejoins B1 (optionally has invoke)
+            f.begin_block();
+            if invoke_in_b5 {
+                let c_op = f.operands.len() as u32;
+                f.add_inst(c_op, 0, clob);
+                f.insts.last_mut().unwrap().flags |= INST_UNWINDS;
+                f.add_succ(1);
+                f.add_succ(7);
+            } else {
+                inst(&mut f, &[]);
+                f.add_succ(1);
+            }
+            // B6 (cold exit target, w=1): reads Stack(0) -> B7
+            f.begin_block();
+            inst(&mut f, &[(r0.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(7);
+            // B7 (hot exit, w=16)
+            f.begin_block();
+            inst(&mut f, &[]);
+
+            let mut edits = vec![
+                Edit { gap: f.blocks[0].inst_start + 1, from: Loc::Reg(r0), to: Loc::Stack(0), class: RegClass::Int },
+                Edit { gap: f.blocks[3].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int },
+                Edit {
+                    gap: f.blocks[4].inst_start,
+                    from: Loc::Stack(0),
+                    to: Loc::Reg(if b4_reloads { r0 } else { r1 }),
+                    class: RegClass::Int,
+                },
+            ];
+            if invoke_in_b5 {
+                edits.push(Edit {
+                    gap: f.blocks[5].inst_end - 1,
+                    from: Loc::Stack(0),
+                    to: Loc::Reg(r0),
+                    class: RegClass::Int,
+                });
+            }
+            edits.push(Edit { gap: f.blocks[6].inst_start, from: Loc::Stack(0), to: Loc::Reg(r0), class: RegClass::Int });
+            let mut out = RaOutput {
+                allocs: vec![r0, r1, r0],
+                edits,
+                used: PRegSet::EMPTY.with(r0).with(r1),
+                num_spill_slots: 1,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, 64, 1, 1, 1, 1, 1, 16], false, &mut out);
+            !out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0))
+                && out.edits.iter().any(|e| e.gap == f.blocks[2].inst_start && e.to == Loc::Stack(0))
+                && out.edits.iter().any(|e| e.gap == f.blocks[6].inst_start && e.to == Loc::Stack(0))
+        };
+        assert!(run_diamond(true, false, false), "multi-block cold diamond restoring r0 on all arms must sink");
+        assert!(!run_diamond(false, false, false), "one unrestored arm in cold diamond must block sinking");
+        assert!(!run_diamond(true, true, false), "pass -> cold bypass skipping target init must block sinking");
+        assert!(!run_diamond(true, false, true), "invoke in cold region must block sinking");
+
+        // 5. Wave 25.1b cyclic cold restoration + partially-saved vector clobber.
+        let run_vec_cycle = |reload_vec: bool| -> bool {
+            let mut f = RaFunc::default();
+            let call_clob = f.add_clobber_set(PRegSet::EMPTY.with(r0)); // v0 is partially_saved
+            f.begin_block();
+            inst(&mut f, &[(v0.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            f.begin_block();
+            inst(&mut f, &[(r1.into(), Use)]);
+            f.add_succ(1);
+            f.add_succ(2);
+            f.add_succ(4);
+            f.add_succ(5);
+            // B2 (cold target): call partially clobbers v0 -> B3
+            f.begin_block();
+            let op_s = f.operands.len() as u32;
+            f.add_inst(op_s, 0, call_clob);
+            inst(&mut f, &[]);
+            f.add_succ(3);
+            // B3 (cold loop): reloads Stack(0) -> v0 iff reload_vec, loops to B3 or rejoins B1
+            f.begin_block();
+            inst(&mut f, &[]);
+            inst(&mut f, &[]);
+            f.add_succ(3);
+            f.add_succ(1);
+            // B4 (cold exit target): reads Stack(0) so the spill slot is live across B1
+            f.begin_block();
+            inst(&mut f, &[(v0.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(5);
+            // B5 (hot exit)
+            f.begin_block();
+            inst(&mut f, &[]);
+            let mut edits = vec![Edit {
+                gap: f.blocks[0].inst_start + 1,
+                from: Loc::Reg(v0),
+                to: Loc::Stack(0),
+                class: RegClass::Vector,
+            }];
+            if reload_vec {
+                edits.push(Edit {
+                    gap: f.blocks[3].inst_start,
+                    from: Loc::Stack(0),
+                    to: Loc::Reg(v0),
+                    class: RegClass::Vector,
+                });
+            }
+            edits.push(Edit {
+                gap: f.blocks[4].inst_start,
+                from: Loc::Stack(0),
+                to: Loc::Reg(v0),
+                class: RegClass::Vector,
+            });
+            let mut out = RaOutput {
+                allocs: vec![v0, r1, v0],
+                edits,
+                used: PRegSet::EMPTY.with(v0).with(r1),
+                num_spill_slots: 2,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env, &[16, 64, 1, 1, 1, 16], false, &mut out);
+            !out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0))
+                && out.edits.iter().any(|e| e.gap == f.blocks[2].inst_start && e.to == Loc::Stack(0))
+                && out.edits.iter().any(|e| e.gap == f.blocks[4].inst_start && e.to == Loc::Stack(0))
+        };
+        assert!(run_vec_cycle(true), "cyclic cold vector reload must sink");
+        assert!(!run_vec_cycle(false), "partially-saved vector clobber without reload must reject sinking");
     }
 
     #[test]

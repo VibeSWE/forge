@@ -199,6 +199,18 @@ pub enum BitOp {
     Popcnt,
 }
 
+/// Immediate 64-bit single-bit mutation ops (`0F BA /ext imm8`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum BitMutOp {
+    /// `bts r64, imm8` (`0F BA /5`): sets bit `imm8 & 63` (`x | (1 << k)`).
+    Bts = 5,
+    /// `btr r64, imm8` (`0F BA /6`): clears bit `imm8 & 63` (`x & ~(1 << k)`).
+    Btr = 6,
+    /// `btc r64, imm8` (`0F BA /7`): toggles bit `imm8 & 63` (`x ^ (1 << k)`).
+    Btc = 7,
+}
+
 /// BMI1 / BMI2 three-operand VEX GPR instructions.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BmiOp {
@@ -306,6 +318,8 @@ pub enum AMode {
     OutArg { off: i32 },
     /// Incoming stack argument: offset from the caller's rsp at the call.
     InArg { off: i32 },
+    /// Post-RA register-allocator spill slot folded directly into a memory operand.
+    Spill(u32),
 }
 
 /// An SSE opcode: mandatory prefix (0, 0x66, 0xF2, 0xF3) in the top byte,
@@ -723,6 +737,8 @@ pub enum MInst {
     CmpMemImm { sz: Sz, mem: AMode, imm: i32 },
     /// cmp rn, [mem]
     CmpMem { sz: Sz, rn: Reg, mem: AMode },
+    /// Reverse memory compare (`cmp [mem], rm` = `0x39 /r`, computes `[mem] - rm`).
+    CmpMemRev { sz: Sz, mem: AMode, rm: Reg },
     Test { sz: Sz, rn: Reg, rm: Reg },
     /// test [mem], rn
     TestMem { sz: Sz, rn: Reg, mem: AMode },
@@ -741,6 +757,9 @@ pub enum MInst {
     DoubleShift { left: bool, sz: Sz, rd: Reg, rn: Reg, rm: Reg, amt: Option<u8> },
     /// rd = address of `mem` (`sz` L or Q).
     Lea { sz: Sz, rd: Reg, mem: AMode },
+    /// `lea disp32(, index, 1 << shift), rd` (`sz` L or Q, `shift` in 1..=3):
+    /// single-instruction `(index << shift) + disp` without a base register.
+    LeaIndex { sz: Sz, rd: Reg, index: Reg, shift: u8, disp: i32 },
     /// Zero/sign extension of the low `from` bits into a `to`-sized register
     /// (32-bit results zero the upper half).
     Ext { signed: bool, from: Sz, to: Sz, rd: Reg, rn: Reg },
@@ -772,6 +791,8 @@ pub enum MInst {
     /// rdx:rax = rax * rm
     Mul1 { signed: bool, sz: Sz, rm: Reg },
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
+    /// 64-bit single-bit set/reset/complement by immediate (`bts`/`btr`/`btc r64, bit`).
+    BitMutImm { op: BitMutOp, rd: Reg, rn: Reg, bit: u8 },
     /// BMI1 / BMI2 non-destructive 3-address VEX GPR op (`sz` is L or Q).
     Bmi { op: BmiOp, sz: Sz, rd: Reg, rn: Reg, rm: Reg },
     /// BMI1 non-destructive unary VEX GPR op (`blsr`/`blsi`/`blsmsk`, `sz` is L or Q).
@@ -893,6 +914,10 @@ pub enum MInst {
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// Unsigned byte horizontal sum against a shared zero vector:
+    /// `rd = (v)psadbw(rn, 0)` (reusing any known-zero XMM or `xscratch`,
+    /// avoiding repeated per-use `vxorps` rematerializations; Wave 7).
+    VPsadbwZero { wide256: bool, rd: Reg, rn: Reg },
     /// SSE op with unaligned memory operand: rd = op([mem]).
     VUnMem { op: SseOp, rd: Reg, mem: AMode },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
@@ -995,6 +1020,9 @@ pub enum MInst {
     /// Inline `asm!` code `LowerCtx::asm[idx]` with the register interface of `info`.
     Asm { idx: u32, info: u32 },
     CallInd { rn: Reg, info: u32 },
+    /// Non-tail indirect call through memory (`call qword ptr [mem]`): folds a
+    /// single-use, non-volatile, same-color load directly into the call.
+    CallIndMem { mem: AMode, info: u32 },
     Ret { info: u32 },
     /// Epilogue, then `jmp target`: a call in tail position.
     TailCall { target: RelocTarget, info: u32 },
@@ -1056,7 +1084,7 @@ impl MInst {
                     v(index, Use)
                 }
                 AMode::SlotIndex { index, .. } => v(index, Use),
-                AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
+                AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_) => {}
             }
         }
         match self {
@@ -1142,10 +1170,12 @@ impl MInst {
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }
             | MInst::ShiftImm { rd, rn, .. }
+            | MInst::LeaIndex { rd, index: rn, .. }
             | MInst::BmiUn { rd, rn, .. }
             | MInst::Rorx { rd, rn, .. }
             | MInst::Ext { rd, rn, .. }
             | MInst::Bit { rd, rn, .. }
+            | MInst::BitMutImm { rd, rn, .. }
             | MInst::EvexPoolBcst { rd, rn, .. }
             | MInst::FMov { rd, rn }
             | MInst::VMov { rd, rn }
@@ -1157,6 +1187,7 @@ impl MInst {
             | MInst::VAluPool { rd, rn, .. }
             | MInst::VAluPoolV { rd, rn, .. }
             | MInst::VexAluPool256 { rd, rn, .. }
+            | MInst::VPsadbwZero { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
@@ -1212,7 +1243,7 @@ impl MInst {
                 v(rs, Use);
                 amode(mem, &mut v);
             }
-            MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
+            MInst::CmpMem { rn, mem, .. } | MInst::CmpMemRev { mem, rm: rn, .. } | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
@@ -1329,7 +1360,7 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
-            MInst::TailCallIndMem { mem, info } => {
+            MInst::CallIndMem { mem, info } | MInst::TailCallIndMem { mem, info } => {
                 amode(mem, &mut v);
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
@@ -1384,34 +1415,47 @@ impl MInst {
     /// Two-address instruction: the def (first operand) should share the
     /// register of the first input (second operand).
     pub fn wants_reuse(&self) -> bool {
-        matches!(
-            self,
+        self.wants_reuse_for(false)
+    }
+
+    /// Two-address reuse hint parameterized by `avx`: under AVX (`avx == true`),
+    /// true 3-operand non-destructive VEX instructions (`VAlu`, `VAluImm`,
+    /// `VAluMem`, `VAluPool`, `VAluPoolV { wide: false }`, `VShiftImm`, `VInsr`,
+    /// `FNegAbs`) do not require `rd == rn` (`gap_closure_proofs.lean` §2),
+    /// letting regalloc coalesce directly with loop-carried phi registers.
+    pub fn wants_reuse_for(&self, avx: bool) -> bool {
+        use crate::emit::{Vex128Kind, vex128_kind};
+        match *self {
             MInst::Alu { .. }
-                | MInst::AluImm { .. }
-                | MInst::AluMem { .. }
-                | MInst::Crc32 { .. }
-                | MInst::Un { .. }
-                | MInst::Shift { .. }
-                | MInst::ShiftImm { .. }
-                | MInst::DoubleShift { .. }
-                | MInst::Cmov { .. }
-                | MInst::FCmov { .. }
-                | MInst::VAlu { .. }
-                | MInst::VAluImm { .. }
-                | MInst::Sha256Rnds2 { .. }
-                | MInst::VAluMem { .. }
-                | MInst::VAluPool { .. }
-                | MInst::VAluPoolV { wide: false, .. }
-                | MInst::VShiftImm { .. }
-                | MInst::VInsr { .. }
-                | MInst::FNegAbs { .. }
-                | MInst::Fma { .. }
-                | MInst::EvexTern { .. }
-                | MInst::EvexTernMem { .. }
-                | MInst::EvexTernPoolBcst { .. }
-                | MInst::EvexK { mode: KMode::Merge, .. }
-                | MInst::EvexMaskLoad { merge: true, .. }
-        )
+            | MInst::AluImm { .. }
+            | MInst::AluMem { .. }
+            | MInst::Crc32 { .. }
+            | MInst::Un { .. }
+            | MInst::Shift { .. }
+            | MInst::ShiftImm { .. }
+            | MInst::BitMutImm { .. }
+            | MInst::DoubleShift { .. }
+            | MInst::Cmov { .. }
+            | MInst::FCmov { .. }
+            | MInst::Sha256Rnds2 { .. }
+            | MInst::Fma { .. }
+            | MInst::EvexTern { .. }
+            | MInst::EvexTernMem { .. }
+            | MInst::EvexTernPoolBcst { .. }
+            | MInst::EvexK { mode: KMode::Merge, .. }
+            | MInst::EvexMaskLoad { merge: true, .. } => true,
+            MInst::VAlu { op, .. } => {
+                !(avx && matches!(vex128_kind(op), Some(Vex128Kind::V3 | Vex128Kind::V2MemOnly)))
+            }
+            MInst::VAluImm { op, .. }
+            | MInst::VAluMem { op, .. }
+            | MInst::VAluPool { op, .. }
+            | MInst::VAluPoolV { op, wide: false, .. } => {
+                !(avx && vex128_kind(op) == Some(Vex128Kind::V3))
+            }
+            MInst::VShiftImm { .. } | MInst::VInsr { .. } | MInst::FNegAbs { .. } => !avx,
+            _ => false,
+        }
     }
 
     /// With [`MInst::wants_reuse`]: `rd` may take `rm`'s register as well
@@ -1437,7 +1481,12 @@ impl MInst {
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
         match self {
-            MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::Asm { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
+            MInst::Call { info, .. }
+            | MInst::RawCall { info, .. }
+            | MInst::Asm { info, .. }
+            | MInst::CallInd { info, .. }
+            | MInst::CallIndMem { info, .. }
+            | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
             MInst::F16Cvt { .. } => Some(PRegSet::EMPTY.with(RAX).with(RCX).with(RDX)),
@@ -1472,6 +1521,7 @@ impl MInst {
             MInst::Mov { .. }
                 | MInst::MovImm { .. }
                 | MInst::Lea { .. }
+                | MInst::LeaIndex { .. }
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
                 | MInst::LoadFs { .. }
@@ -1509,6 +1559,7 @@ impl MInst {
                 | MInst::VHalfHi { .. }
                 | MInst::VHalfHiStore { .. }
                 | MInst::VexAlu256 { .. }
+                | MInst::VPsadbwZero { .. }
                 | MInst::VexAluMem256 { .. }
                 | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }

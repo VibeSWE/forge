@@ -78,6 +78,78 @@ fn expensive(d: &InstData) -> bool {
     )
 }
 
+/// Wave 21.1: widening 64x64 -> 128 multiply (`imul.i128(uext/sext x, uext/sext y)`),
+/// which lowers to `mulx`/`mul` (port-1 bound on x86-64) or `mul`+`umulh`/`smulh`.
+/// Verified in `wave21_fsched_promote_uext_spill.lean` §1 (T1–T5).
+fn widening_mul128(f: &Function, i: Inst) -> bool {
+    let InstData::Binary { op: BinaryOp::Imul, args: [a, b] } = *f.inst(i) else {
+        return false;
+    };
+    if f.value_type(f.first_result(i)) != Type::I128 {
+        return false;
+    }
+    let is_ext64 = |v: Value| {
+        matches!(
+            f.value_inst_data(f.resolve(v)),
+            Some(InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. })
+                if f.value_type(f.resolve(*arg)).bits() <= 64
+        )
+    };
+    is_ext64(a) && is_ext64(b)
+}
+
+/// Maximum block size for widening `i128` multiply head scheduling (keeps GPR
+/// pressure small and avoids spills in huge unrolled crypto blocks).
+const MAX_WIDENING_MUL_BLOCK_INSTS: usize = 48;
+
+/// True when `b` is a compact block containing 2..=4 widening `i128` multiplies
+/// of which at least two have no in-block dataflow dependency between them.
+fn has_independent_widening_muls(f: &Function, b: Block) -> bool {
+    let n = f.end_insert_pos(b);
+    if !(8..=MAX_WIDENING_MUL_BLOCK_INSTS).contains(&n) {
+        return false;
+    }
+    let insts = &f.block_insts(b)[..n];
+    let mut muls: SmallVec<[usize; 4]> = SmallVec::new();
+    for (k, &i) in insts.iter().enumerate() {
+        if widening_mul128(f, i) {
+            if muls.len() == 4 {
+                return false;
+            }
+            muls.push(k);
+        }
+    }
+    if muls.len() < 2 {
+        return false;
+    }
+    let mut pos: FxHashMap<Inst, usize> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+    for (k, &i) in insts.iter().enumerate() {
+        pos.insert(i, k);
+    }
+    // Bitmask `anc[k]` holds all in-block ancestors of instruction `k` (`n <= 48 < 64`).
+    let mut anc = [0u64; MAX_WIDENING_MUL_BLOCK_INSTS];
+    for (k, &i) in insts.iter().enumerate() {
+        let mut m = 0u64;
+        f.for_each_arg(i, |v| {
+            if let Some(d) = f.value_inst(f.resolve(v))
+                && let Some(&p) = pos.get(&d)
+                && p < k
+            {
+                m |= (1u64 << p) | anc[p];
+            }
+        });
+        anc[k] = m;
+    }
+    for (a_idx, &ma) in muls.iter().enumerate() {
+        for &mb in &muls[a_idx + 1..] {
+            if (anc[mb] & (1u64 << ma)) == 0 && (anc[ma] & (1u64 << mb)) == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Scalar floating-point arithmetic that [`schedule_recurrence`] reorders.
 fn fp_arith(d: &InstData) -> bool {
     matches!(d, InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. })
@@ -477,6 +549,8 @@ fn schedule_blocks(f: &mut Function) -> bool {
         }
         if insts.len() >= 8 && insts.iter().filter(|&&i| expensive(f.inst(i))).count() >= 2 {
             changed |= schedule(f, b);
+        } else if insts.len() >= 8 && has_independent_widening_muls(f, b) {
+            changed |= schedule_with_heads(f, b, widening_mul128, true);
         } else if insts.len() <= MAX_LOOP_INSTS
             && !f.block_params(b).is_empty()
             && insts.iter().filter(|&&i| fp_arith(f.inst(i))).count() >= 3
@@ -634,6 +708,15 @@ fn schedule_recurrence(f: &mut Function, b: Block, inc: &crate::util::IncomingEd
 }
 
 fn schedule(f: &mut Function, b: Block) -> bool {
+    schedule_with_heads(f, b, |f, i| expensive(f.inst(i)), false)
+}
+
+fn schedule_with_heads(
+    f: &mut Function,
+    b: Block,
+    is_head: impl Fn(&Function, Inst) -> bool,
+    prioritize_param_killers: bool,
+) -> bool {
     let insts: Vec<Inst> = f.block_insts(b).to_vec();
     // Keep the invoking call at the end: values defined before it can
     // be needed by cleanup code, even when the call does not use them.
@@ -685,7 +768,78 @@ fn schedule(f: &mut Function, b: Block) -> bool {
     }
     let mut head = vec![false; n];
     for k in (0..n).rev() {
-        head[k] = expensive(f.inst(insts[k])) || users[k].iter().any(|&u| head[u]);
+        head[k] = is_head(f, insts[k]) || users[k].iter().any(|&u| head[u]);
+    }
+    // Wave 21.1: For widening-multiply loops, a pure non-head instruction with
+    // no in-block producers that is the sole in-block user of a block parameter
+    // (and does not feed the terminator directly, e.g. `rotl acc, 25` in ahash)
+    // is scheduled FIRST (`prio = 2`) so the old loop-carried parameter dies
+    // before the widening multiplies allocate their outputs, enabling in-place
+    // coalescing with zero back-edge copies.
+    let mut prio = vec![0u8; n];
+    for k in 0..n {
+        if head[k] {
+            prio[k] = 1;
+        }
+    }
+    if prioritize_param_killers {
+        let params = f.block_params(b);
+        if !params.is_empty() {
+            let mut param_uses = vec![0u32; params.len()];
+            for &i in &insts[..n] {
+                f.for_each_arg(i, |v| {
+                    let rv = f.resolve(v);
+                    if let Some(pi) = params.iter().position(|&p| p == rv) {
+                        param_uses[pi] += 1;
+                    }
+                });
+            }
+            if let Some(term) = f.terminator(b) {
+                f.for_each_arg(term, |v| {
+                    let rv = f.resolve(v);
+                    if let Some(pi) = params.iter().position(|&p| p == rv) {
+                        param_uses[pi] += 1;
+                    }
+                });
+            }
+            // Collect instructions feeding the terminator directly (branch cond / cmp).
+            let mut term_feeders = vec![false; n];
+            if let Some(term) = f.terminator(b) {
+                f.for_each_arg(term, |v| {
+                    if let Some(d) = f.value_inst(f.resolve(v))
+                        && let Some(&idx) = pos.get(&d)
+                        && idx < n
+                    {
+                        term_feeders[idx] = true;
+                        for &p in &preds[idx] {
+                            term_feeders[p] = true;
+                        }
+                    }
+                });
+            }
+            for k in 0..n {
+                let only_const_preds = preds[k].iter().all(|&p| {
+                    f.num_results(insts[p]) == 1 && is_remat_const(f, f.first_result(insts[p]))
+                });
+                if !head[k] && only_const_preds && !term_feeders[k] && f.inst(insts[k]).is_pure() {
+                    let mut kills_unique_param = false;
+                    f.for_each_arg(insts[k], |v| {
+                        let rv = f.resolve(v);
+                        if let Some(pi) = params.iter().position(|&p| p == rv)
+                            && param_uses[pi] == 1
+                        {
+                            kills_unique_param = true;
+                        }
+                    });
+                    if kills_unique_param {
+                        prio[k] = 2;
+                        for &p in &preds[k] {
+                            prio[p] = prio[p].max(2);
+                        }
+                    }
+                }
+            }
+        }
     }
     let mut npred: Vec<usize> = preds.iter().map(|p| p.len()).collect();
     let mut remaining_users: Vec<u32> = used_in_block.clone();
@@ -694,7 +848,7 @@ fn schedule(f: &mut Function, b: Block) -> bool {
     let mut order: Vec<usize> = Vec::with_capacity(n);
     while !ready.is_empty() {
         let consumes = |k: usize| preds[k].iter().any(|&p| users[p].contains(&k) && remaining_users[p] > 0);
-        let restrict = live >= CAP && !ready.iter().any(|&k| head[k]) && ready.iter().any(|&k| consumes(k));
+        let restrict = live >= CAP && !ready.iter().any(|&k| prio[k] > 0) && ready.iter().any(|&k| consumes(k));
         let mut best: Option<usize> = None;
         for (ri, &k) in ready.iter().enumerate() {
             if restrict && !consumes(k) {
@@ -704,7 +858,7 @@ fn schedule(f: &mut Function, b: Block) -> bool {
                 None => true,
                 Some(bi) => {
                     let j = ready[bi];
-                    (head[k], std::cmp::Reverse(k)) > (head[j], std::cmp::Reverse(j))
+                    (prio[k], std::cmp::Reverse(k)) > (prio[j], std::cmp::Reverse(j))
                 }
             };
             if better {
@@ -1379,5 +1533,95 @@ block2: cold
         ] {
             check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&after, id, &args, 10_000)).unwrap();
         }
+    }
+
+    #[test]
+    fn wave21_widening_mul128_heads_scheduled_first() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = r#"
+func @f(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(a1: i64, b1: i64, a2: i64, b2: i64, acc1: i64, acc2: i64):
+  c64 = iconst.i128 64
+  c25 = iconst.i64 25
+  u1 = uext.i128 a1
+  v1 = uext.i128 b1
+  p1 = imul u1, v1
+  lo1 = trunc.i64 p1
+  sh1 = ushr p1, c64
+  hi1 = trunc.i64 sh1
+  t2 = iadd acc2, hi1
+  r1 = rotl acc1, c25
+  t1 = bxor lo1, r1
+  u2 = uext.i128 a2
+  v2 = uext.i128 b2
+  p2 = imul u2, v2
+  lo2 = trunc.i64 p2
+  sh2 = ushr p2, c64
+  hi2 = trunc.i64 sh2
+  out1 = iadd t1, hi2
+  r2 = rotl t2, c25
+  out2 = bxor lo2, r2
+  res = bxor out1, out2
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let after = sched(src, OptLevel::O2);
+        let id = orig.decls.func_by_name("f").unwrap();
+        let f = after.body(id).unwrap();
+        let insts = f.block_insts(f.layout[0]);
+        let mul_positions: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| widening_mul128(f, i).then_some(k))
+            .collect();
+        let rot_positions: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Rotl, .. }).then_some(k))
+            .collect();
+        assert_eq!(mul_positions.len(), 2, "expected 2 widening muls:\n{f}");
+        assert_eq!(rot_positions.len(), 2, "expected 2 rotls:\n{f}");
+        // First rotl kills unique block param `acc1` BEFORE mul1 (enabling in-place coalescing);
+        // second independent widening i128 imul runs BEFORE second post-work rotl!
+        assert!(
+            rot_positions[0] < mul_positions[0],
+            "unique param-killing rotl should run before mul1 (rots={rot_positions:?}, muls={mul_positions:?}):\n{f}"
+        );
+        assert!(
+            mul_positions[1] < rot_positions[1],
+            "second independent widening i128 imul must be scheduled before post-work rotl2 (muls={mul_positions:?}, rots={rot_positions:?}):\n{f}"
+        );
+        let args = [
+            Val::new(Type::I64, 0x1234_5678_9abc_def1),
+            Val::new(Type::I64, 0xfedc_ba98_7654_3213),
+            Val::new(Type::I64, 0x0fed_cba9_8765_4321),
+            Val::new(Type::I64, 0x1357_9bdf_2468_ace0),
+            Val::new(Type::I64, 0xaaaa_bbbb_cccc_dddd),
+            Val::new(Type::I64, 0x1111_2222_3333_4444),
+        ];
+        check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&after, id, &args, 10_000)).unwrap();
+
+        // Negative: dependent widening multiplies must NOT trigger independent-mul scheduling.
+        let dep_src = r#"
+func @g(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  c64 = iconst.i128 64
+  u1 = uext.i128 a
+  v1 = uext.i128 b
+  p1 = imul u1, v1
+  sh1 = ushr p1, c64
+  hi1 = trunc.i64 sh1
+  u2 = uext.i128 hi1
+  v2 = uext.i128 c
+  p2 = imul u2, v2
+  lo2 = trunc.i64 p2
+  return lo2
+}
+"#;
+        let dep_m = parse_module(dep_src).unwrap();
+        let dep_id = dep_m.decls.func_by_name("g").unwrap();
+        let dep_f = dep_m.body(dep_id).unwrap();
+        assert!(!has_independent_widening_muls(dep_f, dep_f.layout[0]));
     }
 }
