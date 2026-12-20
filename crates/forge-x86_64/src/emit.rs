@@ -6336,9 +6336,6 @@ fn fold_dead_mem_load(
                 None
             }
         }
-        MInst::Crc32 { sz, rd, rn, rm } if sz_ok(sz) && rd != pr && rm == pr && rn != pr => {
-            Some(MInst::Crc32Mem { sz, rd, rn, mem })
-        }
         _ => None,
     }
 }
@@ -6707,9 +6704,6 @@ fn fold_dead_lea_into_mem(
         MInst::AluMem { op, sz, rd, rn, mem } if (rd_dead_after || rd == pr) && rn != pr => {
             Some(MInst::AluMem { op, sz, rd, rn, mem: combine(mem)? })
         }
-        MInst::Crc32Mem { sz, rd, rn, mem } if (rd_dead_after || rd == pr) && rn != pr => {
-            Some(MInst::Crc32Mem { sz, rd, rn, mem: combine(mem)? })
-        }
         MInst::AluMemImm { sz, op, mem, imm, locked } if rd_dead_after => {
             Some(MInst::AluMemImm { sz, op, mem: combine(mem)?, imm, locked })
         }
@@ -7054,11 +7048,6 @@ fn subst_dead_gpr_consumer(
             if (dst_dead_after || rd == dst) && rn != dst =>
         {
             MInst::AluMem { op, sz, rd, rn, mem: sub_m(mem, &mut ch) }
-        }
-        MInst::Crc32Mem { sz, rd, rn, mem }
-            if (dst_dead_after || rd == dst) && rn != dst =>
-        {
-            MInst::Crc32Mem { sz, rd, rn, mem: sub_m(mem, &mut ch) }
         }
         MInst::ImulMemImm { sz, rd, mem, imm } if dst_dead_after || rd == dst => {
             MInst::ImulMemImm { sz, rd, mem: sub_m(mem, &mut ch), imm }

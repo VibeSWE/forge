@@ -6359,6 +6359,103 @@ block1(v6: i64, v7: i64):
             Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
             assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
         }
+
+        // Positive (trapping load): a trapping load (`MemFlags(0)`) with no
+        // intervening store, volatile/atomic access, or trapping op folds cleanly.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_trapping_fold_ok", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let base = b.append_block_param(entry, Type::I64);
+            let idx = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let sh = b.iconst(Type::I64, 3);
+            let scaled = b.binary(BinaryOp::Ishl, idx, sh);
+            let addr = b.binary(BinaryOp::Iadd, base, scaled);
+            let val = b.load(Type::I64, MemFlags(0), addr, 0);
+            let one = b.iconst(Type::I64, 1);
+            let acc2 = b.binary(BinaryOp::Iadd, acc, one);
+            let call = b.call(callee, &[acc2, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert_eq!(
+                c.insts.iter().filter(|i| matches!(i, MInst::Crc32Mem { sz: Sz::Q, .. })).count(),
+                1,
+                "expected trapping load to fold across pure iadd: {:?}",
+                c.insts
+            );
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Load { .. })), "{:?}", c.insts);
+        }
+
+        // Negative 7: intervening relaxed AtomicLoad must block folding.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_intervening_atomic_load", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            let ap = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags::NOTRAP, p, 0);
+            let av = b.atomic_load(Type::I64, forge_ir::AtomicOrdering::Relaxed, ap);
+            let acc2 = b.binary(BinaryOp::Iadd, acc, av);
+            let call = b.call(callee, &[acc2, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+        }
+
+        // Negative 8: trapping load across another trapping load must not fold.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_trapping_across_trapping_load", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            let q = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags(0), p, 0);
+            let other = b.load(Type::I64, MemFlags(0), q, 0);
+            let acc2 = b.binary(BinaryOp::Iadd, acc, other);
+            let call = b.call(callee, &[acc2, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+        }
     }
 
     #[test]

@@ -1232,6 +1232,12 @@ fn cases() -> Vec<Case> {
         MInst::Crc32Mem { sz: Sz::B, rd: rbx, rn: rdi, mem: mi(rcx, rbx, 0, 0) },
         "mov r11d, edi; crc32 r11d, byte ptr [rcx + rbx]; mov rbx, r11",
     );
+    // RSP (SIB required) and RBP (disp8=0 required) as base registers.
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: rdi, rn: rdi, mem: mb(rsp, 0) }, "crc32 rdi, qword ptr [rsp]");
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: rax, rn: rax, mem: mi(rsp, rcx, 3, 8) }, "crc32 rax, qword ptr [rsp + rcx*8 + 8]");
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: rdi, rn: rdi, mem: mb(rbp, 0) }, "crc32 rdi, qword ptr [rbp]");
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: r8, rn: r8, mem: mi(rbp, rbx, 3, 0) }, "crc32 r8, qword ptr [rbp + rbx*8]");
+    t.c(MInst::Crc32Mem { sz: Sz::B, rd: rdx, rn: rdx, mem: mb(rbp, 0) }, "crc32 edx, byte ptr [rbp]");
 
     // --------------------------------------------------------- BMI1 / BMI2
     for (op, m) in [
@@ -2267,6 +2273,58 @@ fn aesni_shani_crc32_exact_bytes_and_full_pipeline() {
         )
         .unwrap(),
         [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x3c, 0xd9]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::Q,
+                rd: Reg::preg(RDI),
+                rn: Reg::preg(RDI),
+                mem: AMode::Base { base: Reg::preg(RSP), disp: 0 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x3c, 0x24]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::Q,
+                rd: Reg::preg(RAX),
+                rn: Reg::preg(RAX),
+                mem: AMode::Index { base: Reg::preg(RSP), index: Reg::preg(RCX), shift: 3, disp: 8 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x44, 0xcc, 0x08]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::Q,
+                rd: Reg::preg(RDI),
+                rn: Reg::preg(RDI),
+                mem: AMode::Base { base: Reg::preg(RBP), disp: 0 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x7d, 0x00]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::Q,
+                rd: Reg::preg(R8),
+                rn: Reg::preg(R8),
+                mem: AMode::Index { base: Reg::preg(RBP), index: Reg::preg(forge_x86_64::regs::RBX), shift: 3, disp: 0 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x4c, 0x0f, 0x38, 0xf1, 0x44, 0xdd, 0x00]
     );
 
     // 3. SHA-NI: 0F 38 {C8..CD}, 0F 3A CC ib (no mandatory prefix)
