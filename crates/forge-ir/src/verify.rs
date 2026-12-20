@@ -213,6 +213,23 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
     if f.ro_args.iter().chain(&f.deref_args).map(|a| a.0).chain(f.noalias_args.iter().copied()).any(|p| p as usize >= nparams) {
         return Err("argument attribute out of range".into());
     }
+    if !f.ro_slices.is_empty() {
+        let ptr_ty = if f.ptr_32 { Type::I32 } else { Type::I64 };
+        for (idx, &(ptr, len, elem)) in f.ro_slices.iter().enumerate() {
+            if ptr == len || ptr as usize >= nparams || len as usize >= nparams {
+                return Err("ro_slices parameter index out of range or aliased".into());
+            }
+            if f.sig.params[ptr as usize].ty != ptr_ty || f.sig.params[len as usize].ty != ptr_ty {
+                return Err("ro_slices parameters must be pointer-sized".into());
+            }
+            if elem == 0 {
+                return Err("ro_slices element size must be positive".into());
+            }
+            if f.ro_slices[..idx].iter().any(|&(p2, l2, e2)| p2 == ptr && (l2 != len || e2 != elem)) {
+                return Err("contradictory ro_slices metadata for same pointer parameter".into());
+            }
+        }
+    }
     // Symbols only on laid-out instructions: a dead one may still name a
     // data object a later pass removed (nothing reads it again). Their
     // results and the block parameters are defined where they claim to be

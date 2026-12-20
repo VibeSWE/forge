@@ -455,6 +455,11 @@ fn rewrite_callee(f: &mut Function, plan: &Plan) {
     f.noalias_args.iter_mut().for_each(|n| *n -= 1);
     f.deref_args.retain(|&(n, _)| n != 0);
     f.deref_args.iter_mut().for_each(|(n, _)| *n -= 1);
+    f.ro_slices.retain(|&(p, l, _)| p != 0 && l != 0);
+    f.ro_slices.iter_mut().for_each(|(p, l, _)| {
+        *p -= 1;
+        *l -= 1;
+    });
     // Every return hands back what the fields hold.
     for &b in &layout {
         let Some(t) = f.terminator(b) else { continue };

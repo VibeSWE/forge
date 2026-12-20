@@ -169,6 +169,7 @@ fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
+        && f.ro_slices == g.ro_slices
 }
 
 /// Deterministic DFS preorder of `f`'s blocks starting from `entry_block()`,
@@ -337,6 +338,7 @@ fn coarse_pgo_fingerprint(
         f.ro_args.hash(&mut h);
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
+        f.ro_slices.hash(&mut h);
     }
     f.layout.len().hash(&mut h);
     let mut total_params = 0usize;
@@ -462,6 +464,7 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
         f.ro_args.hash(&mut h);
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
+        f.ro_slices.hash(&mut h);
     }
     f.pool.hash(&mut h);
     f.insts.len().hash(&mut h);
@@ -528,6 +531,7 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
         f.ro_args.retain(|&(k, _)| (k as usize) < keep);
         f.noalias_args.retain(|&k| (k as usize) < keep);
         f.deref_args.retain(|&(k, _)| (k as usize) < keep);
+        f.ro_slices.retain(|&(p, l, _)| (p as usize) < keep && (l as usize) < keep);
         m.decls.funcs[id.index()].sig.params.truncate(keep);
         retained.insert(id, keep as u32);
     }
@@ -1171,6 +1175,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             thunk.ro_args = old.ro_args.clone();
             thunk.noalias_args = old.noalias_args.clone();
             thunk.deref_args = old.deref_args.clone();
+            thunk.ro_slices = old.ro_slices.clone();
         }
         let b = thunk.append_block();
         let vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
@@ -1499,6 +1504,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
+        body.ro_slices.clear();
         body.name = format!("forge.shared.{}", rep.0);
         while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
             body.name.push('_');
@@ -2679,6 +2685,7 @@ fn prepare_parameterized(
     body.ro_args.clear();
     body.noalias_args.clear();
     body.deref_args.clear();
+    body.ro_slices.clear();
     body.name = format!("forge.param.{}", rep.0);
     while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
         body.name.push('_');

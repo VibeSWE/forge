@@ -977,17 +977,21 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
-        if matches!(first, "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
+        if matches!(first, "ro_args" | "deref_args" | "noalias_args" | "ro_slices") && cur.is_none() {
             let mut l = Vec::new();
             while !p.at_eol() {
                 l.push(p.integer("argument attribute")?);
             }
-            if first != "noalias_args" && l.len() % 2 != 0 {
+            if matches!(first, "ro_args" | "deref_args") && l.len() % 2 != 0 {
                 return p.err(format!("{first} requires index and byte-count pairs"));
+            }
+            if first == "ro_slices" && l.len() % 3 != 0 {
+                return p.err("ro_slices requires (ptr, len, elem_bytes) triples");
             }
             match first {
                 "ro_args" => f.ro_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
                 "deref_args" => f.deref_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
+                "ro_slices" => f.ro_slices = l.chunks(3).map(|c| (c[0], c[1], c[2])).collect(),
                 _ => f.noalias_args = l,
             }
             continue;

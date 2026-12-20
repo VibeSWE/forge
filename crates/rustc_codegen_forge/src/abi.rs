@@ -573,6 +573,90 @@ pub(crate) fn for_each_pointer_fact<'tcx>(
     }
 }
 
+/// Element byte size of an immutable, initialized, `Freeze`, nonzero primitive
+/// slice element (`&str` or `&[T]` where `T` is a primitive integer, `bool`,
+/// or `char`). Excludes `UnsafeCell`, `MaybeUninit`, ZSTs, raw slices, and
+/// arbitrary structs so speculative SIMD reads within `[ptr, ptr + len * elem)`
+/// are always in-bounds, initialized, and race-free.
+fn ro_slice_elem_bytes<'tcx>(tcx: TyCtxt<'tcx>, arg_ty: Ty<'tcx>) -> Option<u32> {
+    let ty::Ref(_, inner, rustc_middle::mir::Mutability::Not) = *arg_ty.kind() else {
+        return None;
+    };
+    let ptr_bytes = tcx.data_layout.pointer_size().bytes() as u32;
+    match *inner.kind() {
+        ty::Str => Some(1),
+        ty::Slice(elem) => match *elem.kind() {
+            ty::Bool => Some(1),
+            ty::Char => Some(4),
+            ty::Int(i) => Some(match i {
+                ty::IntTy::I8 => 1,
+                ty::IntTy::I16 => 2,
+                ty::IntTy::I32 => 4,
+                ty::IntTy::I64 => 8,
+                ty::IntTy::I128 => 16,
+                ty::IntTy::Isize => ptr_bytes,
+            }),
+            ty::Uint(u) => Some(match u {
+                ty::UintTy::U8 => 1,
+                ty::UintTy::U16 => 2,
+                ty::UintTy::U32 => 4,
+                ty::UintTy::U64 => 8,
+                ty::UintTy::U128 => 16,
+                ty::UintTy::Usize => ptr_bytes,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Records immutable primitive slice parameters (`&[T]`, `&str`) passed as
+/// `PassMode::Pair` with `NonNull | NoFree | NoAlias | ReadOnly` on the data
+/// pointer, following the exact physical parameter indexing of
+/// [`for_each_pointer_fact`].
+pub(crate) fn for_each_ro_slice<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    limit: usize,
+    mut f: impl FnMut(u32, u32, u32),
+) {
+    let mut idx = 0usize;
+    if matches!(fn_abi.ret.mode, PassMode::Indirect { .. }) {
+        if idx >= limit {
+            return;
+        }
+        idx += 1;
+    }
+    let ptr_bytes = tcx.data_layout.pointer_size().bytes();
+    for arg in &fn_abi.args {
+        if matches!(arg.mode, PassMode::Direct(_)) && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }) {
+            let count = arg_abi_param_count(tcx, arg);
+            if idx + count > limit {
+                return;
+            }
+            idx += count;
+            continue;
+        }
+        let facts = mode_facts(&arg.mode);
+        let start = idx;
+        if start + facts.len() > limit {
+            return;
+        }
+        if facts.len() == 2
+            && matches!(arg.mode, PassMode::Pair(_, _))
+            && let BackendRepr::ScalarPair { a, b, .. } = arg.layout.backend_repr
+            && a.primitive() == Primitive::Pointer(rustc_abi::AddressSpace::ZERO)
+            && matches!(b.primitive(), Primitive::Int(i, false) if i.size().bytes() == ptr_bytes)
+            && facts[0].readonly
+            && let Some(elem_bytes) = ro_slice_elem_bytes(tcx, arg.layout.ty)
+            && elem_bytes > 0
+        {
+            f(start as u32, (start + 1) as u32, elem_bytes);
+        }
+        idx += facts.len();
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn pointer_facts_follow_rustc_lane_by_lane() {

@@ -128,6 +128,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         psadbw_widen: x86_64,
     };
     let (vectorized, counted) = vectorize_loops(f, target);
+    let search_vectorized = crate::search_vec::run(f, cx, avx2);
     // A vector loop with a known trip count (`for i in 0..64` over a block)
     // runs a few trips and never its scalar rest: fold its guard and unroll
     // it whole, so the copies into and out of the block's temporaries become
@@ -136,7 +137,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_pass("instcombine", f, cx);
         crate::run_pass("unroll", f, cx);
     }
-    changed | vectorized
+    changed | vectorized | search_vectorized
 }
 
 /// Whether `f`'s declaration enables AVX2 (directly, via `vaes`, or via any AVX-512 feature).

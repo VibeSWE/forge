@@ -1239,6 +1239,9 @@ fn mark_pointer_params<'tcx>(
             }
         }
     });
+    crate::abi::for_each_ro_slice(tcx, fn_abi, num_params, |ptr_idx, len_idx, elem_bytes| {
+        func.ro_slices.push((ptr_idx, len_idx, elem_bytes));
+    });
 }
 
 /// Returns true when `def_id`'s optimized MIR is small (`<= 32` blocks) and

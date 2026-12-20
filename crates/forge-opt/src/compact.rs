@@ -154,6 +154,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     g.ro_args = std::mem::take(&mut f.ro_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
     g.deref_args = std::mem::take(&mut f.deref_args);
+    g.ro_slices = std::mem::take(&mut f.ro_slices);
     g.heap_promoted = f.heap_promoted;
     g.opt_cap = f.opt_cap;
     g.opt_size = f.opt_size;
