@@ -4610,10 +4610,56 @@ impl<'a> Lower<'a> {
                 {
                     return unsupported("SSE4.2 CRC32 intrinsic signature");
                 }
+                // Fold a single-use exact-width non-volatile load into `crc32`'s
+                // memory operand (`wave28_affine_range_bce.lean`: `crc32_fold_refines`).
+                // `fusable` enforces same-block, single-use, non-volatile, and
+                // `inst_color[d] == inst_color[inst]` (no intervening store, impure
+                // call, memop, trap, or sync barrier); the scan below additionally
+                // forbids intervening volatile/atomic loads and, for trapping loads,
+                // any intervening trapping instruction so fault ordering is exact.
+                let can_fold = self.f.resolve(args[0]) != self.f.resolve(args[1])
+                    && self.fusable(args[1], inst).is_some_and(|d| {
+                        let InstData::Load { ty: lty, flags, .. } = *self.f.inst(d) else {
+                            return false;
+                        };
+                        if lty != src_ty || flags.contains(MemFlags::VOLATILE) {
+                            return false;
+                        }
+                        let notrap = flags.contains(MemFlags::NOTRAP);
+                        let insts = self.f.block_insts(Block(self.cur_block));
+                        let mut k = self.cur_pos;
+                        while k > 0 {
+                            k -= 1;
+                            let mid = insts[k];
+                            if mid == d {
+                                return true;
+                            }
+                            match *self.f.inst(mid) {
+                                InstData::Load { flags: mf, .. } => {
+                                    if mf.contains(MemFlags::VOLATILE)
+                                        || (!notrap && !mf.contains(MemFlags::NOTRAP))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                InstData::AtomicLoad { .. } | InstData::Trap { .. } => return false,
+                                InstData::Binary {
+                                    op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
+                                    ..
+                                } if !notrap => return false,
+                                _ => {}
+                            }
+                        }
+                        false
+                    });
                 let rd = self.vreg(self.f.first_result(inst));
                 let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
-                self.emit(MInst::Crc32 { sz, rd, rn, rm });
+                if can_fold && let Some(mem) = self.mem_operand(args[1], inst, src_ty) {
+                    self.emit(MInst::Crc32Mem { sz, rd, rn, mem });
+                } else {
+                    let rm = self.reg(args[1]);
+                    self.emit(MInst::Crc32 { sz, rd, rn, rm });
+                }
             }
             K::Fma => {
                 if !self.c.fma {
@@ -6085,6 +6131,233 @@ block1(v6: i64, v7: i64):
             let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
+        }
+    }
+
+    #[test]
+    fn crc32_mem_folds_indexed_exact_width_load_and_respects_guards() {
+        // Positive: all 4 widths fold exact-width `[base + idx * elem_size]` loads
+        // into `MInst::Crc32Mem` with no separate `MInst::Load`.
+        for (name, acc_ty, src_ty, shift, expected) in [
+            ("crc32_8", Type::I32, Type::I8, 0u8, Sz::B),
+            ("crc32_16", Type::I32, Type::I16, 1u8, Sz::W),
+            ("crc32_32", Type::I32, Type::I32, 2u8, Sz::L),
+            ("crc32_64", Type::I64, Type::I64, 3u8, Sz::Q),
+        ] {
+            let sig = Signature::new(&[acc_ty, Type::I64, Type::I64], &[acc_ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                &format!("__forge_x86_{name}"),
+                Signature::new(&[acc_ty, src_ty], &[acc_ty]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, acc_ty);
+            let base = b.append_block_param(entry, Type::I64);
+            let idx = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let off = if shift == 0 {
+                idx
+            } else {
+                let sh = b.iconst(Type::I64, i64::from(shift));
+                b.binary(BinaryOp::Ishl, idx, sh)
+            };
+            let addr = b.binary(BinaryOp::Iadd, base, off);
+            let val = b.load(src_ty, MemFlags::NOTRAP, addr, 0);
+            let call = b.call(callee, &[acc, val], &[acc_ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            let mems: Vec<_> = c
+                .insts
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        MInst::Crc32Mem { sz, mem: AMode::Index { shift: s, disp: 0, .. }, .. }
+                            if *sz == expected && *s == shift
+                    )
+                })
+                .collect();
+            assert_eq!(mems.len(), 1, "{name}: expected folded Crc32Mem, got {:?}", c.insts);
+            assert!(
+                !c.insts.iter().any(|i| matches!(i, MInst::Load { .. })),
+                "{name}: load must be folded, got {:?}",
+                c.insts
+            );
+            assert!(mems[0].keeps_flags());
+            assert!(mems[0].wants_reuse());
+        }
+
+        // Negative 1: intervening store blocks folding (must not move load across store).
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64, Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_store", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            let q = b.append_block_param(entry, Type::I64);
+            let w = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags::NOTRAP, p, 0);
+            b.store(MemFlags::NOTRAP, w, q, 0);
+            let call = b.call(callee, &[acc, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz: Sz::Q, .. })).count(), 1);
+        }
+
+        // Negative 2: volatile load blocks folding.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_vol", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags::VOLATILE, p, 0);
+            let call = b.call(callee, &[acc, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+        }
+
+        // Negative 3: width mismatch (`load.i32` + `uext.i64` -> `crc32_64`) must not fold.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_width", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let v32 = b.load(Type::I32, MemFlags::NOTRAP, p, 0);
+            let v64 = b.unary(UnaryOp::Uext, Type::I64, v32);
+            let call = b.call(callee, &[acc, v64], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+        }
+
+        // Negative 4: multi-use load (and aliased `crc32_64(v, v)`) must not fold.
+        {
+            let sig = Signature::new(&[Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_alias", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let p = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags::NOTRAP, p, 0);
+            let call = b.call(callee, &[val, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+        }
+
+        // Negative 5: trapping load across trapping `udiv` must not fold.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_trap", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            let d = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags(0), p, 0);
+            let q = b.binary(BinaryOp::Udiv, acc, d);
+            let call = b.call(callee, &[q, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
+        }
+
+        // Negative 6: load across intervening volatile load must not fold.
+        {
+            let sig = Signature::new(&[Type::I64, Type::I64, Type::I64], &[Type::I64]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(
+                "__forge_x86_crc32_64",
+                Signature::new(&[Type::I64, Type::I64], &[Type::I64]),
+                forge_ir::Linkage::Import,
+            );
+            let mut f = Function::new("test_intervening_vol", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let acc = b.append_block_param(entry, Type::I64);
+            let p = b.append_block_param(entry, Type::I64);
+            let vp = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            let val = b.load(Type::I64, MemFlags::NOTRAP, p, 0);
+            let v = b.load(Type::I64, MemFlags::VOLATILE, vp, 0);
+            let acc2 = b.binary(BinaryOp::Iadd, acc, v);
+            let call = b.call(callee, &[acc2, val], &[Type::I64]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Crc32Mem { .. })), "{:?}", c.insts);
         }
     }
 

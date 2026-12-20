@@ -1213,6 +1213,25 @@ fn cases() -> Vec<Case> {
         MInst::Crc32 { sz: Sz::Q, rd: rax, rn: rcx, rm: rax },
         "mov r11, rcx; crc32 r11, rax; mov rax, r11",
     );
+    // Crc32Mem: 8/16/32/64-bit memory operands (base, indexed SIB [base+idx*8],
+    // high regs, two-address base/index conflicts).
+    let mi = |base, index, shift, disp| AMode::Index { base, index, shift, disp };
+    t.c(MInst::Crc32Mem { sz: Sz::B, rd: rax, rn: rax, mem: mb(rdi, 0) }, "crc32 eax, byte ptr [rdi]");
+    t.c(MInst::Crc32Mem { sz: Sz::B, rd: rsi, rn: rsi, mem: mi(rdi, rcx, 0, 1) }, "crc32 esi, byte ptr [rdi + rcx + 1]");
+    t.c(MInst::Crc32Mem { sz: Sz::W, rd: rax, rn: rax, mem: mb(rcx, 2) }, "crc32 eax, word ptr [rcx + 2]");
+    t.c(MInst::Crc32Mem { sz: Sz::W, rd: r8, rn: r8, mem: mi(r12, r9, 1, 0) }, "crc32 r8d, word ptr [r12 + r9*2]");
+    t.c(MInst::Crc32Mem { sz: Sz::L, rd: rdx, rn: rdx, mem: mi(rcx, rbx, 2, 0) }, "crc32 edx, dword ptr [rcx + rbx*4]");
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: rdi, rn: rdi, mem: mi(rcx, rbx, 3, 0) }, "crc32 rdi, qword ptr [rcx + rbx*8]");
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: rsi, rn: rsi, mem: mi(r13, rbx, 3, 0) }, "crc32 rsi, qword ptr [r13 + rbx*8]");
+    t.c(MInst::Crc32Mem { sz: Sz::Q, rd: r8, rn: r8, mem: mi(rax, rbx, 3, 16) }, "crc32 r8, qword ptr [rax + rbx*8 + 16]");
+    t.c(
+        MInst::Crc32Mem { sz: Sz::Q, rd: rcx, rn: rdi, mem: mi(rcx, rbx, 3, 0) },
+        "mov r11, rdi; crc32 r11, qword ptr [rcx + rbx*8]; mov rcx, r11",
+    );
+    t.c(
+        MInst::Crc32Mem { sz: Sz::B, rd: rbx, rn: rdi, mem: mi(rcx, rbx, 0, 0) },
+        "mov r11d, edi; crc32 r11d, byte ptr [rcx + rbx]; mov rbx, r11",
+    );
 
     // --------------------------------------------------------- BMI1 / BMI2
     for (op, m) in [
@@ -2196,6 +2215,59 @@ fn aesni_shani_crc32_exact_bytes_and_full_pipeline() {
     assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::L, rd: Reg::preg(R8), rn: Reg::preg(R8), rm: Reg::preg(R9) }, false).unwrap(), [0xf2, 0x45, 0x0f, 0x38, 0xf1, 0xc1]);
     assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::Q, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RCX) }, false).unwrap(), [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1]);
     assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::Q, rd: Reg::preg(R8), rn: Reg::preg(R8), rm: Reg::preg(R9) }, false).unwrap(), [0xf2, 0x4d, 0x0f, 0x38, 0xf1, 0xc1]);
+    // Crc32Mem exact byte encodings: [rcx+rbx*8], [r13+rbx*8], [rdi] byte/word/dword/qword.
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::B,
+                rd: Reg::preg(RDI),
+                rn: Reg::preg(RDI),
+                mem: AMode::Base { base: Reg::preg(RSI), disp: 0 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x0f, 0x38, 0xf0, 0x3e]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::W,
+                rd: Reg::preg(RAX),
+                rn: Reg::preg(RAX),
+                mem: AMode::Base { base: Reg::preg(RCX), disp: 2 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x41, 0x02]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::L,
+                rd: Reg::preg(R8),
+                rn: Reg::preg(R8),
+                mem: AMode::Index { base: Reg::preg(RCX), index: Reg::preg(forge_x86_64::regs::RBX), shift: 2, disp: 0 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x44, 0x0f, 0x38, 0xf1, 0x04, 0x99]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::Crc32Mem {
+                sz: Sz::Q,
+                rd: Reg::preg(RDI),
+                rn: Reg::preg(RDI),
+                mem: AMode::Index { base: Reg::preg(RCX), index: Reg::preg(forge_x86_64::regs::RBX), shift: 3, disp: 0 },
+            },
+            false,
+        )
+        .unwrap(),
+        [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x3c, 0xd9]
+    );
 
     // 3. SHA-NI: 0F 38 {C8..CD}, 0F 3A CC ib (no mandatory prefix)
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1NEXTE, comm: false, rd: Reg::preg(xmm(8)), rn: Reg::preg(xmm(8)), rm: Reg::preg(xmm(14)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xc8, 0xc6]);

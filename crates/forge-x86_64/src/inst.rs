@@ -805,6 +805,9 @@ pub enum MInst {
     /// SSE4.2 CRC-32C: `rd = crc32(rn, rm)` with source width `sz`
     /// (`B`/`W`/`L` use a 32-bit accumulator; `Q` uses 64-bit).
     Crc32 { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
+    /// SSE4.2 CRC-32C with memory source operand: `rd = crc32(rn, [mem])`
+    /// with exact load width `sz` (`wave28_affine_range_bce.lean`: `crc32_fold_refines`).
+    Crc32Mem { sz: Sz, rd: Reg, rn: Reg, mem: AMode },
 
     // ------------------------------------------------- SSE scalar / vector
     /// Scalar float register copy.
@@ -1211,6 +1214,7 @@ impl MInst {
                 v(rn, Use)
             }
             MInst::AluMem { rd, rn, mem, .. }
+            | MInst::Crc32Mem { rd, rn, mem, .. }
             | MInst::VAluMem { rd, rn, mem, .. }
             | MInst::VexAluMem256 { rd, rn, mem, .. }
             | MInst::EvexMem { rd, rn, mem, .. } => {
@@ -1439,6 +1443,7 @@ impl MInst {
             | MInst::AluImm { .. }
             | MInst::AluMem { .. }
             | MInst::Crc32 { .. }
+            | MInst::Crc32Mem { .. }
             | MInst::Un { .. }
             | MInst::Shift { .. }
             | MInst::ShiftImm { .. }
@@ -1594,6 +1599,7 @@ impl MInst {
                 | MInst::Rorx { .. }
                 | MInst::Mulx { .. }
                 | MInst::Crc32 { .. }
+                | MInst::Crc32Mem { .. }
                 | MInst::Sha256Rnds2 { .. }
         )
     }

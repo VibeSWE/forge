@@ -3405,6 +3405,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         | MInst::Rorx { sz: Sz::L, rd, .. }
         | MInst::Mulx { sz: Sz::L, hi: rd, lo: None, .. }
         | MInst::Crc32 { rd, .. }
+        | MInst::Crc32Mem { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::LeaIndex { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } | MInst::VexMovmsk256 { rd, .. } => (rd, 32),
         MInst::DoubleShift { sz: Sz::L, amt: Some(a), rd, .. } if a & 31 != 0 => (rd, 32),
@@ -5163,6 +5164,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
 fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
     match *mi {
         MInst::AluMem { mem, .. }
+        | MInst::Crc32Mem { mem, .. }
         | MInst::TestMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
         | MInst::CmpMem { mem, .. }
@@ -6334,6 +6336,9 @@ fn fold_dead_mem_load(
                 None
             }
         }
+        MInst::Crc32 { sz, rd, rn, rm } if sz_ok(sz) && rd != pr && rm == pr && rn != pr => {
+            Some(MInst::Crc32Mem { sz, rd, rn, mem })
+        }
         _ => None,
     }
 }
@@ -6702,6 +6707,9 @@ fn fold_dead_lea_into_mem(
         MInst::AluMem { op, sz, rd, rn, mem } if (rd_dead_after || rd == pr) && rn != pr => {
             Some(MInst::AluMem { op, sz, rd, rn, mem: combine(mem)? })
         }
+        MInst::Crc32Mem { sz, rd, rn, mem } if (rd_dead_after || rd == pr) && rn != pr => {
+            Some(MInst::Crc32Mem { sz, rd, rn, mem: combine(mem)? })
+        }
         MInst::AluMemImm { sz, op, mem, imm, locked } if rd_dead_after => {
             Some(MInst::AluMemImm { sz, op, mem: combine(mem)?, imm, locked })
         }
@@ -7046,6 +7054,11 @@ fn subst_dead_gpr_consumer(
             if (dst_dead_after || rd == dst) && rn != dst =>
         {
             MInst::AluMem { op, sz, rd, rn, mem: sub_m(mem, &mut ch) }
+        }
+        MInst::Crc32Mem { sz, rd, rn, mem }
+            if (dst_dead_after || rd == dst) && rn != dst =>
+        {
+            MInst::Crc32Mem { sz, rd, rn, mem: sub_m(mem, &mut ch) }
         }
         MInst::ImulMemImm { sz, rd, mem, imm } if dst_dead_after || rd == dst => {
             MInst::ImulMemImm { sz, rd, mem: sub_m(mem, &mut ch), imm }
@@ -11191,6 +11204,7 @@ impl Emitter<'_> {
             | MInst::BmiUn { .. }
             | MInst::Rorx { .. }
             | MInst::Crc32 { .. }
+            | MInst::Crc32Mem { .. }
             | MInst::Bit { .. }
             | MInst::BitMutImm { .. }
             | MInst::Setcc { .. }
@@ -11441,6 +11455,7 @@ impl Emitter<'_> {
                     | MInst::BmiUn { sz: Sz::L, rd, .. }
                     | MInst::Rorx { sz: Sz::L, rd, .. }
                     | MInst::Crc32 { rd, .. }
+                    | MInst::Crc32Mem { rd, .. }
                     | MInst::VMovmsk { rd, .. }
                     | MInst::VexMovmsk256 { rd, .. }
                     | MInst::XmmToGpr { sz: Sz::W | Sz::L, rd, .. }
@@ -11495,6 +11510,7 @@ impl Emitter<'_> {
                         | MInst::BmiUn { .. }
                         | MInst::Rorx { .. }
                         | MInst::Crc32 { .. }
+                        | MInst::Crc32Mem { .. }
                         | MInst::Bit { .. }
                         | MInst::BitMutImm { .. }
                         | MInst::Setcc { .. }
@@ -14066,6 +14082,25 @@ impl Emitter<'_> {
                     }
                     Sz::L => enc::rr(me.code, 0xF2, false, 0x0F38F1, dst, m, 0),
                     Sz::Q => enc::rr(me.code, 0xF2, true, 0x0F38F1, dst, m, 0),
+                });
+            }
+            MInst::Crc32Mem { sz, rd, rn, mem } => {
+                let m = self.amode(mem);
+                let d = h(rd);
+                self.two_addr(sz, d, h(rn), m.uses(d), |me, dst| match sz {
+                    Sz::B => {
+                        enc::rm(me.code, 0xF2, false, 0x0F38F0, dst, m, false);
+                    }
+                    Sz::W => {
+                        me.b(0x66);
+                        enc::rm(me.code, 0xF2, false, 0x0F38F1, dst, m, false);
+                    }
+                    Sz::L => {
+                        enc::rm(me.code, 0xF2, false, 0x0F38F1, dst, m, false);
+                    }
+                    Sz::Q => {
+                        enc::rm(me.code, 0xF2, true, 0x0F38F1, dst, m, false);
+                    }
                 });
             }
             MInst::FMov { rd, rn } => {

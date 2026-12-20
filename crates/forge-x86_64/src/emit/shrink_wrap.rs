@@ -145,6 +145,7 @@ fn rewrite_pre_inst(
         MInst::AluMem { mem, .. }
         | MInst::AluMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
+        | MInst::Crc32Mem { mem, .. }
         | MInst::ImulMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
         | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
@@ -595,6 +596,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             MInst::AluMem { mem, .. }
             | MInst::AluMemImm { mem, .. }
             | MInst::AluMemReg { mem, .. }
+            | MInst::Crc32Mem { mem, .. }
             | MInst::ImulMemImm { mem, .. }
             | MInst::CmpMemImm { mem, .. }
             | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
@@ -717,6 +719,7 @@ pub(super) fn plan(
                 MInst::AluMem { mem, .. }
                 | MInst::AluMemImm { mem, .. }
                 | MInst::AluMemReg { mem, .. }
+                | MInst::Crc32Mem { mem, .. }
                 | MInst::ImulMemImm { mem, .. }
                 | MInst::CmpMemImm { mem, .. }
                 | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
