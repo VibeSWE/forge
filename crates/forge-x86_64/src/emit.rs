@@ -2342,6 +2342,12 @@ fn referenced_offsets(ec: &EmitCtx, pins: Option<&[u32]>) -> Vec<u32> {
 /// When the `jcc` is short and `L` is out of rel8 reach from it, the pair
 /// `7x rel8; E9 rel32` (7B) becomes one `0F 8x^1 rel32` (6B): one byte and
 /// one taken branch fewer on the not-taken path (`wave26` §2).
+/// Widening runs only below this function size. `align_loops` adds at most
+/// 31 bytes per loop header and there is at most one header per code byte,
+/// so the final code is under `32 * WIDEN_MAX_CODE = 2^31` bytes and every
+/// widened rel32 stays in reach (`resolve` also refuses any that would not).
+const WIDEN_MAX_CODE: u32 = 1 << 26;
+
 fn fold_trivial_jumps(
     ec: &mut EmitCtx,
     call_sites: &mut [(u32, u32, u32, bool)],
@@ -2390,6 +2396,8 @@ fn fold_trivial_jumps(
     let mut targets_sorted: Option<Vec<u32>> = None;
     // Offsets (pre-compaction) of old `jcc` targets that become fallthrough.
     let mut falls_in: Vec<u32> = Vec::new();
+    // `(j_start, j_end)` of every folded hop, whose line rows are fixed up below.
+    let mut line_spans: Vec<(u32, u32)> = Vec::new();
 
     for i in 0..ec.fixups.len() {
         let j = ec.fixups[i];
@@ -2427,7 +2435,9 @@ fn fold_trivial_jumps(
                 j_tgt as i64 - c_end as i64
             };
             if !(-128..=127).contains(&new_disp) {
-                if pins.is_none() || j.kind != FixKind::Jmp32 || j_end - j_start != 5 {
+                // `WIDEN_MAX_CODE` keeps every widened rel32 in reach after
+                // `align_loops` padding (`wave26` `widen_fits_after_padding`).
+                if pins.is_none() || j.kind != FixKind::Jmp32 || j_end - j_start != 5 || code_len >= WIDEN_MAX_CODE {
                     continue;
                 }
                 widen = true;
@@ -2458,10 +2468,11 @@ fn fold_trivial_jumps(
             removed_fix[i] = true;
             spans.push((c_start + 6, j_end));
             falls_in.push(j_end);
+            line_spans.push((j_start, j_end));
             // The old `jmp`'s offset is now inside the widened `jcc`: move
-            // its (unreferenced) label and line rows to the next instruction,
-            // where the plain fold leaves them too.
-            for l in ec.label_off.iter_mut().chain(ec.lines.iter_mut().map(|(at, _)| at)) {
+            // its (unreferenced) label to the next instruction, where the
+            // plain fold leaves it too.
+            for l in ec.label_off.iter_mut() {
                 if (j_start..j_end).contains(l) {
                     *l = j_end;
                 }
@@ -2480,6 +2491,7 @@ fn fold_trivial_jumps(
         removed_fix[i] = true;
         spans.push((j_start, j_end));
         falls_in.push(j_end);
+        line_spans.push((j_start, j_end));
     }
     // Conditional tail calls (ELF only, exact pins): `jcc 1f; jmp sym; 1:`
     // where `jmp sym` is a whole (frameless) tail-call block becomes
@@ -2533,10 +2545,31 @@ fn fold_trivial_jumps(
             ec.relocs[ri].offset = c_start + 2;
             removed_fix[k] = true;
             falls_in.push(j_end);
-            for l in ec.label_off.iter_mut().chain(ec.lines.iter_mut().map(|(at, _)| at)) {
+            line_spans.push((j_start, j_end));
+            for l in ec.label_off.iter_mut() {
                 if (j_start..j_end).contains(l) {
                     *l = j_end;
                 }
+            }
+        }
+    }
+    // Line rows of a deleted hop: the code at `j_end` is the other path, so
+    // the hop's line must not land on it when that code has a row of its
+    // own. Without one, the last row keeps describing `j_end` as before.
+    if !line_spans.is_empty() {
+        line_spans.sort_unstable();
+        let has_row_at = |lines: &[(u32, u64)], at: u32| lines.iter().any(|&(o, _)| o == at);
+        for &(s, e) in &line_spans {
+            if has_row_at(&ec.lines, e) {
+                ec.lines.retain(|&(o, _)| !(s..e).contains(&o));
+            } else if let Some(last) = ec.lines.iter().rposition(|&(o, _)| (s..e).contains(&o)) {
+                ec.lines[last].0 = e;
+                let mut idx = 0usize;
+                ec.lines.retain(|&(o, _)| {
+                    let keep = idx == last || !(s..e).contains(&o);
+                    idx += 1;
+                    keep
+                });
             }
         }
     }
@@ -3177,7 +3210,12 @@ fn resolve(ec: &mut EmitCtx) -> R<()> {
             continue;
         }
         let v = if fx.jt_base != NONE { target as i64 - fx.jt_base as i64 } else { target as i64 - (at as i64 + 4) };
-        ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
+        // Never wrap: a displacement outside i32 is a compile error, not a
+        // silently wrong branch.
+        let Ok(v) = i32::try_from(v) else {
+            return err("internal: rel32 branch out of reach");
+        };
+        ec.code[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
     Ok(())
 }
@@ -16227,6 +16265,17 @@ mod tests {
             let mut ec = tail(long);
             let j = ec.label_off[1];
             assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[j]), true), 0);
+            // Line rows: the deleted call's row never lands on the `ret` path
+            // when the `ret` has its own row; without one, the last row keeps
+            // describing the `ret` as it did before.
+            let mut ec = tail(long);
+            ec.lines = vec![(0, 1), (j, 2), (j + 5, 3)];
+            fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), true);
+            assert_eq!(ec.lines, vec![(0, 1), (6, 3)], "long={long}");
+            let mut ec = tail(long);
+            ec.lines = vec![(0, 1), (j, 2)];
+            fold_trivial_jumps(&mut ec, &mut [], 0, Some(&[]), true);
+            assert_eq!(ec.lines, vec![(0, 1), (6, 2)], "long={long}");
         }
     }
 
@@ -16259,8 +16308,21 @@ mod tests {
         assert_eq!(ec.code.len(), 207);
         assert_eq!(ec.code[206], 0xC3);
         assert_eq!(ec.label_off, vec![0, 6, 6, 206]);
-        assert_eq!(ec.lines, vec![(0, 1), (6, 2), (6, 3)]);
+        // The deleted `jmp`'s line doesn't land on `L_c`, which has its own row.
+        assert_eq!(ec.lines, vec![(0, 1), (6, 3)]);
         assert!(ec.label_falls_in[2]);
+    }
+
+    #[test]
+    fn resolve_refuses_rel32_out_of_reach() {
+        let mut ec = EmitCtx {
+            code: vec![0xE9, 0, 0, 0, 0],
+            fixups: vec![Fixup { at: 1, label: NONE, target: 0x9000_0000, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 }],
+            ..Default::default()
+        };
+        assert!(resolve(&mut ec).is_err(), "a displacement outside i32 must not wrap");
+        ec.fixups[0].target = 0x7FFF_0000;
+        resolve(&mut ec).unwrap();
     }
 
     #[test]
