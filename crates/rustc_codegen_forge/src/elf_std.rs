@@ -38,6 +38,9 @@ pub(super) fn link_inputs(sess: &Session, info: &mut CrateInfo) -> Option<impl D
         .prefix("forge-elf-")
         .tempdir_in(std::env::temp_dir())
         .ok()?;
+    // Linker arguments are strings: a non-UTF-8 temp path could not be
+    // passed losslessly, so keep rustc's original inputs instead.
+    dir.path().to_str()?;
     for &c in &info.used_crates {
         if formats.get(c) != Some(&Linkage::Static) {
             continue;
@@ -73,5 +76,35 @@ fn retarget_link_args(libs: &mut [rustc_codegen_ssa::NativeLib], original: &str,
         if matches!(lib.kind, NativeLibKind::LinkArg) && lib.name.as_str() == original {
             lib.name = rustc_span::Symbol::intern(replacement);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retarget_link_args;
+    use crate::NativeLibKind;
+    use rustc_span::Symbol;
+
+    fn lib(kind: NativeLibKind, name: &str) -> rustc_codegen_ssa::NativeLib {
+        rustc_codegen_ssa::NativeLib { kind, name: Symbol::intern(name), cfg: None, verbatim: false, dll_imports: Vec::new() }
+    }
+
+    #[test]
+    fn retargets_only_exact_link_args() {
+        rustc_span::create_default_session_globals_then(|| {
+            let orig = "/sys/lib/libstd-x.rlib";
+            let new = "/tmp/forge-elf-1/libstd-x.rlib";
+            let mut libs = vec![
+                lib(NativeLibKind::LinkArg, "--start-group"),
+                lib(NativeLibKind::LinkArg, orig),
+                lib(NativeLibKind::LinkArg, "/sys/lib/libstd-x.rlib.bak"),
+                lib(NativeLibKind::Unspecified, orig),
+                lib(NativeLibKind::LinkArg, orig),
+                lib(NativeLibKind::LinkArg, "--end-group"),
+            ];
+            retarget_link_args(&mut libs, orig, new);
+            let names: Vec<_> = libs.iter().map(|l| l.name.as_str().to_owned()).collect();
+            assert_eq!(names, ["--start-group", new, "/sys/lib/libstd-x.rlib.bak", orig, new, "--end-group"]);
+        });
     }
 }
