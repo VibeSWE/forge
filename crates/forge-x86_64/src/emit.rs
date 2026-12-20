@@ -6033,7 +6033,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
 /// Whether `mi` reads no incoming flags and its *encoded* form unconditionally
 /// overwrites every condition flag (`CF`, `ZF`, `SF`, `OF`, `PF`)
 /// (`Wave27Isel.isFullFlagSetter`, `w27_3_guarded_setcc_hoist_simulates`,
-/// `w27_3_guarded_two_setcc_hoist_simulates`, `w27_3_guarded_mov0_hoist_simulates`).
+/// `w27_3_guarded_two_setcc_hoist_simulates`).
 /// Excludes `Adc`/`Sbb` (read `CF`), `Imul` (leaves ZF/SF/PF undef), `Alu { flags: false }`
 /// (may lower to `lea`), `AluImm { op: Add | Sub, imm: 1 | -1 }` (may lower to `inc`/`dec`,
 /// which preserve incoming `CF`, see `w27_3_cex_inc_hoist_clobbers_cf`), and `AluMemImm`
@@ -8820,8 +8820,15 @@ fn emit_body(
                     match mi_k {
                         MInst::Setcc { cc, rd } if is_single_hw_cc(cc) && !(k == i + 1 && zeroed_next_d.is_some()) => {
                             let d = hw(rd.to_preg());
+                            // `d` must carry no emitter-cache fact (constant, zero/u8/u32
+                            // range, register equality): the hoisted `xor` then changes no
+                            // cached state the intervening instructions encode from, so they
+                            // emit exactly as before (review P1/P2: clearing a cached `d`
+                            // or R11 made them rematerialize R11 or push/pop through memory).
                             if (touched_gprs & (1u16 << d)) == 0
-                                && (em.u8_regs & (1u16 << d)) == 0
+                                && ((em.u8_regs | em.u32_regs | em.zero_regs) & (1u16 << d)) == 0
+                                && em.reg_const[d as usize].is_none()
+                                && em.reg_eq[d as usize] == 0
                                 && setcc_cands.len() < 4
                             {
                                 setcc_cands.push((k, d));
@@ -8845,10 +8852,9 @@ fn emit_body(
                     });
                 }
                 for (k, d) in setcc_cands {
+                    // `d` has no cached facts (checked above), so nothing to clear but
+                    // the flags the `xor` clobbers; R11's cache is left untouched.
                     em.grp1_rr(6, Sz::L, d, d);
-                    em.r11_const = None;
-                    em.clear_gpr_known(d);
-                    em.clear_gpr_known(R11H);
                     em.last_flags = None;
                     pending_setcc_zero.push(k);
                 }
@@ -21202,6 +21208,75 @@ block0:
         );
         assert!(!has_bytes(&neg_inc, &xor_eax), "W27.3 must NOT hoist xor before Add 1 (possible inc): {neg_inc:02x?}");
         assert!(has_bytes(&neg_inc, &movzx_eax_al), "W27.3 must keep movzx after Add 1: {neg_inc:02x?}");
+    }
+
+    #[test]
+    fn wave27_w27_3_hoist_requires_cache_free_setcc_destination() {
+        // Review P1/P2 (round 4): hoisting `xor d, d` before the flag setter must not change
+        // the emitter's constant cache that the intervening instructions encode from. So the
+        // hoist only fires when `d` carries no cached fact, and R11's cache is never cleared.
+        let rr = Reg::preg;
+        let frame = Frame {
+            win64: false, win64_abi: false, msvc: false, avx: false, avx2: false,
+            ymm: false, zmm: false, features: Default::default(), needs_vzeroupper: false,
+            sysv_wide_param: false, xscratch: 15, needs_frame: false, red_zone: false,
+            fp: false, fp_bias: 0, saved: Vec::new(), saved_xmm: Vec::new(), locals: 0,
+            realign: 0, spill_off: Vec::new(), funclet: false, parent_slots: Vec::new(),
+            unwind_help: None,
+        };
+        let emit_block = |insts: Vec<MInst>| -> Vec<u8> {
+            let n = insts.len();
+            let dead_inst = vec![false; n];
+            let mut flags_after = vec![false; n];
+            let mut live = false;
+            for i in (0..n).rev() {
+                flags_after[i] = live;
+                let mi = insts[i];
+                live = mi.reads_flags() || (live && mi.keeps_flags());
+            }
+            let mut lc = LowerCtx::default();
+            lc.call_infos.push(CallInfo::default());
+            lc.insts = insts;
+            lc.mblocks.push(MBlock { id: 0, start: 0, end: n as u32, ..MBlock::default() });
+            lc.num_mblock_ids = 1;
+            lc.emit_seq = vec![0];
+            let mut ec = EmitCtx {
+                forward: vec![0],
+                live_blocks: vec![0],
+                dead_inst,
+                scratch_bool: flags_after,
+                entry_tests: vec![NONE],
+                dirty_upper: vec![false],
+                ..Default::default()
+            };
+            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
+            ec.code
+        };
+        let has_bytes = |code: &[u8], pat: &[u8]| code.windows(pat.len()).any(|w| w == pat);
+        let xor_eax = [0x31, 0xc0];
+        let movzx_eax_al = [0x0f, 0xb6, 0xc0];
+        let store = MInst::StoreImm { sz: Sz::Q, imm: 256, mem: AMode::Base { base: rr(RDX), disp: 0 } };
+        let cmp = MInst::Cmp { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) };
+        let setcc = MInst::Setcc { cc: Cc::E, rd: rr(RAX) };
+
+        // Positive control: RAX carries no cached fact, so the hoist fires.
+        let pos = emit_block(vec![cmp, store, setcc, MInst::Ret { info: 0 }]);
+        assert!(pos.starts_with(&xor_eax), "cache-free RAX must hoist xor eax, eax: {pos:02x?}");
+        assert!(!has_bytes(&pos, &movzx_eax_al), "cache-free RAX must omit movzx: {pos:02x?}");
+
+        // Single cause: RAX holds a cached constant (256) when the flag setter is reached.
+        // The hoist must not fire; the setcc keeps its movzx after the original flag use.
+        let neg = emit_block(vec![
+            MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 256 },
+            cmp,
+            store,
+            setcc,
+            MInst::Ret { info: 0 },
+        ]);
+        assert!(
+            has_bytes(&neg, &movzx_eax_al),
+            "W27.3 must NOT hoist xor over a setcc destination with a cached constant: {neg:02x?}"
+        );
     }
 
     #[test]
