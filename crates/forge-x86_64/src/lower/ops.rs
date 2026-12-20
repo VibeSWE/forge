@@ -2349,13 +2349,28 @@ impl<'a> Lower<'a> {
         false
     }
 
-    /// BMI1 bit-manipulation idioms (32/64-bit, gated on `features.bmi1`):
-    /// * `x & (x - 1)` / `x & (x + -1)` -> `blsr rd, x`
-    /// * `x & -x` / `x & (0 - x)` -> `blsi rd, x`
-    /// * `x ^ (x - 1)` / `x ^ (x + -1)` -> `blsmsk rd, x`
-    /// * `~a & b` / `b & ~a` / `(a ^ -1) & b` -> `andn rd, a, b`
+    /// BMI1 bit-manipulation idioms (gated on `features.bmi1`):
+    /// * `x & (x - 1)` / `x & (x + -1)` -> `blsr rd, x` (8/16/32/64-bit)
+    /// * `x & -x` / `x & (0 - x)` -> `blsi rd, x` (8/16/32/64-bit)
+    /// * `x ^ (x - 1)` / `x ^ (x + -1)` -> `blsmsk rd, x` (32/64-bit only)
+    /// * `~a & b` / `b & ~a` / `(a ^ -1) & b` -> `andn rd, a, b` (8/16/32/64-bit)
+    ///
+    /// Wave 25.3 (`wave25_regalloc_store_bmi1.lean` T18–T24): `blsr`/`blsi`/`andn`
+    /// are exact modulo `2^W` on `i8`/`i16` when run at 32-bit `Sz::L`, provided
+    /// neither `Band` operand is an `iconst` (so `known_zext` on constant-masked
+    /// narrow `Band` in `lower.rs` is preserved). Narrow `blsmsk` stays disabled
+    /// because at `x == 0` it produces `0xFFFF_FFFF`, breaking upper-bit
+    /// cleanliness even on clean inputs (T24).
     fn lower_bmi1_bit_idiom(&mut self, inst: Inst, op: BinaryOp, ty: Type, a: Value, b: Value, rd: Reg) -> bool {
-        if !self.c.features.bmi1 || ty.bits() < 32 {
+        if !self.c.features.bmi1 {
+            return false;
+        }
+        if ty.bits() < 32
+            && (op != BinaryOp::Band
+                || !matches!(ty, Type::I8 | Type::I16)
+                || self.iconst(a).is_some()
+                || self.iconst(b).is_some())
+        {
             return false;
         }
         let sz = op_sz(ty);

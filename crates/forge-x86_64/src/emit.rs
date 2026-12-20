@@ -17231,6 +17231,66 @@ block0:
         );
         assert!(insts_ovf.iter().any(|i| matches!(i, MInst::Mul1 { signed: false, sz: Sz::Q, .. })), "{insts_ovf:?}");
         assert!(!insts_ovf.iter().any(|i| matches!(i, MInst::Mulx { .. })));
+
+        // Wave 25.3: narrow `i8`/`i16` BMI1 `blsr`/`blsi`/`andn` lower at `Sz::L`,
+        // while narrow `blsmsk`, constant-operand `band`, and non-BMI1 targets stay excluded.
+        let (insts_n16, _) = lower_fn(
+            "func @n16(i16, i16) -> i16 export target_features \"bmi1\" {\n\
+             block0(x: i16, y: i16):\n\
+               one = iconst.i16 1\n  xm1 = isub x, one\n  r0 = band x, xm1\n\
+               negx = ineg.i16 x\n  r1 = band x, negx\n\
+               nx = bnot.i16 x\n  r2 = band nx, y\n\
+               ym1 = isub y, one\n  r3 = bxor y, ym1\n\
+               s0 = iadd r0, r1\n  s1 = iadd r2, r3\n  s = iadd s0, s1\n  return s\n}\n",
+        );
+        assert!(insts_n16.iter().any(|i| matches!(i, MInst::BmiUn { op: BmiUnOp::Blsr, sz: Sz::L, .. })), "{insts_n16:?}");
+        assert!(insts_n16.iter().any(|i| matches!(i, MInst::BmiUn { op: BmiUnOp::Blsi, sz: Sz::L, .. })), "{insts_n16:?}");
+        assert!(insts_n16.iter().any(|i| matches!(i, MInst::Bmi { op: BmiOp::Andn, sz: Sz::L, .. })), "{insts_n16:?}");
+        assert!(
+            !insts_n16.iter().any(|i| matches!(i, MInst::BmiUn { op: BmiUnOp::Blsmsk, .. })),
+            "narrow blsmsk must stay disabled: {insts_n16:?}"
+        );
+
+        let (insts_n8, _) = lower_fn(
+            "func @n8(i8, i8) -> i8 export target_features \"bmi1\" {\n\
+             block0(x: i8, y: i8):\n\
+               m1 = iconst.i8 -1\n  xm1 = iadd x, m1\n  r0 = band x, xm1\n\
+               z = iconst.i8 0\n  negx = isub z, x\n  r1 = band x, negx\n\
+               nx = bxor x, m1\n  r2 = band nx, y\n\
+               s0 = iadd r0, r1\n  s = iadd s0, r2\n  return s\n}\n",
+        );
+        assert!(insts_n8.iter().any(|i| matches!(i, MInst::BmiUn { op: BmiUnOp::Blsr, sz: Sz::L, .. })), "{insts_n8:?}");
+        assert!(insts_n8.iter().any(|i| matches!(i, MInst::BmiUn { op: BmiUnOp::Blsi, sz: Sz::L, .. })), "{insts_n8:?}");
+        assert!(insts_n8.iter().any(|i| matches!(i, MInst::Bmi { op: BmiOp::Andn, sz: Sz::L, .. })), "{insts_n8:?}");
+
+        // Constant-operand narrow `band`: MUST NOT emit `andn` (preserves `known_zext` on `uext`!).
+        let (insts_const_and, _) = lower_fn(
+            "func @nc(i16) -> i64 export target_features \"bmi1\" {\n\
+             block0(x: i16):\n\
+               nx = bnot.i16 x\n  k = iconst.i16 255\n  r = band nx, k\n  w = uext.i64 r\n  return w\n}\n",
+        );
+        assert!(
+            !insts_const_and.iter().any(|i| matches!(i, MInst::Bmi { op: BmiOp::Andn, .. })),
+            "constant-operand narrow band must not use andn (preserves known_zext): {insts_const_and:?}"
+        );
+
+        // Without BMI1 feature, narrow idioms must stay plain ALU.
+        let (insts_nobmi, _) = lower_fn(
+            "func @nobmi(i16) -> i16 export {\n\
+             block0(x: i16):\n  one = iconst.i16 1\n  xm1 = isub x, one\n  r = band x, xm1\n  return r\n}\n",
+        );
+        assert!(!insts_nobmi.iter().any(|i| matches!(i, MInst::BmiUn { .. } | MInst::Bmi { .. })));
+
+        // Narrow `testw` elision guard: dirty-upper `blsr.l` MUST retain `testw`!
+        let test_w = MInst::Test { sz: Sz::W, rn: tmp, rm: tmp };
+        assert_eq!(optimize(&[blsr_l, test_w, set(Cc::Ne)]), [blsr_l, test_w, set(Cc::Ne)]);
+        // Bounded 16-bit source (e.g. `load.u16` / `vpmovmskb`) -> `blsr.l`: `testw` elides for
+        // `E`/`Ne`, but MUST NOT elide for `S`/`Ns` (`cur_bits < 16` is false!).
+        let v_in = Reg::vreg(VReg(1));
+        let load_u16 = MInst::Load { op: LoadOp::U16, rd: v_in, mem: AMode::Base { base: rr(RDI), disp: 0 } };
+        let blsr_u16 = MInst::BmiUn { op: BmiUnOp::Blsr, sz: Sz::L, rd: tmp, rn: v_in };
+        assert_eq!(optimize(&[load_u16, blsr_u16, test_w, set(Cc::Ne)]), [load_u16, blsr_u16, set(Cc::Ne)]);
+        assert_eq!(optimize(&[load_u16, blsr_u16, test_w, set(Cc::S)]), [load_u16, blsr_u16, test_w, set(Cc::S)]);
     }
 
     #[test]
