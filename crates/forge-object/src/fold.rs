@@ -138,7 +138,9 @@ fn refine(
     // Classes are named by their first member: functions then constants.
     let mut class: Vec<u32> = (0..(nf + nd) as u32).collect();
     // The relocations with the targets that may fold left out (they are
-    // compared by class below).
+    // compared by class below). A defined function becomes `INVALID`, which
+    // no import has: the signatures skip imports, so an import that looked
+    // like a definition could trade places with one.
     {
         let mut seen = FxHashMap::with_capacity_and_hasher(nf, Default::default());
         for (k, (_, cf)) in funcs.iter().enumerate() {
@@ -147,7 +149,7 @@ fn refine(
             }
             let relocs = RelocList(cf.relocs.iter().copied().map(|mut r| {
                 r.target = match r.target {
-                    RelocTarget::Func(f) if slot[f.index()] != u32::MAX => RelocTarget::Func(FuncId(0)),
+                    RelocTarget::Func(f) if slot[f.index()] != u32::MAX => RelocTarget::Func(FuncId::INVALID),
                     RelocTarget::Data(_) => RelocTarget::Data(DataId(0)),
                     t => t,
                 };
@@ -164,7 +166,7 @@ fn refine(
             }
             let relocs = RelocList(d.relocs.iter().copied().map(|mut r| {
                 r.target = match r.target {
-                    IrSymbol::Func(f) if slot[f.index()] != u32::MAX => IrSymbol::Func(FuncId(0)),
+                    IrSymbol::Func(f) if slot[f.index()] != u32::MAX => IrSymbol::Func(FuncId::INVALID),
                     IrSymbol::Data(_) => IrSymbol::Data(DataId(0)),
                     t => t,
                 };
@@ -530,6 +532,45 @@ mod tests {
         let slot: Vec<u32> = (0..d.funcs.len()).map(|i| funcs.iter().position(|f| f.0.index() == i).map_or(u32::MAX, |k| k as u32)).collect();
         let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[], &|_| 0, &|_| 0);
         assert_eq!(fcanon, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6]);
+    }
+
+    /// An import that is the module's first function must not look like a
+    /// defined one: these two name `ext` and `g` in opposite order.
+    #[test]
+    fn swapped_import_and_definition_do_not_fold() {
+        let ir = r#"
+decl @ext() import
+func @g() local {
+block0:
+  return
+}
+func @ab() local {
+block0:
+  return
+}
+func @ba() local {
+block0:
+  return
+}
+data @__forge_alloc.0 local rodata align 8 zero 16 reloc 0 @ext reloc 8 @g
+data @__forge_alloc.1 local rodata align 8 zero 16 reloc 0 @g reloc 8 @ext
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        assert_eq!(d.func_by_name("ext"), Some(FuncId(0)));
+        // `bl first; bl second; ret`.
+        let two = |name: &str, targets: [&str; 2]| {
+            let (id, mut cf) = calls(d, name, targets[0], 0);
+            cf.code = [0x9400_0000u32, 0x9400_0000, 0xD65F_03C0].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut second = cf.relocs[0];
+            (second.offset, second.target) = (4, RelocTarget::Func(d.func_by_name(targets[1]).unwrap()));
+            cf.relocs.push(second);
+            (id, cf)
+        };
+        let funcs = vec![calls(d, "g", "g", 1), two("ab", ["ext", "g"]), two("ba", ["g", "ext"])];
+        let (fcanon, dcanon) = fold_identical(d, &funcs, true);
+        assert_eq!(fcanon, [0, 1, 2]);
+        assert_eq!(dcanon, [0, 1]);
     }
 
     #[test]
