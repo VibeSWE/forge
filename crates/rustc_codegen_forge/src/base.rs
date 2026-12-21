@@ -243,6 +243,8 @@ impl<'tcx> ModuleCx<'tcx> {
     /// instance of this CGU; its source scope still names it. The flag is the
     /// module's, not the function's: the helpers of `core` such a function
     /// loops with are not marked, and a merge or an inliner cannot lose it.
+    /// A helper of `core` compiled in a unit of its own, away from the
+    /// function that uses it, does not get the flag (LLVM behaves the same).
     ///
     /// Called for every body as it is generated, before the module has a
     /// cache key or an optimizer.

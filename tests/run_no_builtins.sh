@@ -6,9 +6,11 @@
 # would call themselves until the stack is gone).
 #
 # Each case is two or three crates and a program that defines `memcpy` or
-# `memset` and checks what they do: with many codegen units, with one, and
-# under `-C lto=fat`, where the code comes from a dependency's module. The
-# same loops in a program without such a crate still become the calls.
+# `memset` and checks what they do: with many codegen units (which Forge
+# merges before it optimizes), with one, with `-C incremental` (where each
+# unit is optimized on its own), and under `-C lto=fat`, where the code comes
+# from a dependency's module. The same loops in a program without such a crate
+# still become the calls.
 #
 #   tests/run_no_builtins.sh [path/to/librustc_codegen_forge.{dylib,so}]
 set -eu
@@ -25,7 +27,13 @@ cd "$T"
 # A stack overflow is the failure looked for: no core file of it.
 ulimit -c 0
 export RUSTC_BOOTSTRAP=1
-rustc() { command rustc "+$TOOLCHAIN" --edition=2024 -Copt-level=3 -Aunexpected_cfgs -Zcodegen-backend="$PLUGIN" "$@"; }
+# A call of itself in tail position is a loop, not a stack overflow.
+if command -v timeout > /dev/null; then
+    limit() { timeout "$@"; }
+else
+    limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+fi
+rustc() { limit 120 rustc "+$TOOLCHAIN" --edition=2024 -Copt-level=3 -Aunexpected_cfgs -Zcodegen-backend="$PLUGIN" "$@"; }
 
 cat > nb.rs <<'RS'
 //! The `no_builtins` crate.
@@ -174,32 +182,34 @@ run_case() { # run_case <mode> <case> <rustc flags...>
     case $case in copy*) kind=copies ;; *) kind=fills ;; esac
     if ! rustc "$@" --cfg "$kind" --cfg "case=\"$case\"" main.rs -L "$mode" --extern "nb=$mode/libnb.rlib" --extern "mid=$mode/libmid.rlib" -o "$mode/$case" > "$mode/$case.log" 2>&1; then
         echo "FAIL  $case, $mode: does not build: $(grep -m1 '^error' "$mode/$case.log")"
-    elif out=$("$mode/$case" 2>&1) && [ "$out" = ok ]; then
+    elif out=$(limit 20 "$mode/$case" 2>&1) && [ "$out" = ok ]; then
         echo "ok    $case, $mode"
     else
-        echo "FAIL  $case, $mode: $(echo "$out" | grep -m1 . || echo 'no output')"
+        echo "FAIL  $case, $mode: $(echo "$out" | grep -m1 . || echo 'no output, or out of time')"
     fi > "result-$mode-$case"
 }
 run_mode() { # run_mode <mode> <flags of the libraries> <flags of the program>
-    mode=$1 lib=$2 bin=$3
+    mode=$1 lib=$2 bin=$3 inc=''
     mkdir "$mode"
+    if [ "$mode" = incremental ]; then inc=1; fi
     # shellcheck disable=SC2086
-    rustc $lib --crate-type=rlib nb.rs --out-dir "$mode"
+    rustc $lib ${inc:+"-Cincremental=$mode/inc-nb"} --crate-type=rlib nb.rs --out-dir "$mode"
     # shellcheck disable=SC2086
-    rustc $lib --crate-type=rlib mid.rs --extern "nb=$mode/libnb.rlib" --out-dir "$mode"
+    rustc $lib ${inc:+"-Cincremental=$mode/inc-mid"} --crate-type=rlib mid.rs --extern "nb=$mode/libnb.rlib" --out-dir "$mode"
     for c in copy copy-slice copy-inlined copy-library fill fill-inlined fill-library; do
         # shellcheck disable=SC2086
-        run_case "$mode" "$c" $bin &
+        run_case "$mode" "$c" $bin ${inc:+"-Cincremental=$mode/inc-$c"} &
     done
     wait
 }
 run_mode units "-Ccodegen-units=16" "-Ccodegen-units=16" &
 run_mode unit "-Ccodegen-units=1" "-Ccodegen-units=1" &
+run_mode incremental "-Ccodegen-units=256" "-Ccodegen-units=256" &
 run_mode lto "-Ccodegen-units=1 -Cpanic=abort -Clinker-plugin-lto" "-Ccodegen-units=1 -Cpanic=abort -Clto=fat" &
 wait
 cat result-*
 fails=$(cat result-* | grep -c '^FAIL' || true)
-[ "$(cat result-* | wc -l)" -eq 21 ] || { echo "FAIL  not every case ran"; fails=$((fails + 1)); }
+[ "$(cat result-* | wc -l)" -eq 28 ] || { echo "FAIL  not every case ran"; fails=$((fails + 1)); }
 
 rustc -Ccodegen-units=1 --crate-type=lib --emit=obj plain.rs -o plain.o
 for call in memcpy memset; do

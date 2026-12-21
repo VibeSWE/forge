@@ -256,6 +256,8 @@ block0(n: i64, seed: i64):
         check(&CHAIN.replace("imul x, s", "imul nine, x")
             .replace("t = imul", "nine = iconst.i64 9\n  t = imul"));
         check(&CHAIN.replace("block3, block1(j, acc)", "block1(j, acc), block3"));
+        // x*63 is no 1+2^k for expand_mul: the lanes multiply (Wave29Mul64.lower_correct).
+        check(&CHAIN.replace("imul x, s", "imul x, mask"));
     }
 
     #[test]
@@ -293,7 +295,6 @@ block4:
             LOAD_ARM.to_owned(),
             CHAIN.replace("imul x, s", "udiv s, x"),
             CHAIN.replace("imul x, s", "load.i64 x"),
-            CHAIN.replace("imul x, s", "imul x, mask"),
             CHAIN.replace("load.i64 ptr", "load.i64 volatile ptr"),
             CHAIN.replace("avx2", "sse2"),
         ] {
