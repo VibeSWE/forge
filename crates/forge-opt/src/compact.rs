@@ -302,6 +302,14 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     }
     if !f.ro_slice_loads.is_empty() {
         for &(p, l, elem) in &f.ro_slice_loads {
+            // At least one tagged load must remain unaliased so cross-block GVN
+            // cannot re-anchor both values to earlier untyped loads in another block
+            // (Lean `TwoStreamMismatchVec.cross_block_gvn_unsound_counterexample`).
+            let p_unaliased = !matches!(f.values[p.index()].def, ValueDef::Alias(_));
+            let l_unaliased = !matches!(f.values[l.index()].def, ValueDef::Alias(_));
+            if !p_unaliased && !l_unaliased {
+                continue;
+            }
             let rp = f.resolve(p);
             let rl = f.resolve(l);
             if rp != rl
@@ -312,7 +320,14 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
             {
                 let np = sc.vmap[rp.index()];
                 let nl = sc.vmap[rl.index()];
-                if np.is_valid() && nl.is_valid() && np != nl && !g.ro_slice_loads.contains(&(np, nl, elem)) {
+                if np.is_valid()
+                    && nl.is_valid()
+                    && np != nl
+                    && let ValueDef::Result(nip, 0) = g.values[np.index()].def
+                    && let ValueDef::Result(nil, 0) = g.values[nl.index()].def
+                    && blocks.iter().any(|blk| blk.insts.contains(&nip) && blk.insts.contains(&nil))
+                    && !g.ro_slice_loads.contains(&(np, nl, elem))
+                {
                     g.ro_slice_loads.push((np, nl, elem));
                 }
             }

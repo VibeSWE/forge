@@ -88,6 +88,27 @@ fn val_dominates_block(
     }
 }
 
+/// Strictly dominates `target` (`def_blk != target && dt.dominates(def_blk, target)`).
+/// Required for loop-header and join-block upper bounds so `v` cannot be a block
+/// parameter of `target` or an instruction defined inside `target` whose value
+/// changes on each iteration (Lean `UleRelProp.ssa_gfp_strict_dom_sound`,
+/// `reflexive_dom_param_counterexample`, `reflexive_dom_header_inst_counterexample`).
+fn val_strictly_dominates_block(
+    f: &Function,
+    dt: &forge_ir::analysis::DomTree,
+    iblock: &[Block],
+    v: Value,
+    target: Block,
+) -> bool {
+    let v = f.resolve(v);
+    let def_blk = match f.values[v.index()].def {
+        ValueDef::Param(b, _) => b,
+        ValueDef::Result(i, _) => iblock[i.index()],
+        ValueDef::Alias(_) => return false,
+    };
+    def_blk != Block::INVALID && def_blk != target && dt.dominates(def_blk, target)
+}
+
 /// Wave 29: Non-wrapping add-bound hoisting (`nowrap_add_bound_run`).
 ///
 /// Transforms a loop header testing `r = i + k <=u limit` followed by a pure
@@ -773,7 +794,7 @@ fn ule_rel_run(f: &mut Function) -> bool {
                 if u != pv
                     && f.value_type(u) == ty
                     && iconst_of(f, u).is_none_or(|(_, k)| k != 0)
-                    && val_dominates_block(f, dt, &iblock, u, b)
+                    && val_strictly_dominates_block(f, dt, &iblock, u, b)
                     && !u_list.contains(&u)
                     && u_list.len() < 6
                 {
@@ -908,12 +929,12 @@ fn ule_rel_run(f: &mut Function) -> bool {
                             }
                             let mut cand_us: SmallVec<[Value; 8]> = SmallVec::new();
                             let a0 = edge_list[0].1[pi];
-                            if val_dominates_block(f, dt, &iblock, a0, b) {
+                            if val_strictly_dominates_block(f, dt, &iblock, a0, b) {
                                 cand_us.push(a0);
                             }
                             for &(_, y, _) in &edge_list[0].2.rels {
                                 if f.value_type(y) == ty
-                                    && val_dominates_block(f, dt, &iblock, y, b)
+                                    && val_strictly_dominates_block(f, dt, &iblock, y, b)
                                     && !cand_us.contains(&y)
                                     && cand_us.len() < 8
                                 {
@@ -2548,5 +2569,83 @@ block3:
         let mut ni_m = parse_module(non_ind_src).unwrap();
         let ni_id = ni_m.decls.func_by_name("non_ind").unwrap();
         assert!(!ule_rel_run(ni_m.bodies[ni_id.index()].as_mut().unwrap()));
+    }
+
+    #[test]
+    fn ule_rel_rejects_loop_varying_header_param_bound_repro1() {
+        // P0 Repro 1: `j` is a header param of `block1` (reflexive dominance, NOT strict).
+        // `i <u j` gives `i + 1 <=u j` (old `j`), NOT `i + 1 <=u j - 1` (next-iter `j`).
+        // With `n = 1`, original returns 0 (`1 <=u 0` is false); buggy reflexive dominance folds to 1.
+        let src = r#"
+func @repro1(i64) -> i64 export {
+block0(n: i64):
+  c0 = iconst.i64 0
+  c1 = iconst.i64 1
+  jump block1(c0, n)
+block1(i: i64, j: i64):
+  cond = icmp ult i, j
+  brif cond, block2, block3
+block2:
+  i1 = iadd i, c1
+  j1 = isub j, c1
+  jump block1(i1, j1)
+block3:
+  res = icmp ule i, j
+  out = uext.i64 res
+  return out
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("repro1").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+        let changed = run(opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        for n in [0u64, 1, 2, 3, 4, 5, 10] {
+            let a = forge_interp::Interpreter::new(&orig).call(id, &[forge_interp::Val::u64(n)]).unwrap();
+            let b = forge_interp::Interpreter::new(&opt).call(id, &[forge_interp::Val::u64(n)]).unwrap();
+            assert_eq!(a, b, "repro1 miscompiled for n={n} (changed={changed}): orig={a:?}, opt={b:?}");
+        }
+        assert!(!changed, "repro1 must not fold i <=u j for loop-varying header param j");
+    }
+
+    #[test]
+    fn ule_rel_rejects_loop_varying_header_inst_bound_repro2() {
+        // P0 Repro 2: `u = umin(j, 100)` is defined inside header `block1` (reflexive dominance, NOT strict).
+        // `j -= 2` shrinks `u` across iterations; with `n = 2`, original returns 0 (`1 <=u 0` is false).
+        let src = r#"
+func @repro2(i64) -> i64 export {
+block0(n: i64):
+  c0 = iconst.i64 0
+  c1 = iconst.i64 1
+  c2 = iconst.i64 2
+  c100 = iconst.i64 100
+  jump block1(c0, n)
+block1(i: i64, j: i64):
+  u = umin j, c100
+  cond = icmp ult i, u
+  brif cond, block2, block3
+block2:
+  i1 = iadd i, c1
+  j1 = isub j, c2
+  jump block1(i1, j1)
+block3:
+  res = icmp ule i, u
+  out = uext.i64 res
+  return out
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("repro2").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+        let changed = run(opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        for n in [0u64, 1, 2, 3, 4, 5, 10, 105] {
+            let a = forge_interp::Interpreter::new(&orig).call(id, &[forge_interp::Val::u64(n)]).unwrap();
+            let b = forge_interp::Interpreter::new(&opt).call(id, &[forge_interp::Val::u64(n)]).unwrap();
+            assert_eq!(a, b, "repro2 miscompiled for n={n} (changed={changed}): orig={a:?}, opt={b:?}");
+        }
+        assert!(!changed, "repro2 must not fold i <=u u for loop-varying header inst u");
     }
 }

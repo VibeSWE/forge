@@ -224,9 +224,18 @@ pub struct Function {
     pub ro_slices: Vec<(u32, u32, u32)>,
     /// Value triples `(ptr_val, len_val, elem_bytes)` produced together by
     /// loading an immutable primitive slice (`&[T]` or `&str`) from memory.
-    /// Valid only while both resolved values are `ValueDef::Result(Load)` in
-    /// the same block and no memory-writing/synchronizing/volatile/call
-    /// instruction executes on any path from those loads to the consumer.
+    ///
+    /// **Rust validity assumption** (same as Wave 28 [`Self::ro_slices`]):
+    /// `rustc_codegen_forge::place::CValue::load_scalar_pair` only records
+    /// pairs whose Rust type is `&[T]` or `&str` with primitive `T` (excluding
+    /// `UnsafeCell`, `MaybeUninit`, ZSTs, and raw slices). Rust guarantees the
+    /// loaded `&[T]` is non-dangling, properly aligned, initialized, and
+    /// immutable over `[ptr, ptr + len * elem_bytes)` with
+    /// `len <= isize::MAX / elem_bytes` and `elem_bytes > 0` at the load site.
+    /// Valid at a consumer only while at least one value stays unaliased, both
+    /// resolved values are `ValueDef::Result(Load)` in the same strictly
+    /// dominating block, and no memory-writing/synchronizing/volatile/call/
+    /// lifetime instruction executes on any path from those loads to the loop.
     #[serde(skip)]
     pub ro_slice_loads: Vec<(Value, Value, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
