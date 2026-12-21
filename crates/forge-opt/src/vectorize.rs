@@ -80,6 +80,7 @@ use crate::unroll::strip_nonnull;
 use crate::util::*;
 
 mod slice_reduce;
+mod predicated;
 
 /// Largest loop body (header + body instructions) considered.
 const MAX_BODY: usize = 96;
@@ -107,11 +108,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) first. The
-    // O2 pipeline leaves them alone, and so does its vectorizer.
+    // O2 pipeline leaves them alone, and so does its vectorizer. Include
+    // bottom-tested loops whose exit and backedge share the new sum
+    // (Wave29Sort.filter_loop).
     let is_select = |i: Inst| matches!(f.inst(i), InstData::Select { .. });
     if cx.level == crate::OptLevel::O3
         && f.layout_insts().any(|(_, i)| is_select(i))
-        && chain_loops(f, &Cfg::compute(f)).iter().any(|chain| chain.iter().any(|&x| f.block_insts(x).iter().any(|&i| is_select(i))))
+        && chain_loops(f, &Cfg::compute(f)).into_iter().chain(self_loops(f))
+            .any(|chain| chain.iter().any(|&x| f.block_insts(x).iter().any(|&i| is_select(i))))
     {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
@@ -131,6 +135,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     };
     let count_skipped = crate::search_vec::run_count(f, cx, avx2);
     let (vectorized, counted) = vectorize_loops(f, target, &count_skipped);
+    if o3 && avx2 && !vectorized && count_skipped.is_empty() {
+        changed |= predicated::try_vectorize(f, cx, target);
+    }
     let search_vectorized = crate::search_vec::run(f, cx, avx2);
     // A vector loop with a known trip count (`for i in 0..64` over a block)
     // runs a few trips and never its scalar rest: fold its guard and unroll
@@ -2859,6 +2866,17 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             && rev.is_empty()
         {
             4
+        } else if wide_uf && vf == 4 && nstores == 0 && nred == 1 && n_ordered_fp_red == 0
+            && accesses.len() == 1 && rev.is_empty() && stride2_pairs.is_empty()
+            && params.iter().any(|p| matches!(*p, ParamKind::Red { op: BinaryOp::Iadd, x, .. }
+                if matches!(f.value_inst_data(x), Some(InstData::Select { args: [_, z], .. })
+                    if iconst_of(f, *z).is_some_and(|(_, n)| n == 0))))
+            && an.nvec <= 5 && an.splats.len() <= 3
+        {
+            // A single filtered sum has short-lived compare masks. Use
+            // four independent accumulators and the usual vector epilogue
+            // (Wave29Sort.interleaved_sum). Check offsets with this uf below.
+            WIDE_UF as u32
         } else if nstores == 0
             && nred > 0
             && n_ordered_fp_red == 0
@@ -4635,6 +4653,8 @@ impl Emitter<'_> {
                         let (vl, vr) = (self.vec(f, lhs, u), self.vec(f, rhs, u));
                         let mx = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umax, shape, args: [vl, vr] }, vty);
                         push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Isub, shape, args: [mx, vr] }, vty)
+                    } else if let Some(masked) = self.masked_integer(f, cond, a, b, u) {
+                        masked
                     } else {
                         let m = self.emit_mask_for_select(f, cond, ty, u);
                         let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));

@@ -24,13 +24,56 @@ const MAX_ROUNDS: usize = 6;
 /// changing integer branch flattening behavior.
 const MAIN_ROUNDS: usize = 3;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    FloatLoop,
+    ReductionTrial,
+}
+
+impl Mode {
+    fn round(round: usize) -> Self {
+        if round < MAIN_ROUNDS { Self::Normal } else { Self::FloatLoop }
+    }
+}
+
+/// A lexicographic comparison after the early pipeline. Restrict this early
+/// application to a single branch and two comparison results. In particular,
+/// a load's own `notrap` flag says nothing about the other edge. Check each
+/// field against an entry reference, including the full width of the load
+/// (Wave29Sort.guarded_comparator).
+pub(crate) fn early_comparator(f: &mut Function, cx: &PassCtx) -> bool {
+    let &[head, a, b] = f.layout.as_slice() else { return false };
+    if f.ro_args.len() < 2 || f.block_insts(head).len() > 8 {
+        return false;
+    }
+    let Some(InstData::Brif { then_dest, else_dest, .. }) = f.terminator(head).map(|t| f.inst(t)) else { return false };
+    let dests = (then_dest.block, else_dest.block);
+    if dests != (a, b) && dests != (b, a) {
+        return false;
+    }
+    for side in [a, b] {
+        let Some((&last, body)) = f.block_insts(side).split_last() else { return false };
+        let InstData::Return { args } = *f.inst(last) else { return false };
+        let &[v] = f.list(args) else { return false };
+        // return_arms checks dereferenceable_load for every load on either
+        // side. No dependence on reads or writes in a future caller.
+        if !matches!(f.value_inst_data(f.resolve(v)), Some(InstData::Icmp { .. }))
+            || !body.iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. } | InstData::Load { .. }))
+        {
+            return false;
+        }
+    }
+    crate::run_pass("ifconv", f, cx)
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Converting an inner diamond can make the one around it convertible
     // (`if x == y { if z ^ x { c } else { b } } else { a }`).
     let mut a = false;
     if f.layout.len() >= 2 {
         for round in 0..MAX_ROUNDS {
-            if !ifconv_where(f, None, round >= MAIN_ROUNDS) {
+            if !ifconv_where(f, None, Mode::round(round)) {
                 break;
             }
             a = true;
@@ -249,6 +292,7 @@ fn side_block(
     an: &mut Option<Analyses>,
     uses_cache: &mut Option<Vec<u32>>,
     loop_blocks: &mut Option<Option<BitSet>>,
+    mode: Mode,
 ) -> Option<(BlockCall, bool, usize, bool)> {
     let np = npreds[b.index()];
     if np == 0 || f.blocks[b.index()].cold || b == h || b == entry {
@@ -318,9 +362,10 @@ fn side_block(
         return Some((dest, true, weight, widened));
     }
     let limit = if all_pure { MAX_PURE_SIDE_INSTS } else { MAX_SIDE_INSTS };
+    let loop_limit = if mode == Mode::ReductionTrial { MAX_LOOP_DIAMOND_COST } else { MAX_LOOP_PURE_SIDE_INSTS };
     let widened = if non_const <= limit {
         false
-    } else if all_pure && weight <= MAX_LOOP_PURE_SIDE_INSTS && is_in_loop(f, h, loop_blocks) {
+    } else if all_pure && weight <= loop_limit && is_in_loop(f, h, loop_blocks) {
         true
     } else {
         return None;
@@ -336,7 +381,8 @@ fn side_block(
 }
 
 /// Reference argument guarantees hold throughout this function, including
-/// paths on which the original conditional load was not executed.
+/// paths on which the original conditional load was not executed. Check the
+/// whole nonvolatile field as in Wave29Sort.guarded_comparator.
 fn dereferenceable_load(f: &Function, i: Inst) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
@@ -494,7 +540,7 @@ fn needs_vector_select(f: &Function, a: &[Value], b: &[Value]) -> bool {
 }
 
 pub fn ifconv(f: &mut Function) -> bool {
-    ifconv_where(f, None, false)
+    ifconv_where(f, None, Mode::Normal)
 }
 
 /// [`ifconv`] of the branches that end one of `blocks` (by index), as many
@@ -502,7 +548,7 @@ pub fn ifconv(f: &mut Function) -> bool {
 pub(crate) fn run_in(f: &mut Function, blocks: &BitSet) -> bool {
     let mut changed = false;
     for round in 0..MAX_ROUNDS {
-        if !ifconv_where(f, Some(blocks), round >= MAIN_ROUNDS) {
+        if !ifconv_where(f, Some(blocks), Mode::round(round)) {
             break;
         }
         changed = true;
@@ -580,7 +626,16 @@ fn is_switch_default_range_test(
     map.get(&h).is_some_and(|vals| vals.contains(&tested))
 }
 
-fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) -> bool {
+/// Only for the vectorizer's private copy. Spend the full diamond budget
+/// on a pure integer arm, and discard the copy if the loop stays scalar.
+pub(crate) fn trial_reduction(f: &mut Function, head: Block) -> bool {
+    let mut only = BitSet::new(f.blocks.len());
+    only.insert(head.index());
+    ifconv_where(f, Some(&only), Mode::ReductionTrial)
+}
+
+fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
+    let float_loop_only = mode == Mode::FloatLoop;
     let Some(entry) = f.entry_block() else { return false };
     let mut npreds = vec![0u32; f.blocks.len()];
     for &b in &f.layout {
@@ -708,8 +763,8 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
             sw_defaults = None;
             continue;
         }
-        let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
-        let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
+        let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks, mode);
+        let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks, mode);
         // (join, then-side info, else-side info, combined weight, any_widened)
         // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
         let (join, t_side, e_side, total_weight, any_widened) = match (ts, es) {
@@ -759,7 +814,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         if float_loop_only && !is_float {
             continue;
         }
-        if any_widened && (!is_float || total_weight > MAX_LOOP_DIAMOND_COST) {
+        if any_widened && ((!is_float && mode != Mode::ReductionTrial) || total_weight > MAX_LOOP_DIAMOND_COST) {
             continue;
         }
         // Note: cloning a shared side only replaces values defined inside that
@@ -885,6 +940,8 @@ fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Op
     }
     let mut insts = tb.iter().chain(eb);
     if private == (true, true) && tb.len().max(eb.len()) <= MAX_SIDE_INSTS {
+        // Both arms execute eagerly. Wave29Sort.guarded_comparator requires
+        // every load on both sides to be covered by an entry reference.
         return insts.all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i)).then_some((ta, ea));
     }
     // Across a shared exit, or when small immediates pushed an arm over
@@ -925,6 +982,80 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
 mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
+
+    const COMPARE: &str = r#"
+func @less(i64, i64) -> i8 local {
+  ro_args 0 16 1 16
+block0(a: i64, b: i64):
+  x = load.i64 a
+  y = load.i64 b
+  ties = icmp eq x, y
+  brif ties, block1, block2
+block1:
+  u = load.i64 notrap a+8
+  v = load.i64 notrap b+8
+  tie = icmp ult u, v
+  return tie
+block2:
+  first = icmp ult x, y
+  return first
+}
+func @drive(i64, i64, i64, i64) -> i8 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(x: i64, y: i64, u: i64, v: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  store x, a
+  store y, b
+  store u, a+8
+  store v, b+8
+  r = call @less(a, b)
+  return r
+}
+"#;
+
+    fn compare_module(src: &str, convert: bool) -> Module {
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let id = m.decls.func_by_name("less").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert_eq!(early_comparator(f, &cx), convert);
+        assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Select { .. })), convert);
+        forge_ir::verify::verify_module(&m).unwrap();
+        m
+    }
+
+    #[test]
+    fn early_comparator_needs_the_entire_field_on_both_paths() {
+        let orig = forge_ir::parse::parse_module(COMPARE).unwrap();
+        let opt = compare_module(COMPARE, true);
+        let id = orig.decls.func_by_name("drive").unwrap();
+        let edges = [0, 1, -1, i64::MIN, i64::MAX];
+        for x in edges {
+            for y in edges {
+                for u in edges {
+                    for v in edges {
+                        let args = [x, y, u, v].map(Val::i64);
+                        let before = run_outcome(&orig, id, &args, 200);
+                        assert!(before.result.is_ok());
+                        check_refines(&before, &run_outcome(&opt, id, &args, 200)).unwrap();
+                    }
+                }
+            }
+        }
+        compare_module(&COMPARE.replace("0 16 1 16", "0 15 1 16"), false);
+        compare_module(&COMPARE.replace("b+8", "b-8"), false);
+        compare_module(&COMPARE.replace("notrap b", "volatile b"), false);
+        // Unequal first keys skip the invalid load. Deliberately lying about
+        // the extent reproduces the fault that the guard prevents.
+        let bad = COMPARE.replace("notrap a+8", "notrap a+1048576");
+        let guarded = compare_module(&bad, false);
+        let unchecked = compare_module(&bad.replace("0 16 1 16", "0 1048584 1 16"), true);
+        let args = [0, 1, -1, 0].map(Val::i64);
+        assert!(run_outcome(&guarded, id, &args, 200).result.is_ok());
+        assert!(run_outcome(&unchecked, id, &args, 200).result.is_err());
+    }
 
     const SHARED_RETURN: &str = r#"
 func @f(i8, i8, i64, i64) -> i64, i64 export {
