@@ -216,6 +216,7 @@ fn collapse_tagged_exit_switch(f: &mut Function) -> bool {
                 let sw_blk = sw_dest.block;
                 let ex_blk = ex_dest.block;
                 if sw_blk == join
+                    || ex_blk == join
                     || sw_blk == ex_blk
                     || !ana.dt().is_reachable(sw_blk)
                     || ana.cfg.preds(sw_blk) != [join]
@@ -300,6 +301,40 @@ fn collapse_tagged_exit_switch(f: &mut Function) -> bool {
                 }
 
                 let jparams_r: SmallVec<[Value; 8]> = jparams.iter().map(|&p| f.resolve(p)).collect();
+                let mut jdefs: SmallVec<[Value; 8]> = jparams_r.clone();
+                for &i in f.block_insts(join) {
+                    for r in f.inst_results(i) {
+                        let rr = f.resolve(r);
+                        if !jdefs.contains(&rr) {
+                            jdefs.push(rr);
+                        }
+                    }
+                }
+                // Check whether any param or value defined in `join` is read directly
+                // outside `join` and `sw_blk` (through aliases too). Bypassing `join`
+                // on a redirected edge or folding `join` into a predecessor would
+                // leave such direct uses undominated (Lean
+                // `TaggedExitCollapse.direct_use_escape_counterexample`).
+                let mut join_val_escapes = false;
+                'esc: for &b in &f.layout {
+                    if b == join || b == sw_blk {
+                        continue;
+                    }
+                    for &inst in f.block_insts(b) {
+                        f.for_each_arg(inst, |v| {
+                            if jdefs.contains(&f.resolve(v)) {
+                                join_val_escapes = true;
+                            }
+                        });
+                        if join_val_escapes {
+                            break 'esc;
+                        }
+                    }
+                }
+                if join_val_escapes && (!redirect.is_empty() || single_const_sw.is_none()) {
+                    continue;
+                }
+
                 let subst_val = |f: &Function, v: Value, in_args: &[Value]| -> Value {
                     let rv = f.resolve(v);
                     if let Some(k) = jparams_r.iter().position(|&p| p == rv) {
@@ -320,48 +355,33 @@ fn collapse_tagged_exit_switch(f: &mut Function) -> bool {
                     *util::edge_mut(f, join_term, sw_eidx) = BlockCall { block: target_blk, args: new_list };
 
                     // If `join` now has a single `Jump` predecessor and none of
-                    // `join`'s params are used directly outside `join`/`sw_blk`,
+                    // `join`'s params/defs are used directly outside `join`/`sw_blk`,
                     // fold `join`'s `Brif` directly into that predecessor so
                     // downstream loop-IV analysis sees the backedge immediately.
-                    if remain.len() == 1 && target_blk != join && ex_blk != join {
+                    if !join_val_escapes && remain.len() == 1 && target_blk != join && ex_blk != join {
                         let (pt, _, ref in_args) = remain[0];
                         let pred_blk = iblock[pt.index()];
                         if pred_blk != join && matches!(f.inst(pt), InstData::Jump { .. }) {
-                            let mut param_escapes = false;
-                            for &b in &f.layout {
-                                if b == join || b == sw_blk {
-                                    continue;
-                                }
-                                for &inst in f.block_insts(b) {
-                                    f.for_each_arg(inst, |v| {
-                                        let rv = f.resolve(v);
-                                        if jparams_r.contains(&rv) {
-                                            param_escapes = true;
-                                        }
-                                    });
-                                }
-                            }
-                            if !param_escapes {
-                                let InstData::Brif { cond: cur_c, then_dest: cur_t, else_dest: cur_e } = *f.inst(join_term) else {
-                                    unreachable!();
-                                };
-                                let new_cond = subst_val(f, cur_c, in_args);
-                                let new_targs: SmallVec<[Value; 8]> =
-                                    f.list(cur_t.args).iter().map(|&v| subst_val(f, v, in_args)).collect();
-                                let new_eargs: SmallVec<[Value; 8]> =
-                                    f.list(cur_e.args).iter().map(|&v| subst_val(f, v, in_args)).collect();
-                                let tl = f.make_list(&new_targs);
-                                let el = f.make_list(&new_eargs);
-                                *f.inst_mut(pt) = InstData::Brif {
-                                    cond: new_cond,
-                                    then_dest: BlockCall { block: cur_t.block, args: tl },
-                                    else_dest: BlockCall { block: cur_e.block, args: el },
-                                };
-                            }
+                            let InstData::Brif { cond: cur_c, then_dest: cur_t, else_dest: cur_e } = *f.inst(join_term) else {
+                                unreachable!();
+                            };
+                            let new_cond = subst_val(f, cur_c, in_args);
+                            let new_targs: SmallVec<[Value; 8]> =
+                                f.list(cur_t.args).iter().map(|&v| subst_val(f, v, in_args)).collect();
+                            let new_eargs: SmallVec<[Value; 8]> =
+                                f.list(cur_e.args).iter().map(|&v| subst_val(f, v, in_args)).collect();
+                            let tl = f.make_list(&new_targs);
+                            let el = f.make_list(&new_eargs);
+                            *f.inst_mut(pt) = InstData::Brif {
+                                cond: new_cond,
+                                then_dest: BlockCall { block: cur_t.block, args: tl },
+                                else_dest: BlockCall { block: cur_e.block, args: el },
+                            };
                         }
                     }
                 }
 
+                util::pipe_fast_mark_cfg_dirty();
                 util::remove_unreachable_blocks(f);
                 util::resolve_aliases(f);
                 any_changed = true;
@@ -590,8 +610,8 @@ fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst,
         if rem_slot == idx_slot {
             continue;
         }
-        let rem = params[rem_slot];
-        if f.value_type(rem) != ty {
+        let rem = f.resolve(params[rem_slot]);
+        if rem != params[rem_slot] || f.value_type(rem) != ty {
             continue;
         }
         let n_val = entry_args[rem_slot];
@@ -600,6 +620,9 @@ fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst,
         }
         let rem_next = back_args[rem_slot];
         let Some(rem_next_inst) = f.value_inst(rem_next) else { continue };
+        if iblock[rem_next_inst.index()] == Block::INVALID {
+            continue;
+        }
         let is_dec = match *f.inst(rem_next_inst) {
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                 let m1 = util::mask(ty, u128::MAX);
@@ -620,6 +643,7 @@ fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst,
         let l_cond_inst = if l_cond_r == rem_next && back_eidx == 0 {
             None
         } else if let Some(ci) = f.value_inst(l_cond_r)
+            && iblock[ci.index()] != Block::INVALID
             && let InstData::Icmp { cc, args: [ax, ay] } = *f.inst(ci)
         {
             let (ax, ay) = (f.resolve(ax), f.resolve(ay));
@@ -635,7 +659,10 @@ fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst,
         };
 
         // `rem` must only be used by `rem_next_inst`; `rem_next` only by
-        // `back_term` (and `l_cond_inst`, which itself is only used by `back_term`).
+        // `l_cond_inst` (if any), `back_term`'s condition (if direct), and
+        // `back_args[rem_slot]` — never another back-edge arg slot or exit arg
+        // (Lean `TakeCountdownFold.rem_next_other_slot_counterexample`);
+        // `l_cond_r` (if `l_cond_inst.is_some()`) only by `back_term`'s condition.
         let mut rem_ok = true;
         for &b in &f.layout {
             for &inst in f.block_insts(b) {
@@ -652,6 +679,17 @@ fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst,
                     }
                 });
             }
+        }
+        if back_args.iter().enumerate().any(|(k, &v)| {
+            (k != rem_slot && v == rem_next) || (l_cond_inst.is_some() && v == l_cond_r)
+        }) {
+            rem_ok = false;
+        }
+        if f.list(l_exit_bc.args).iter().any(|&v| {
+            let rv = f.resolve(v);
+            rv == rem_next || (l_cond_inst.is_some() && rv == l_cond_r)
+        }) {
+            rem_ok = false;
         }
         if rem_ok {
             found_rem = Some((rem_slot, n_val, rem_next_inst, l_cond_inst));
@@ -738,6 +776,7 @@ fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst,
     let old_back_list = util::edge(f, back_term, back_eidx as usize).args;
     let copied_back = f.copy_list(old_back_list);
     *f.inst_mut(back_term) = InstData::Jump { dest: BlockCall { block: h, args: copied_back } };
+    util::pipe_fast_mark_cfg_dirty();
 
     // Remove dead `l_cond_inst` and `rem_next_inst` before dropping `rem` from
     // `h`'s block params so no instruction retains a dangling reference to `rem`.

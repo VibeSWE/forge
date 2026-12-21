@@ -840,7 +840,7 @@ pub(crate) fn options() -> &'static Options {
                 adds_memop: matches!(name, "loop_idiom" | "loop_fill" | "append_copy"),
                 adds_loop: name == "tre",
                 invalidates_flags: name == "instcombine",
-                may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk"),
+                may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk" | "coiv"),
                 idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "instcombine"),
                 is_dce: name == "dce",
                 is_cse: name == "cse",
@@ -893,7 +893,7 @@ pub(crate) fn options() -> &'static Options {
                 cfg_preserving: matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv" | "scale_iv"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "modiv" | "poly_iv" | "scale_iv"
                         | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm" | "countdown"
                 ),
@@ -1929,3 +1929,6 @@ mod tests_devirt;
 
 #[cfg(test)]
 mod tests_pools;
+
+#[cfg(test)]
+mod tests_lcp_fuzz;

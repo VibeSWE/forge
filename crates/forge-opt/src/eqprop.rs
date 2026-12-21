@@ -2010,6 +2010,12 @@ fn neq_switch_run(f: &mut Function) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn run_ule_and_nowrap(f: &mut Function) -> bool {
+    let a = nowrap_add_bound_run(f);
+    ule_rel_run(f) | a
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::OptLevel;
