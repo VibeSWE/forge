@@ -2149,14 +2149,14 @@ block2:
             f.insts[rets[1].index()] = f.insts[rets[0].index()];
             assert!(f.first_shared_pool_entry().is_some());
             let (bodies, early) = (FunctionCache::open(&m, "bodies", || 1).unwrap(), FunctionCache::open(&m, "early", || 1).unwrap());
-            let key = bodies.key(m.body(id).unwrap(), &m.decls).unwrap();
-            let key_early = early.key(m.body(id).unwrap(), &m.decls).unwrap();
-            bodies.record_function(id, key, m.body(id).unwrap());
-            early.record_with_function(id, key_early, &7u32, m.body(id).unwrap());
+            let key = bodies.key(id, m.body(id).unwrap(), &m.decls, &[]).unwrap();
+            let key_early = early.key(id, m.body(id).unwrap(), &m.decls, &[]).unwrap();
+            bodies.record_function(&key, m.body(id).unwrap());
+            early.record_with_function(&key_early, &7u32, m.body(id).unwrap());
             bodies.publish();
             early.publish();
             let (bodies, early) = (FunctionCache::open(&m, "bodies", || 1).unwrap(), FunctionCache::open(&m, "early", || 1).unwrap());
-            let restored = [bodies.restore_function(id, key).unwrap(), early.restore_with_function::<u32>(id, key_early).unwrap().1];
+            let restored = [bodies.restore_function(&key).unwrap(), early.restore_with_function::<u32>(&key_early).unwrap().1];
             for f in restored {
                 assert_eq!(f.first_shared_pool_entry(), None, "{f}");
                 crate::verify::verify_function(&f, Some(&m.decls)).unwrap();
@@ -2171,8 +2171,8 @@ block2:
             let restore = |budget: usize| {
                 crate::wire::TEST_DECODE_BUDGET.with(|b| b.set(Some(budget)));
                 let got = (
-                    bodies.restore_function(id, key).is_some(),
-                    early.restore_with_function::<u32>(id, key_early).is_some(),
+                    bodies.restore_function(&key).is_some(),
+                    early.restore_with_function::<u32>(&key_early).is_some(),
                 );
                 crate::wire::TEST_DECODE_BUDGET.with(|b| b.set(None));
                 got
