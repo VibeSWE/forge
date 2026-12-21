@@ -855,7 +855,9 @@ impl Plan {
     }
 }
 
-/// Exact constant trip count of a single-entry loop with constant start and bound, if known.
+/// Heuristic lower-bound constant trip count of a single-entry loop with constant start
+/// and bound, if known (used only to pick vector width and unroll factor; may undercount
+/// wrapping countdowns, e.g. `Uge` with `p0 = 5, n = 0, s = 2` returns `3`).
 fn constant_trip_count(f: &Function, entries: &[(Inst, u32)], iv: usize, step: i64, bound: Value, cc: IntCC) -> Option<u64> {
     let [(t, e)] = entries[..] else { return None };
     let start = f.list(edge(f, t, e as usize).args).get(iv).copied()?;
@@ -878,7 +880,8 @@ fn constant_trip_count(f: &Function, entries: &[(Inst, u32)], iv: usize, step: i
     u64::try_from(trips).ok()
 }
 
-/// Constant trip count for a countdown induction (`step < 0`, power-of-two `|step| <= 64`).
+/// Heuristic lower-bound constant trip count for a countdown induction (`step < 0`,
+/// power-of-two `|step| <= 64`, used only for vector width and unroll sizing).
 /// Matches `emit_countdown_trips` (Lean `Wave29Stride.countdown_trips_sound`).
 fn countdown_constant_trips(ty: Type, p0: u128, n: u128, step: i64, cc: IntCC) -> Option<u128> {
     let s = step.unsigned_abs() as u128;
@@ -10578,6 +10581,184 @@ block0(n0: i64, bnd: i64):
                     assert!(a.result.is_ok(), "bottom cc={cc} step={step} n0={n0} bnd={bnd}: {:?}", a.result);
                     check_refines(&a, &b).unwrap_or_else(|e| panic!("bottom cc={cc} step={step} n0={n0} bnd={bnd}: {e}"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn countdown_wrap_and_ne_nondividing_execute_cleanly_and_refine() {
+        let mut data = String::new();
+        for i in 0..256u32 {
+            let b = ((i * 197 + 13) & 0xff) as u8;
+            data.push_str(&format!("\\{b:02x}"));
+        }
+        // 1. 8-bit `Ne` countdown with `step = -2` that wraps past 0 (`p0 <u bnd`, e.g. 10 -> 0 -> 254 -> ... -> 12)
+        //    and also reads the countdown IV `rem` as data in the loop body (zero UB, exits cleanly with `Ok`).
+        let ne_wrap_src = format!(
+            r#"
+data @buf local rodata align 32 = "{data}"
+func @kernel(i64, i8, i8) -> i64 export target_features "avx2" {{
+block0(p0: i64, n0: i8, bnd: i8):
+  acc0 = iconst.i64 19
+  jump block1(acc0, p0, n0)
+block1(acc: i64, p: i64, rem: i8):
+  go = icmp ne rem, bnd
+  brif go, block2, block3
+block2:
+  x = load.i8 notrap p
+  xw = bxor x, rem
+  w = uext.i64 xw
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  st = iconst.i8 -2
+  rem2 = iadd rem, st
+  jump block1(acc2, p2, rem2)
+block3:
+  return acc
+}}
+func @drive(i8, i8) -> i64 export {{
+block0(n0: i8, bnd: i8):
+  base = symbol_addr @buf
+  r = call @kernel(base, n0, bnd)
+  return r
+}}
+"#
+        );
+        let orig_nw = parse_module(&ne_wrap_src).unwrap();
+        let mut opt_nw = orig_nw.clone();
+        opt_nw.decls.x86_64 = true;
+        let cx_nw = PassCtx { decls: &opt_nw.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt_nw.bodies[0].as_mut().unwrap(), &cx_nw), "i8 ne wrap countdown should vectorize");
+        verify_module(&opt_nw).unwrap();
+        let drv_nw = orig_nw.decls.func_by_name("drive").unwrap();
+        for (n0, bnd) in [(10u8, 12u8), (0, 2), (2, 4), (64, 66), (5, 7), (100, 100), (100, 20)] {
+            let a = run_outcome(&orig_nw, drv_nw, &[Val::i8(n0 as i8), Val::i8(bnd as i8)], 50_000);
+            let b = run_outcome(&opt_nw, drv_nw, &[Val::i8(n0 as i8), Val::i8(bnd as i8)], 50_000);
+            assert!(a.result.is_ok(), "ne wrap n0={n0} bnd={bnd}: {:?}", a.result);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("ne wrap n0={n0} bnd={bnd}: {e}"));
+        }
+
+        // 2. Cleanly terminating wraparound + `Ne` non-dividing step (`|step| ∤ (p0 - bnd)`),
+        //    bounded by a versioned `SideGuard::Range` exit (`i <u limit`) so every case runs
+        //    without UB and without hitting the interpreter step limit, while reading `rem` as data.
+        for (cc, step, cases) in [
+            (
+                "ne",
+                -2i8,
+                vec![
+                    // `|step| = 2` does NOT divide `p0 - bnd` (`101 - 0 = 101`, `100 - 1 = 99`, `1 - 0 = 1`):
+                    // vector runs `K >= 32` iters when `limit >= K`, then scalar wraps past 0 until `i == limit`.
+                    (101u8, 0u8, 80i64),
+                    (101, 0, 40),
+                    (101, 0, 20),
+                    (100, 1, 90),
+                    (1, 0, 70),
+                    (7, 2, 120),
+                ],
+            ),
+            (
+                "ne",
+                -4i8,
+                vec![(131u8, 0u8, 80i64), (130, 0, 80), (129, 0, 80), (5, 2, 100)],
+            ),
+            (
+                "uge",
+                -4i8,
+                vec![
+                    // `bnd = 3 < |step| = 4`: hits `rem = 3 >=u 3`, wraps `3 -> 255 -> 251 -> ...` cleanly to `i == limit`.
+                    (131u8, 3u8, 80i64),
+                    (131, 3, 40),
+                    (3, 3, 50),
+                    (5, 0, 60),
+                ],
+            ),
+            (
+                "uge",
+                -1i8,
+                vec![
+                    // `d = 255 - 0 = 255`, `d + 1` wraps to `0` (`K = 0` safe scalar fallback) -> runs to `i == limit`.
+                    (255u8, 0u8, 80i64),
+                    (100, 0, 120),
+                ],
+            ),
+            (
+                "ugt",
+                -2i8,
+                vec![
+                    // `bnd = 0 < |step| - 1 = 1`: `rem = 1 > 0` wraps `1 -> 255 -> 253 -> ...` cleanly to `i == limit`.
+                    (65u8, 0u8, 80i64),
+                    (65, 0, 40),
+                    (1, 0, 50),
+                ],
+            ),
+            (
+                "sge",
+                -2i8,
+                vec![
+                    // Signed wrap across `i8::MIN = -128` (`0x80`): `-60 -> ... -> -128 -> +126 -> ...` to `i == limit`.
+                    ((-60i8) as u8, (-128i8) as u8, 80i64),
+                    ((-128i8) as u8, (-128i8) as u8, 50),
+                ],
+            ),
+            (
+                "sgt",
+                -2i8,
+                vec![
+                    // Signed wrap across `i8::MIN = -128`: `-61 -> ... -> -127 > -128 -> +127 > -128 -> ...` to `i == limit`.
+                    ((-61i8) as u8, (-128i8) as u8, 80i64),
+                    ((-127i8) as u8, (-128i8) as u8, 50),
+                ],
+            ),
+        ] {
+            let src = format!(
+                r#"
+data @buf local rodata align 32 = "{data}"
+func @kernel(i64, i8, i8, i64) -> i64 export target_features "avx2" {{
+block0(p0: i64, n0: i8, bnd: i8, limit: i64):
+  acc0 = iconst.i64 31
+  z = iconst.i64 0
+  jump block1(acc0, p0, n0, z)
+block1(acc: i64, p: i64, rem: i8, i: i64):
+  go = icmp {cc} rem, bnd
+  brif go, block2, block4
+block2:
+  inb = icmp ult i, limit
+  brif inb, block3, block4
+block3:
+  x = load.i8 notrap p
+  xw = bxor x, rem
+  w = uext.i64 xw
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  i2 = iadd i, one
+  st = iconst.i8 {step}
+  rem2 = iadd rem, st
+  jump block1(acc2, p2, rem2, i2)
+block4:
+  return acc
+}}
+func @drive(i8, i8, i64) -> i64 export {{
+block0(n0: i8, bnd: i8, limit: i64):
+  base = symbol_addr @buf
+  r = call @kernel(base, n0, bnd, limit)
+  return r
+}}
+"#
+            );
+            let orig = parse_module(&src).unwrap();
+            let mut opt = orig.clone();
+            opt.decls.x86_64 = true;
+            let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "wrap/ne cc={cc} step={step} should vectorize");
+            verify_module(&opt).unwrap();
+            let drv = orig.decls.func_by_name("drive").unwrap();
+            for (n0, bnd, limit) in cases {
+                let a = run_outcome(&orig, drv, &[Val::i8(n0 as i8), Val::i8(bnd as i8), Val::i64(limit)], 50_000);
+                let b = run_outcome(&opt, drv, &[Val::i8(n0 as i8), Val::i8(bnd as i8), Val::i64(limit)], 50_000);
+                assert!(a.result.is_ok(), "wrap/ne cc={cc} step={step} n0={n0} bnd={bnd} lim={limit}: {:?}", a.result);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("wrap/ne cc={cc} step={step} n0={n0} bnd={bnd} lim={limit}: {e}"));
             }
         }
     }
