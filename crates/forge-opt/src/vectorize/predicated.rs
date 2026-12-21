@@ -260,7 +260,37 @@ block0(n: i64, seed: i64):
 
     #[test]
     fn failed_trial_leaves_the_scalar_branch_intact() {
+        // This three-instruction arm fits ifconv's budget and the entry
+        // reference covers the load. Only the trial's integer whitelist
+        // excludes the arm before vector analysis.
+        const LOAD_ARM: &str = r#"
+func @kernel(i64, i64, i64) -> i64 export target_features "avx2" {
+  deref_args 0 8
+block0(p: i64, n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  one = iconst.i64 1
+  j = iadd i, one
+  s = iconst.i64 3
+  off = ishl i, s
+  ptr = iadd p, off
+  x = load.i64 ptr
+  brif x, block3, block1(j, acc)
+block3:
+  flag = load.i64 notrap p
+  sum = iadd acc, x
+  next = select flag, sum, acc
+  jump block1(j, next)
+block4:
+  return acc
+}
+"#;
         for src in [
+            LOAD_ARM.to_owned(),
             CHAIN.replace("imul x, s", "udiv s, x"),
             CHAIN.replace("imul x, s", "load.i64 x"),
             CHAIN.replace("imul x, s", "imul x, mask"),
@@ -272,6 +302,11 @@ block0(n: i64, seed: i64):
             let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
             let f = m.bodies[0].as_mut().unwrap();
             let before = f.to_string();
+            if src == LOAD_ARM {
+                let head = f.layout[2];
+                assert!(crate::ifconv::trial_reduction(&mut f.clone(), head));
+                assert!(candidate(f, head).is_none());
+            }
             assert!(!crate::run_pass("loop_vectorize", f, &cx));
             assert_eq!(before, f.to_string());
         }

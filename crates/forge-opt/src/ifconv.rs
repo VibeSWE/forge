@@ -381,7 +381,8 @@ fn side_block(
 }
 
 /// Reference argument guarantees hold throughout this function, including
-/// paths on which the original conditional load was not executed.
+/// paths on which the original conditional load was not executed. Check the
+/// whole nonvolatile field as in Wave29Sort.guarded_comparator.
 fn dereferenceable_load(f: &Function, i: Inst) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
@@ -939,6 +940,8 @@ fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Op
     }
     let mut insts = tb.iter().chain(eb);
     if private == (true, true) && tb.len().max(eb.len()) <= MAX_SIDE_INSTS {
+        // Both arms execute eagerly. Wave29Sort.guarded_comparator requires
+        // every load on both sides to be covered by an entry reference.
         return insts.all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i)).then_some((ta, ea));
     }
     // Across a shared exit, or when small immediates pushed an arm over
