@@ -353,6 +353,84 @@ block3:
         }
     }
 
+    /// The first use in layout order need not dominate the rest: a use on
+    /// a sibling exit path (A) or a loop body laid out before its
+    /// preheader (B). The base must sit at the nearest common dominator,
+    /// before its first use there.
+    #[test]
+    fn shared_base_is_placed_at_the_nearest_common_dominator() {
+        let sibling = r#"
+data @table local data align 8 = "0123456789abcdef"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  t = symbol_addr @table+2
+  brif n, block3, block4
+block4:
+  w = load.i8 t+3
+  r = uext.i64 w
+  return r
+block3:
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  s = symbol_addr @table+8
+  p = iadd s, i
+  x = load.i8 p-1
+  y = load.i8 t+1
+  store x, t
+  a = uext.i64 x
+  b = uext.i64 y
+  c = iadd a, b
+  d = iadd c, acc
+  j = iadd i, one
+  go = icmp ult j, n
+  brif go, block1(j, d), block2
+block2:
+  return d
+}
+"#;
+        let body_first = r#"
+data @table local data align 8 = "0123456789abcdef"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  brif n, block3, block4
+block1(i: i64, acc: i64):
+  t = symbol_addr @table+2
+  y = load.i8 t+1
+  x = load.i8 p-1
+  store x, t
+  a = uext.i64 x
+  b = uext.i64 y
+  c = iadd a, b
+  d = iadd c, acc
+  j = iadd i, one
+  go = icmp ult j, n
+  brif go, block1(j, d), block2
+block3:
+  s = symbol_addr @table+8
+  p = iadd s, n
+  jump block1(z, z)
+block4:
+  return z
+block2:
+  return d
+}
+"#;
+        for (source, offsets) in [(sibling, vec![5, 7, 3, 2]), (body_first, vec![3, 7, 2])] {
+            let mut m = forge_ir::parse::parse_module(source).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            m.bodies[id.index()] = rebase(m.body(id).unwrap());
+            assert!(m.bodies[id.index()].is_some(), "{source}");
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let got: Vec<_> = f.layout_insts().filter_map(|(_, i)| access(f.inst(i)).map(|a| a.1)).collect();
+            assert_eq!(got, offsets);
+        }
+    }
+
     #[test]
     fn share_table_displacements_only_for_address_uses_that_fit() {
         let m = forge_ir::parse::parse_module(SYMBOLS).unwrap();
