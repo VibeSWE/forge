@@ -7057,6 +7057,11 @@ fn inline_call_ex(
     }
     if !callee.ro_slice_loads.is_empty() {
         for &(p, l, elem) in &callee.ro_slice_loads {
+            let p_unaliased = !matches!(callee.values[p.index()].def, ValueDef::Alias(_));
+            let l_unaliased = !matches!(callee.values[l.index()].def, ValueDef::Alias(_));
+            if !p_unaliased && !l_unaliased {
+                continue;
+            }
             let rp = callee.resolve(p);
             let rl = callee.resolve(l);
             if rp != rl
@@ -7067,7 +7072,14 @@ fn inline_call_ex(
             {
                 let np = vmap[rp.index()];
                 let nl = vmap[rl.index()];
-                if np.is_valid() && nl.is_valid() && np != nl && !f.ro_slice_loads.contains(&(np, nl, elem)) {
+                if np.is_valid()
+                    && nl.is_valid()
+                    && np != nl
+                    && let ValueDef::Result(nip, 0) = f.values[np.index()].def
+                    && let ValueDef::Result(nil, 0) = f.values[nl.index()].def
+                    && blocks.iter().any(|&b| f.block_insts(b).contains(&nip) && f.block_insts(b).contains(&nil))
+                    && !f.ro_slice_loads.contains(&(np, nl, elem))
+                {
                     f.ro_slice_loads.push((np, nl, elem));
                 }
             }

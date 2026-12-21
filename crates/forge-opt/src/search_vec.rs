@@ -633,12 +633,22 @@ fn pure_path_between(
     true
 }
 
-/// Validates that `(sp, sl)` (after alias resolution, e.g. CSE merging a
-/// duplicate length load in the same block) are `Load` instructions in the same
-/// strictly dominating block `B` with no mutating/synchronizing/volatile/call
-/// instruction between them or on any path from `B` to `cctx.ext_preds`.
-fn ro_slice_load_valid_at(f: &Function, cctx: CertCtx<'_>, sp: Value, sl: Value) -> bool {
-    let (sp, sl) = (f.resolve(sp), f.resolve(sl));
+/// Validates that `(raw_sp, raw_sl)` denote a live immutable `&[T]` load in a
+/// strictly dominating block `B`:
+/// - At least one of `(raw_sp, raw_sl)` remains an unaliased `ValueDef::Result`
+///   so cross-block GVN cannot re-anchor both loads into an earlier untyped block
+///   (Lean `TwoStreamMismatchVec.cross_block_gvn_unsound_counterexample`);
+/// - Both resolved values are `ValueDef::Result(Load)` in the SAME block `B`
+///   strictly dominating `cctx.header` (`bp != cctx.header && !loop_blocks.contains(&bp)`);
+/// - Every instruction after `min(pos_p, pos_l)` in `B` and along every CFG path
+///   from `B` to `cctx.ext_preds` satisfies `inst_preserves_ro_slice`.
+fn ro_slice_load_valid_at(f: &Function, cctx: CertCtx<'_>, raw_sp: Value, raw_sl: Value) -> bool {
+    let p_unaliased = !matches!(f.values[raw_sp.index()].def, ValueDef::Alias(_));
+    let l_unaliased = !matches!(f.values[raw_sl.index()].def, ValueDef::Alias(_));
+    if !p_unaliased && !l_unaliased {
+        return false;
+    }
+    let (sp, sl) = (f.resolve(raw_sp), f.resolve(raw_sl));
     if sp == sl {
         return false;
     }
@@ -649,7 +659,7 @@ fn ro_slice_load_valid_at(f: &Function, cctx: CertCtx<'_>, sp: Value, sl: Value)
     }
     let bp = cctx.iblock[ip.index()];
     let bl = cctx.iblock[il.index()];
-    if bp != bl || cctx.loop_blocks.contains(&bp) || !cctx.dt.dominates(bp, cctx.header) {
+    if bp == Block::INVALID || bp != bl || bp == cctx.header || cctx.loop_blocks.contains(&bp) || !cctx.dt.dominates(bp, cctx.header) {
         return false;
     }
     let insts = f.block_insts(bp);
@@ -701,7 +711,7 @@ fn certify_companion_ptr(
                     if slice_elem == elem_bytes
                         && first == sp
                         && proved_ule_val(f, cnt_v, sl, 0)
-                        && ro_slice_load_valid_at(f, cctx, sp, sl)
+                        && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
                     {
                         return Some(false);
                     }
@@ -878,7 +888,7 @@ fn certify_footprint(
                 if slice_elem == elem_bytes
                     && base_clean == sp
                     && proved_ule_val(f, end_val, sl, 0)
-                    && ro_slice_load_valid_at(f, cctx, sp, sl)
+                    && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
                 {
                     let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
                     return Some((all_zero, false));
@@ -925,7 +935,7 @@ fn certify_footprint(
                 if slice_elem == elem_bytes
                     && ext_inits.iter().all(|&v| strip_nonnull(f, v) == sp)
                     && match_ptr_end(f, sp, sl, elem_bytes, end_val)
-                    && ro_slice_load_valid_at(f, cctx, sp, sl)
+                    && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
                 {
                     return Some((true, false));
                 }
@@ -6410,5 +6420,56 @@ block3:
 }
 "#;
         assert!(!run_target(extra_pred_shared, true, false, true, false).1, "extra pred to shared exit must reject promotion");
+
+        // 8. Cross-block GVN alias hazard (P3-1): untyped loads `(pa0, la0)` in `block0`,
+        //    tagged `ro_slice_loads (pa5, la5)` in `block5` (on `flag != 0`) CSE-aliased to
+        //    `(pa0, la0)`, while the loop lives in sibling `block2` (on `flag == 0`) where
+        //    `block5` NEVER executed -> MUST be dropped by `compact` and rejected by `search_vec`!
+        let gvn_cross_blk = r#"
+func @f(i64, i64, i8) -> i64 export {
+block0(slot_a: i64, slot_b: i64, is_slice: i8):
+  pa0 = load.i64 notrap aligned slot_a
+  la0 = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  brif is_slice, block5, block2
+block5:
+  pa5 = load.i64 notrap aligned slot_a
+  la5 = load.i64 notrap aligned slot_a+8
+  sum5 = iadd pa5, la5
+  return sum5
+block2:
+  lim = umin la0, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block3, block4(i)
+block3:
+  aa = iadd pa0, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block4(i)
+block4(res: i64):
+  return res
+  ro_slice_loads pa5 la5 1 pb lb 1
+}
+"#;
+        let mut gm = parse_module(gvn_cross_blk).unwrap();
+        gm.decls.x86_64 = true;
+        let gid = gm.decls.func_by_name("f").unwrap();
+        let gf = gm.bodies[gid.index()].as_mut().unwrap();
+        let gcx = PassCtx { decls: &gm.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::cse::run(gf, &gcx);
+        // Even before compact, search_vec must reject the both-aliased entry.
+        assert!(!run(gf, &gcx, true), "cross-block GVN aliased ro_slice_loads must not certify sibling branch before compact");
+        crate::compact::run(gf, &gcx);
+        // Compact must drop `(pa5, la5)` since both were aliased into `block0`.
+        assert!(!run(gf, &gcx, true), "cross-block GVN aliased ro_slice_loads must be dropped by compact and not vectorize sibling branch");
+        verify_module(&gm).unwrap();
     }
 }

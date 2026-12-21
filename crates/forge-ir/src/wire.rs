@@ -1788,7 +1788,10 @@ pub(crate) fn read_function(
     let ptr_32 = (flags & 0x10) != 0;
     let opt_byte = r.u8()?;
     if (opt_byte & !0x3F) != 0 {
-        return Err(invalid());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Forge IR wire data (built by a newer forge)",
+        ));
     }
     let opt_cap = opt_byte & 0x03;
     let has_ro_slices = (opt_byte & 0x04) != 0;

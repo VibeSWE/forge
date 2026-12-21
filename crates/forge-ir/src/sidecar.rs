@@ -138,7 +138,9 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Like [`decode`], also returning the byte offset where the decoded body
 /// begins (immediately after the header and symbol name lines).
 pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
-    let binary = data.starts_with(b"forge-lto 3 ") || data.starts_with(b"forge-lto 7 ");
+    let binary = data.starts_with(b"forge-lto 3 ")
+        || data.starts_with(b"forge-lto 7 ")
+        || data.starts_with(b"forge-lto 8 ");
     // 0xff cannot occur in the UTF-8 header or symbol names.
     let Some(i) = data.iter().position(|&b| b == 0xff) else {
         return if binary { Err(invalid()) } else { Ok((data, 0)) };
@@ -1506,6 +1508,21 @@ block0(v0: i64):
             vec![(crate::Value(1), crate::Value(2), 1)]
         );
         assert!(encode_binary_module(&m).is_err());
+
+        // Framing decode supports both forge-lto 7 and bumped forge-lto 8.
+        let mut framed8 = b"forge-lto 8 0 0 3\n".to_vec();
+        write_binary_body(&mut framed8, &payload).unwrap();
+        let (decoded8, start8) = decode_split(framed8).unwrap();
+        assert_eq!(&decoded8[..start8], b"forge-lto 8 0 0 3\n");
+        assert_eq!(&decoded8[start8..], payload.as_slice());
+
+        // Reserved opt_byte bits (0x40, 0x80) surface an explicit newer-forge message.
+        let mut bad_fn = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bad_fn), m.body(fid).unwrap(), false);
+        bad_fn[1] |= 0x40;
+        let entry = BinFuncEntry { id: fid, offset: 0, len: bad_fn.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
+        let err = decode_wire_func(&bad_fn, &entry, &m.decls, &mut WireDecodeScratch::default()).unwrap_err();
+        assert!(err.to_string().contains("newer forge"), "expected newer-forge error, got: {err}");
     }
 
     #[test]
