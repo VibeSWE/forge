@@ -1,9 +1,10 @@
 //! Compare the first byte inline for lexicographic slice comparisons.
 //! Tree searches over strings often decide the ordering on this byte.
 //!
-//! At O3 a `memcmp` in a loop whose result is only tested against zero
-//! (slice and string `==`) compares up to 16 bytes inline with overlapping
-//! loads ([`expand_eq`]); longer slices still call `memcmp`.
+//! At O3 a `memcmp` whose result is only tested against zero (slice and
+//! string `==`), in a loop that searches for one slice and calls nothing else
+//! ([`SearchLoops`]), compares up to 16 bytes inline with overlapping loads
+//! ([`expand_eq`]); longer slices still call `memcmp`.
 
 use crate::{PassCtx, util::make1};
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
@@ -75,21 +76,28 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let cfg = Cfg::compute(f);
         let dt = DomTree::compute(f, &cfg);
         let li = LoopInfo::compute(f, &cfg, &dt);
+        // The equality ladder (~20 instructions a site) has no evidence that
+        // the length is short. It goes only into loops, at most `EQ_SITES_MAX`
+        // times in a function, all loops counted (past that, none), and of
+        // those only into the ones a search spends its time in: see
+        // `SearchLoops`. Elsewhere the call stays; a constant length is
+        // instcombine's (`MAX_MEMCMP_INLINE`).
+        eq_sites.retain(|s| li.block_loop[s.0.index()].is_some());
+        if eq_sites.len() > EQ_SITES_MAX {
+            eq_sites.clear();
+        }
+        if !eq_sites.is_empty() {
+            let s = SearchLoops { f, cfg: &cfg, dt: &dt, li: &li, iblock: crate::util::inst_blocks(f) };
+            eq_sites.retain(|&(b, _, args)| s.fixed_side(b, args));
+            let compares: Vec<Inst> = eq_sites.iter().chain(&sites).map(|s| s.1).collect();
+            eq_sites.retain(|&(b, ..)| s.only_calls(b, &compares));
+        }
         Some(li.block_loop.iter().map(Option::is_some).collect())
     } else {
         None
     };
     let in_loop = |b: Block| loop_blocks.as_ref().is_none_or(|l| l[b.index()]);
     let short_ok = |b: Block, n: usize| allow_short && (n <= 16 || in_loop(b));
-    // The equality ladder (~20 instructions a site) has no evidence that the
-    // length is short: it goes only where it saves a call on every turn of a
-    // loop, and at most `EQ_SITES_MAX` times in a function, loops included
-    // (past that, none). Elsewhere the call stays; a constant length is
-    // instcombine's (`MAX_MEMCMP_INLINE`).
-    eq_sites.retain(|s| in_loop(s.0));
-    if eq_sites.len() > EQ_SITES_MAX {
-        eq_sites.clear();
-    }
     // Every expansion splits its block after the call: expand from the end of
     // the layout, so earlier sites (of either kind) stay where they were.
     let (n_ord, n_eq) = (sites.len(), eq_sites.len());
@@ -117,6 +125,90 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::util::resolve_aliases(f);
     }
     changed
+}
+
+/// The loops around the equality sites of a function, to tell a search (one
+/// key against many, and nothing else to call) from an element-by-element
+/// compare of two sequences or a loop that works on what it compares. This
+/// decides only what is worth expanding: every site is correct to expand.
+struct SearchLoops<'a> {
+    f: &'a Function,
+    cfg: &'a Cfg,
+    dt: &'a DomTree,
+    li: &'a LoopInfo,
+    iblock: Vec<Block>,
+}
+
+impl SearchLoops<'_> {
+    fn inside(&self, b: Block, l: u32) -> bool {
+        let mut at = self.li.block_loop[b.index()];
+        while let Some(k) = at {
+            if k == l {
+                return true;
+            }
+            at = self.li.loops[k as usize].parent;
+        }
+        false
+    }
+
+    /// `v` is the same on every turn of loop `l`.
+    fn invariant(&self, v: Value, l: u32) -> bool {
+        match self.f.value_def(v) {
+            ValueDef::Param(b, _) => !self.inside(b, l),
+            ValueDef::Result(i, _) => {
+                matches!(self.f.inst(i), InstData::Iconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. })
+                    || !self.inside(self.iblock[i.index()], l)
+            }
+            ValueDef::Alias(_) => false,
+        }
+    }
+
+    /// `v` is equal to a value of [`Self::invariant`] in block `b`: it is one,
+    /// or `b` is only reached through the equal side of a branch on
+    /// `v == that value` (the length check of a slice `==`).
+    fn fixed(&self, v: Value, b: Block, l: u32) -> bool {
+        if self.invariant(v, l) {
+            return true;
+        }
+        let v = self.f.resolve(v);
+        let mut at = Some(b);
+        while let Some(d) = at.filter(|&d| self.inside(d, l)) {
+            if let Some(&InstData::Brif { cond, then_dest, else_dest }) = self.f.terminator(d).map(|t| self.f.inst(t))
+                && let Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [x, y] }) = self.f.value_inst_data(cond)
+            {
+                let (x, y) = (self.f.resolve(x), self.f.resolve(y));
+                let equal = if cc == IntCC::Eq { then_dest.block } else { else_dest.block };
+                if then_dest.block != else_dest.block
+                    && ((x == v && self.invariant(y, l)) || (y == v && self.invariant(x, l)))
+                    && self.cfg.preds(equal).len() == 1
+                    && self.dt.dominates(equal, b)
+                {
+                    return true;
+                }
+            }
+            at = self.dt.idom(d);
+        }
+        false
+    }
+
+    /// One side of the compare in block `b` is the same slice (pointer and
+    /// length) on every turn of the innermost loop around it.
+    fn fixed_side(&self, b: Block, [a, rhs, len]: [Value; 3]) -> bool {
+        self.li.block_loop[b.index()].is_some_and(|l| (self.invariant(a, l) || self.invariant(rhs, l)) && self.fixed(len, b, l))
+    }
+
+    /// Every call the innermost loop around block `b` makes outside cold
+    /// blocks is one of `compares`, the calls this pass replaces for short
+    /// lengths. The ladder pays by making a turn free of calls, so that the
+    /// loop keeps its values in registers a call would clobber; next to
+    /// another call it saves only the compare's own.
+    fn only_calls(&self, b: Block, compares: &[Inst]) -> bool {
+        self.li.block_loop[b.index()].is_some_and(|l| {
+            self.li.loops[l as usize].blocks.iter().filter(|&&x| !self.f.blocks[x.index()].cold).all(|&x| {
+                self.f.block_insts(x).iter().all(|&i| !self.f.inst(i).is_call() || compares.contains(&i))
+            })
+        })
+    }
 }
 
 /// For each of `vs`, whether it is only tested against zero: every use is
@@ -1067,6 +1159,138 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
                 assert!(after.result.is_ok());
                 check_refines(&before, &after).unwrap_or_else(|e| panic!("x={x:#x} y={y:#x} n={n} k={k}: {e}"));
             }
+        }
+    }
+
+    const KEYS: [&[u8]; 6] = [b"pods", b"", b"default-ns", b"0123456789abcdef", b"a-name-of-twenty-chr", b"get"];
+
+    /// One slice (three words and a length, as arguments) against a table of
+    /// [`KEYS`]: `count` counts the equal ones (as `if k == key { n += 1 }`
+    /// is after if-conversion), `find` returns the index of the first. The
+    /// length given to `memcmp` is the table's; the check before the call
+    /// ties it to the argument.
+    fn search_module() -> String {
+        let mut setup = String::from("  t = stack_addr ss0\n  tab = stack_addr ss1\n  store t0, t\n  store t1, t+8\n  store t2, t+16\n");
+        let mut slots = String::from("  ss0 = slot 24 align 8\n  ss1 = slot 96 align 8\n");
+        for (j, k) in KEYS.iter().enumerate() {
+            slots += &format!("  ss{} = slot 24 align 8\n", j + 2);
+            setup += &format!("  p{j} = stack_addr ss{}\n", j + 2);
+            let mut bytes = [0u8; 24];
+            bytes[..k.len()].copy_from_slice(k);
+            for w in 0..3 {
+                let imm = i64::from_le_bytes(bytes[8 * w..8 * w + 8].try_into().unwrap());
+                setup += &format!("  c{j}x{w} = iconst.i64 {imm}\n  store c{j}x{w}, p{j}+{}\n", 8 * w);
+            }
+            setup += &format!("  l{j} = iconst.i64 {}\n  store p{j}, tab+{}\n  store l{j}, tab+{}\n", k.len(), 16 * j, 16 * j + 8);
+        }
+        let head = |name: &str| {
+            format!(
+                "func @{name}(i64, i64, i64, i64) -> i64 export {{\n{slots}block0(t0: i64, t1: i64, t2: i64, tlen: i64):\n{setup}  zero = iconst.i64 0\n  one = iconst.i64 1\n  step = iconst.i64 16\n  num = iconst.i64 {}\n  jump block1(zero, zero, tab)\nblock1(i: i64, n: i64, at: i64):\n  more = icmp ult i, num\n  brif more, block2, block5\nblock2:\n  i1 = iadd i, one\n  next = iadd at, step\n  q = load.i64 at\n  len = load.i64 at+8\n  same = icmp eq tlen, len\n  brif same, block3, block1(i1, n, next)\nblock3:\n  raw = call @memcmp(q, t, len)\n",
+                KEYS.len()
+            )
+        };
+        let mut m = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\n");
+        m += &head("count");
+        m += "  inc = select raw, zero, one\n  n1 = iadd n, inc\n  jump block1(i1, n1, next)\nblock5:\n  return n\n}\n";
+        m += &head("find");
+        m += "  brif raw, block1(i1, n, next), block4\nblock4:\n  return i\nblock5:\n  none = iconst.i64 -1\n  return none\n}\n";
+        m
+    }
+
+    /// The side of [`SearchLoops::fixed_side`] that is transformed.
+    #[test]
+    fn eq_ladder_expands_a_search_for_one_slice() {
+        let orig = parse(&search_module());
+        let mut opt = orig.clone();
+        assert!(apply_at(&mut opt, crate::OptLevel::O3));
+        for name in ["count", "find"] {
+            let (oid, nid) = (orig.decls.func_by_name(name).unwrap(), opt.decls.func_by_name(name).unwrap());
+            let f = opt.body(nid).unwrap();
+            let i32_loads = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::I32, .. })).count();
+            assert_eq!(i32_loads, 4, "{name}: the ladder's `w4` windows");
+            let mut hits = 0;
+            for k in KEYS {
+                let mut cases = vec![k.to_vec(), [k, b"x"].concat()];
+                for j in 0..k.len() {
+                    let mut other = k.to_vec();
+                    other[j] ^= 0x80;
+                    cases.push(other);
+                    cases.push(k[..j].to_vec());
+                }
+                for c in cases {
+                    let mut bytes = [0u8; 24];
+                    bytes[..c.len()].copy_from_slice(&c);
+                    let w = |n: usize| Val::u64(u64::from_le_bytes(bytes[8 * n..8 * n + 8].try_into().unwrap()));
+                    let args = [w(0), w(1), w(2), Val::u64(c.len() as u64)];
+                    let before = run_outcome(&orig, oid, &args, 1_000_000);
+                    let after = run_outcome(&opt, nid, &args, 1_000_000);
+                    assert!(after.result.is_ok(), "{name} {c:?} trapped: {:?}", after.result);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{name} {c:?}: {e}"));
+                    hits += usize::from(KEYS.contains(&c.as_slice()));
+                }
+            }
+            assert!(hits >= KEYS.len(), "{name}: some searches succeed");
+        }
+    }
+
+    /// The side of [`SearchLoops::fixed_side`] that keeps the call: nothing
+    /// changes.
+    #[test]
+    fn eq_ladder_leaves_element_by_element_compares_alone() {
+        // `x[i] == y[i]` over two tables of slices; `fixed` makes one side
+        // the same slice on every turn, `len` names the length `memcmp` gets,
+        // `sides` orders the targets of the length check.
+        let module = |py: &str, ny: &str, sides: &str| {
+            format!(
+                "decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @all_eq(i64, i64, i64, i64, i64) -> i64 export {{\nblock0(x: i64, y: i64, num: i64, kp: i64, kn: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero)\nblock1(i: i64):\n  more = icmp ult i, num\n  brif more, block2, block6\nblock2:\n  four = iconst.i64 4\n  o = ishl i, four\n  ax = iadd x, o\n  ay = iadd y, o\n  px = load.i64 ax\n  nx = load.i64 ax+8\n  py = load.i64 ay\n  ny = load.i64 ay+8\n  same = icmp eq nx, {ny}\n  brif same, {sides}\nblock3:\n  raw = call @memcmp(px, {py}, nx)\n  brif raw, block5, block4\nblock4:\n  i1 = iadd i, one\n  jump block1(i1)\nblock5:\n  return zero\nblock6:\n  return one\n}}\n"
+            )
+        };
+        let expands = |src: &str| {
+            let orig = parse(src);
+            let mut m = orig.clone();
+            let did = apply_at(&mut m, crate::OptLevel::O3);
+            let id = orig.decls.func_by_name("all_eq").unwrap();
+            let same = function_to_string(m.body(id).unwrap(), Some(&m.decls)) == function_to_string(orig.body(id).unwrap(), Some(&orig.decls));
+            assert_eq!(did, !same);
+            did
+        };
+        let eq = "block3, block5";
+        assert!(!expands(&module("py", "ny", eq)), "both slices change");
+        assert!(!expands(&module("py", "kn", eq)), "only the length is the same");
+        assert!(!expands(&module("kp", "ny", eq)), "only the pointer is the same");
+        assert!(!expands(&module("kp", "kn", "block5, block3")), "the unequal side says nothing about the length");
+        // The same loop with one fixed slice is a search.
+        let search = module("kp", "kn", eq);
+        assert!(expands(&search));
+        // Not with another call on every turn (the loop has no call-free turn
+        // to win), unless that call is in a cold block.
+        let decl = "func @all_eq(";
+        let with_call = |body: &str| {
+            let src = search.replacen(decl, &format!("decl @work(i64) -> i64 import nounwind\n{decl}"), 1);
+            let out = src.replacen("block4:\n", body, 1);
+            assert_ne!(out, src);
+            out
+        };
+        assert!(!expands(&with_call("block4:\n  w = call @work(i)\n")), "a call on every turn");
+        let rare = "block4:\n  odd = icmp eq px, i\n  brif odd, block7, block8\nblock7: cold\n  w = call @work(i)\n  jump block8\nblock8:\n";
+        assert!(expands(&with_call(rare)), "a call in a cold block");
+        assert!(!expands(&with_call(&rare.replace(" cold", ""))), "the same call in a warm block");
+    }
+
+    /// The filter of [`SearchLoops`] only takes sites away: a function over
+    /// the cap stays as it is, also when few of its sites are searches.
+    #[test]
+    fn eq_cap_counts_every_loop_site_not_only_the_searches() {
+        let module = |others: usize| {
+            let mut src = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @f(i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, n: i64):\n  z = iconst.i32 0\n  one = iconst.i64 1\n  jump block1(a, one)\nblock1(p: i64, x0: i64):\n");
+            for j in 0..others {
+                src += &format!("  r{j} = call @memcmp(p, p, n)\n  e{j} = icmp eq r{j}, z\n  w{j} = uext.i64 e{j}\n  x{} = iadd x{j}, w{j}\n", j + 1);
+            }
+            src += &format!("  p1 = iadd p, one\n  m1 = icmp ult p1, b\n  brif m1, block1(p1, x{others}), block2(a, x{others})\nblock2(q: i64, y: i64):\n  s = call @memcmp(q, b, n)\n  se = icmp eq s, z\n  sw = uext.i64 se\n  y1 = iadd y, sw\n  q1 = iadd q, one\n  m2 = icmp ult q1, b\n  brif m2, block2(q1, y1), block3\nblock3:\n  return y1\n}}\n");
+            src
+        };
+        for (others, expands) in [(EQ_SITES_MAX - 1, true), (EQ_SITES_MAX, false)] {
+            assert_eq!(apply_at(&mut parse(&module(others)), crate::OptLevel::O3), expands, "one search and {others} other compares");
         }
     }
 }
