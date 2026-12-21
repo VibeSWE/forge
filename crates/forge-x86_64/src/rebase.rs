@@ -19,15 +19,27 @@
 //! changes.
 
 use forge_ir::*;
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-/// `t = p + C` (possibly behind a `nonnull`), `C` a displacement.
-fn offset_base(f: &Function, t: Value) -> Option<(Value, i32)> {
+#[derive(Clone, Copy)]
+enum Base {
+    Reg(Value),
+    Data(DataId),
+}
+
+/// `t = p + C` (possibly behind a `nonnull`), or a data symbol
+/// with a folded addend. Never reinterpret function or TLS addresses.
+fn offset_base(f: &Function, t: Value) -> Option<(Base, i32)> {
     let mut v = f.resolve(t);
     if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
         v = f.resolve(arg);
     }
     if f.value_type(v) != Type::I64 {
         return None;
+    }
+    if let &InstData::SymbolAddr { sym: Symbol::Data(id), offset } = f.value_inst_data(v)? {
+        return Some((Base::Data(id), offset));
     }
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = f.value_inst_data(v)? else { return None };
     let k = |x: Value| match f.value_inst_data(f.resolve(x)) {
@@ -39,7 +51,7 @@ fn offset_base(f: &Function, t: Value) -> Option<(Value, i32)> {
         (Some(c), None) => (b, c),
         _ => return None,
     };
-    Some((f.resolve(p), i32::try_from(c).ok()?))
+    Some((Base::Reg(f.resolve(p)), i32::try_from(c).ok()?))
 }
 
 /// The address operand of a load or store, and its offset.
@@ -108,7 +120,7 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
     }
     // Every use of `t` folds, and `t` is the only use of the add behind a
     // `nonnull`.
-    let rebased = |t: Value| -> Option<(Value, i32)> {
+    let rebased = |t: Value| -> Option<(Base, i32)> {
         let (p, c) = offset_base(f, t)?;
         if folds[t.index()] != uses[t.index()] {
             return None;
@@ -121,20 +133,51 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
         Some((p, c))
     };
     // Every access through each rebased `t` must take the larger offset.
-    let fits = |o: i32, c: i32| o.checked_add(c).is_some();
+    // Wave29.rebase_eq: the encoded disp32 must sign-extend to the
+    // mathematical sum. Never wrap or truncate that sum.
+    let displacement = |o: i32, c: i32| i32::try_from(i64::from(o) + i64::from(c)).ok();
+    let mut symbols = Vec::new();
     let mut ok = vec![true; nv];
-    let sum_of: rustc_hash::FxHashMap<Value, Value> = sums.iter().copied().collect();
+    let sum_of: FxHashMap<Value, Value> = sums.iter().copied().collect();
     for &i in &insts {
         let Some((a, o)) = access(f.inst(i)) else { continue };
         let a = f.resolve(a);
         let t = sum_of.get(&a).copied().unwrap_or(a);
-        if let Some((_, c)) = rebased(t)
-            && !fits(o, c)
-        {
-            ok[t.index()] = false;
+        if let Some((base, c)) = rebased(t) {
+            if displacement(o, c).is_none() {
+                ok[t.index()] = false;
+            } else if let Base::Data(id) = base {
+                symbols.push((i, t, id, c));
+            }
         }
     }
-    let plan = |t: Value| rebased(t).filter(|_| ok[t.index()]);
+    // A lone lookup is usually already a good RIP-relative load. Only
+    // share a register for distinct offsets in the same natural loop.
+    let mut share = FxHashSet::default();
+    if symbols.len() >= 2 {
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        let li = LoopInfo::compute(f, &cfg, &dt);
+        let mut groups = FxHashMap::default();
+        let mut accesses = symbols.into_iter().peekable();
+        for (b, i) in f.layout_insts() {
+            let Some((_, t, id, c)) = accesses.next_if(|s| s.0 == i) else { continue };
+            let Some(l) = li.block_loop[b.index()] else { continue };
+            if ok[t.index()] {
+                let group: &mut Vec<_> = groups.entry((id, l)).or_default();
+                group.push((t, c));
+            }
+        }
+        for group in groups.values() {
+            if group.iter().any(|&(_, c)| c != group[0].1) {
+                share.extend(group.iter().map(|&(t, _)| t));
+            }
+        }
+    }
+    let plan = |t: Value| rebased(t).filter(|&(base, _)| ok[t.index()] && match base {
+        Base::Reg(_) => true,
+        Base::Data(_) => share.contains(&t),
+    });
     if !insts.iter().any(|&i| {
         access(f.inst(i)).is_some_and(|(a, _)| {
             let a = f.resolve(a);
@@ -144,8 +187,22 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
         return None;
     }
     let mut g = func.clone();
+    // Preserve the symbol and let normal lowering choose PC-relative vs
+    // GOT. Only the load/store displacement carries the original addend.
+    let entry = f.entry_block()?;
+    let mut bases = FxHashMap::default();
+    let mut base_reg = |g: &mut Function, base: Base| match base {
+        Base::Reg(v) => v,
+        Base::Data(id) => *bases.entry(id).or_insert_with(|| {
+            let sym = Symbol::Data(id);
+            let i = g.make_inst(InstData::SymbolAddr { sym, offset: 0 }, &[Type::I64]);
+            g.blocks[entry.index()].insts.insert(0, i);
+            g.first_result(i)
+        }),
+    };
     for &(a, t) in &sums {
         let Some((p, _)) = plan(t) else { continue };
+        let p = base_reg(&mut g, p);
         let d = f.value_inst(a).expect("an add");
         g.map_args(d, |v| if f.resolve(v) == t { p } else { v });
     }
@@ -157,12 +214,13 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
             None => (a, false),
         };
         let Some((p, c)) = plan(t) else { continue };
+        let p = base_reg(&mut g, p);
         match g.insts[i.index()] {
             InstData::Load { ref mut addr, ref mut offset, .. } | InstData::Store { ref mut addr, ref mut offset, .. } => {
                 if !sum {
                     *addr = p;
                 }
-                *offset += c;
+                *offset = displacement(*offset, c).expect("checked by the plan");
             }
             _ => unreachable!(),
         }
@@ -195,6 +253,59 @@ block0(v0: i64, v1: i64):
         let (_, f) = m.defined_funcs().next().unwrap();
         let g = rebase(f)?;
         Some(forge_ir::print::function_to_string(&g, Some(&m.decls)))
+    }
+
+    const SYMBOLS: &str = r#"
+data @table local data align 8 = "0123456789abcdef"
+data @other local data align 8 = "fedcba9876543210"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  s = symbol_addr @table+8
+  t = symbol_addr @table+2
+  p = iadd s, i
+  x = load.i8 p-1
+  y = load.i8 t+1
+  store x, t
+  a = uext.i64 x
+  b = uext.i64 y
+  c = iadd a, b
+  d = iadd c, acc
+  j = iadd i, one
+  go = icmp ult j, n
+  brif go, block1(j, d), block2
+block2:
+  return d
+}
+"#;
+
+    #[test]
+    fn share_table_displacements_only_for_address_uses_that_fit() {
+        let m = forge_ir::parse::parse_module(SYMBOLS).unwrap();
+        let mut opt = m.clone();
+        let id = opt.decls.func_by_name("f").unwrap();
+        opt.bodies[id.index()] = rebase(m.body(id).unwrap());
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let f = opt.body(id).unwrap();
+        let offsets: Vec<_> = f.layout_insts().filter_map(|(_, i)| access(f.inst(i)).map(|a| a.1)).collect();
+        assert_eq!(offsets, [7, 3, 2]);
+        let base = f.first_result(f.block_insts(f.entry_block().unwrap())[0]);
+        assert!(matches!(f.value_inst_data(base), Some(InstData::SymbolAddr { offset: 0, .. })));
+        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, args } if args.contains(&base))));
+        for neg in [
+            SYMBOLS.replace("@table+2", "@other+2"),
+            SYMBOLS.replace("@table+2", "@table+8"),
+            SYMBOLS.replace("store x, t", "store s, t"),
+            SYMBOLS.replace("store x, t", "store p, t"),
+            SYMBOLS.replace("t+1", "t+2147483647"),
+            SYMBOLS.replace("p-1", "p+2147483647"),
+            SYMBOLS.replace("brif go, block1(j, d), block2", "jump block2"),
+        ] {
+            assert_eq!(rebased(&neg), None, "{neg}");
+        }
     }
 
     /// Both reads go through `p` with the offset in the access: `t` has no

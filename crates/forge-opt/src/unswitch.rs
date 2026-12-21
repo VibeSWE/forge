@@ -15,19 +15,13 @@
 //! chain from the header to the latch ([`crate::vectorize`]), and
 //! if-conversion only flattens small pure diamonds, so the loop stays scalar.
 //!
-//! This pass unswitches one such branch per innermost loop: with one entry
-//! edge and at most [`MAX_BODY`] instructions in the loop, the loop is cloned
-//! and each copy keeps one destination of the branch (it becomes a `jump`),
-//! with a new preheader branching on the same value to pick the copy. A `brif`
-//! has two destinations; a `switch` is unswitched when its edges reach
-//! exactly two distinct destinations (same block and arguments). Each copy
-//! is then a plain chain for the passes that follow. Everything the loop
-//! executes, including its exits, side effects and possible panics, still
-//! happens once per iteration in exactly one copy, so the order of side
-//! effects is unchanged. Outer loops that contain an inner loop are skipped:
-//! unswitching them on an invariant guard such as an inner loop's zero-trip
-//! check does not simplify or vectorize the inner loop, while cloning the nest
-//! inflates code size and register pressure around the inner loop.
+//! The usual case is a binary branch inside a small innermost loop.
+//! At O3 a switch may also partition a larger loop into up to four
+//! mutually exclusive subgraphs. Only clone what a given arm can reach,
+//! including its exit edges. In particular, never replicate a nested loop.
+//! A preheader dispatches once with the original selector and case labels.
+//! Effects, early exits and traps still occur in the selected loop, even
+//! when the switch itself was conditional.
 //!
 //! At most [`MAX_UNSWITCHES`] distinct invariant conditions per function are
 //! unswitched, creating at most [`MAX_CLONES`] clones in total (the third
@@ -47,6 +41,10 @@ use crate::util::*;
 
 /// Largest loop (all instructions of its blocks) that is unswitched.
 const MAX_BODY: usize = 96;
+/// Cap each specialized body and the combined growth. A repeated dispatch
+/// can make even the original CFG look twice as large as its feasible paths.
+const MAX_MULTI_BODY: usize = 200;
+const MAX_MULTI_GROWTH: usize = 48;
 /// Largest loop allowed for a third invariant condition (keeps 8-way copies small).
 const MAX_THIRD_BODY: usize = 48;
 /// Most distinct invariant conditions unswitched per function.
@@ -62,6 +60,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
+    let multi = cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
     let mut changed = false;
     let mut tried: Vec<Value> = Vec::new();
     let mut clones = 0usize;
@@ -70,7 +69,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         let max_body = if round < 2 { MAX_BODY } else { MAX_THIRD_BODY };
-        let Some(first) = pick(f, None, &tried, &[], max_body) else { break };
+        let Some(first) = pick(f, None, &tried, &[], max_body, multi) else { break };
         let arg = first.arg;
         tried.push(arg);
         // Cover every existing family testing this condition, including the
@@ -79,15 +78,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let mut done: Vec<Block> = Vec::new();
         let mut next = Some(first);
         while let Some(cand) = next {
-            if clones >= MAX_CLONES {
+            if clones + cand.edges.len() - 1 > MAX_CLONES {
                 break;
             }
             own_switch_tables(f);
-            let Some(clone) = unswitch(f, &cand) else { break };
-            clones += 1;
+            let headers = unswitch(f, &cand);
+            clones += headers.len() - 1;
             changed = true;
-            done.push(cand.header);
-            done.push(clone);
+            done.extend_from_slice(&headers);
             // The destination a copy cannot take is unreachable now: remove
             // it so the copy is a chain, and fold and drop specialization.
             for _ in 0..3 {
@@ -98,10 +96,83 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     break;
                 }
             }
-            next = pick(f, Some(arg), &[], &done, max_body);
+            if !cand.arms.is_empty() {
+                for &h in &headers {
+                    if thread_final_item(f, h).is_some() {
+                        crate::run_pass("cfg_simplify", f, cx);
+                        crate::run_pass("dce", f, cx);
+                    }
+                }
+            }
+            next = pick(f, Some(arg), &[], &done, max_body, multi);
         }
     }
     changed
+}
+
+/// In a split iterator, the final item and normal items share the update
+/// of the accumulator. The final item sets a flag which the next header
+/// immediately tests. Duplicate only that tiny update on the exit path so
+/// the non-final path can discard the flag. Wave29.final_edge_eq.
+fn thread_final_item(f: &mut Function, h: Block) -> Option<()> {
+    let [ht] = *f.block_insts(h) else { return None };
+    let InstData::Brif { cond, then_dest, .. } = *f.inst(ht) else { return None };
+    let ValueDef::Param(header, index) = f.value_def(cond) else { return None };
+    if header != h {
+        return None;
+    }
+    let ana = analyses_loops(f);
+    let l = ana.li().loops.iter().find(|l| l.header == h)?;
+    let mut inside = BitSet::new(f.blocks.len());
+    for &b in &l.blocks {
+        inside.insert(b.index());
+    }
+    if inside.contains(then_dest.block.index()) {
+        return None;
+    }
+    let mut back = ana.cfg.preds(h).iter().copied().filter(|p| inside.contains(p.index()));
+    let latch = back.next()?;
+    // Only bindings from the cloned update and bypassed header can
+    // change on this exit. Other live-outs (e.g. an index used on a
+    // bounds-check failure in an inner loop) stay on their original edges.
+    if back.next().is_some() || f.block_insts(latch).len() > 3
+        || !crate::peel::outside_uses(f, &[h, latch], &inside).is_empty()
+    {
+        return None;
+    }
+    let InstData::Jump { dest } = *f.inst(f.terminator(latch)?) else { return None };
+    let ValueDef::Param(owner, flag) = f.value_def(f.list(dest.args)[index as usize]) else { return None };
+    if owner != latch {
+        return None;
+    }
+    let incoming = incoming_edges(f);
+    let mut final_edges = Vec::new();
+    for &(t, e) in &incoming[latch.index()] {
+        let arg = f.resolve(f.list(edge(f, t, e as usize).args)[flag as usize]);
+        if iconst_of(f, arg).is_some_and(|(_, v)| v == 1) {
+            final_edges.push((t, e));
+        } else if arg != f.resolve(cond) {
+            return None;
+        }
+    }
+    if final_edges.is_empty() || final_edges.len() == incoming[latch.index()].len() {
+        return None;
+    }
+    // The copy still reads the *current* header's parameters. Substitute
+    // the next header's bindings only in its outgoing edge arguments.
+    let copy = crate::tagsplit::clone_blocks(f, &[latch])[&latch];
+    let jump = f.terminator(copy).unwrap();
+    let InstData::Jump { dest } = *f.inst(jump) else { unreachable!() };
+    let args: SmallVec<[Value; 4]> = f.list(then_dest.args).iter().map(|&v| match f.value_def(v) {
+        ValueDef::Param(b, j) if b == h => f.list(dest.args)[j as usize],
+        _ => v,
+    }).collect();
+    f.insts[jump.index()] = InstData::Jump { dest: f.block_call(then_dest.block, &args) };
+    for (t, e) in final_edges {
+        edge_mut(f, t, e as usize).block = copy;
+    }
+    pipe_fast_mark_cfg_dirty();
+    Some(())
 }
 
 struct Candidate {
@@ -115,7 +186,11 @@ struct Candidate {
     arg: Value,
     /// One edge of the branch per copy; every edge belongs to the copy of
     /// the first edge to the same destination.
-    edges: [usize; 2],
+    edges: SmallVec<[usize; 4]>,
+    /// Other switches with exactly the same selector and case partition.
+    repeats: Vec<Block>,
+    /// Reachable blocks of each arm (empty for ordinary binary unswitch).
+    arms: Vec<Vec<Block>>,
     /// The loop's single entry edge.
     entry: (Inst, usize),
     /// Values the loop defines that blocks after it use, and the blocks that
@@ -150,7 +225,43 @@ fn same_dest(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     }
 }
 
-fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize) -> Option<Candidate> {
+/// Wave29.repeat_eq: only switches testing the same SSA value with the same labels
+/// in the same order. If cases share a destination at the first switch,
+/// they may still diverge at a later one, so leave later switches intact.
+fn matching_switches(f: &Function, blocks: &[Block], branch: Inst, edges: &[usize]) -> Vec<Block> {
+    let InstData::Switch { arg, table } = *f.inst(branch) else { return Vec::new() };
+    let labels = &f.switches[table.index()].cases;
+    if edges.len() != labels.len() + 1 {
+        return Vec::new();
+    }
+    blocks.iter().copied().filter(|&b| {
+        let Some(t) = f.terminator(b) else { return false };
+        let InstData::Switch { arg: a, table: other } = *f.inst(t) else { return false };
+        t != branch && f.resolve(a) == f.resolve(arg)
+            && f.switches[other.index()].cases.iter().map(|c| c.0).eq(labels.iter().map(|c| c.0))
+    }).collect()
+}
+
+fn reachable_arm(f: &Function, h: Block, in_loop: &BitSet, branch: Inst, repeats: &[Block], arm: usize) -> Vec<Block> {
+    let mut seen = BitSet::new(f.blocks.len());
+    let mut blocks = Vec::new();
+    let mut work = vec![h];
+    while let Some(b) = work.pop() {
+        if !in_loop.contains(b.index()) || !seen.insert(b.index()) {
+            continue;
+        }
+        blocks.push(b);
+        let Some(t) = f.terminator(b) else { continue };
+        if t == branch || repeats.contains(&b) {
+            work.push(edge(f, t, arm).block);
+        } else {
+            work.extend(f.successors(b));
+        }
+    }
+    blocks
+}
+
+fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize, multi: bool) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let blocks_of = inst_blocks(f);
@@ -159,15 +270,10 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
         if done.contains(&h) || f.blocks[h.index()].cold {
             continue;
         }
-        // Only unswitch innermost loops: outer loops containing an inner loop
-        // cannot vectorize as a single chain, and cloning them on an invariant
-        // guard (such as an inner loop's zero-trip check) leaves the inner loop
-        // unchanged while bloating code and increasing register pressure.
-        if li.loops.iter().any(|other| other.parent == Some(idx as u32)) {
-            continue;
-        }
+        let nested = li.loops.iter().any(|other| other.parent == Some(idx as u32));
         let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
-        if size > max_body {
+        let extended = multi && max_body == MAX_BODY && size <= 2 * MAX_MULTI_BODY;
+        if (nested || size > max_body) && !extended {
             continue;
         }
         let mut in_loop = BitSet::new(f.blocks.len());
@@ -204,7 +310,7 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
             }
             let Some(bt) = f.terminator(b) else { continue };
             let (arg, edges) = match *f.inst(bt) {
-                InstData::Brif { cond, .. } => (f.resolve(cond), [0, 1]),
+                InstData::Brif { cond, .. } => (f.resolve(cond), SmallVec::from_slice(&[0, 1])),
                 InstData::Switch { arg, table } => {
                     let sw = &f.switches[table.index()];
                     let mut reps: SmallVec<[usize; 4]> = SmallVec::new();
@@ -212,23 +318,28 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                         let bc = edge(f, bt, e);
                         if !reps.iter().any(|&r| same_dest(f, bc, edge(f, bt, r))) {
                             reps.push(e);
-                            if reps.len() > 2 {
+                            if reps.len() > 4 {
                                 break;
                             }
                         }
                     }
-                    if reps.len() != 2 {
+                    if !(2..=4).contains(&reps.len()) {
                         continue;
                     }
-                    (f.resolve(arg), [reps[0], reps[1]])
+                    (f.resolve(arg), reps)
                 }
                 _ => continue,
             };
-            // Every destination stays in the loop, and none is the header
-            // (a copy would be entered at its own back edge).
+            let partition = nested || size > max_body || edges.len() > 2;
+            if partition && (!extended || !matches!(f.inst(bt), InstData::Switch { .. })) {
+                continue;
+            }
+            // A cold trap default (an invalid enum discriminant) must stay
+            // behind the original switch site, even on a zero-trip path.
             if (0..num_edges(f, bt)).any(|e| {
                 let d = edge(f, bt, e).block;
-                d == h || !in_loop.contains(d.index())
+                d == h || (!in_loop.contains(d.index()) && !(partition && f.blocks[d.index()].cold
+                    && f.terminator(d).is_some_and(|t| matches!(f.inst(t), InstData::Trap { .. }))))
             }) {
                 continue;
             }
@@ -238,6 +349,30 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
             let Some(ab) = value_block(f, &blocks_of, arg) else { continue };
             if in_loop.contains(ab.index()) || !dt.dominates(ab, entry_block) {
                 continue;
+            }
+            let mut repeats = Vec::new();
+            let mut arms = Vec::new();
+            if partition {
+                repeats = matching_switches(f, &l.blocks, bt, &edges);
+                if size > MAX_MULTI_BODY && repeats.is_empty() {
+                    continue;
+                }
+                let mut total = 0;
+                let mut seen = BitSet::new(f.blocks.len());
+                for &e in &edges {
+                    let arm = reachable_arm(f, h, &in_loop, bt, &repeats, e);
+                    let cost: usize = arm.iter().map(|&b| f.block_insts(b).len()).sum();
+                    total += cost;
+                    if cost > MAX_MULTI_BODY || cost * 5 > size * 3 || total > size + MAX_MULTI_GROWTH
+                        || arm.iter().any(|&b| li.loop_depth(b) > l.depth && !seen.insert(b.index()))
+                    {
+                        break;
+                    }
+                    arms.push(arm);
+                }
+                if arms.len() != edges.len() {
+                    continue;
+                }
             }
             // A value of the loop used after it would be defined by the
             // copy too: carry it to those uses in block parameters, unless
@@ -266,6 +401,8 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 branch: bt,
                 arg,
                 edges,
+                repeats,
+                arms,
                 entry: (et, ee),
                 outs,
             });
@@ -395,7 +532,9 @@ fn own_switch_tables(f: &mut Function) {
     }
 }
 
-fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
+// Wave29.unswitch_eq: dispatch once on the invariant, then follow the
+// selected edge (including its arguments) at each matching switch.
+fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
     let h = c.header;
     if !c.outs.is_empty() {
         let mut in_loop = BitSet::new(f.blocks.len());
@@ -405,18 +544,31 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
         export_outside_uses(f, &c.outs, &in_loop);
     }
     let orig = *f.inst(c.branch);
-    let target0 = edge(f, c.branch, c.edges[0]);
-    let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
-    let hc = bmap[&h];
-    let bt_c = f.terminator(bmap[&c.branch_block])?;
-    let target1 = edge(f, bt_c, c.edges[1]);
-    f.insts[c.branch.index()] = InstData::Jump { dest: target0 };
-    f.insts[bt_c.index()] = InstData::Jump { dest: target1 };
+    let targets: SmallVec<[_; 4]> = c.edges.iter().map(|&e| edge(f, c.branch, e)).collect();
+    let mut headers = SmallVec::<[Block; 4]>::new();
+    headers.push(h);
+    for (i, &arm) in c.edges.iter().enumerate().skip(1) {
+        let blocks = c.arms.get(i).unwrap_or(&c.blocks);
+        let bmap = crate::tagsplit::clone_blocks(f, blocks);
+        headers.push(bmap[&h]);
+        for b in std::iter::once(&c.branch_block).chain(&c.repeats) {
+            if let Some(&bc) = bmap.get(b) {
+                let t = f.terminator(bc).expect("cloned branch");
+                f.insts[t.index()] = InstData::Jump { dest: edge(f, t, arm) };
+            }
+        }
+    }
+    for b in std::iter::once(&c.branch_block).chain(&c.repeats) {
+        let t = f.terminator(*b).expect("original branch");
+        f.insts[t.index()] = InstData::Jump { dest: edge(f, t, c.edges[0]) };
+    }
     // A new preheader picks the copy with the same branch.
     let ph = f.create_block();
     let tys: SmallVec<[Type; 4]> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
     let params: SmallVec<[Value; 4]> = tys.iter().map(|&t| f.append_block_param(ph, t)).collect();
-    let copy = |f: &Function, bc: BlockCall| if same_dest(f, bc, target0) { h } else { hc };
+    let copy = |f: &Function, bc: BlockCall| {
+        headers[targets.iter().position(|&t| same_dest(f, bc, t)).expect("representative edge")]
+    };
     // Every edge of the preheader gets its own argument list (pool
     // ownership, `forge_ir::verify::check_pool_ownership`).
     let term = match orig {
@@ -439,7 +591,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, ph);
     pipe_fast_mark_cfg_dirty();
-    Some(hc)
+    headers
 }
 
 const MAX_GUARD_ROUNDS: usize = 16;
@@ -1098,6 +1250,128 @@ block0(n: i64, sel: i8):
         assert!(has_vector_mul(&optimized), "{}", kernel(&optimized));
         // Both copies keep the scalar loop as the fallback.
         check_over_grid(&source, TO_VECTORIZE);
+    }
+
+    #[test]
+    fn final_item_uses_the_updated_accumulator_and_the_actual_flag() {
+        let src = r#"
+func @kernel(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, seed, zero)
+block1(i: i64, acc: i64, done: i64):
+  brif done, block6(acc), block2
+block2:
+  last = icmp eq i, n
+  brif last, block3, block4
+block3:
+  jump block5(one, seed)
+block4:
+  jump block5(done, i)
+block5(flag: i64, value: i64):
+  next = iadd acc, value
+  j = iadd i, one
+  jump block1(j, next, flag)
+block6(out: i64):
+  return out
+}
+"#;
+        for (source, expected) in [
+            (src.to_owned(), true),
+            (src.replace("block5(one, seed)", "block5(seed, seed)"), false),
+            (src.replace("return out", "return acc"), false),
+        ] {
+            let orig = parse_module(&source).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(thread_final_item(f, f.layout[1]).is_some(), expected);
+            verify_module(&m).unwrap();
+            for n in [0, 1, 2, 9, 17] {
+                for seed in [1, -1, 0, 13, i64::MIN, i64::MAX] {
+                    if !expected && seed == 0 {
+                        continue;
+                    }
+                    let args = [Val::i64(n), Val::i64(seed)];
+                    check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invariant_switch_partitions_a_nest_and_keeps_the_trap_conditional() {
+        let src = r#"
+func @kernel(i64, i64, i64) -> i64 export {
+block0(n: i64, tag: i64, seed: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  jump block1(zero, seed)
+block1(i: i64, acc: i64):
+  done = icmp eq i, n
+  brif done, block9, block2
+block2:
+  switch tag, block8 [0: block3, 1: block4, 2: block5]
+block3:
+  a = iadd acc, one
+  b = bxor a, seed
+  c = iadd b, i
+  d = imul c, two
+  jump block7(d)
+block4:
+  x = iadd i, two
+  y = imul x, acc
+  z = bxor y, i
+  w = iadd z, one
+  jump block7(w)
+block5:
+  switch tag, block8 [0: block3, 1: block4, 2: block6(zero, acc)]
+block6(j: i64, a2: i64):
+  j2 = iadd j, one
+  a3 = iadd a2, j2
+  stop = icmp eq j2, two
+  brif stop, block7(a3), block6(j2, a3)
+block7(r: i64):
+  ni = iadd i, one
+  jump block1(ni, r)
+block8: cold
+  trap 1
+block9:
+  return acc
+}
+"#;
+        for (source, expected) in [
+            (src.to_owned(), true),
+            (src.replace("switch tag", "switch i"), false),
+            // Different case labels: specialization by edge number is invalid.
+            (src.replace("2: block6", "3: block6"), false),
+        ] {
+            let orig = parse_module(&source).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+            assert_eq!(changed, expected, "{}", kernel(&m));
+            verify_module(&m).unwrap();
+            if expected {
+                let f = kernel(&m);
+                for l in &analyses_loops(f).li().loops {
+                    assert!(l.blocks.iter().all(|&b| !matches!(f.inst(f.terminator(b).unwrap()), InstData::Switch { .. })));
+                }
+            }
+            for n in [0, 1, 2, 7, 19] {
+                for tag in [0, 1, 2, 3, -1, i64::MIN, i64::MAX] {
+                    for seed in [0, -1, 7, i64::MIN, i64::MAX] {
+                        let args = [Val::i64(n), Val::i64(tag), Val::i64(seed)];
+                        check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
