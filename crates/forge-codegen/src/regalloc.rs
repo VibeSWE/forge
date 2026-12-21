@@ -2817,6 +2817,8 @@ struct InactiveEntry {
 #[derive(Default)]
 pub struct RegAllocator {
     inst_block: Vec<u32>,
+    /// Per block: it ends in an invoking call ([`after_invoking_call`]).
+    block_unwinds: Vec<bool>,
     pred_start: Vec<u32>,
     preds: Vec<u32>,
     block_mark: Vec<u32>,
@@ -3407,10 +3409,12 @@ impl RegAllocator {
 
         self.inst_block.clear();
         self.inst_block.resize(ni, 0);
+        self.block_unwinds.clear();
         for (b, bl) in f.blocks.iter().enumerate() {
             if bl.inst_start == bl.inst_end {
                 return Err(format!("block {b} is empty"));
             }
+            self.block_unwinds.push(after_invoking_call(f, b).is_some());
             for i in bl.inst_start..bl.inst_end {
                 self.inst_block[i as usize] = b as u32;
             }
@@ -4812,8 +4816,10 @@ impl RegAllocator {
     /// slot is not written again (SSA): the reload after the call reads the
     /// value (`slot_holds`). The register is written by nothing else in the
     /// piece (`reg_free`): every later read of it in the piece, and the
-    /// edge moves out of the piece, see the value. Which register, and
-    /// whether to do it at all, only decides the cost.
+    /// edge moves out of the piece, see the value. The call's block does not
+    /// end in an invoking call, so every edge out of it leaves after the
+    /// reload (`sink_refines_exc`). Which register, and whether to do it at
+    /// all, only decides the cost.
     fn reload_after_call(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> bool {
         let (s, e, vreg, class) = {
             let it = &self.intervals[id as usize];
@@ -4830,6 +4836,16 @@ impl RegAllocator {
         };
         let (i, b) = ((c / 2) as usize, self.inst_block[(s / 2) as usize]);
         if self.inst_block[i] != b || i + 1 >= self.inst_block.len() || self.inst_block[i + 1] != b {
+            return false;
+        }
+        // Not in a block that ends in an invoking call: if the call is that
+        // one, the reload sits in the gap after it, which its unwind edge
+        // skips, while the edge moves take the register as holding the value
+        // on every edge out of the block (Lean: `unwind_skips_reload_breaks`;
+        // the guard is `noUnwind` in `sink_refines_exc`). The whole block is
+        // refused, an earlier call in it as well, which keeps the rule
+        // simple.
+        if self.block_unwinds[b as usize] {
             return false;
         }
         let s = c;

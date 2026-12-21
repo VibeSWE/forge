@@ -1,9 +1,9 @@
 //! Compare the first byte inline for lexicographic slice comparisons.
 //! Tree searches over strings often decide the ordering on this byte.
 //!
-//! At O3 a `memcmp` whose result is only tested against zero (slice and
-//! string `==`) compares up to 16 bytes inline with overlapping loads
-//! ([`expand_eq`]); longer slices still call `memcmp`.
+//! At O3 a `memcmp` in a loop whose result is only tested against zero
+//! (slice and string `==`) compares up to 16 bytes inline with overlapping
+//! loads ([`expand_eq`]); longer slices still call `memcmp`.
 
 use crate::{PassCtx, util::make1};
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
@@ -64,7 +64,6 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if sites.is_empty() && eq_sites.is_empty() {
         return false;
     }
-    let uses = crate::util::use_counts(f);
     // Split from the end so earlier sites stay in the original block.
     // The inline short compare costs ~35 instructions per site: O3 only,
     // not on wasm32 (where it grows a module by kilobytes and runs more
@@ -72,9 +71,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // `regex_syntax::unicode::class` dispatch tables), keep non-loop sites
     // compact to avoid ~10 KB of duplicate inline ladders while still expanding
     // hot loop sites (e.g. `drift_sort`/`ipnsort` slice comparators).
-    // The same cap applies to the equality sites (~20 instructions each),
-    // counted on their own.
-    let loop_blocks: Option<Vec<bool>> = if allow_short && (sites.len() > 16 || eq_sites.len() > 16) {
+    let loop_blocks: Option<Vec<bool>> = if allow_short && (sites.len() > 16 || !eq_sites.is_empty()) {
         let cfg = Cfg::compute(f);
         let dt = DomTree::compute(f, &cfg);
         let li = LoopInfo::compute(f, &cfg, &dt);
@@ -84,9 +81,22 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     };
     let in_loop = |b: Block| loop_blocks.as_ref().is_none_or(|l| l[b.index()]);
     let short_ok = |b: Block, n: usize| allow_short && (n <= 16 || in_loop(b));
+    // The equality ladder (~20 instructions a site) has no evidence that the
+    // length is short: it goes only where it saves a call on every turn of a
+    // loop, and at most `EQ_SITES_MAX` times in a function, loops included
+    // (past that, none). Elsewhere the call stays; a constant length is
+    // instcombine's (`MAX_MEMCMP_INLINE`).
+    eq_sites.retain(|s| in_loop(s.0));
+    if eq_sites.len() > EQ_SITES_MAX {
+        eq_sites.clear();
+    }
     // Every expansion splits its block after the call: expand from the end of
     // the layout, so earlier sites (of either kind) stay where they were.
     let (n_ord, n_eq) = (sites.len(), eq_sites.len());
+    if n_ord == 0 && n_eq == 0 {
+        return false;
+    }
+    let uses = crate::util::use_counts(f);
     let mut all: Vec<(Block, Inst, [Value; 3], bool)> =
         sites.into_iter().map(|(b, i, a)| (b, i, a, false)).chain(eq_sites.into_iter().map(|(b, i, a)| (b, i, a, true))).collect();
     if n_ord > 0 && n_eq > 0 {
@@ -96,10 +106,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     for &(b, i, args, eq) in all.iter().rev() {
         if eq {
-            if short_ok(b, n_eq) {
-                expand_eq(f, b, i, args);
-                changed = true;
-            }
+            expand_eq(f, b, i, args);
+            changed = true;
         } else {
             expand(f, b, i, args, &uses, short_ok(b, n_ord));
             changed = true;
@@ -347,6 +355,10 @@ fn copy_loc(f: &mut Function, from: Inst, to: Inst) {
 /// Longest slice [`expand_eq`] compares without calling `memcmp`.
 const EQ_MAX: i64 = 16;
 
+/// Most equality sites of one function [`expand_eq`] expands; with more, it
+/// expands none.
+const EQ_SITES_MAX: usize = 16;
+
 /// Replaces an equality-only `memcmp(a, b, len)` (see [`zero_tested`]) with
 /// a value `d` of type `i64` that is zero exactly when the first `len` bytes
 /// of `a` and `b` are equal, computed without a call for `1 <= len <= 16`:
@@ -376,12 +388,7 @@ fn expand_eq(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3]) 
     let at = f.layout.iter().position(|&blk| blk == b).unwrap() + 1;
     f.layout.splice(at..at, [small, w8, le7, w4, w13, big, slow, cont]);
     f.emit_order.clear();
-    // `len == 0` and `len > 16` are the rare ways: out of the way of a loop
-    // around the site, whose values then keep their registers on the inline
-    // paths and go through memory only around the call. A hint only.
-    for blk in [big, slow] {
-        f.blocks[blk.index()].cold = true;
-    }
+    // No block is marked cold: nothing says which lengths are common.
     f.blocks[cont.index()].insts = tail;
     let d = f.append_block_param(cont, Type::I64);
     // Uses first: the call keeps its result for the slow path below.
@@ -876,8 +883,9 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
     }
 
     /// `len`-byte slices in exact-size slots (any load outside `[0, len)`
-    /// traps in the interpreter), bytes taken from three words per side. Every
-    /// use shape that [`zero_tested`] admits, plus one that it rejects.
+    /// traps in the interpreter), bytes taken from three words per side, and
+    /// the compare in a loop (of one turn) as [`run`] wants. Every use shape
+    /// that [`zero_tested`] admits, plus one that it rejects.
     fn eq_module(n: usize) -> String {
         let size = n.max(1);
         let mut body = String::new();
@@ -892,7 +900,7 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
         }
         let head = |name: &str, ret: &str| {
             format!(
-                "func @{name}(i64, i64, i64, i64, i64, i64, i64) -> {ret} export {{\n  ss0 = slot {size} align 1\n  ss1 = slot {size} align 1\nblock0(x0: i64, x1: i64, x2: i64, y0: i64, y1: i64, y2: i64, len: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n{body}  raw = call @memcmp(p0, p1, len)\n  z = iconst.i32 0\n"
+                "func @{name}(i64, i64, i64, i64, i64, i64, i64) -> {ret} export {{\n  ss0 = slot {size} align 1\n  ss1 = slot {size} align 1\nblock0(x0: i64, x1: i64, x2: i64, y0: i64, y1: i64, y2: i64, len: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n{body}  c0 = iconst.i64 0\n  jump block9(c0)\nblock9(it: i64):\n  raw = call @memcmp(p0, p1, len)\n  i1 = iconst.i64 1\n  nx = iadd it, i1\n  more = icmp ult nx, i1\n  brif more, block9(nx), block8\nblock8:\n  z = iconst.i32 0\n"
             )
         };
         let mut m = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\n");
@@ -993,31 +1001,64 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
         assert!(miscompiled, "the guard must be load-bearing");
     }
 
-    #[test]
-    fn eq_sites_have_their_own_cap_and_keep_ordering_sites_unchanged() {
-        // 17 equality sites outside a loop: none expands (the cap); one
-        // ordering site beside them still gets the full short ladder (its own
-        // count is 1), exactly as without the equality sites.
+    /// `n` equality sites in one block, in a loop or not, then an ordering
+    /// site there too if `ord`.
+    fn eq_sites_module(n: usize, in_loop: bool, ord: bool) -> String {
         let mut src = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @many(i64, i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, n: i64, k: i64):\n  z = iconst.i32 0\n  acc0 = iconst.i64 0\n");
-        for j in 0..17 {
+        if in_loop {
+            src += "  jump block1(acc0)\nblock1(it: i64):\n";
+        }
+        for j in 0..n {
             src += &format!("  r{j} = call @memcmp(a, b, n)\n  e{j} = icmp eq r{j}, z\n  w{j} = uext.i64 e{j}\n  acc{} = iadd acc{j}, w{j}\n", j + 1);
         }
-        src += "  len = umin n, k\n  o = call @memcmp(a, b, len)\n  g = icmp sgt o, z\n  gw = uext.i64 g\n  res = iadd acc17, gw\n  return res\n}\n";
-        let mut with_eq = parse(&src);
-        assert!(apply_at(&mut with_eq, crate::OptLevel::O3));
-        let f = with_eq.body(with_eq.decls.func_by_name("many").unwrap()).unwrap();
-        let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
-        assert_eq!(calls, 18, "17 capped equality calls plus the ordering fallback");
-        let bswaps = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bswap, .. })).count();
-        assert_eq!(bswaps, 8, "the ordering site keeps its short ladder");
-        // An ordering site and an equality site in one block: both expand
-        // (from the end of the block) and the result refines.
-        let mut src2 = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @two(i64, i64, i64, i64) -> i64 export {\n  ss0 = slot 16 align 1\n  ss1 = slot 16 align 1\nblock0(x: i64, y: i64, n: i64, k: i64):\n  a = stack_addr ss0\n  b = stack_addr ss1\n  store x, a\n  store x, a+8\n  store y, b\n  store x, b+8\n  z = iconst.i32 0\n");
-        src2 += "  r0 = call @memcmp(a, b, n)\n  e0 = icmp ne r0, z\n  len = umin n, k\n  o = call @memcmp(a, b, len)\n  ow = sext.i64 o\n  ew = uext.i64 e0\n  res = iadd ew, ow\n  return res\n}\n";
+        if ord {
+            src += &format!("  len = umin n, k\n  o = call @memcmp(a, b, len)\n  g = icmp sgt o, z\n  gw = uext.i64 g\n  res = iadd acc{n}, gw\n");
+        } else {
+            src += &format!("  res = iadd acc{n}, acc0\n");
+        }
+        if in_loop {
+            src += "  i1 = iconst.i64 1\n  nx = iadd it, i1\n  more = icmp ult nx, n\n  brif more, block1(nx), block2\nblock2:\n";
+        }
+        src + "  return res\n}\n"
+    }
+
+    #[test]
+    fn eq_sites_expand_only_in_loops_up_to_a_hard_cap() {
+        let count = |m: &Module, pred: &dyn Fn(&InstData) -> bool| {
+            let f = m.body(m.decls.func_by_name("many").unwrap()).unwrap();
+            f.layout_insts().filter(|&(_, i)| pred(f.inst(i))).count()
+        };
+        let i32_loads = |d: &InstData| matches!(d, InstData::Load { ty: Type::I32, .. });
+        // 16 sites in a loop: every one gets the ladder (its `w4` block loads
+        // four `i32` windows).
+        let mut m = parse(&eq_sites_module(16, true, false));
+        assert!(apply_at(&mut m, crate::OptLevel::O3));
+        assert_eq!(count(&m, &i32_loads), 16 * 4);
+        // 17 in a loop: none (the cap holds in loops too); one outside a
+        // loop: none (no call per turn to save).
+        for (n, in_loop) in [(17, true), (1, false)] {
+            let mut m = parse(&eq_sites_module(n, in_loop, false));
+            assert!(!apply_at(&mut m, crate::OptLevel::O3), "n={n} in_loop={in_loop}");
+        }
+        // 17 equality sites and one ordering site in a loop: the equality
+        // sites stay calls, the ordering site keeps its full short ladder
+        // (its own count is 1), as without the equality sites.
+        let mut m = parse(&eq_sites_module(17, true, true));
+        assert!(apply_at(&mut m, crate::OptLevel::O3));
+        assert_eq!(count(&m, &|d| matches!(d, InstData::Call { .. })), 18, "17 capped equality calls plus the ordering fallback");
+        assert_eq!(count(&m, &|d| matches!(d, InstData::Unary { op: UnaryOp::Bswap, .. })), 8, "the ordering site keeps its short ladder");
+        // An ordering site and an equality site in one block of a loop: both
+        // expand (from the end of the block) and the result refines.
+        let mut src2 = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @two(i64, i64, i64, i64) -> i64 export {\n  ss0 = slot 16 align 1\n  ss1 = slot 16 align 1\nblock0(x: i64, y: i64, n: i64, k: i64):\n  a = stack_addr ss0\n  b = stack_addr ss1\n  store x, a\n  store x, a+8\n  store y, b\n  store x, b+8\n  z = iconst.i32 0\n  c0 = iconst.i64 0\n  jump block1(c0)\nblock1(it: i64):\n");
+        src2 += "  r0 = call @memcmp(a, b, n)\n  e0 = icmp ne r0, z\n  len = umin n, k\n  o = call @memcmp(a, b, len)\n  ow = sext.i64 o\n  ew = uext.i64 e0\n  res = iadd ew, ow\n";
+        src2 += "  i1 = iconst.i64 1\n  nx = iadd it, i1\n  more = icmp ult nx, i1\n  brif more, block1(nx), block2\nblock2:\n  return res\n}\n";
         let orig = parse(&src2);
         let mut opt = orig.clone();
         assert!(apply_at(&mut opt, crate::OptLevel::O3));
         let (oid, nid) = (orig.decls.func_by_name("two").unwrap(), opt.decls.func_by_name("two").unwrap());
+        let f = opt.body(nid).unwrap();
+        let n32 = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::I32, .. })).count();
+        assert_eq!(n32, 4, "the equality site expands (its `w4` windows)");
         for (x, y) in [(0u64, 0u64), (1, 0), (0x8000_0000_0000_0000, 0), (0x00ff, 0x01ff)] {
             for (n, k) in [(0u64, 0u64), (3, 3), (8, 16), (16, 9), (16, 16)] {
                 let args = [Val::u64(x), Val::u64(y), Val::u64(n), Val::u64(k)];
