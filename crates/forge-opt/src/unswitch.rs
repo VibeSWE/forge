@@ -248,6 +248,8 @@ fn matching_switches(f: &Function, blocks: &[Block], branch: Inst, edges: &[usiz
     }).collect()
 }
 
+// Wave29.partition_eq: start at the header and close over all successors
+// except the untaken edges of the specialized switches.
 fn reachable_arm(f: &Function, h: Block, in_loop: &BitSet, branch: Inst, repeats: &[Block], arm: usize) -> Vec<Block> {
     let mut seen = BitSet::new(f.blocks.len());
     let mut blocks = Vec::new();
@@ -382,7 +384,8 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 continue;
             }
             // A cold trap default (an invalid enum discriminant) must stay
-            // behind the original switch site, even on a zero-trip path.
+            // behind the original switch site, even on a zero-trip path
+            // (Wave29.premature_default_trap).
             if (0..num_edges(f, bt)).any(|e| {
                 let d = edge(f, bt, e).block;
                 d == h || (!in_loop.contains(d.index()) && !(partition && f.blocks[d.index()].cold

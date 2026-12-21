@@ -518,6 +518,30 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>, 
             break;
         }
     }
+    if late {
+        // Specialization alone drops the tag parameter. Charge the copy
+        // and every surviving successor, even if cleanup merged away h.
+        // Require fewer conditional dispatches with no net IR growth.
+        let cost = |g: &Function| {
+            let mut size = 0;
+            let mut branches = 0;
+            for &b in &g.layout {
+                size += g.block_insts(b).len();
+                if g.terminator(b).is_some_and(|t| matches!(g.inst(t), InstData::Brif { .. } | InstData::Switch { .. })) {
+                    branches += 1;
+                }
+            }
+            (size, branches)
+        };
+        let (old_size, old_branches) = cost(&backup);
+        let (size, branches) = cost(f);
+        if size <= old_size && branches < old_branches {
+            return Some(true);
+        }
+        *f = backup;
+        pipe_fast_mark_cfg_dirty();
+        return Some(false);
+    }
     let ana2 = crate::util::analyses_dom(f);
     let (cfg2, dt2) = (&ana2.cfg, ana2.dt());
     if !dt2.is_reachable(h) {
@@ -575,8 +599,19 @@ block7: cold
   trap 1
 }
 "#;
+        // An expensive header still loses its tag, but copying the live
+        // arithmetic costs more than the eliminated dispatch saves.
+        let mut work = String::new();
+        let mut last = "value".to_string();
+        for i in 0..10 {
+            work.push_str(&format!("  m{i} = imul {last}, seed\n  x{i} = bxor m{i}, n\n"));
+            last = format!("x{i}");
+        }
+        let expensive = src.replace("  done =", &(work + "  done ="))
+            .replace("iadd value, one", "iadd x9, one").replace("bxor value, seed", "bxor x9, seed");
         for (source, expected) in [
             (src.to_owned(), true),
+            (expensive, false),
             (src.replace("b = iconst.i64 4", "b = iconst.i64 5"), true),
             (src.replace("j2, flag, y", "j2, j2, y"), false),
             (src.replace("jump block1(j2, flag, y)", "brif seed, block1(j2, flag, y), block1(j2, z, y)"), false),

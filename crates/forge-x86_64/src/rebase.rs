@@ -20,7 +20,7 @@
 
 use forge_ir::*;
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 #[derive(Clone, Copy)]
 enum Base {
@@ -147,13 +147,16 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
             if displacement(o, c).is_none() {
                 ok[t.index()] = false;
             } else if let Base::Data(id) = base {
-                symbols.push((i, t, id, c));
+                symbols.push((i, t, id, c, a != t));
             }
         }
     }
-    // A lone lookup is usually already a good RIP-relative load. Only
-    // share a register for distinct offsets in the same natural loop.
-    let mut share = FxHashSet::default();
+    // A purely fixed-offset group can use RIP-relative addressing or
+    // short-lived bases. Keeping a base across calls in a field visitor
+    // costs spills. Require an indexed lookup (no RIP + index encoding)
+    // and distinct offsets in the same natural loop.
+    let mut share = FxHashMap::default();
+    let mut placement = FxHashMap::default();
     if symbols.len() >= 2 {
         let cfg = Cfg::compute(f);
         let dt = DomTree::compute(f, &cfg);
@@ -161,22 +164,56 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
         let mut groups = FxHashMap::default();
         let mut accesses = symbols.into_iter().peekable();
         for (b, i) in f.layout_insts() {
-            let Some((_, t, id, c)) = accesses.next_if(|s| s.0 == i) else { continue };
+            let Some((_, t, id, c, indexed)) = accesses.next_if(|s| s.0 == i) else { continue };
             let Some(l) = li.block_loop[b.index()] else { continue };
             if ok[t.index()] {
                 let group: &mut Vec<_> = groups.entry((id, l)).or_default();
-                group.push((t, c));
+                group.push((t, c, indexed));
             }
         }
-        for group in groups.values() {
-            if group.iter().any(|&(_, c)| c != group[0].1) {
-                share.extend(group.iter().map(|&(t, _)| t));
+        for ((id, _), group) in groups {
+            if group.iter().any(|&(_, _, indexed)| indexed) && group.iter().any(|&(_, c, _)| c != group[0].1) {
+                share.extend(group.iter().map(|&(t, _, _)| (t, id)));
+            }
+        }
+        // Wave29.placement_eq: the base must reach every rewritten use,
+        // including uses outside the qualifying loop. For an indexed
+        // access the add needs the base, possibly well before the load.
+        // Intersect dominators and remember the first use in that block.
+        if !share.is_empty() {
+            for (b, i) in f.layout_insts() {
+                let t = match *f.inst(i) {
+                    InstData::Binary { op: BinaryOp::Iadd, .. } => sum_of.get(&f.first_result(i)).copied(),
+                    _ => access(f.inst(i)).map(|(a, _)| f.resolve(a)),
+                };
+                let Some(&id) = t.and_then(|t| share.get(&t)) else { continue };
+                if !dt.is_reachable(b) {
+                    continue;
+                }
+                let (at, before) = placement.entry(id).or_insert((b, Some(i)));
+                while !dt.dominates(*at, b) {
+                    *at = dt.idom(*at)?;
+                    *before = None;
+                }
+                if *at == b && before.is_none() {
+                    *before = Some(i);
+                }
+            }
+            // Keep GOT materialization out of the loop but close to its
+            // uses. In a preheader insert immediately before the branch.
+            for (at, before) in placement.values_mut() {
+                if let Some(l) = li.block_loop[at.index()]
+                    && let Some(pre) = dt.idom(li.loops[l as usize].header)
+                {
+                    *at = pre;
+                    *before = None;
+                }
             }
         }
     }
     let plan = |t: Value| rebased(t).filter(|&(base, _)| ok[t.index()] && match base {
         Base::Reg(_) => true,
-        Base::Data(_) => share.contains(&t),
+        Base::Data(id) => share.contains_key(&t) && placement.contains_key(&id),
     });
     if !insts.iter().any(|&i| {
         access(f.inst(i)).is_some_and(|(a, _)| {
@@ -189,14 +226,16 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
     let mut g = func.clone();
     // Preserve the symbol and let normal lowering choose PC-relative vs
     // GOT. Only the load/store displacement carries the original addend.
-    let entry = f.entry_block()?;
     let mut bases = FxHashMap::default();
     let mut base_reg = |g: &mut Function, base: Base| match base {
         Base::Reg(v) => v,
         Base::Data(id) => *bases.entry(id).or_insert_with(|| {
             let sym = Symbol::Data(id);
             let i = g.make_inst(InstData::SymbolAddr { sym, offset: 0 }, &[Type::I64]);
-            g.blocks[entry.index()].insts.insert(0, i);
+            let (at, before) = placement[&id];
+            let insts = &mut g.blocks[at.index()].insts;
+            let pos = before.map_or_else(|| insts.len() - 1, |use_| insts.iter().position(|&j| j == use_).unwrap());
+            insts.insert(pos, i);
             g.first_result(i)
         }),
     };
@@ -283,6 +322,38 @@ block2:
 "#;
 
     #[test]
+    fn shared_base_dominates_the_add_and_stays_close_to_the_loop() {
+        let split = SYMBOLS.replace("  jump block1(z, z)", "  brif n, block3, block4
+block4:
+  return z
+block3:
+  jump block1(z, z)");
+        // Move only the indexed add before the preheader. Its load still
+        // belongs to the same loop as the other two accesses.
+        let early = split.replace("  s = symbol_addr @table+8\n", "")
+            .replace("  p = iadd s, i\n", "")
+            .replace("  brif n,", "  s = symbol_addr @table+8\n  p = iadd s, n\n  brif n,");
+        for (source, before_add) in [(split, false), (early, true)] {
+            let mut m = forge_ir::parse::parse_module(&source).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            m.bodies[id.index()] = rebase(m.body(id).unwrap());
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let (b, sym) = f.layout_insts().find(|&(_, i)| matches!(
+                f.inst(i), InstData::SymbolAddr { offset: 0, .. }
+            )).unwrap();
+            assert_eq!(Some(b) == f.entry_block(), before_add);
+            let insts = f.block_insts(b);
+            let next = insts[insts.iter().position(|&i| i == sym).unwrap() + 1];
+            if before_add {
+                assert!(matches!(f.inst(next), InstData::Binary { op: BinaryOp::Iadd, args } if args.contains(&f.first_result(sym))));
+            } else {
+                assert!(matches!(f.inst(next), InstData::Jump { .. }));
+            }
+        }
+    }
+
+    #[test]
     fn share_table_displacements_only_for_address_uses_that_fit() {
         let m = forge_ir::parse::parse_module(SYMBOLS).unwrap();
         let mut opt = m.clone();
@@ -292,10 +363,12 @@ block2:
         let f = opt.body(id).unwrap();
         let offsets: Vec<_> = f.layout_insts().filter_map(|(_, i)| access(f.inst(i)).map(|a| a.1)).collect();
         assert_eq!(offsets, [7, 3, 2]);
-        let base = f.first_result(f.block_insts(f.entry_block().unwrap())[0]);
+        let pre = f.block_insts(f.entry_block().unwrap());
+        let base = f.first_result(pre[pre.len() - 2]);
         assert!(matches!(f.value_inst_data(base), Some(InstData::SymbolAddr { offset: 0, .. })));
         assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, args } if args.contains(&base))));
         for neg in [
+            SYMBOLS.replace("  p = iadd s, i\n", "").replace("load.i8 p-1", "load.i8 s-1"),
             SYMBOLS.replace("@table+2", "@other+2"),
             SYMBOLS.replace("@table+2", "@table+8"),
             SYMBOLS.replace("store x, t", "store s, t"),
