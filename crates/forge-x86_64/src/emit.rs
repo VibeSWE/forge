@@ -14378,7 +14378,9 @@ impl Emitter<'_> {
                 // `rd` and `mt` are early defs: the allocator never gives them
                 // the register of an input or of each other, which is what
                 // keeps the gather from `#UD`.
-                assert!(d != i && d != t && i != t, "{}: destination, index and mask must differ", op.name());
+                // `copy(d, s)` comes first, so `rd` must not hold the mask
+                // that `copy(t, m)` reads next.
+                assert!(d != i && d != t && i != t && d != m, "{}: destination, index and mask must differ", op.name());
                 let dst_wide = op.dst_wide(wide);
                 let copy = |me: &mut Self, d: u8, s: u8| {
                     if dst_wide { me.vmovaps256(d, s) } else { me.movaps(d, s) }

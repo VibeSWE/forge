@@ -813,9 +813,16 @@ fn bswap_shuffle(lb: u8) -> [u8; 16] {
 /// bytes with lanes `l` and mask lanes `ml`: `(pd, int)` for
 /// `vmaskmovps`/`pd` (AVX, `f32`/`f64` lanes) or `vpmaskmovd`/`q` (AVX2,
 /// 32- or 64-bit integer and pointer lanes), `None` when the function lacks
-/// the feature or the operands do not fit one 16- or 32-byte register.
+/// the feature or the lanes do not fill one 16- or 32-byte register: the
+/// fourth lane of a padded three-lane vector is not a lane, and its mask is
+/// padding (`Wave32ExplicitSimd.masked_load_register_exact`).
 fn vex_maskmov_form(fx: &FunctionCx<'_, '_, '_>, l: &Lanes<'_>, ml: &Lanes<'_>, bytes: u64) -> Option<(bool, bool)> {
-    if !matches!(bytes, 16 | 32) || ml.ty.bits() != l.ty.bits() || (bytes == 32 && !v256_allowed()) {
+    if !matches!(bytes, 16 | 32)
+        || l.count * l.layout.size.bytes() != bytes
+        || ml.count != l.count
+        || ml.ty.bits() != l.ty.bits()
+        || (bytes == 32 && !v256_allowed())
+    {
         return None;
     }
     match l.ty {

@@ -2053,7 +2053,13 @@ pub(super) fn try_evex_generic<'tcx>(
             // Every mask lane is all ones or zero: its sign bit is the lane's bit.
             let mv = load_vec(fx, m, bits);
             let shape = VecShape::with_lane(int_ty(w), bits).expect("integer shape");
-            let k = fx.bcx.vbitmask(shape, mv);
+            let mut k = fx.bcx.vbitmask(shape, mv);
+            // The padding of a three-lane vector is not a lane: LLVM's mask
+            // for it is `0x7` too.
+            let (n, _) = vt.simd_size_and_type(fx.tcx);
+            if n < u64::from(bits / w) {
+                k = fx.bcx.band_imm(k, (1i64 << n) - 1);
+            }
             let kt = fx.bcx.ty(k);
             let x = load_vec(fx, v, bits);
             if load {
