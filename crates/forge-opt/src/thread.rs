@@ -57,9 +57,26 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let entry = f.entry_block();
     let has_params = f.layout.iter().any(|&b| Some(b) != entry && !f.blocks[b.index()].params.is_empty());
     let a = if has_params { branch_tail_dup(f) } else { false };
-    let b = eq_thread(f);
-    let c = merge_range_checks(f) | bit_tests(f);
-    let (d, e) = if has_params || a || b || c {
+    // Sink single-use constants before range-check merging so a constant defined
+    // in an upper-bound block (used only in the success arm) does not prevent
+    // `merge_range_checks` from folding on the first pass.
+    let mut use_block = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().use_block)).unwrap_or_default();
+    let sunk = sink_constants(f, &mut use_block);
+    // Keep total `merge_range_checks_once` rounds across `thread::run` capped at
+    // 8 (matching the pre-existing 4 + 4 bound).
+    let mut merge_budget = 8usize;
+    // Merge two-sided range checks (`x >= lo && x <= hi` -> `(x - lo) <=u hi - lo`)
+    // before `eq_thread` so range threading cannot split the shared failure edge
+    // of an unmerged range test (e.g. `b < 'A'` threading past `'a'..='z'` while
+    // `b > 'Z'` stays on `'a'..='z'`).
+    let m0 = merge_range_checks_budget(f, &mut merge_budget);
+    // Reuse `use_block` directly when `m0` made no edits (zero redundant scan).
+    let (b, sunk2) = eq_thread_inner(f, if m0 { None } else { Some(&use_block) });
+    if use_block.capacity() <= 1 << 16 {
+        let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().use_block = use_block);
+    }
+    let c = (if b || sunk2 { merge_range_checks_budget(f, &mut merge_budget) } else { false }) | bit_tests(f);
+    let (d, e) = if has_params || a || m0 || b || c {
         let has_p = f.layout.iter().any(|&blk| Some(blk) != f.entry_block() && !f.blocks[blk.index()].params.is_empty());
         if has_p {
             let d = fold_param_compares(f) | sink_ord_compares(f) | sink_param_truncs(f);
@@ -74,19 +91,19 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let f_dup = dup_correlated_join(f);
     // Threading a `None` edge past a niche test leaves tests of one value in
     // a row (`x != '\''` then `x == '='`).
-    if e || f_dup {
+    let m_end = if e || f_dup {
         if crate::cfg_simplify::remove_trivial_params(f) {
             f.resolve_all_aliases();
         }
-        if e {
-            merge_range_checks(f);
-        }
-    }
-    if a | b | c | d | e | f_dup {
+        merge_range_checks_budget(f, &mut merge_budget)
+    } else {
+        false
+    };
+    if a | m0 | b | c | d | e | f_dup | m_end {
         fold_constants(f);
     }
     let g = ord_switch_dup(f);
-    a | b | c | d | e | f_dup | g
+    a | sunk | sunk2 | m0 | b | c | d | e | f_dup | m_end | g
 }
 
 /// A block that holds nothing but a `switch` on its only param is taken
@@ -711,9 +728,17 @@ fn cc_range(cc: IntCC, k: u128, ty: Type, want: bool) -> Option<(bool, u128, u12
 /// b: brif (x ule 55), ok, fail   =>     brif (d ule 7), ok, fail
 /// ```
 pub fn merge_range_checks(f: &mut Function) -> bool {
-    // A merged test can merge with the one above it: a few rounds.
+    let mut budget = 4;
+    merge_range_checks_budget(f, &mut budget)
+}
+
+fn merge_range_checks_budget(f: &mut Function, budget: &mut usize) -> bool {
+    // A merged test can merge with the one above it: up to 4 rounds per call,
+    // bounded by the caller's remaining round budget.
+    let rounds = (*budget).min(4);
     let mut changed = false;
-    for _ in 0..4 {
+    for _ in 0..rounds {
+        *budget -= 1;
         if !merge_range_checks_once(f) {
             break;
         }
@@ -724,11 +749,12 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
 
 /// True if `n` is known to satisfy `0 <=u n <=u signed_max_bits(bound_ty)` on
 /// entry to block `at`, either statically (`umax_of`) or from a dominating
-/// branch edge.
+/// branch edge in the pre-edit snapshot `(cfg, dt, brifs)`.
 fn nonneg_at(
     f: &Function,
     cfg: &forge_ir::analysis::Cfg,
     dt: &forge_ir::analysis::DomTree,
+    brifs: &[Option<(Value, Block, Block)>],
     at: Block,
     n: Value,
     bound_ty: Type,
@@ -748,12 +774,17 @@ fn nonneg_at(
     for _ in 0..64 {
         let Some(p) = dt.idom(cur) else { break };
         if cfg.preds(cur) == [p]
-            && let Some(t) = f.terminator(p)
-            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
-            && then_dest.block != else_dest.block
-            && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+            && let Some((cond, th, el)) = brifs[p.index()]
+            && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond)
         {
-            let cc = if then_dest.block == cur { cc } else { cc.inverse() };
+            let cc = if th == cur {
+                cc
+            } else if el == cur {
+                cc.inverse()
+            } else {
+                cur = p;
+                continue;
+            };
             let (x, y) = (f.resolve(x), f.resolve(y));
             let proves = |lhs: Value, c: IntCC, rhs: Value| -> bool {
                 if lhs != n {
@@ -792,9 +823,14 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
         }
     };
     let mut changed = false;
-    // Both analyses describe the original graph. Initialize each at its first
-    // qualifying pair, before the first edit, and reuse it for the round.
-    let mut ana = None;
+    // Snapshot analyses and original `Brif` edges of the pre-edit graph at the
+    // first qualifying pair so in-place terminator rewrites later in the round
+    // never desynchronize `nonneg_at` from `cfg`/`dt`.
+    struct MergeAna {
+        ana: std::rc::Rc<crate::util::Analyses>,
+        brifs: Vec<Option<(Value, Block, Block)>>,
+    }
+    let mut ana: Option<MergeAna> = None;
     let mut dead: Vec<Block> = Vec::new();
     // Replaced conditions, with the block that tested them.
     let mut stale: Vec<(Block, Value)> = Vec::new();
@@ -867,8 +903,20 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
             } else if !ins.iter().all(|&i| i == tb || matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. })) {
                 continue;
             }
-            let ana_ref = ana.get_or_insert_with(|| crate::util::analyses_dom(f));
-            if ana_ref.cfg.preds(b) != [a] {
+            let ana_ref = ana.get_or_insert_with(|| {
+                let ana = crate::util::analyses_dom(f);
+                let mut brifs = vec![None; f.blocks.len()];
+                for &blk in &f.layout {
+                    if let Some(t) = f.terminator(blk)
+                        && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+                        && then_dest.block != else_dest.block
+                    {
+                        brifs[blk.index()] = Some((f.resolve(cond), then_dest.block, else_dest.block));
+                    }
+                }
+                MergeAna { ana, brifs }
+            });
+            if ana_ref.ana.cfg.preds(b) != [a] {
                 continue;
             }
             let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
@@ -915,7 +963,7 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
                             continue;
                         }
                     }
-                    if !nonneg_at(f, &ana_ref.cfg, ana_ref.dt(), a, m.n, m.bound_ty) {
+                    if !nonneg_at(f, &ana_ref.ana.cfg, ana_ref.ana.dt(), &ana_ref.brifs, a, m.n, m.bound_ty) {
                         continue;
                     }
                     let hoist: SmallVec<[Inst; 6]> = ins
@@ -1194,8 +1242,8 @@ fn used_outside(f: &Function) -> UsedOutside {
 const UNUSED_BLOCK: u32 = u32::MAX;
 
 /// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
-/// block to the start of that block.
-fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
+/// block to the start of that block. Returns `true` if any constant moved.
+fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) -> bool {
     // Per value: the one block using it, `MANY` for several, `UNUSED_BLOCK`.
     const MANY: u32 = u32::MAX - 1;
     let resolved = crate::util::pipe_operands_resolved(f);
@@ -1280,10 +1328,12 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
             moves.push((b, i, Block(u)));
         }
     }
+    let moved = !moves.is_empty();
     for (b, i, u) in moves {
         f.blocks[b.index()].insts.retain(|&x| x != i);
         f.blocks[u.index()].insts.insert(0, i);
     }
+    moved
 }
 
 /// An exact subset of `0..=max` represented as a circular inclusive interval
@@ -1621,9 +1671,22 @@ fn range_facts_from_brif(f: &Function, guard: Value, truth: bool) -> SmallVec<[(
 /// params, and its local results are not used outside `b` nor forwarded as
 /// target args.
 pub fn eq_thread(f: &mut Function) -> bool {
+    // Report constant sinking too: it can unlock a later merge.
+    let (threaded, sunk) = eq_thread_inner(f, None);
+    threaded || sunk
+}
+
+fn eq_thread_inner(f: &mut Function, precomputed_use_block: Option<&[u32]>) -> (bool, bool) {
     // Moving operand-free constants leaves the use blocks of every value unchanged.
-    let mut use_block = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().use_block)).unwrap_or_default();
-    sink_constants(f, &mut use_block);
+    let mut owned_use_block: Option<Vec<u32>> = None;
+    let (use_block, sunk): (&[u32], bool) = if let Some(ub) = precomputed_use_block {
+        (ub, false)
+    } else {
+        let mut ub = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().use_block)).unwrap_or_default();
+        let sunk = sink_constants(f, &mut ub);
+        let ub = owned_use_block.insert(ub);
+        (ub.as_slice(), sunk)
+    };
     let nb = f.blocks.len();
     let entry = f.entry_block();
     // Qualifying blocks: no params; only an optional `icmp` (plus optional
@@ -1707,11 +1770,13 @@ pub fn eq_thread(f: &mut Function) -> bool {
         }
         q[b.index()] = Some((cond, test, then_dest, else_dest));
     }
-    if use_block.capacity() <= 1 << 16 {
-        let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().use_block = use_block);
+    if let Some(ub) = owned_use_block
+        && ub.capacity() <= 1 << 16
+    {
+        let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().use_block = ub);
     }
     if q.is_empty() {
-        return false;
+        return (false, sunk);
     }
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
@@ -1911,7 +1976,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
         }
     }
     if edits.is_empty() {
-        return false;
+        return (false, sunk);
     }
     for (pt, e, dest) in edits {
         let vals: SmallVec<[Value; 4]> = f.list(dest.args).iter().copied().collect();
@@ -1919,7 +1984,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
         *edge_mut(f, pt, e) = bc;
     }
     remove_unreachable_blocks(f);
-    true
+    (true, sunk)
 }
 
 /// A block that holds nothing but `brif p` on one of its own params is
@@ -4904,6 +4969,266 @@ block5:
             let args = [Val::i8(cond), Val::i32(s1), Val::i32(s2)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
                 .unwrap_or_else(|e| panic!("cond={cond} s1={s1} s2={s2}: {e}"));
+        }
+    }
+
+    #[test]
+    fn byte_range_classifier_keeps_single_shifted_range_test_per_arm() {
+        // Exact `b64_val` shape from `rk-cel::value::decode_base64_into`:
+        // three two-sided byte range arms (`A..=Z`, `a..=z`, `0..=9`) followed
+        // by a switch on `+`/`/`. `jump_thread` (`thread::run`) must merge all
+        // three range arms into single shifted-unsigned `(b - lo) <=u span`
+        // tests rather than letting `eq_thread` split `b < 'A'` past `'a'..='z'`
+        // and leave two-sided `cmp 'A'` / `cmp 'Z'` compares behind.
+        let src = r#"
+func @b64_val(i8) -> i8 export {
+block0(v0: i8):
+  c65 = iconst.i8 65
+  ge_a = icmp uge v0, c65
+  brif ge_a, block10, block3
+block1:
+  z = iconst.i8 255
+  return z
+block2:
+  k191 = iconst.i8 191
+  r2 = iadd v0, k191
+  return r2
+block3:
+  c97 = iconst.i8 97
+  ge_la = icmp uge v0, c97
+  brif ge_la, block9, block5
+block4:
+  k185 = iconst.i8 185
+  r4 = iadd v0, k185
+  return r4
+block5:
+  c48 = iconst.i8 48
+  ge_0 = icmp uge v0, c48
+  brif ge_0, block8, block7
+block6:
+  k4 = iconst.i8 4
+  r6 = iadd v0, k4
+  return r6
+block7:
+  switch v0, block1 [43: block12, 47: block11]
+block8:
+  c57 = iconst.i8 57
+  le_9 = icmp ule v0, c57
+  brif le_9, block6, block7
+block9:
+  c122 = iconst.i8 122
+  le_lz = icmp ule v0, c122
+  brif le_lz, block4, block5
+block10:
+  c90 = iconst.i8 90
+  le_z = icmp ule v0, c90
+  brif le_z, block2, block3
+block11:
+  k63 = iconst.i8 63
+  return k63
+block12:
+  k62 = iconst.i8 62
+  return k62
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("b64_val").unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+
+        let f = opt.bodies[id.index()].as_ref().unwrap();
+        let mut live_icmps = 0usize;
+        let mut live_uge = 0usize;
+        let mut shifted_ules = 0usize;
+        for (_, i) in f.layout_insts() {
+            if let InstData::Icmp { cc, args: [a, b] } = *f.inst(i) {
+                live_icmps += 1;
+                if cc == IntCC::Uge {
+                    live_uge += 1;
+                }
+                if cc == IntCC::Ule
+                    && iconst_of(f, b).is_some()
+                    && matches!(f.value_inst_data(f.resolve(a)), Some(InstData::Binary { op: BinaryOp::Isub, .. }))
+                {
+                    shifted_ules += 1;
+                }
+            }
+        }
+        let ir = forge_ir::print::function_to_string(f, Some(&opt.decls));
+        assert_eq!(live_uge, 0, "two-sided `icmp uge` must not survive:\n{ir}");
+        assert_eq!(live_icmps, 3, "expected one icmp per range arm:\n{ir}");
+        assert_eq!(shifted_ules, 3, "expected 3 shifted-unsigned `(b - lo) <=u span` range tests:\n{ir}");
+
+        for byte in 0u8..=255 {
+            let args = [Val::i8(byte as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("byte={byte}: {e}"));
+        }
+
+        // Also verify `thread::run` still threads the JSON-escape high-byte fastpath
+        // (`b > 34 && b != 92` skips `b <= 31` directly to latch).
+        let json_src = r#"
+func @json_esc(i8) -> i64 export {
+block0(b: i8):
+  k34 = iconst.i8 34
+  hi = icmp ugt b, k34
+  brif hi, block1, block2
+block1:
+  k92 = iconst.i8 92
+  is_bs = icmp eq b, k92
+  brif is_bs, block4, block3
+block2:
+  k10 = iconst.i8 10
+  is_nl = icmp eq b, k10
+  brif is_nl, block4, block3
+block3:
+  k31 = iconst.i8 31
+  is_ctrl = icmp ule b, k31
+  brif is_ctrl, block5, block6
+block4:
+  r1 = iconst.i64 1
+  return r1
+block5:
+  r5 = iconst.i64 5
+  return r5
+block6:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        let jorig = parse_module(json_src).unwrap();
+        let jid = jorig.decls.func_by_name("json_esc").unwrap();
+        let mut jopt = jorig.clone();
+        let jcx = PassCtx { decls: &jopt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(jopt.bodies[jid.index()].as_mut().unwrap(), &jcx));
+        verify_module(&jopt).unwrap();
+        let jf = jopt.bodies[jid.index()].as_ref().unwrap();
+        let InstData::Brif { else_dest, .. } = *jf.inst(jf.terminator(Block(1)).unwrap()) else {
+            panic!("expected brif in block1");
+        };
+        assert_eq!(else_dest.block, Block(6), "hi-path `b > 34 && b != 92` must thread past `b <= 31` to block6");
+        for byte in 0u8..=255 {
+            let args = [Val::i8(byte as i8)];
+            check_refines(&run_outcome(&jorig, jid, &args, 100), &run_outcome(&jopt, jid, &args, 100))
+                .unwrap_or_else(|e| panic!("json byte={byte}: {e}"));
+        }
+    }
+
+    #[test]
+    fn merge_range_checks_nonneg_at_does_not_read_stale_rewritten_brif() {
+        // Repro for stale-CFG bug in `merge_range_checks_once` / `nonneg_at`:
+        // merging `x >=s 0 && x <s n` rewrites block1's terminator from
+        // `brif (x >=s 0), block2, block6` to `brif (x ult n), block3, block6`.
+        // When `nonneg_at` then walks the original DomTree for block3 (`y >=s 0 && uext.i32(y) <u n`),
+        // reading block1's rewritten terminator saw `then_dest (block3) != cur (block2)` and
+        // falsely inverted `x ult n` into `x uge n`, proving `n <= umax(x) = 127`!
+        let src = r#"
+func @f(i32, i8, i8) -> i64 export {
+block0(seed: i32, w: i8, y: i8):
+  k127 = iconst.i32 127
+  x = band seed, k127
+  n = uext.i32 w
+  k1 = iconst.i32 1
+  c_eq = icmp eq x, k1
+  brif c_eq, block1, block6
+block1:
+  k0 = iconst.i32 0
+  c_x0 = icmp sge x, k0
+  brif c_x0, block2, block6
+block2:
+  c_xn = icmp slt x, n
+  brif c_xn, block3, block6
+block3:
+  k0_8 = iconst.i8 0
+  c_y0 = icmp sge y, k0_8
+  brif c_y0, block4, block6
+block4:
+  yu = uext.i32 y
+  c_yn = icmp ult yu, n
+  brif c_yn, block5, block6
+block5:
+  one = iconst.i64 1
+  return one
+block6:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        run(opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        // Exact reviewer counterexample: (seed=1, w=200, y=150) must return 0 (y=-106i8 < 0).
+        let cases = [
+            (1i32, 200u8, 150u8),
+            (1, 200, 127),
+            (1, 200, 0),
+            (1, 100, 50),
+            (1, 100, 150),
+            (1, 1, 0),
+            (0, 200, 150),
+        ];
+        for (seed, w, y) in cases {
+            let args = [Val::i32(seed), Val::i8(w as i8), Val::i8(y as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("seed={seed} w={w} y={y}: {e}"));
+        }
+    }
+
+    #[test]
+    fn thread_run_merges_range_unlocked_by_sink_constants_in_single_pass() {
+        // Upper-bound block defines a constant only used by the success arm.
+        // `sink_constants` moves that constant out of `block1` into `block2`,
+        // unlocking `merge_range_checks` in the *same* `thread::run` call (no
+        // missed merge and no false `false` fixpoint return).
+        let src = r#"
+func @f(i8) -> i64 export {
+block0(x: i8):
+  k48 = iconst.i8 48
+  c1 = icmp uge x, k48
+  brif c1, block1, block3
+block1:
+  k_ok = iconst.i64 7
+  k57 = iconst.i8 57
+  c2 = icmp ule x, k57
+  brif c2, block2, block3
+block2:
+  return k_ok
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        // The public `eq_thread` must report the sinking edit as a change.
+        let mut sunk_only = orig.clone();
+        assert!(
+            eq_thread(sunk_only.bodies[id.index()].as_mut().unwrap()),
+            "eq_thread must report a change when it only sinks constants"
+        );
+        verify_module(&sunk_only).unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(
+            run(opt.bodies[id.index()].as_mut().unwrap(), &cx),
+            "thread::run must report a change and fold on the first pass"
+        );
+        verify_module(&opt).unwrap();
+        let f = opt.bodies[id.index()].as_ref().unwrap();
+        let live_icmps = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { .. })).count();
+        assert_eq!(live_icmps, 1, "expected merged single range test:\n{}", forge_ir::print::function_to_string(f, Some(&opt.decls)));
+        for byte in 0u8..=255 {
+            let args = [Val::i8(byte as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100))
+                .unwrap_or_else(|e| panic!("byte={byte}: {e}"));
         }
     }
 }
