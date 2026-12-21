@@ -129,20 +129,25 @@ fn tag_at(tags: &[u32], idx: usize) -> u32 {
     tags.get(idx).copied().unwrap_or(0)
 }
 
+/// A relocation with the target that may fold left out (it is compared by
+/// class later). A defined function becomes `INVALID`, which no import has:
+/// the signatures skip imports, so an import that looked like a definition
+/// could trade places with one.
 #[inline]
 fn norm_func_reloc(slot: &[u32], mut r: forge_codegen::Reloc) -> forge_codegen::Reloc {
     r.target = match r.target {
-        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => RelocTarget::Func(FuncId(0)),
+        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => RelocTarget::Func(FuncId::INVALID),
         RelocTarget::Data(_) => RelocTarget::Data(DataId(0)),
         t => t,
     };
     r
 }
 
+/// [`norm_func_reloc`] for the relocations of a data object.
 #[inline]
 fn norm_data_reloc(slot: &[u32], mut r: forge_ir::DataReloc) -> forge_ir::DataReloc {
     r.target = match r.target {
-        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => IrSymbol::Func(FuncId(0)),
+        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => IrSymbol::Func(FuncId::INVALID),
         IrSymbol::Data(_) => IrSymbol::Data(DataId(0)),
         t => t,
     };
@@ -769,6 +774,45 @@ mod tests {
         assert_eq!(fcanon, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6]);
     }
 
+    /// An import that is the module's first function must not look like a
+    /// defined one: these two name `ext` and `g` in opposite order.
+    #[test]
+    fn swapped_import_and_definition_do_not_fold() {
+        let ir = r#"
+decl @ext() import
+func @g() local {
+block0:
+  return
+}
+func @ab() local {
+block0:
+  return
+}
+func @ba() local {
+block0:
+  return
+}
+data @__forge_alloc.0 local rodata align 8 zero 16 reloc 0 @ext reloc 8 @g
+data @__forge_alloc.1 local rodata align 8 zero 16 reloc 0 @g reloc 8 @ext
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        assert_eq!(d.func_by_name("ext"), Some(FuncId(0)));
+        // `bl first; bl second; ret`.
+        let two = |name: &str, targets: [&str; 2]| {
+            let (id, mut cf) = calls(d, name, targets[0], 0);
+            cf.code = [0x9400_0000u32, 0x9400_0000, 0xD65F_03C0].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut second = cf.relocs[0];
+            (second.offset, second.target) = (4, RelocTarget::Func(d.func_by_name(targets[1]).unwrap()));
+            cf.relocs.push(second);
+            (id, cf)
+        };
+        let funcs = vec![calls(d, "g", "g", 1), two("ab", ["ext", "g"]), two("ba", ["g", "ext"])];
+        let (fcanon, dcanon) = fold_identical(d, &funcs, true);
+        assert_eq!(fcanon, [0, 1, 2]);
+        assert_eq!(dcanon, [0, 1]);
+    }
+
     #[test]
     fn alignment_agnostic_and_hot_cold_unified_folding() {
         let ir = r#"
@@ -898,6 +942,39 @@ block0:
         d.bytes = bytes;
         d.relocs = relocs;
         id
+    }
+
+    /// `ext; g` and `g; ext` differ whichever id the import has, in the
+    /// serial, parallel and fallback foldings alike.
+    #[test]
+    fn swapped_import_and_definition_do_not_fold_on_any_path() {
+        for pad in [0, 1] {
+            let mut decls = ModuleDecls::default();
+            for i in 0..pad {
+                decls.declare_func(&format!("pad{i}"), empty_sig(), Linkage::Import);
+            }
+            let ext = decls.declare_func("ext", empty_sig(), Linkage::Import);
+            let g = decls.declare_func("g", empty_sig(), Linkage::Local);
+            let two = |x: FuncId, y: FuncId| {
+                let mut cf = call_cf(x, 0);
+                cf.code = [0x9400_0000u32, 0x9400_0000, 0xD65F_03C0].iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut second = cf.relocs[0];
+                (second.offset, second.target) = (4, RelocTarget::Func(y));
+                cf.relocs.push(second);
+                cf
+            };
+            // The third repeats the first: folding still works.
+            let mut funcs = vec![(g, call_cf(g, 1))];
+            for (i, (x, y)) in [(ext, g), (g, ext), (ext, g)].into_iter().enumerate() {
+                funcs.push((decls.declare_func(&format!("f{i}"), empty_sig(), Linkage::Local), two(x, y)));
+                let reloc = |offset, f| forge_ir::DataReloc { offset, target: IrSymbol::Func(f), addend: 0 };
+                add_anon_data(&mut decls, i, vec![0; 16], vec![reloc(0, x), reloc(8, y)]);
+            }
+            let want = (vec![0, 1, 2, 1], vec![0, 1, 0]);
+            assert_eq!(assert_serial_parallel_parity(&decls, &funcs, &[], &[]), want, "import id {pad}");
+            let (slot, f_ok, d_ok) = build_inputs(&decls, &funcs);
+            assert_eq!(fixed_point(&decls, &funcs, &slot, &f_ok, &d_ok, &[], &[]), want, "import id {pad}, fallback");
+        }
     }
 
     #[test]

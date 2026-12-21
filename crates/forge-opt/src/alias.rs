@@ -3798,10 +3798,7 @@ impl AliasInfo {
     /// TLS symbol), in which case module-local data/TLS symbols may back
     /// `errno`.
     fn module_defines_errno(decls: &ModuleDecls) -> bool {
-        const ERRNO_FUNCS: [&str; 5] = ["__errno_location", "__error", "_errno", "___errno", "__errno"];
-        ERRNO_FUNCS
-            .iter()
-            .any(|name| decls.func_by_name(name).is_some_and(|id| decls.func(id).linkage.is_definition()))
+        decls.errno_accessors_defined() != 0
     }
 
     /// Whether `l` is proven not to alias libc's thread-local `errno` (`errnomem`):

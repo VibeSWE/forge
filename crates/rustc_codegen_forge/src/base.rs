@@ -1217,7 +1217,9 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
 /// Records what rustc guarantees about the memory behind each pointer
 /// parameter, see [`crate::abi::PointerFacts`]. The `ro_args` pass flags
 /// loads through the readonly ones `readonly notrap scoped` (also after
-/// inlining), so LICM can hoist them, e.g. a sort pivot.
+/// inlining), so LICM can hoist them, e.g. a sort pivot. An `ro_args` entry
+/// may cover 0 bytes (`&[T]`): the memory stays unchanged, but no load is
+/// known not to trap.
 fn mark_pointer_params<'tcx>(
     tcx: TyCtxt<'tcx>,
     func: &mut forge_ir::Function,

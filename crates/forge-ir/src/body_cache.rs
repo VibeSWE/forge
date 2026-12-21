@@ -735,7 +735,7 @@ impl FunctionCache {
         // Module-wide settings only: the declarations a body depends on are
         // in its own key (see `key`), named by symbol, not by position.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v10");
+        common.update(b"forge-fn-cache-v11");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(128);
@@ -768,6 +768,11 @@ impl FunctionCache {
             // Every wasm feature (`simd128` is also bit 5 of the flags): a
             // body optimized for one set is not another set's.
             w.u8(d.wasm_features.bits());
+            // The one fact a pass looks up by a name the body need not
+            // mention (`forge_opt::alias`): whether `errno` can be one of
+            // the module's own objects, which decides if a call of `logf`
+            // may write them.
+            w.u8(d.errno_accessors_defined());
         }
         common.update(blake3::hash(&common_buf).as_bytes());
         let funcs = (0..d.funcs.len()).map(|_| OnceLock::new()).collect();
@@ -1965,6 +1970,18 @@ mod tests {
             if name.starts_with("personality") {
                 assert!(personality.replace(k.digest) != Some(k.digest), "{name} must change the personality key");
             }
+        }
+        // Each `errno` accessor by name, only when the module defines it.
+        let mut keys = vec![base.digest];
+        for name in crate::ERRNO_ACCESSORS {
+            let mut defines = m.clone();
+            defines.decls.funcs[9].name = name.into();
+            defines.decls.rebuild_indices();
+            let k = key(&open(&defines), &defines);
+            assert!(!keys.contains(&k.digest), "defining {name} must change the body key");
+            keys.push(k.digest);
+            defines.decls.funcs[9].linkage = Linkage::Import;
+            assert_eq!(base, key(&open(&defines), &defines), "importing {name} says nothing about the module");
         }
         // The personality routine by name and declaration, not by id.
         let mut moved = m.clone();

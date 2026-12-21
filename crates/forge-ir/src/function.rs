@@ -203,7 +203,9 @@ pub struct Function {
     pub switches: Vec<SwitchData>,
     /// Entry params (by index) pointing to memory that stays unchanged and
     /// dereferenceable for this many bytes while the function runs (`&T`
-    /// arguments with T free of interior mutability).
+    /// arguments with T free of interior mutability). 0 bytes is allowed
+    /// (`&[T]`: the type does not say how long it is) and promises only that
+    /// the memory stays unchanged.
     pub ro_args: Vec<(u32, u32)>,
     /// Entry params that are `noalias` pointers (`&mut T`, `&T` of a
     /// `Freeze` type, `Box<T>`, and the data pointers of such slices): while

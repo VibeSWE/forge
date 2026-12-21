@@ -14407,6 +14407,69 @@ block0(x: i64, y: i64):
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whether a call of `logf` may write `ERRNO` depends on the module
+    /// defining an `errno` accessor, which `f` does not name: a cached `f`
+    /// must not outlive a definition added or removed elsewhere.
+    #[test]
+    fn body_cache_misses_when_the_module_starts_or_stops_defining_errno() {
+        use forge_ir::body_cache::{BodyCacheOptions, with_body_cache_opts};
+        let user = "data @ERRNO export data align 4 zero 4
+decl @logf(f32) -> f32 import nounwind
+decl @sink(f32) -> i32 import nounwind
+func @f(f32) -> i32 export {
+block0(x: f32):
+  ep = symbol_addr @ERRNO
+  z = iconst.i32 0
+  store.i32 z, ep
+  y = call @logf(x)
+  r = load.i32 ep
+  t = call @sink(y)
+  s = iadd r, t
+  return s
+}
+";
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Accessor { No, Import, Define }
+        use Accessor::*;
+        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1 };
+        let dir = std::env::temp_dir().join(format!("forge-opt-body-cache-errno-{}", std::process::id()));
+        for name in forge_ir::ERRNO_ACCESSORS {
+            let build = |accessor| {
+                let text = match accessor {
+                    No => user.to_string(),
+                    Import => format!("{user}decl @{name}() -> i64 import\n"),
+                    Define => format!("{user}func @{name}() -> i64 export {{\nblock0:\n  g = symbol_addr @ERRNO\n  return g\n}}\n"),
+                };
+                let mut m = parse_module(&text).unwrap();
+                verify_module(&m).unwrap();
+                m.decls.whole_program = true;
+                m
+            };
+            let fresh = |accessor| {
+                let mut m = build(accessor);
+                optimize_module_with_inlining(&mut m, OptLevel::O3);
+                m.to_string()
+            };
+            for (first, then) in [(No, Define), (Define, No), (No, Import)] {
+                let _ = std::fs::remove_dir_all(&dir);
+                let cached = |accessor| {
+                    let mut m = build(accessor);
+                    let path = Some(dir.join("m.bodies"));
+                    let ((), stats) = with_body_cache_opts(path, opts, || optimize_module_with_inlining(&mut m, OptLevel::O3));
+                    (m.to_string(), stats)
+                };
+                cached(first);
+                let (warm, stats) = cached(then);
+                assert_eq!(warm, fresh(then), "{name}: {first:?} then {then:?}");
+                assert_eq!(stats.bodies.hits > 0, then == Import, "{name}: {first:?} then {then:?}: {stats:?}");
+            }
+            // The fact is one the optimizer uses: only without a definition
+            // is the load of `ERRNO` the stored zero.
+            assert!(fresh(Define).contains("load.i32") && !fresh(No).contains("load.i32"), "{}", fresh(No));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A cross-crate walker (~100 instructions, a loop calling its callback
     /// argument) is copied into a caller that passes a known function at
     /// speed (`XCRATE_CALLBACK_LIMIT`): the callback then becomes a direct
