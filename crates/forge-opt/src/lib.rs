@@ -186,6 +186,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slice_cmp", run: slicecmp::run },
     Pass { name: "small_copy", run: smallcopy::run },
     Pass { name: "peel", run: peel::run },
+    Pass { name: "late_peel", run: peel::late },
     Pass { name: "guarded_args", run: guarded_args::run },
     Pass { name: "merge_steps", run: merge_steps::run },
     Pass { name: "scale_iv", run: scale_iv::run },
@@ -378,7 +379,7 @@ impl Requirement {
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
+            "deadloop" | "peel" | "late_peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
             | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "incl_range" | "countdown" | "promote" | "append_copy" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "scale_iv" => Self::Loop,
             "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
@@ -588,6 +589,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            // On a clean CFG, and before versioning: a peeled dispatch is gone
+            // from both copies of the loop, a versioned one from only one.
+            "late_peel",
             "deadloop",
             "loop_loads",
             "range_version",
@@ -688,6 +692,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Unrolling makes addresses constant only after the folds above;
             // promote the stack slots that became scalarizable.
             "sroa",
+            "cfg_simplify",
+            "late_peel",
             "instcombine",
             "licm",
             // After the loop passes, which look for the test in the header.
@@ -990,7 +996,7 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
 /// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
 /// call or one instruction).
-pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "pgo_switch_peel", "tail_dup"];
+pub const SIZE_SKIPPED: &[&str] = &["peel", "late_peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "pgo_switch_peel", "tail_dup"];
 
 /// [`pipeline_early`] or [`pipeline_late`] for a size level: without
 /// [`SIZE_SKIPPED`] when it is above 0.

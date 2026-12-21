@@ -1948,6 +1948,13 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             crate::imported_clean_mask(level, decls.unwind && body.has_invoke())
         };
+        // Consumers of an inlined comparator no longer have its reference
+        // bounds. Flatten the two return arms while those facts still hold.
+        let early_clean = if level == OptLevel::O3 && func_size == 0 && crate::ifconv::early_comparator(&mut body, &cx) {
+            0
+        } else {
+            early_clean
+        };
         if decls.func(fid).linkage != Linkage::Weak {
             let t0 = crate::options().time.then(Instant::now);
             let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
