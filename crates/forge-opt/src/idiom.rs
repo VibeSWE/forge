@@ -523,8 +523,10 @@ fn try_copy_bottom(f: &mut Function, cfg: &Cfg, h: Block) -> bool {
     let chain = [h];
     let lp = CopyLoop { chain: &chain, body, params, steps };
     let next_of = |v: Value| largs.iter().position(|&a| a == v);
-    // Stay while `i' != n`: `i'` the latch argument of a counter stepping by 1.
-    // Lean: `Wave29Copy.guard_exit_test_param`, `Wave29Copy.guard_exit_test_ult`.
+    // Stay while `i' != n`: `i'` the latch argument of a counter stepping by 1
+    // (one that counts bytes steps by the size, and `n - i0` is no trip count).
+    // Lean: `Wave29Copy.guard_exit_test_param`, `Wave29Copy.guard_exit_test_ult`,
+    // `Wave29Copy.guard_counter_step`.
     let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond)) else { return false };
     if !matches!((cc, stay_true), (IntCC::Ne, true) | (IntCC::Eq, false)) {
         return false;
@@ -2251,6 +2253,67 @@ block3(a: ptr, b: ptr):
         ] {
             assert!(src.contains(from), "{from}");
             kept(&src.replace(from, to));
+        }
+    }
+
+    /// `Wave29Copy.guard_counter_step`: a counter of bytes steps by the
+    /// element size and so do both addresses, but `n - i0` counts bytes, not
+    /// trips: the call would copy `size` times too much.
+    #[test]
+    fn a_counter_that_steps_by_the_element_size_keeps_the_loop() {
+        for size in [2u32, 4, 8] {
+            for restrict in [true, false] {
+                let bytes = bottom(size, restrict)
+                    .replace(&format!("sh = iconst.i64 {}", size.trailing_zeros()), "sh = iconst.i64 0")
+                    .replace("one = iconst.i64 1", &format!("one = iconst.i64 {size}"));
+                // The bound on either side of the test.
+                for test in ["icmp eq n, i2", "icmp eq i2, n"] {
+                    let src = bytes.replace("icmp eq n, i2", test);
+                    assert!(src.contains(test) && src.contains(&format!("one = iconst.i64 {size}")));
+                    kept(&src);
+                    // Only the step is in the way: by 1 it folds.
+                    copied(&bottom(size, restrict).replace("icmp eq n, i2", test), !restrict);
+                }
+            }
+        }
+    }
+
+    /// `memcpy` and `memmove` themselves, in a crate that is not
+    /// `no_builtins`: the call would be a call of the function it is in.
+    #[test]
+    fn a_memcpy_or_memmove_is_no_call_of_itself() {
+        let src = bottom(1, true);
+        for name in ["memcpy", "memmove"] {
+            kept(&src.replace("@copy", &format!("@{name}")));
+            copied(&src.replace("@copy", &format!("@{name}_bytes")), false);
+        }
+    }
+
+    /// 32-bit pointers (wasm32): `memory.copy` traps before it writes
+    /// anything, the loop at the element that is out of bounds, with those
+    /// before it stored. Both accesses must be known not to trap.
+    #[test]
+    fn ptr32_bottom_tested_copies_need_accesses_that_cannot_trap() {
+        for restrict in [true, false] {
+            let src = bottom32(2, restrict);
+            copied(&src, !restrict);
+            for access in ["load.i16 notrap", "store notrap"] {
+                assert!(src.contains(access));
+                kept(&src.replace(access, access.strip_suffix(" notrap").unwrap()));
+            }
+            kept(&src.replace(" notrap", ""));
+        }
+    }
+
+    /// The value stored must be the value loaded. (`run` looks for some copy
+    /// in the function first: the one after the loop gets it past that.)
+    #[test]
+    fn a_loop_that_changes_or_replaces_the_loaded_value_is_no_copy() {
+        let after = "  z = load.i64 dst\n  store z, dst+8\n  w = iadd i2, i";
+        let src = bottom(8, true).replace("  w = iadd i2, i", after);
+        copied(&src, false);
+        for to in ["y = iadd x, x\n  store y, to", "y = isub x, i\n  store y, to", "store i, to", "store n, to"] {
+            kept(&src.replace("store x, to", to));
         }
     }
 }

@@ -66,6 +66,8 @@ pub(crate) struct ModuleCx<'tcx> {
     target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
     /// Cached MIR cold-return analysis for imported functions, keyed by `DefId`.
     cold_return_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
+    /// Whether each crate whose code this CGU compiles is `#![no_builtins]`.
+    no_builtins_crates: FxHashMap<rustc_hir::def_id::CrateNum, bool>,
     /// Session-wide x86 AVX-family features (`-Ctarget-feature=+avx/+avx2/+fma`),
     /// if any, so `forge-x86_64` sees AVX/FMA even on functions without `#[target_feature]`.
     sess_x86_avx_feats: Option<Box<forge_ir::TargetFeatures>>,
@@ -154,7 +156,9 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
         // `memcpy` and friends may be what this crate defines (or call into
         // it): no pass may synthesize a call of one (what LLVM's
-        // `no-builtins` function attribute does for rustc).
+        // `no-builtins` function attribute does for rustc). Code of such a
+        // crate that this one instantiates or inlined sets it too
+        // ([`Self::note_no_builtins`]).
         module.decls.no_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
             || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins);
         module.decls.commute_float_nans = true;
@@ -219,6 +223,7 @@ impl<'tcx> ModuleCx<'tcx> {
             fp16_defs: FxHashMap::default(),
             target_feature_defs: FxHashMap::default(),
             cold_return_defs: FxHashMap::default(),
+            no_builtins_crates: FxHashMap::default(),
             sess_x86_avx_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
@@ -226,6 +231,34 @@ impl<'tcx> ModuleCx<'tcx> {
             explicit_fp16,
             stack_protector,
         }
+    }
+
+    /// Sets [`forge_ir::ModuleDecls::no_builtins`] when the body of
+    /// `instance` holds code of a `#![no_builtins]` crate. rustc marks the
+    /// functions of such a crate (`NO_BUILTINS`), and a generic or inline one
+    /// is compiled by the crate that uses it, whose own attributes say
+    /// nothing: its `memcpy` may well be a call of that generic.
+    ///
+    /// rustc's MIR inliner ignores the mark, so an inlined callee is no
+    /// instance of this CGU; its source scope still names it. The flag is the
+    /// module's, not the function's: the helpers of `core` such a function
+    /// loops with are not marked, and a merge or an inliner cannot lose it.
+    ///
+    /// Called for every body as it is generated, before the module has a
+    /// cache key or an optimizer.
+    fn note_no_builtins(&mut self, instance: Instance<'tcx>, mir: &Body<'tcx>) {
+        if self.module.decls.no_builtins {
+            return;
+        }
+        let tcx = self.tcx;
+        let inlined = mir.source_scopes.iter().filter_map(|scope| scope.inlined).map(|(callee, _)| callee);
+        self.module.decls.no_builtins = std::iter::once(instance).chain(inlined).any(|i| {
+            // (An attribute of the crate: one query per crate.)
+            *self
+                .no_builtins_crates
+                .entry(i.def_id().krate)
+                .or_insert_with(|| tcx.codegen_instance_attrs(i.def).flags.contains(CodegenFnAttrFlags::NO_BUILTINS))
+        });
     }
 
     pub fn reserve_mono_items(&mut self, count: usize) {
@@ -1119,6 +1152,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let tcx = mcx.tcx;
     let func_id = mcx.get_func(instance);
     let mir = tcx.instance_mir(instance.def);
+    mcx.note_no_builtins(instance, mir);
     let fn_abi = mcx.fn_abi(instance);
     let decl = mcx.module.decls.func(func_id);
 

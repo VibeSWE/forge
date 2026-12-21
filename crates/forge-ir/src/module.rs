@@ -781,7 +781,13 @@ pub struct ModuleDecls {
     /// pass turns a loop or stores into a `memcpy`, `memmove` or `memset`
     /// ([`InstData::MemOp`](crate::InstData::MemOp)), where the routine may
     /// be the function being optimized or call into it. When false (the
-    /// default) they may. Such a crate never enters LTO.
+    /// default) they may.
+    ///
+    /// Also set for a module of an ordinary crate that holds code of such a
+    /// crate (a generic it instantiates, a function rustc inlined). A
+    /// `no_builtins` library never enters LTO, but such a module does, and so
+    /// does a `no_builtins` executable: a merged module has the flag when any
+    /// of its parts has it.
     #[serde(skip)]
     pub no_builtins: bool,
     /// Floating-point `fadd` and `fmul` may commute their operands even when

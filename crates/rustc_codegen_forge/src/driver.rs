@@ -1725,6 +1725,7 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("debuginfo", |m| m.debuginfo = 4),
         ("decls.debug", |m| m.module.decls.debug = Some(Default::default())),
         ("decls.unwind", |m| m.module.decls.unwind = true),
+        ("decls.no_builtins", |m| m.module.decls.no_builtins = true),
         ("tls.shared", |m| m.opts.tls.shared = !m.opts.tls.shared),
         ("tls.local_definitions", |m| m.opts.tls.local_definitions = !m.opts.tls.local_definitions),
         ("tls.model", |m| m.opts.tls.model = TlsModel::InitialExec),

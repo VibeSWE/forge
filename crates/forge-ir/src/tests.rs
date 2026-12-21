@@ -717,6 +717,9 @@ fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
     m.decls.commute_float_nans = true;
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("commute_float_nans"));
     let mut m = parse_module(source).unwrap();
+    m.decls.no_builtins = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("no_builtins"));
+    let mut m = parse_module(source).unwrap();
     m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
     for (feature, name, _) in crate::WasmFeatures::ALL {

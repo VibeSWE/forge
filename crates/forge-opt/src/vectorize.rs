@@ -8497,6 +8497,25 @@ block0(skip: i64, n: i64):
         check_fold(&two, Type::I64, 4, |v, n| vec![v[..n as usize].iter().fold(5u64, |acc, &x| acc.wrapping_add(x)) ^ n as u64]);
     }
 
+    /// `Wave29Lcssa.liveout_must_be_latch_arg`: the last index (the header
+    /// param) read after the loop, or a temporary of the last trip, is no
+    /// latch argument, and the vector loop has no value for it. The sum and
+    /// the count in the same place are.
+    #[test]
+    fn bottom_tested_liveouts_that_are_no_latch_argument_stay_scalar() {
+        let base = fold_kernel(Type::I64, "iadd", 5);
+        let reading = |v: &str| {
+            let to = format!("brif done, block4, block2(i2, next)\nblock4:\n  w = bxor next, {v}\n  jump block3(w)");
+            let source = base.replace("brif done, block3(next), block2(i2, next)", &to);
+            assert_ne!(source, base);
+            vectorize_kernel(&source).2
+        };
+        assert!(reading("i2") && reading("next"));
+        for v in ["i", "off", "at"] {
+            assert!(!reading(v), "{v}");
+        }
+    }
+
     /// rustc's `slice.iter_mut().for_each(|x| *x += k)`.
     #[test]
     fn bottom_tested_store_loops_vectorize_and_refine() {
