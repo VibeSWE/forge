@@ -222,6 +222,13 @@ pub struct Function {
     /// `len <= isize::MAX / elem_bytes` and `elem_bytes > 0`.
     #[serde(skip)]
     pub ro_slices: Vec<(u32, u32, u32)>,
+    /// Value triples `(ptr_val, len_val, elem_bytes)` produced together by
+    /// loading an immutable primitive slice (`&[T]` or `&str`) from memory.
+    /// Valid only while both resolved values are `ValueDef::Result(Load)` in
+    /// the same block and no memory-writing/synchronizing/volatile/call
+    /// instruction executes on any path from those loads to the consumer.
+    #[serde(skip)]
+    pub ro_slice_loads: Vec<(Value, Value, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.
     pub emit_order: Vec<Block>,

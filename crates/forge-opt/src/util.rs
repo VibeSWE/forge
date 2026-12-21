@@ -1730,6 +1730,17 @@ pub(crate) fn drop_speculation_unsafe_flags(f: &mut Function, insts: &[Inst]) {
             *flags = flags.without(MemFlags::BOOL).without(MemFlags::ALIGN16);
         }
     }
+    if !f.ro_slice_loads.is_empty() {
+        let mut kept = std::mem::take(&mut f.ro_slice_loads);
+        kept.retain(|&(p, l, _)| {
+            let dead = |v: Value| {
+                let rv = f.resolve(v);
+                matches!(f.values[rv.index()].def, ValueDef::Result(i, 0) if insts.contains(&i))
+            };
+            !dead(p) && !dead(l)
+        });
+        f.ro_slice_loads = kept;
+    }
 }
 
 /// Give `inst` private copies of any pooled `ValueList`s and `SwitchData`

@@ -300,6 +300,24 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
         };
         g.insts.push(d);
     }
+    if !f.ro_slice_loads.is_empty() {
+        for &(p, l, elem) in &f.ro_slice_loads {
+            let rp = f.resolve(p);
+            let rl = f.resolve(l);
+            if rp != rl
+                && let ValueDef::Result(ip, 0) = f.values[rp.index()].def
+                && let ValueDef::Result(il, 0) = f.values[rl.index()].def
+                && matches!(f.insts[ip.index()], InstData::Load { .. })
+                && matches!(f.insts[il.index()], InstData::Load { .. })
+            {
+                let np = sc.vmap[rp.index()];
+                let nl = sc.vmap[rl.index()];
+                if np.is_valid() && nl.is_valid() && np != nl && !g.ro_slice_loads.contains(&(np, nl, elem)) {
+                    g.ro_slice_loads.push((np, nl, elem));
+                }
+            }
+        }
+    }
     if sc.bmap.capacity() <= 1 << 16 && sc.vmap.capacity() <= 1 << 16 && sc.smap.capacity() <= 1 << 16 && sc.sigmap.capacity() <= 1 << 16 {
         let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }

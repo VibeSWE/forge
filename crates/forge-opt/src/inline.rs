@@ -7055,6 +7055,24 @@ fn inline_call_ex(
             cache.commit(unwind.block);
         }
     }
+    if !callee.ro_slice_loads.is_empty() {
+        for &(p, l, elem) in &callee.ro_slice_loads {
+            let rp = callee.resolve(p);
+            let rl = callee.resolve(l);
+            if rp != rl
+                && let ValueDef::Result(ip, 0) = callee.values[rp.index()].def
+                && let ValueDef::Result(il, 0) = callee.values[rl.index()].def
+                && matches!(callee.insts[ip.index()], InstData::Load { .. })
+                && matches!(callee.insts[il.index()], InstData::Load { .. })
+            {
+                let np = vmap[rp.index()];
+                let nl = vmap[rl.index()];
+                if np.is_valid() && nl.is_valid() && np != nl && !f.ro_slice_loads.contains(&(np, nl, elem)) {
+                    f.ro_slice_loads.push((np, nl, elem));
+                }
+            }
+        }
+    }
     if [bmap.capacity(), vmap.capacity(), smap.capacity(), sigmap.capacity()].into_iter().all(|cap| cap <= 1 << 16) {
         let _ = INLINE_CLONE_SCRATCH.try_with(|s| *s.borrow_mut() = InlineCloneScratch { bmap, vmap, smap, sigmap });
     }

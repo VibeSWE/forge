@@ -164,8 +164,600 @@ fn fold_enumerate(f: &mut Function, h: Block, edges: &[(Inst, u32)]) -> Option<(
     Some(())
 }
 
+/// Collapse a tag-dispatched join feeding an immediate `Switch` on the tag:
+/// ```text
+///   pred_break -> join(c_break, v)
+///   pred_cont  -> join(c_cont, v2)
+///   join(tag, val):
+///     brif cond, sw_blk, exit(val)
+///   sw_blk:
+///     switch tag, trap [c_cont: back(val), c_break: exit(val)]
+/// ```
+/// Any incoming edge whose constant tag switches to the exact same `exit(args)`
+/// as `join`'s bypass edge jumps straight to `exit` without testing `cond`;
+/// when all remaining incoming edges supply one constant tag `c_only`, `join`
+/// bypasses `sw_blk` straight to `switch(c_only)` (and folds into a sole
+/// `Jump` predecessor when `join`'s params do not escape).
+///
+/// Verified in `wave29_lcp_scan_vec.lean` (`TaggedExitCollapse.break_redirect_exact`,
+/// `TaggedExitCollapse.single_const_collapse_exact`).
+fn collapse_tagged_exit_switch(f: &mut Function) -> bool {
+    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })) {
+        return false;
+    }
+    let mut any_changed = false;
+    for _ in 0..16 {
+        let Some(entry) = f.entry_block() else { break };
+        let ana = util::analyses_dom(f);
+        let inc = incoming_edges(f);
+        let iblock = util::inst_blocks(f);
+        let layout: Vec<Block> = f.layout.clone();
+        let mut round_changed = false;
+
+        'joins: for join in layout {
+            if join == entry || !ana.dt().is_reachable(join) {
+                continue;
+            }
+            let jparams: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(join));
+            if jparams.is_empty() || f.block_insts(join).len() != 1 {
+                continue;
+            }
+            let join_term = f.block_insts(join)[0];
+            let InstData::Brif { cond: _, then_dest, else_dest } = *f.inst(join_term) else {
+                continue;
+            };
+            if then_dest.block == else_dest.block {
+                continue;
+            }
+            for (sw_dest, ex_dest, sw_eidx) in [(then_dest, else_dest, 0usize), (else_dest, then_dest, 1usize)] {
+                if !sw_dest.args.is_empty() {
+                    continue;
+                }
+                let sw_blk = sw_dest.block;
+                let ex_blk = ex_dest.block;
+                if sw_blk == join
+                    || sw_blk == ex_blk
+                    || !ana.dt().is_reachable(sw_blk)
+                    || ana.cfg.preds(sw_blk) != [join]
+                    || !f.block_params(sw_blk).is_empty()
+                    || f.block_insts(sw_blk).len() != 1
+                {
+                    continue;
+                }
+                let sw_term = f.block_insts(sw_blk)[0];
+                let InstData::Switch { arg: sw_arg, table } = *f.inst(sw_term) else {
+                    continue;
+                };
+                let sw_arg_r = f.resolve(sw_arg);
+                let tag_ty = f.value_type(sw_arg_r);
+                if !tag_ty.is_int() || tag_ty.bits() > 64 {
+                    continue;
+                }
+                let tag_mask = util::mask(tag_ty, u128::MAX);
+                let Some(tag_idx) = jparams.iter().position(|&p| f.resolve(p) == sw_arg_r) else {
+                    continue;
+                };
+                let in_edges = &inc[join.index()];
+                if in_edges.is_empty()
+                    || in_edges.iter().any(|&(t, _)| {
+                        let pb = iblock[t.index()];
+                        pb == join
+                            || pb == sw_blk
+                            || !ana.dt().is_reachable(pb)
+                            || matches!(f.inst(t), InstData::Invoke { .. })
+                    })
+                {
+                    continue;
+                }
+                let ex_args: SmallVec<[Value; 8]> = f.list(ex_dest.args).iter().map(|&v| f.resolve(v)).collect();
+                let lookup_sw = |c: u128| -> (Block, SmallVec<[Value; 8]>) {
+                    let c = c & tag_mask;
+                    let sw = &f.switches[table.index()];
+                    let bc = sw.cases.iter().find(|&&(k, _)| u128::from(k) == c).map(|&(_, bc)| bc).unwrap_or(sw.default);
+                    let args = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
+                    (bc.block, args)
+                };
+
+                type InEdge = (Inst, u32, SmallVec<[Value; 8]>);
+                let mut redirect: SmallVec<[InEdge; 4]> = SmallVec::new();
+                let mut remain: SmallVec<[InEdge; 4]> = SmallVec::new();
+                let mut edges_ok = true;
+                for &(t, e) in in_edges {
+                    let bc = util::edge(f, t, e as usize);
+                    let in_args: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
+                    if in_args.len() != jparams.len() {
+                        edges_ok = false;
+                        break;
+                    }
+                    if let Some((_, c)) = util::iconst_of(f, in_args[tag_idx]) {
+                        let (sb, sa) = lookup_sw(c);
+                        if sb == ex_blk && sa == ex_args {
+                            redirect.push((t, e, in_args));
+                            continue;
+                        }
+                    }
+                    remain.push((t, e, in_args));
+                }
+                if !edges_ok {
+                    continue;
+                }
+
+                let single_const_sw = if !remain.is_empty() {
+                    let first_c = util::iconst_of(f, remain[0].2[tag_idx]).map(|(_, c)| c);
+                    if let Some(c0) = first_c
+                        && remain[1..].iter().all(|(_, _, a)| util::iconst_of(f, a[tag_idx]).is_some_and(|(_, c)| c == c0))
+                    {
+                        Some(lookup_sw(c0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if redirect.is_empty() && single_const_sw.is_none() {
+                    continue;
+                }
+
+                let jparams_r: SmallVec<[Value; 8]> = jparams.iter().map(|&p| f.resolve(p)).collect();
+                let subst_val = |f: &Function, v: Value, in_args: &[Value]| -> Value {
+                    let rv = f.resolve(v);
+                    if let Some(k) = jparams_r.iter().position(|&p| p == rv) {
+                        in_args[k]
+                    } else {
+                        rv
+                    }
+                };
+
+                for (t, e, in_args) in &redirect {
+                    let new_ex: SmallVec<[Value; 8]> = ex_args.iter().map(|&v| subst_val(f, v, in_args)).collect();
+                    let new_list = f.make_list(&new_ex);
+                    *util::edge_mut(f, *t, *e as usize) = BlockCall { block: ex_blk, args: new_list };
+                }
+
+                if let Some((target_blk, target_args)) = single_const_sw {
+                    let new_list = f.make_list(&target_args);
+                    *util::edge_mut(f, join_term, sw_eidx) = BlockCall { block: target_blk, args: new_list };
+
+                    // If `join` now has a single `Jump` predecessor and none of
+                    // `join`'s params are used directly outside `join`/`sw_blk`,
+                    // fold `join`'s `Brif` directly into that predecessor so
+                    // downstream loop-IV analysis sees the backedge immediately.
+                    if remain.len() == 1 && target_blk != join && ex_blk != join {
+                        let (pt, _, ref in_args) = remain[0];
+                        let pred_blk = iblock[pt.index()];
+                        if pred_blk != join && matches!(f.inst(pt), InstData::Jump { .. }) {
+                            let mut param_escapes = false;
+                            for &b in &f.layout {
+                                if b == join || b == sw_blk {
+                                    continue;
+                                }
+                                for &inst in f.block_insts(b) {
+                                    f.for_each_arg(inst, |v| {
+                                        let rv = f.resolve(v);
+                                        if jparams_r.contains(&rv) {
+                                            param_escapes = true;
+                                        }
+                                    });
+                                }
+                            }
+                            if !param_escapes {
+                                let InstData::Brif { cond: cur_c, then_dest: cur_t, else_dest: cur_e } = *f.inst(join_term) else {
+                                    unreachable!();
+                                };
+                                let new_cond = subst_val(f, cur_c, in_args);
+                                let new_targs: SmallVec<[Value; 8]> =
+                                    f.list(cur_t.args).iter().map(|&v| subst_val(f, v, in_args)).collect();
+                                let new_eargs: SmallVec<[Value; 8]> =
+                                    f.list(cur_e.args).iter().map(|&v| subst_val(f, v, in_args)).collect();
+                                let tl = f.make_list(&new_targs);
+                                let el = f.make_list(&new_eargs);
+                                *f.inst_mut(pt) = InstData::Brif {
+                                    cond: new_cond,
+                                    then_dest: BlockCall { block: cur_t.block, args: tl },
+                                    else_dest: BlockCall { block: cur_e.block, args: el },
+                                };
+                            }
+                        }
+                    }
+                }
+
+                util::remove_unreachable_blocks(f);
+                util::resolve_aliases(f);
+                any_changed = true;
+                round_changed = true;
+                break 'joins;
+            }
+        }
+        if !round_changed {
+            break;
+        }
+    }
+    any_changed
+}
+
+/// Fold a constant-sum countdown `take(n)` counter into the header's upper
+/// bound `umin(len, n)`:
+/// ```text
+///   pre:  brif n, h(0, n), exit(0)        pre:  bound = umin len, n
+///   h(i, rem):                                  brif n, h(0), exit(0)
+///     brif (i <u len), body, exit(i)  =>  h(i):
+///   body:                                       brif (i <u bound), body, exit(i)
+///     ...                                 body:
+///   latch:                                      ...
+///     brif (rem - 1), h(i + 1, rem - 1),  latch:
+///                     exit(i + 1)               jump h(i + 1)
+/// ```
+/// Requires `n != 0` on entry to `h`, pure header instructions, `i` starting at
+/// `0` stepping by `+1`, `rem` stepping by `-1` with no other uses, matching
+/// exit arguments, and no direct external uses of values defined in `h`.
+///
+/// Verified in `wave29_lcp_scan_vec.lean` (`TakeCountdownFold.refinement`).
+fn fold_take_countdown(f: &mut Function, cx: &PassCtx, h: Block, edges: &[(Inst, u32)]) -> Option<()> {
+    let entry = f.entry_block()?;
+    if h == entry || edges.len() != 2 {
+        return None;
+    }
+    let h_term = f.terminator(h)?;
+    let InstData::Brif { cond: h_cond, then_dest: h_then, else_dest: h_else } = *f.inst(h_term) else {
+        return None;
+    };
+    if h_then.block == h_else.block {
+        return None;
+    }
+    let h_insts = f.block_insts(h);
+    // Header must have only pure, total instructions so the extra header test
+    // when `n <= len` adds zero side effects or traps.
+    if !h_insts[..h_insts.len() - 1].iter().all(|&i| {
+        matches!(
+            f.inst(i),
+            InstData::Iconst { .. }
+                | InstData::Icmp { .. }
+                | InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Umin | BinaryOp::Umax,
+                    ..
+                }
+        )
+    }) {
+        return None;
+    }
+    let h_cmp = f.value_inst(f.resolve(h_cond))?;
+    if !h_insts.contains(&h_cmp) {
+        return None;
+    }
+    let InstData::Icmp { cc: h_cc, args: [hx, hy] } = *f.inst(h_cmp) else { return None };
+    let (hx, hy) = (f.resolve(hx), f.resolve(hy));
+
+    let a = util::analyses_loops(f);
+    let dt = a.dt();
+    let lp = a.li().loops.iter().find(|lp| lp.header == h)?;
+    let pre = dt.idom(h)?;
+    if lp.blocks.contains(&pre) || !dt.is_reachable(pre) {
+        return None;
+    }
+    let pre_term = f.terminator(pre)?;
+    if !matches!(f.inst(pre_term), InstData::Jump { .. } | InstData::Brif { .. }) {
+        return None;
+    }
+    let iblock = util::inst_blocks(f);
+    let &(entry_term, entry_eidx) = edges.iter().find(|&&(t, _)| iblock[t.index()] == pre)?;
+    let &(back_term, back_eidx) = edges.iter().find(|&&(t, _)| iblock[t.index()] != pre)?;
+    let latch = iblock[back_term.index()];
+    if !lp.blocks.contains(&latch) || !dt.is_reachable(latch) || !dt.dominates(h, latch) {
+        return None;
+    }
+    let InstData::Brif { cond: l_cond, then_dest: l_then, else_dest: l_else } = *f.inst(back_term) else {
+        return None;
+    };
+    if l_then.block == l_else.block {
+        return None;
+    }
+    let l_exit_bc = if back_eidx == 0 { l_else } else { l_then };
+
+    let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+    let entry_args: SmallVec<[Value; 8]> = f.list(util::edge(f, entry_term, entry_eidx as usize).args).iter().map(|&v| f.resolve(v)).collect();
+    let back_args: SmallVec<[Value; 8]> = f.list(util::edge(f, back_term, back_eidx as usize).args).iter().map(|&v| f.resolve(v)).collect();
+    if entry_args.len() != params.len() || back_args.len() != params.len() {
+        return None;
+    }
+
+    let val_dominates_pre = |v: Value| -> bool {
+        let rv = f.resolve(v);
+        match f.values[rv.index()].def {
+            ValueDef::Param(b, _) => dt.dominates(b, pre),
+            ValueDef::Result(i, _) => {
+                let db = iblock[i.index()];
+                db != Block::INVALID && dt.dominates(db, pre) && i != pre_term
+            }
+            ValueDef::Alias(_) => false,
+        }
+    };
+
+    // Identify `(idx_slot, len_val, len_is_rhs, body_blk, h_exit_bc)`.
+    let find_idx = |v: Value| params.iter().position(|&p| f.resolve(p) == v);
+    let (idx_slot, len_val, len_is_rhs, body_blk, h_exit_bc) = match h_cc {
+        IntCC::Ult => {
+            let slot = find_idx(hx)?;
+            (slot, hy, true, h_then.block, h_else)
+        }
+        IntCC::Ugt => {
+            let slot = find_idx(hy)?;
+            (slot, hx, false, h_then.block, h_else)
+        }
+        IntCC::Uge => {
+            let slot = find_idx(hx)?;
+            (slot, hy, true, h_else.block, h_then)
+        }
+        IntCC::Ule => {
+            let slot = find_idx(hy)?;
+            (slot, hx, false, h_else.block, h_then)
+        }
+        _ => return None,
+    };
+    if !lp.blocks.contains(&body_blk) || lp.blocks.contains(&h_exit_bc.block) || !val_dominates_pre(len_val) {
+        return None;
+    }
+    let idx = params[idx_slot];
+    let ty = f.value_type(idx);
+    if !ty.is_int() || ty.bits() > 64 || f.value_type(len_val) != ty {
+        return None;
+    }
+    // Unwrap a single-predecessor jump preheader (`pre(p0, p1): jump h(p0, p1)`)
+    // created by LICM so entry constants (`0`) and branch guards (`n != 0`) from
+    // `pre`'s unique predecessor remain visible.
+    let single_pred_edge = |blk: Block| -> Option<(Block, Inst, usize)> {
+        let &[pp] = a.cfg.preds(blk) else { return None };
+        if !dt.is_reachable(pp) {
+            return None;
+        }
+        let pt = f.terminator(pp)?;
+        match *f.inst(pt) {
+            InstData::Jump { dest } if dest.block == blk => Some((pp, pt, 0)),
+            InstData::Brif { then_dest, else_dest, .. } if then_dest.block != else_dest.block => {
+                if then_dest.block == blk {
+                    Some((pp, pt, 0))
+                } else if else_dest.block == blk {
+                    Some((pp, pt, 1))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let unwrap_pre_param = |v: Value| -> Option<(Value, Block, Inst, usize)> {
+        let rv = f.resolve(v);
+        let ValueDef::Param(pb, pk) = f.values[rv.index()].def else { return None };
+        if pb != pre {
+            return None;
+        }
+        let (pp, pt, pe) = single_pred_edge(pre)?;
+        let args = f.list(util::edge(f, pt, pe).args);
+        let &src = args.get(pk as usize)?;
+        Some((f.resolve(src), pp, pt, pe))
+    };
+
+    let idx_init = entry_args[idx_slot];
+    let idx_init_zero = util::iconst_of(f, idx_init).is_some_and(|(_, c)| c == 0)
+        || unwrap_pre_param(idx_init).is_some_and(|(src, _, _, _)| util::iconst_of(f, src).is_some_and(|(_, c)| c == 0));
+    if !idx_init_zero {
+        return None;
+    }
+    let idx_next = back_args[idx_slot];
+    if base_off(f, idx_next) != (idx, 1) {
+        return None;
+    }
+
+    // Check `n != 0` on the `pre -> h` entry edge (or on `pp -> pre` when `n`
+    // is a forwarding parameter of a single-predecessor preheader `pre`).
+    let brif_proves_nonzero = |term: Inst, eidx: usize, n: Value| -> bool {
+        let InstData::Brif { cond: pc, then_dest, else_dest } = *f.inst(term) else {
+            return false;
+        };
+        if then_dest.block == else_dest.block {
+            return false;
+        }
+        let pc = f.resolve(pc);
+        let side = eidx == 0;
+        if pc == n {
+            return side;
+        }
+        if let Some(&InstData::Icmp { cc, args: [ax, ay] }) = f.value_inst_data(pc) {
+            let (ax, ay) = (f.resolve(ax), f.resolve(ay));
+            let zero = |v: Value| util::iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+            return match (cc, side) {
+                (IntCC::Ne, true) | (IntCC::Eq, false) => (ax == n && zero(ay)) || (ay == n && zero(ax)),
+                (IntCC::Ugt, true) | (IntCC::Ule, false) => ax == n,
+                (IntCC::Ult, true) | (IntCC::Uge, false) => ay == n,
+                _ => false,
+            };
+        }
+        false
+    };
+    let nonzero_on_entry = |n: Value| -> bool {
+        if nonzero_in(f, &a, cx, n, pre) || brif_proves_nonzero(pre_term, entry_eidx as usize, n) {
+            return true;
+        }
+        if let Some((n_src, pp, pt, pe)) = unwrap_pre_param(n) {
+            return nonzero_in(f, &a, cx, n_src, pp) || brif_proves_nonzero(pt, pe, n_src);
+        }
+        false
+    };
+
+    // Match the `rem` countdown parameter.
+    let mut found_rem: Option<(usize, Value, Inst, Option<Inst>)> = None;
+    for rem_slot in 0..params.len() {
+        if rem_slot == idx_slot {
+            continue;
+        }
+        let rem = params[rem_slot];
+        if f.value_type(rem) != ty {
+            continue;
+        }
+        let n_val = entry_args[rem_slot];
+        if !val_dominates_pre(n_val) || !nonzero_on_entry(n_val) {
+            continue;
+        }
+        let rem_next = back_args[rem_slot];
+        let Some(rem_next_inst) = f.value_inst(rem_next) else { continue };
+        let is_dec = match *f.inst(rem_next_inst) {
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                let m1 = util::mask(ty, u128::MAX);
+                (f.resolve(x) == rem && util::iconst_of(f, y).is_some_and(|(_, k)| (k & m1) == m1))
+                    || (f.resolve(y) == rem && util::iconst_of(f, x).is_some_and(|(_, k)| (k & m1) == m1))
+            }
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                f.resolve(x) == rem && util::iconst_of(f, y).is_some_and(|(_, k)| k == 1)
+            }
+            _ => false,
+        };
+        if !is_dec {
+            continue;
+        }
+        // Check `latch` branches to `h` iff `rem_next != 0`.
+        let l_cond_r = f.resolve(l_cond);
+        let zero = |v: Value| util::iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+        let l_cond_inst = if l_cond_r == rem_next && back_eidx == 0 {
+            None
+        } else if let Some(ci) = f.value_inst(l_cond_r)
+            && let InstData::Icmp { cc, args: [ax, ay] } = *f.inst(ci)
+        {
+            let (ax, ay) = (f.resolve(ax), f.resolve(ay));
+            let matches_rem = (ax == rem_next && zero(ay)) || (ay == rem_next && zero(ax));
+            let ok = matches_rem
+                && ((cc == IntCC::Ne && back_eidx == 0) || (cc == IntCC::Eq && back_eidx == 1));
+            if !ok {
+                continue;
+            }
+            Some(ci)
+        } else {
+            continue;
+        };
+
+        // `rem` must only be used by `rem_next_inst`; `rem_next` only by
+        // `back_term` (and `l_cond_inst`, which itself is only used by `back_term`).
+        let mut rem_ok = true;
+        for &b in &f.layout {
+            for &inst in f.block_insts(b) {
+                f.for_each_arg(inst, |v| {
+                    let rv = f.resolve(v);
+                    if rv == rem && inst != rem_next_inst {
+                        rem_ok = false;
+                    }
+                    if rv == rem_next && inst != back_term && Some(inst) != l_cond_inst {
+                        rem_ok = false;
+                    }
+                    if l_cond_inst.is_some() && rv == l_cond_r && inst != back_term {
+                        rem_ok = false;
+                    }
+                });
+            }
+        }
+        if rem_ok {
+            found_rem = Some((rem_slot, n_val, rem_next_inst, l_cond_inst));
+            break;
+        }
+    }
+    let (rem_slot, n_val, rem_next_inst, l_cond_inst) = found_rem?;
+
+    // Check exact exit agreement between `h`'s exit edge and `latch`'s exit edge.
+    if l_exit_bc.block != h_exit_bc.block {
+        return None;
+    }
+    let h_exit_args: SmallVec<[Value; 8]> = f.list(h_exit_bc.args).iter().map(|&v| f.resolve(v)).collect();
+    let l_exit_args: SmallVec<[Value; 8]> = f.list(l_exit_bc.args).iter().map(|&v| f.resolve(v)).collect();
+    if h_exit_args.len() != l_exit_args.len() {
+        return None;
+    }
+    let same_expr = |x: Value, y: Value| -> bool {
+        if x == y {
+            return true;
+        }
+        let xt = f.value_type(x);
+        xt == f.value_type(y) && xt.is_int() && xt.bits() <= 64 && base_off(f, x) == base_off(f, y)
+    };
+    for (&ha, &la) in h_exit_args.iter().zip(&l_exit_args) {
+        let param_step = params
+            .iter()
+            .enumerate()
+            .any(|(m, &pm)| m != rem_slot && f.resolve(pm) == ha && same_expr(back_args[m], la));
+        if param_step {
+            continue;
+        }
+        let inv = same_expr(ha, la) && match f.values[ha.index()].def {
+            ValueDef::Param(b, _) => !lp.blocks.contains(&b),
+            ValueDef::Result(i, _) => !lp.blocks.contains(&iblock[i.index()]),
+            ValueDef::Alias(_) => false,
+        };
+        if !inv {
+            return None;
+        }
+    }
+
+    // No value defined in `h` (params or instruction results) may have a direct
+    // use outside `lp.blocks`: otherwise exiting via `h(idx + 1)` instead of
+    // `latch` would observe `idx + 1` instead of `idx`.
+    let mut h_defs: SmallVec<[Value; 16]> = SmallVec::new();
+    for &p in &params {
+        h_defs.push(f.resolve(p));
+    }
+    for &i in h_insts {
+        for r in f.inst_results(i) {
+            h_defs.push(f.resolve(r));
+        }
+    }
+    for &b in &f.layout {
+        if lp.blocks.contains(&b) {
+            continue;
+        }
+        for &inst in f.block_insts(b) {
+            let mut bad = false;
+            f.for_each_arg(inst, |v| {
+                let rv = f.resolve(v);
+                if h_defs.contains(&rv) {
+                    bad = true;
+                }
+            });
+            if bad {
+                return None;
+            }
+        }
+    }
+
+    // Emit `bound = umin(len_val, n_val)` before `pre_term`.
+    let (ui, bound) = util::make1(f, InstData::Binary { op: BinaryOp::Umin, args: [len_val, n_val] }, ty);
+    f.copy_loc(pre_term, ui);
+    let pos = f.block_insts(pre).len() - 1;
+    f.blocks[pre.index()].insts.insert(pos, ui);
+
+    // Update header compare to use `bound`.
+    let new_cmp_args = if len_is_rhs { [hx, bound] } else { [bound, hy] };
+    *f.inst_mut(h_cmp) = InstData::Icmp { cc: h_cc, args: new_cmp_args };
+
+    // Turn `latch`'s `Brif` into an unconditional `Jump h(...)` with a private arg list.
+    let old_back_list = util::edge(f, back_term, back_eidx as usize).args;
+    let copied_back = f.copy_list(old_back_list);
+    *f.inst_mut(back_term) = InstData::Jump { dest: BlockCall { block: h, args: copied_back } };
+
+    // Remove dead `l_cond_inst` and `rem_next_inst` before dropping `rem` from
+    // `h`'s block params so no instruction retains a dangling reference to `rem`.
+    if let Some(ci) = l_cond_inst {
+        let cb = iblock[ci.index()];
+        f.blocks[cb.index()].insts.retain(|&i| i != ci);
+    }
+    let rb = iblock[rem_next_inst.index()];
+    f.blocks[rb.index()].insts.retain(|&i| i != rem_next_inst);
+
+    // Remove `rem_slot` from `h` and both incoming edges.
+    let keep: SmallVec<[bool; 8]> = (0..params.len()).map(|k| k != rem_slot).collect();
+    let new_edges = [(entry_term, entry_eidx), (back_term, 0)];
+    remove_block_params(f, h, &keep, &new_edges);
+    util::resolve_aliases(f);
+    Some(())
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let mut changed = false;
+    let mut changed = collapse_tagged_exit_switch(f);
     let mut bi = 0;
     let mut inc = incoming_edges(f);
     while bi < f.layout.len() {
@@ -178,6 +770,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         if edges.len() == 2 && cx.decls.x86_64 && !f.ptr_32 && fold_enumerate(f, b, &edges).is_some() {
+            inc = incoming_edges(f);
+            changed = true;
+            continue;
+        }
+        if edges.len() == 2 && fold_take_countdown(f, cx, b, &edges).is_some() {
+            inc = incoming_edges(f);
             changed = true;
             continue;
         }
@@ -896,5 +1494,195 @@ block2:
         let f = rr(&m);
         assert_eq!(urems(f), 1);
         assert!(f.invoking_call(f.entry_block().unwrap()).is_some());
+    }
+
+    const ZIP_TAKE_WHILE_COUNT: &str = r#"
+func @lcp(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, len: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  m1 = iconst.i64 -1
+  brif n, block1(zero, zero, n), block7(zero)
+block1(count: i64, idx: i64, rem: i64):
+  ok = icmp ult idx, len
+  brif ok, block2, block7(count)
+block2:
+  idx1 = iadd idx, one
+  pa = iadd a, idx
+  pb = iadd b, idx
+  rem1 = iadd rem, m1
+  xa = load.i8 notrap aligned pa
+  xb = load.i8 notrap aligned pb
+  eq = icmp eq xa, xb
+  brif eq, block3, block4(one, count)
+block3:
+  count1 = iadd count, one
+  jump block4(zero, count1)
+block4(tag: i64, new_count: i64):
+  brif rem1, block5, block7(new_count)
+block5:
+  switch tag, block6 [0: block1(new_count, idx1, rem1), 1: block7(new_count)]
+block6: cold
+  trap 1
+block7(out: i64):
+  return out
+}"#;
+
+    #[test]
+    fn zip_take_while_count_collapses_to_single_iv_and_umin_bound() {
+        let orig = forge_ir::parse::parse_module(ZIP_TAKE_WHILE_COUNT).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("lcp").unwrap();
+        {
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(crate::run_pass("coiv", f, &cx));
+            assert!(!crate::run_pass("coiv", f, &cx));
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        assert_eq!(f.block_params(f.layout[1]).len(), 1, "expected 1 header param (idx):\n{f}");
+        assert!(
+            !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })),
+            "switch must be eliminated:\n{f}"
+        );
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Umin, .. })),
+            "expected umin(len, n) bound:\n{f}"
+        );
+
+        let eval = |module: &Module, a: &[u8], b: &[u8], n: u64| -> u64 {
+            let mut interp = Interpreter::new(module);
+            let pa = interp.mem.malloc(a.len().max(1) as u64).unwrap();
+            if !a.is_empty() {
+                interp.mem.slice_mut(pa, a.len() as u64).unwrap().copy_from_slice(a);
+            }
+            let pb = interp.mem.malloc(b.len().max(1) as u64).unwrap();
+            if !b.is_empty() {
+                interp.mem.slice_mut(pb, b.len() as u64).unwrap().copy_from_slice(b);
+            }
+            let len = a.len().min(b.len()) as u64;
+            interp.call("lcp", &[Val::u64(pa), Val::u64(pb), Val::u64(len), Val::u64(n)]).unwrap()[0].as_u64()
+        };
+        for len in [0usize, 1, 2, 7, 32, 33, 64] {
+            let a = vec![b'k'; len];
+            let mut b = vec![b'k'; len];
+            for n in [0u64, 1, 2, 7, 32, 64, 100, u64::MAX] {
+                assert_eq!(eval(&orig, &a, &b, n), eval(&m, &a, &b, n), "all-eq len={len} n={n}");
+                if len > 0 {
+                    for pos in [0, len / 2, len - 1] {
+                        b[pos] = b'x';
+                        assert_eq!(eval(&orig, &a, &b, n), eval(&m, &a, &b, n), "diff len={len} n={n} pos={pos}");
+                        b[pos] = b'k';
+                    }
+                }
+            }
+        }
+
+        // Also test LICM trampoline preheader forwarding `(0, 0, n)` + duplicate `idx + 1` on latch exit.
+        let tramp_src = ZIP_TAKE_WHILE_COUNT.replace(
+            "  brif n, block1(zero, zero, n), block7(zero)\nblock1(",
+            "  brif n, block_pre(zero, zero, n), block7(zero)\nblock_pre(p0: i64, p1: i64, p2: i64):\n  jump block1(p0, p1, p2)\nblock1(",
+        );
+        let orig_t = forge_ir::parse::parse_module(&tramp_src).unwrap();
+        forge_ir::verify::verify_module(&orig_t).unwrap();
+        let mut mt = orig_t.clone();
+        let id_t = mt.decls.func_by_name("lcp").unwrap();
+        {
+            let f = mt.bodies[id_t.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &mt.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(crate::run_pass("coiv", f, &cx));
+            crate::run_passes(&["cfg_simplify", "dce"], f, &cx);
+        }
+        forge_ir::verify::verify_module(&mt).unwrap();
+        let ft = mt.bodies[id_t.index()].as_ref().unwrap();
+        assert!(
+            ft.layout_insts().any(|(_, i)| matches!(ft.inst(i), InstData::Binary { op: BinaryOp::Umin, .. })),
+            "trampoline preheader must still fold countdown into umin:\n{ft}"
+        );
+        for &(len, n, pos) in &[(0usize, 0u64, 0usize), (8, 0, 0), (8, 3, 5), (8, 8, 8), (16, 100, 11)] {
+            let a = vec![b'k'; len];
+            let mut b = vec![b'k'; len];
+            if pos < len {
+                b[pos] = b'z';
+            }
+            assert_eq!(eval(&orig_t, &a, &b, n), eval(&mt, &a, &b, n));
+        }
+    }
+
+    #[test]
+    fn take_countdown_negative_controls_respect_every_guard() {
+        // 1. Missing `n != 0` entry guard: when `n == 0` and `len == 5`, `rem - 1`
+        //    wraps to `u64::MAX` and executes 5 iterations; folding to `umin(5, 0) = 0`
+        //    would miscompile!
+        let unguarded_zero_n = r#"
+func @f(i64, i64) -> i64 export {
+block0(len: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  m1 = iconst.i64 -1
+  jump block1(zero, n)
+block1(idx: i64, rem: i64):
+  ok = icmp ult idx, len
+  brif ok, block2, block3(idx)
+block2:
+  idx1 = iadd idx, one
+  rem1 = iadd rem, m1
+  brif rem1, block1(idx1, rem1), block3(idx1)
+block3(out: i64):
+  return out
+}"#;
+        let mut m = forge_ir::parse::parse_module(unguarded_zero_n).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(!crate::run_pass("coiv", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        // Confirm why: at (len=5, n=0), original returns 5 (not min(5, 0) = 0).
+        assert_eq!(Interpreter::new(&m).call("f", &[Val::u64(5), Val::u64(0)]).unwrap()[0].as_u64(), 5);
+
+        // 2. Non-zero initial `idx = 2`: `n` counts iterations from 2, not `idx < n`.
+        let nonzero_init = unguarded_zero_n
+            .replace("jump block1(zero, n)", "two = iconst.i64 2\n  brif n, block1(two, n), block3(two)");
+        let mut m2 = forge_ir::parse::parse_module(&nonzero_init).unwrap();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        assert!(!crate::run_pass("coiv", m2.bodies[id2.index()].as_mut().unwrap(), &cx));
+        assert_eq!(Interpreter::new(&m2).call("f", &[Val::u64(10), Val::u64(3)]).unwrap()[0].as_u64(), 5);
+
+        // 3. Mismatched break args in `collapse_tagged_exit_switch`: switch arm 1
+        //    returns `one` while bypass edge returns `new_count`.
+        let bad_switch = ZIP_TAKE_WHILE_COUNT
+            .replace("1: block7(new_count)", "1: block7(one)");
+        let mut m3 = forge_ir::parse::parse_module(&bad_switch).unwrap();
+        let id3 = m3.decls.func_by_name("lcp").unwrap();
+        assert!(
+            !collapse_tagged_exit_switch(m3.bodies[id3.index()].as_mut().unwrap()),
+            "switch break arm with different exit args must not be bypassed"
+        );
+
+        // 4. Direct external use of `idx` in exit block: must not fold `take_countdown`.
+        let direct_use = r#"
+func @f(i64, i64) -> i64 export {
+block0(len: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  m1 = iconst.i64 -1
+  brif n, block1(zero, n), block4
+block1(idx: i64, rem: i64):
+  ok = icmp ult idx, len
+  brif ok, block2, block3
+block2:
+  idx1 = iadd idx, one
+  rem1 = iadd rem, m1
+  brif rem1, block1(idx1, rem1), block3
+block3:
+  return idx
+block4:
+  return zero
+}"#;
+        let mut m4 = forge_ir::parse::parse_module(direct_use).unwrap();
+        let id4 = m4.decls.func_by_name("f").unwrap();
+        assert!(!crate::run_pass("coiv", m4.bodies[id4.index()].as_mut().unwrap(), &cx));
+        // Original returns 2 (last `idx` before `rem1 == 0`) for len=10, n=3, not 3.
+        assert_eq!(Interpreter::new(&m4).call("f", &[Val::u64(10), Val::u64(3)]).unwrap()[0].as_u64(), 2);
     }
 }

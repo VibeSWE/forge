@@ -235,6 +235,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| !f.ro_slices.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support ro_slices"));
     }
+    if module.defined_funcs().any(|(_, f)| !f.ro_slice_loads.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support ro_slice_loads"));
+    }
     if module.decls.datas.iter().any(|d| d.used || d.compiler_used) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support used statics"));
     }
@@ -1441,8 +1444,9 @@ block0(v0: i64):
         // Legacy forge-lto 3 rejects non-None opt_size.
         assert!(encode_binary_module(&m).is_err());
 
-        // Wire byte[1] holds opt_cap (bits 0..2) | has_ro_slices (bit 2, requires has_tail) | opt_size (bits 4..6);
-        // reserved bits (0x08, 0x40, 0x80), orphan has_ro_slices (0x04 without tail), and opt_size=3 fail decode.
+        // Wire byte[1] holds opt_cap (bits 0..2) | has_ro_slices (bit 2, requires has_tail)
+        // | has_ro_slice_loads (bit 3, requires has_tail) | opt_size (bits 4..6);
+        // reserved bits (0x40, 0x80), orphan has_ro_slices/has_ro_slice_loads (0x04/0x08 without tail), and opt_size=3 fail decode.
         let mut bytes = Vec::new();
         crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), m.body(f_none).unwrap(), false);
         assert_eq!(bytes[1], 3);
@@ -1472,6 +1476,35 @@ block0(v0: i64, v1: i64):
         let payload = encode_wire_module(&m).unwrap();
         let wire = decode_wire_module(&payload).unwrap();
         assert_eq!(wire.body(wire.decls.func_by_name("scan").unwrap()).unwrap().ro_slices, vec![(0, 1, 4)]);
+        assert!(encode_binary_module(&m).is_err());
+    }
+
+    #[test]
+    fn wire_sidecar_roundtrips_ro_slice_loads() {
+        let src = r#"
+func @scan_load(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.i64 notrap aligned v0
+  v2 = load.i64 notrap aligned v0+8
+  return v2
+  ro_slice_loads v1 v2 1
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let fid = m.decls.func_by_name("scan_load").unwrap();
+        assert_eq!(m.body(fid).unwrap().ro_slice_loads, vec![(crate::Value(1), crate::Value(2), 1)]);
+        let text = crate::print::module_to_string(&m);
+        let parsed = crate::parse::parse_module(&text).unwrap();
+        assert_eq!(
+            parsed.body(parsed.decls.func_by_name("scan_load").unwrap()).unwrap().ro_slice_loads,
+            vec![(crate::Value(1), crate::Value(2), 1)]
+        );
+        let payload = encode_wire_module(&m).unwrap();
+        let wire = decode_wire_module(&payload).unwrap();
+        assert_eq!(
+            wire.body(wire.decls.func_by_name("scan_load").unwrap()).unwrap().ro_slice_loads,
+            vec![(crate::Value(1), crate::Value(2), 1)]
+        );
         assert!(encode_binary_module(&m).is_err());
     }
 
