@@ -430,7 +430,7 @@ pub fn decode_binary_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
 
 fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) -> io::Result<Function> {
     let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
-    let body: Function = decode_binary(slice)?;
+    let mut body: Function = decode_binary(slice)?;
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     if body.name != decl.name || body.sig != decl.sig || body.layout.is_empty()
         || body.insts.len() != body.results.len()
@@ -458,6 +458,11 @@ fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) 
     if func_refs != entry.func_refs || data_refs != entry.data_refs {
         return Err(invalid());
     }
+    // A payload written before pool ownership may share lists or tables.
+    // bincode bounds bytes read, not bytes allocated: the copies get what
+    // is left of the wire reader's per-body budget after the payload.
+    body.try_unshare_pool_entries(crate::wire::MAX_DECODE_BYTES.saturating_sub(slice.len()))
+        .map_err(|_| invalid())?;
     Ok(body)
 }
 
@@ -773,7 +778,7 @@ fn decode_wire_func(
     let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     let mut r = crate::wire::Reader::new(slice);
-    let (body, _) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
+    let (mut body, _) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
     if body.ptr_32 != decls.ptr_32 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Forge sidecar function and module pointer widths differ"));
     }
@@ -814,6 +819,9 @@ fn decode_wire_func(
     if scratch.frefs != entry.func_refs || scratch.drefs != entry.data_refs {
         return Err(invalid());
     }
+    // A payload written before pool ownership may share lists or tables;
+    // the copies draw on what is left of the reader's allocation budget.
+    body.try_unshare_pool_entries(r.allocation_left()).map_err(|_| invalid())?;
     Ok(body)
 }
 

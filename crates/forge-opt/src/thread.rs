@@ -4495,7 +4495,8 @@ block5:
             let InstData::Switch { arg, .. } = *f.inst(sws[1]) else { unreachable!() };
             f.insts[sws[1].index()] = InstData::Switch { arg, table };
         }
-        verify_module(&orig).unwrap();
+        // Pool ownership rejects the hand-made sharing (no pass makes it).
+        assert!(verify_module(&orig).is_err_and(|e| e.msg.contains("shares")), "pool ownership");
         let mut opt = orig.clone();
         assert!(eq_thread(opt.bodies[id.index()].as_mut().unwrap()));
         verify_module(&opt).unwrap();
@@ -4792,7 +4793,8 @@ block5:
             let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
             f.insts[sw2.index()] = InstData::Switch { arg, table };
         }
-        verify_module(&orig).unwrap();
+        // Pool ownership rejects the hand-made sharing (no pass makes it).
+        assert!(verify_module(&orig).is_err_and(|e| e.msg.contains("shares")), "pool ownership");
         let mut opt = orig.clone();
         let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
         assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
@@ -4850,7 +4852,8 @@ block0(x: i8, s1: i32, s2: i32):
             let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
             f.insts[sw2.index()] = InstData::Switch { arg, table };
         }
-        verify_module(&orig).unwrap();
+        // Pool ownership rejects the hand-made sharing (no pass makes it).
+        assert!(verify_module(&orig).is_err_and(|e| e.msg.contains("shares")), "pool ownership");
         let mut opt = orig.clone();
         assert!(dup_correlated_join(opt.bodies[fid.index()].as_mut().unwrap()));
         verify_module(&opt).unwrap();
@@ -4892,7 +4895,8 @@ block5:
             let InstData::Switch { arg, .. } = *f.inst(sw2) else { unreachable!() };
             f.insts[sw2.index()] = InstData::Switch { arg, table };
         }
-        verify_module(&orig).unwrap();
+        // Pool ownership rejects the hand-made sharing (no pass makes it).
+        assert!(verify_module(&orig).is_err_and(|e| e.msg.contains("shares")), "pool ownership");
         let mut opt = orig.clone();
         assert!(fact_thread(opt.bodies[id.index()].as_mut().unwrap()));
         verify_module(&opt).unwrap();

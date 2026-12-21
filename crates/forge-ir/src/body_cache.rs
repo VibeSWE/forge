@@ -665,13 +665,19 @@ impl FunctionCache {
             return None;
         };
         let mut r = crate::wire::Reader::new(&saved.body);
-        let Some((f, _)) = crate::wire::read_function(&mut r, None)
+        let Some((mut f, _)) = crate::wire::read_function(&mut r, None)
             .ok()
             .filter(|_| r.is_empty())
         else {
             self.note_miss();
             return None;
         };
+        // A body recorded before pool ownership may share lists or tables;
+        // the copies draw on what is left of the reader's allocation budget.
+        if f.try_unshare_pool_entries(r.allocation_left()).is_err() {
+            self.note_miss();
+            return None;
+        }
         self.note_hit();
         Some(f)
     }
@@ -712,13 +718,19 @@ impl FunctionCache {
             return None;
         };
         let mut r = crate::wire::Reader::new(func_bytes);
-        let Some((f, _)) = crate::wire::read_function(&mut r, None)
+        let Some((mut f, _)) = crate::wire::read_function(&mut r, None)
             .ok()
             .filter(|_| r.is_empty())
         else {
             self.note_miss();
             return None;
         };
+        // A body recorded before pool ownership may share lists or tables;
+        // the copies draw on what is left of the reader's allocation budget.
+        if f.try_unshare_pool_entries(r.allocation_left()).is_err() {
+            self.note_miss();
+            return None;
+        }
         self.note_hit();
         Some((meta, f))
     }
@@ -1371,6 +1383,72 @@ mod tests {
         });
         assert_ne!(k0, k_dbg_self, "debug vars on id0 must change id0's key");
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A body recorded before pool ownership (two returns sharing `[v]`)
+    /// comes back with a list per return: it verifies, and a pass may
+    /// rewrite either in place.
+    #[test]
+    fn restored_bodies_own_their_lists() {
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-pools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.bodies");
+        let _ = std::fs::remove_file(&path);
+        let opts = BodyCacheOptions { min_funcs: 0, min_insts: 0, ..BodyCacheOptions::default() };
+        with_body_cache_opts(Some(path.clone()), opts, || {
+            let mut m = crate::parse::parse_module(
+                r#"
+func @f(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  v = select c, x, y
+  brif c, block1, block2
+block1:
+  return v
+block2:
+  return v
+}
+"#,
+            )
+            .unwrap();
+            m.decls.whole_program = true;
+            let id = FuncId::new(0);
+            let f = m.bodies[0].as_mut().unwrap();
+            let rets: Vec<_> = f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(f.inst(i), InstData::Return { .. })).collect();
+            f.insts[rets[1].index()] = f.insts[rets[0].index()];
+            assert!(f.first_shared_pool_entry().is_some());
+            let (bodies, early) = (FunctionCache::open(&m, "bodies", || 1).unwrap(), FunctionCache::open(&m, "early", || 1).unwrap());
+            let key = bodies.key(m.body(id).unwrap(), &m.decls).unwrap();
+            let key_early = early.key(m.body(id).unwrap(), &m.decls).unwrap();
+            bodies.record_function(id, key, m.body(id).unwrap());
+            early.record_with_function(id, key_early, &7u32, m.body(id).unwrap());
+            bodies.publish();
+            early.publish();
+            let (bodies, early) = (FunctionCache::open(&m, "bodies", || 1).unwrap(), FunctionCache::open(&m, "early", || 1).unwrap());
+            let restored = [bodies.restore_function(id, key).unwrap(), early.restore_with_function::<u32>(id, key_early).unwrap().1];
+            for f in restored {
+                assert_eq!(f.first_shared_pool_entry(), None, "{f}");
+                crate::verify::verify_function(&f, Some(&m.decls)).unwrap();
+            }
+            // The copy draws on the reader's budget: with just enough left to
+            // decode the body, there is none for the second return's list.
+            let mut enc = Vec::new();
+            crate::wire::write_function(&mut crate::wire::Writer::new(&mut enc), m.body(id).unwrap(), true);
+            let mut r = crate::wire::Reader::new(&enc);
+            crate::wire::read_function(&mut r, None).unwrap();
+            let decoded = crate::wire::MAX_DECODE_BYTES - r.allocation_left();
+            let restore = |budget: usize| {
+                crate::wire::TEST_DECODE_BUDGET.with(|b| b.set(Some(budget)));
+                let got = (
+                    bodies.restore_function(id, key).is_some(),
+                    early.restore_with_function::<u32>(id, key_early).is_some(),
+                );
+                crate::wire::TEST_DECODE_BUDGET.with(|b| b.set(None));
+                got
+            };
+            assert_eq!(restore(decoded), (false, false));
+            assert_eq!(restore(decoded + std::mem::size_of::<crate::Value>()), (true, true));
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

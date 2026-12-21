@@ -1214,6 +1214,8 @@ pub(crate) fn run_sized_inner(m: &mut Module, size_level: u8, run_direct: bool) 
     let t0 = timing.then(std::time::Instant::now);
     if run_direct && std::env::var_os("FORGE_NO_ICF").is_none() {
         merge_direct_duplicates(m);
+        // Each step rewrites the bodies the previous one left in place.
+        crate::own_module_pool_entries(m, "merge_funcs(direct)");
     }
     let direct_ms = t0.map(|t| t.elapsed().as_secs_f64() * 1e3);
     let allow_warm_param = size_level >= 1;
@@ -1231,6 +1233,7 @@ pub(crate) fn run_sized_inner(m: &mut Module, size_level: u8, run_direct: bool) 
                 cached_uses = Some(uses);
                 break;
             }
+            crate::own_module_pool_entries(m, "merge_funcs(parameterized)");
         }
     }
     let param_ms = t1.map(|t| t.elapsed().as_secs_f64() * 1e3);
@@ -1250,7 +1253,7 @@ fn merge_shared_callees(m: &mut Module) {
 }
 
 #[cfg(test)]
-fn merge_parameterized(m: &mut Module) -> bool {
+pub(crate) fn merge_parameterized(m: &mut Module) -> bool {
     merge_parameterized_with_uses(m, false).0
 }
 

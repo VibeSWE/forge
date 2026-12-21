@@ -388,8 +388,8 @@ fn own_switch_tables(f: &mut Function) {
         let Some(t) = f.terminator(f.layout[bi]) else { continue };
         let InstData::Switch { arg, table } = *f.inst(t) else { continue };
         if !seen.insert(table.index()) {
-            let data = f.switches[table.index()].clone();
-            let table = f.create_switch(data);
+            // A deep copy: the edges' argument lists are private too.
+            let table = f.copy_switch(table);
             f.insts[t.index()] = InstData::Switch { arg, table };
         }
     }
@@ -416,18 +416,19 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let ph = f.create_block();
     let tys: SmallVec<[Type; 4]> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
     let params: SmallVec<[Value; 4]> = tys.iter().map(|&t| f.append_block_param(ph, t)).collect();
-    let plist = f.make_list(&params);
     let copy = |f: &Function, bc: BlockCall| if same_dest(f, bc, target0) { h } else { hc };
+    // Every edge of the preheader gets its own argument list (pool
+    // ownership, `forge_ir::verify::check_pool_ownership`).
     let term = match orig {
         InstData::Brif { cond, then_dest, else_dest } => InstData::Brif {
             cond,
-            then_dest: BlockCall { block: copy(f, then_dest), args: plist },
-            else_dest: BlockCall { block: copy(f, else_dest), args: plist },
+            then_dest: f.block_call(copy(f, then_dest), &params),
+            else_dest: f.block_call(copy(f, else_dest), &params),
         },
         InstData::Switch { arg, table } => {
             let t = f.switches[table.index()].clone();
-            let cases = t.cases.iter().map(|&(v, bc)| (v, BlockCall { block: copy(f, bc), args: plist })).collect();
-            let default = BlockCall { block: copy(f, t.default), args: plist };
+            let cases = t.cases.iter().map(|&(v, bc)| (v, f.block_call(copy(f, bc), &params))).collect();
+            let default = f.block_call(copy(f, t.default), &params);
             InstData::Switch { arg, table: f.create_switch(SwitchData { cases, default }) }
         }
         _ => unreachable!(),
@@ -1475,8 +1476,10 @@ block5:
         }
     }
 
-    /// `source` with its two switches sharing the table of the first, as a
-    /// pass may leave them, before and after unswitching `kernel`.
+    /// `source` with its two switches sharing the table of the first, before
+    /// and after unswitching `kernel`. No pass may leave such a body any
+    /// more (the verifier rejects it: pool ownership); unswitching still
+    /// gives every switch of its output a table of its own.
     fn unswitch_with_shared_table(source: &str) -> (Module, Module) {
         let mut original = parse_module(source).unwrap();
         let k = original.decls.func_by_name("kernel").unwrap();
@@ -1487,10 +1490,13 @@ block5:
         let InstData::Switch { table, .. } = *f.inst(switches[0]) else { unreachable!() };
         let InstData::Switch { arg, .. } = *f.inst(switches[1]) else { unreachable!() };
         f.insts[switches[1].index()] = InstData::Switch { arg, table };
-        verify_module(&original).unwrap();
+        let e = verify_module(&original).expect_err("a shared table breaks pool ownership");
+        assert!(e.msg.contains("shares switch table"), "{e}");
         let mut optimized = original.clone();
         let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O2, attrs: None };
-        assert!(run_pass("loop_unswitch", optimized.bodies[k.index()].as_mut().unwrap(), &cx), "{}", kernel(&optimized));
+        // The pass body itself (`run_pass` refuses a shared input in debug
+        // builds): `own_switch_tables` gives every switch a table first.
+        assert!(super::run(optimized.bodies[k.index()].as_mut().unwrap(), &cx), "{}", kernel(&optimized));
         verify_module(&optimized).unwrap_or_else(|e| panic!("{e}\n{}", kernel(&optimized)));
         let f = kernel(&optimized);
         let mut tables: Vec<usize> = f

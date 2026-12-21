@@ -1171,7 +1171,8 @@ block3(v: i64):
             f.switches[table.index()].default.args = shared_list;
             f.switches[table.index()].cases[0].1.args = shared_list;
         }
-        verify_module(&orig).unwrap();
+        // Pool ownership rejects the hand-made sharing (no pass makes it).
+        assert!(verify_module(&orig).is_err_and(|e| e.msg.contains("shares")), "pool ownership");
         let mut opt = orig.clone();
         let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
         assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));

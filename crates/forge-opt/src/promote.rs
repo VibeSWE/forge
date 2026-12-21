@@ -1109,7 +1109,9 @@ pub(crate) fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
     let mut copies: SmallVec<[Inst; 9]> = SmallVec::new();
     for &i in test {
         let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
-        let n = f.make_inst(*f.inst(i), &tys);
+        // The copy is rewritten in place below: it owns its operand lists.
+        let d = f.copy_inst_data(*f.inst(i));
+        let n = f.make_inst(d, &tys);
         let args = f.inst_args(n);
         let sub: SmallVec<[(Value, Value); 4]> = args.iter().filter_map(|&a| map.get(&f.resolve(a)).map(|&m| (a, m))).collect();
         f.map_args(n, |v| sub.iter().find(|&&(a, _)| a == v).map_or(v, |&(_, m)| m));

@@ -1044,9 +1044,33 @@ fn fast_half(f: &mut Function, p: &Plan, slow: FuncId) {
     remove_unreachable_blocks(f);
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })) {
         crate::util::drop_lifetimes_where(f, |_| true);
-        f.slots.clear();
+        clear_slots(f);
     }
     f.emit_order.clear();
+}
+
+/// Drops every stack slot of a function none of whose laid-out
+/// instructions names one. Instructions off the layout still may (the slow
+/// arm's `stack_addr`s, the lifetime markers just dropped): they get
+/// slot-free stand-ins first, so the function stays valid (the verifier
+/// checks every instruction's slot) until `compact` drops them, and with
+/// `compact` disabled.
+fn clear_slots(f: &mut Function) {
+    for k in 0..f.insts.len() {
+        let i = Inst::new(k);
+        match f.insts[k] {
+            InstData::StackAddr { .. } => {
+                let stand_in = match f.inst_results(i).next() {
+                    Some(r) => InstData::Iconst { ty: f.value_type(r), imm: 0 },
+                    None => InstData::Fence { order: AtomicOrdering::Relaxed },
+                };
+                f.insts[k] = stand_in;
+            }
+            InstData::Lifetime { .. } => f.insts[k] = InstData::Fence { order: AtomicOrdering::Relaxed },
+            _ => {}
+        }
+    }
+    f.slots.clear();
 }
 
 /// Does some edge hand the address of a stack slot to its target?
@@ -1248,7 +1272,8 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         let passes: [&[&str]; 2] = [if *slots { &["sroa", "dce", "cfg_simplify", "layout", "compact"] } else { &["layout", "compact"] }, &["dce", "cfg_simplify", "layout", "compact"]];
         for (func, list) in [g, f].into_iter().zip(passes) {
             for name in list {
-                (crate::pass_by_name(name).unwrap().run)(func, &cx);
+                // With the pool-ownership checks around each pass.
+                crate::run_pass(name, func, &cx);
             }
         }
     };
