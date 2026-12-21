@@ -5,6 +5,13 @@
 
 use super::*;
 
+thread_local! {
+    /// Turns [`RegAllocator::reload_after_call`] off on this thread.
+    pub(super) static RAC_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Negative control: `reload_after_call` without its `blocked` guard.
+    pub(super) static RAC_IGNORE_BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Debug)]
 enum TI {
     Const(VReg, u64),
@@ -3268,4 +3275,133 @@ fn cheap_remat_value_read_by_a_call_keeps_a_register_through_it() {
             }
         }
     }
+}
+
+/// The loop of [`loop_values_a_call_evicts_are_reloaded_after_it`].
+fn rare_call_loop() -> (Prog, u32, u32) {
+    // a, b, d and i live around the loop; the call in B2 takes the three
+    // caller-saved registers, so two of them lose theirs there.
+    //
+    // B0: a = 5; b = 6; d = 7; n = 4; m1 = -1; jump B1(n)
+    // B1(i): t = a op i; u = b op t; w = d op u; out w; c = i op a; brif c, B2, B3
+    // B2: call; jump B4         B3: jump B4
+    // B4: i2 = i + m1; brif i2, B5, B6
+    // B5: jump B1(i2)
+    // B6: out a; out b; out d; ret
+    let mut f = RaFunc::default();
+    let v: Vec<VReg> = (0..12).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let (a, b, d, n, m1, i, t, u, w, c, i2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+    let mut insts: Vec<TI> = Vec::new();
+    let caller: PRegSet = PRegSet::EMPTY.with(PReg(0)).with(PReg(1)).with(PReg(2));
+    let mut emit = |f: &mut RaFunc, t: TI| {
+        let s = f.operands.len() as u32;
+        let mut clob = NO_CLOBBER;
+        match &t {
+            TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+            TI::Op(d, a, b, _) => {
+                f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+            }
+            TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+            TI::Call => clob = f.add_clobber_set(caller),
+            _ => {}
+        }
+        f.add_inst(s, 0, clob);
+        insts.push(t);
+    };
+    f.begin_block();
+    for t in [TI::Const(a, 5), TI::Const(b, 6), TI::Const(d, 7), TI::Const(n, 4), TI::Const(m1, u64::MAX), TI::Jump] {
+        emit(&mut f, t);
+    }
+    f.add_succ(1);
+    f.add_arg(n);
+    f.begin_block();
+    f.add_param(i);
+    for t in [TI::Op(t, a, i, 0), TI::Op(u, b, t, 1), TI::Op(w, d, u, 2), TI::Out(w), TI::Op(c, i, a, 2), TI::CondBr(c)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(2);
+    f.add_succ(3);
+    f.begin_block();
+    for t in [TI::Call, TI::Jump] {
+        emit(&mut f, t);
+    }
+    f.add_succ(4);
+    f.begin_block();
+    emit(&mut f, TI::Jump);
+    f.add_succ(4);
+    f.begin_block();
+    for t in [TI::Op(i2, i, m1, 0), TI::CondBr(i2)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(5);
+    f.add_succ(6);
+    f.begin_block();
+    emit(&mut f, TI::Jump);
+    f.add_succ(1);
+    f.add_arg(i2);
+    f.begin_block();
+    for t in [TI::Out(a), TI::Out(b), TI::Out(d), TI::Ret] {
+        emit(&mut f, t);
+    }
+    let (call_end, latch) = (f.blocks[2].inst_end, f.blocks[5].inst_start);
+    assert_eq!(f.blocks[5].inst_end, latch + 1);
+    (Prog { f, insts }, call_end, latch)
+}
+
+#[test]
+fn loop_values_a_call_evicts_are_reloaded_after_it() {
+    // With `reload_after_call`, the value the call in B2 evicts (`d`) is
+    // reloaded right after it, on the way back from the call, not in the
+    // latch B5, which every turn takes. Without the rule the latch reloads
+    // it. (`b` loses its register at the top of the loop, which has nothing
+    // to do with the call: the latch reloads it either way.)
+    let (prog, call_end, latch) = rare_call_loop();
+    let e = env(5);
+    let want = run_ref(&prog);
+    let reloads = |off: bool| {
+        RAC_OFF.with(|c| c.set(off));
+        let mut ra = RegAllocator::new();
+        let mut o = RaOutput::default();
+        ra.run(&prog.f, &e, &mut o).unwrap();
+        RAC_OFF.with(|c| c.set(false));
+        for seed in 1..8 {
+            assert_eq!(run_alloc(&prog, &o, &e, seed), want, "off={off}\n{:?}\n{}", o.edits, ra.dump());
+        }
+        let is_reload = |m: &&Edit| matches!((m.from, m.to), (Loc::Stack(_), Loc::Reg(_)));
+        let at_latch = o.edits.iter().filter(is_reload).filter(|m| m.gap == latch).count();
+        let in_call_block = o.edits.iter().filter(is_reload).filter(|m| m.gap < call_end && m.gap > call_end - 2).count();
+        (at_latch, in_call_block, format!("{:?}\n{}", o.edits, ra.dump()))
+    };
+    let (on, on_call, dump_on) = reloads(false);
+    let (off, off_call, dump_off) = reloads(true);
+    assert!(on_call > off_call, "the call's block reloads:\n{dump_on}\ncontrol:\n{dump_off}");
+    assert!(on < off, "fewer reloads in the latch ({on} vs {off}):\n{dump_on}\ncontrol:\n{dump_off}");
+}
+
+/// Negative control for the `blocked` guard of `reload_after_call` (Lean:
+/// `reg_written_breaks`, `clobbered_breaks`): without it, a register another
+/// piece or a later call takes is handed out, and the random programs of
+/// [`random_programs`] miscompute or are rejected.
+#[test]
+fn reload_after_call_without_its_guard_miscompiles() {
+    RAC_IGNORE_BLOCKED.with(|c| c.set(true));
+    let mut broken = None;
+    for seed in 1..seeds(3000) {
+        let nregs = 4 + (seed % 5) as usize;
+        let p = gen_prog(seed, nregs);
+        let e = env(nregs);
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ra = RegAllocator::new();
+            let mut o = RaOutput::default();
+            ra.run(&p.f, &e, &mut o).is_ok() && run_alloc(&p, &o, &e, seed) == run_ref(&p)
+        }));
+        if !matches!(ok, Ok(true)) {
+            broken = Some(seed);
+            break;
+        }
+    }
+    RAC_IGNORE_BLOCKED.with(|c| c.set(false));
+    assert!(broken.is_some(), "the guard must be load-bearing");
 }

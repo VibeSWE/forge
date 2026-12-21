@@ -1,5 +1,9 @@
 //! Compare the first byte inline for lexicographic slice comparisons.
 //! Tree searches over strings often decide the ordering on this byte.
+//!
+//! At O3 a `memcmp` whose result is only tested against zero (slice and
+//! string `==`) compares up to 16 bytes inline with overlapping loads
+//! ([`expand_eq`]); longer slices still call `memcmp`.
 
 use crate::{PassCtx, util::make1};
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
@@ -24,7 +28,12 @@ fn min_length(f: &Function, len: Value) -> bool {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let allow_short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64;
     let mut sites = Vec::new();
+    // Equality-only sites (`[u8] == [u8]`): no `min_length`, every use tests
+    // the result against zero. Kept apart from `sites`, so their number does
+    // not move the cap of the ordering sites below.
+    let mut eq_sites = Vec::new();
     for (b, i) in f.layout_insts() {
         let InstData::Call { callee, args } = *f.inst(i) else { continue };
         let d = &cx.decls.funcs[callee.index()];
@@ -35,13 +44,24 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         if f.num_results(i) == 1
             && f.value_type(f.first_result(i)) == Type::I32
             && [a, rhs, len].iter().all(|&v| f.value_type(v) == f.ptr_ty())
-            && min_length(f, len)
             && !matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Invoke { .. }))
         {
-            sites.push((b, i, [a, rhs, len]));
+            if min_length(f, len) {
+                sites.push((b, i, [a, rhs, len]));
+            } else if allow_short {
+                eq_sites.push((b, i, [a, rhs, len]));
+            }
         }
     }
-    if sites.is_empty() {
+    if !eq_sites.is_empty() {
+        let ok = zero_tested(f, &eq_sites.iter().map(|s| f.first_result(s.1)).collect::<Vec<_>>());
+        let mut k = 0;
+        eq_sites.retain(|_| {
+            k += 1;
+            ok[k - 1]
+        });
+    }
+    if sites.is_empty() && eq_sites.is_empty() {
         return false;
     }
     let uses = crate::util::use_counts(f);
@@ -52,8 +72,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // `regex_syntax::unicode::class` dispatch tables), keep non-loop sites
     // compact to avoid ~10 KB of duplicate inline ladders while still expanding
     // hot loop sites (e.g. `drift_sort`/`ipnsort` slice comparators).
-    let allow_short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64;
-    let loop_blocks: Option<Vec<bool>> = if allow_short && sites.len() > 16 {
+    // The same cap applies to the equality sites (~20 instructions each),
+    // counted on their own.
+    let loop_blocks: Option<Vec<bool>> = if allow_short && (sites.len() > 16 || eq_sites.len() > 16) {
         let cfg = Cfg::compute(f);
         let dt = DomTree::compute(f, &cfg);
         let li = LoopInfo::compute(f, &cfg, &dt);
@@ -61,16 +82,69 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     } else {
         None
     };
-    for &(b, i, args) in sites.iter().rev() {
-        let short = allow_short
-            && match &loop_blocks {
-                Some(in_loop) => in_loop[b.index()],
-                None => true,
-            };
-        expand(f, b, i, args, &uses, short);
+    let in_loop = |b: Block| loop_blocks.as_ref().is_none_or(|l| l[b.index()]);
+    let short_ok = |b: Block, n: usize| allow_short && (n <= 16 || in_loop(b));
+    // Every expansion splits its block after the call: expand from the end of
+    // the layout, so earlier sites (of either kind) stay where they were.
+    let (n_ord, n_eq) = (sites.len(), eq_sites.len());
+    let mut all: Vec<(Block, Inst, [Value; 3], bool)> =
+        sites.into_iter().map(|(b, i, a)| (b, i, a, false)).chain(eq_sites.into_iter().map(|(b, i, a)| (b, i, a, true))).collect();
+    if n_ord > 0 && n_eq > 0 {
+        let order: std::collections::HashMap<Inst, usize> = f.layout_insts().enumerate().map(|(k, (_, i))| (i, k)).collect();
+        all.sort_by_key(|s| order[&s.1]);
     }
-    crate::util::resolve_aliases(f);
-    true
+    let mut changed = false;
+    for &(b, i, args, eq) in all.iter().rev() {
+        if eq {
+            if short_ok(b, n_eq) {
+                expand_eq(f, b, i, args);
+                changed = true;
+            }
+        } else {
+            expand(f, b, i, args, &uses, short_ok(b, n_ord));
+            changed = true;
+        }
+    }
+    if changed {
+        crate::util::resolve_aliases(f);
+    }
+    changed
+}
+
+/// For each of `vs`, whether it is only tested against zero: every use is
+/// an `icmp eq` or `icmp ne` of it and a constant zero, or the condition (and
+/// no other operand) of a `brif` or a `select`. Such a value may be replaced by any value that is
+/// zero exactly when it is (Lean: `wave29_eq_short_eq_and_cold_spill_sinking.lean`,
+/// `zero_tested_refines`, and `sign_use_breaks` for a use outside this set).
+/// One walk over the function for all of them.
+fn zero_tested(f: &Function, vs: &[Value]) -> Vec<bool> {
+    let index: std::collections::HashMap<Value, usize> = vs.iter().enumerate().map(|(k, &v)| (f.resolve(v), k)).collect();
+    // 0: unused so far, 1: only zero tests so far, 2: some other use.
+    let mut state = vec![0u8; vs.len()];
+    let mut hits: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    for (_, i) in f.layout_insts() {
+        hits.clear();
+        f.for_each_arg(i, |a| {
+            if let Some(&k) = index.get(&f.resolve(a)) {
+                hits.push(k);
+            }
+        });
+        for (j, &k) in hits.iter().enumerate() {
+            let v = f.resolve(vs[k]);
+            let ok = !hits[..j].contains(&k)
+                && !hits[j + 1..].contains(&k)
+                && match *f.inst(i) {
+                    InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
+                        let other = if f.resolve(x) == v { y } else { x };
+                        f.iconst_value(f.resolve(other)) == Some(0)
+                    }
+                    InstData::Brif { cond, .. } | InstData::Select { cond, .. } => f.resolve(cond) == v,
+                    _ => false,
+                };
+            state[k] = if ok { state[k].max(1) } else { 2 };
+        }
+    }
+    state.into_iter().map(|s| s == 1).collect()
 }
 
 fn emit(f: &mut Function, b: Block, data: InstData, ty: Type) -> Value {
@@ -267,6 +341,151 @@ fn copy_loc(f: &mut Function, from: Inst, to: Inst) {
     if let Some(&loc) = f.locs.get(from.index()) && loc != 0 {
         f.locs.resize(f.insts.len(), 0);
         f.locs[to.index()] = loc;
+    }
+}
+
+/// Longest slice [`expand_eq`] compares without calling `memcmp`.
+const EQ_MAX: i64 = 16;
+
+/// Replaces an equality-only `memcmp(a, b, len)` (see [`zero_tested`]) with
+/// a value `d` of type `i64` that is zero exactly when the first `len` bytes
+/// of `a` and `b` are equal, computed without a call for `1 <= len <= 16`:
+/// - `(len - 1) >u 15` (`len == 0` or `len > 16`): `d = 0` for `len == 0`,
+///   otherwise `d = sext(memcmp(a, b, len))` (the original call).
+/// - `8 <= len <= 16`: two `i64` windows per slice, `[0, 8)` and
+///   `[len - 8, len)`: `d = (a0 ^ b0) | (a1 ^ b1)`.
+/// - `4 <= len <= 7`: the same with `i32` windows `[0, 4)`, `[len - 4, len)`.
+/// - `1 <= len <= 3`: bytes `0`, `len >> 1` and `len - 1`.
+///
+/// Every load lies inside `[0, len)` of both slices, which `memcmp` reads
+/// anyway, and the windows cover `[0, len)` (Lean:
+/// `wave29_eq_short_eq_and_cold_spill_sinking.lean`, `ladder_correct`,
+/// `ladder_in_bounds`; `w8_needs_len_le_16`, `w4_needs_len_le_8`,
+/// `bytes_need_len_le_3` show that each window size stops being exact past
+/// its range). Every use of the result tests it against zero: an `icmp eq`
+/// or `icmp ne` now compares `d` with an `i64` zero, a `brif` branches on `d`,
+/// a `select` chooses on `d`
+/// (`expand_eq_refines`).
+fn expand_eq(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3]) {
+    let pty = f.ptr_ty();
+    let raw = f.resolve(f.first_result(call));
+    let pos = f.block_insts(b).iter().position(|&i| i == call).unwrap();
+    let tail = f.blocks[b.index()].insts.split_off(pos + 1);
+    f.blocks[b.index()].insts.truncate(pos);
+    let [small, w8, le7, w4, w13, big, slow, cont] = [(); 8].map(|_| f.create_block());
+    let at = f.layout.iter().position(|&blk| blk == b).unwrap() + 1;
+    f.layout.splice(at..at, [small, w8, le7, w4, w13, big, slow, cont]);
+    f.emit_order.clear();
+    // `len == 0` and `len > 16` are the rare ways: out of the way of a loop
+    // around the site, whose values then keep their registers on the inline
+    // paths and go through memory only around the call. A hint only.
+    for blk in [big, slow] {
+        f.blocks[blk.index()].cold = true;
+    }
+    f.blocks[cont.index()].insts = tail;
+    let d = f.append_block_param(cont, Type::I64);
+    // Uses first: the call keeps its result for the slow path below.
+    let (zi, zero64) = make1(f, InstData::Iconst { ty: Type::I64, imm: 0 }, Type::I64);
+    f.blocks[cont.index()].insts.insert(0, zi);
+    let users: Vec<Inst> = f
+        .layout_insts()
+        .filter(|&(_, i)| {
+            let mut hit = false;
+            f.for_each_arg(i, |v| hit |= f.resolve(v) == raw);
+            hit
+        })
+        .map(|(_, i)| i)
+        .collect();
+    for i in users {
+        let raw_first = matches!(*f.inst(i), InstData::Icmp { args: [x, _], .. } if f.resolve(x) == raw);
+        match f.inst_mut(i) {
+            // `zero_tested`: one operand is `raw`, the other a zero.
+            InstData::Icmp { args, .. } => *args = if raw_first { [d, zero64] } else { [zero64, d] },
+            InstData::Brif { cond, .. } | InstData::Select { cond, .. } => *cond = d,
+            _ => unreachable!("zero_tested admits only icmp, brif and select uses"),
+        }
+    }
+
+    let iconst = |f: &mut Function, b: Block, ty: Type, imm: i64| emit(f, b, InstData::Iconst { ty, imm }, ty);
+    let branch = |f: &mut Function, b: Block, cond: Value, then: Block, other: Block| {
+        let then_dest = f.block_call(then, &[]);
+        let else_dest = f.block_call(other, &[]);
+        finish(f, b, InstData::Brif { cond, then_dest, else_dest });
+    };
+    let above = |f: &mut Function, b: Block, x: Value, imm: i64| {
+        let k = iconst(f, b, pty, imm);
+        emit(f, b, InstData::Icmp { cc: IntCC::Ugt, args: [x, k] }, Type::I8)
+    };
+    // `len - 1 >u EQ_MAX - 1`: `len == 0` wraps around to the top.
+    let m1 = iconst(f, b, pty, -1);
+    let lm1 = emit(f, b, InstData::Binary { op: BinaryOp::Iadd, args: [len, m1] }, pty);
+    let c = above(f, b, lm1, EQ_MAX - 1);
+    branch(f, b, c, big, small);
+    // `len == 0` is equal and must not reach the byte path (Lean:
+    // `zero_len_bytes_path_reads_outside`); `len > 16` calls `memcmp`.
+    let z = iconst(f, big, Type::I64, 0);
+    let then_dest = f.block_call(slow, &[]);
+    let else_dest = f.block_call(cont, &[z]);
+    finish(f, big, InstData::Brif { cond: len, then_dest, else_dest });
+    f.append_inst(slow, call);
+    let wide = emit(f, slow, InstData::Unary { op: UnaryOp::Sext, ty: Type::I64, arg: raw }, Type::I64);
+    let dest = f.block_call(cont, &[wide]);
+    finish(f, slow, InstData::Jump { dest });
+
+    let c = above(f, small, len, 7);
+    branch(f, small, c, w8, le7);
+    let c = above(f, le7, len, 3);
+    branch(f, le7, c, w4, w13);
+    let xor_or = |f: &mut Function, blk: Block, ty: Type, pairs: &[(Value, Value)]| {
+        let mut acc = None;
+        for &(x, y) in pairs {
+            let t = emit(f, blk, InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }, ty);
+            acc = Some(match acc {
+                None => t,
+                Some(p) => emit(f, blk, InstData::Binary { op: BinaryOp::Bor, args: [p, t] }, ty),
+            });
+        }
+        let v = acc.unwrap();
+        if ty == Type::I64 { v } else { emit(f, blk, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: v }, Type::I64) }
+    };
+    for (blk, size) in [(w8, 8u32), (w4, 4)] {
+        let ty = Type::int(size * 8).unwrap();
+        let load = |f: &mut Function, addr: Value, offset: i32| {
+            emit(f, blk, InstData::Load { ty, addr, offset, flags: MemFlags::default() }, ty)
+        };
+        let mut pairs = [(a, rhs); 2];
+        for (k, p) in pairs.iter_mut().enumerate() {
+            let [x, y] = [a, rhs].map(|base| {
+                if k == 0 {
+                    load(f, base, 0)
+                } else {
+                    let end = emit(f, blk, InstData::Binary { op: BinaryOp::Iadd, args: [base, len] }, pty);
+                    load(f, end, -(size as i32))
+                }
+            });
+            *p = (x, y);
+        }
+        let v = xor_or(f, blk, ty, &pairs);
+        let dest = f.block_call(cont, &[v]);
+        finish(f, blk, InstData::Jump { dest });
+    }
+    {
+        let one = iconst(f, w13, pty, 1);
+        let half = emit(f, w13, InstData::Binary { op: BinaryOp::Ushr, args: [len, one] }, pty);
+        let byte = |f: &mut Function, base: Value, idx: Option<Value>, offset: i32| {
+            let addr = match idx {
+                Some(i) => emit(f, w13, InstData::Binary { op: BinaryOp::Iadd, args: [base, i] }, pty),
+                None => base,
+            };
+            emit(f, w13, InstData::Load { ty: Type::I8, addr, offset, flags: MemFlags::default() }, Type::I8)
+        };
+        let mut pairs = [(a, rhs); 3];
+        for (p, (idx, offset)) in pairs.iter_mut().zip([(None, 0), (Some(half), 0), (Some(len), -1)]) {
+            *p = (byte(f, a, idx, offset), byte(f, rhs, idx, offset));
+        }
+        let v = xor_or(f, w13, Type::I8, &pairs);
+        let dest = f.block_call(cont, &[v]);
+        finish(f, w13, InstData::Jump { dest });
     }
 }
 
@@ -654,5 +873,159 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
             .count();
         // Each short_compare emits 8 bswaps (w8: 4x i64 + w4: 4x i32); exactly 1 loop site => 8 bswaps (vs 144 uncapped).
         assert_eq!(bswaps, 8, "expected only the 1 loop site to expand short_compare (got {bswaps} bswaps)");
+    }
+
+    /// `len`-byte slices in exact-size slots (any load outside `[0, len)`
+    /// traps in the interpreter), bytes taken from three words per side. Every
+    /// use shape that [`zero_tested`] admits, plus one that it rejects.
+    fn eq_module(n: usize) -> String {
+        let size = n.max(1);
+        let mut body = String::new();
+        for (side, slot) in [("x", "p0"), ("y", "p1")] {
+            for j in 0..n {
+                body += &format!(
+                    "  {side}s{j} = iconst.i64 {sh}\n  {side}w{j} = ushr {side}{w}, {side}s{j}\n  {side}b{j} = trunc.i8 {side}w{j}\n  store {side}b{j}, {slot}+{j}\n",
+                    sh = 8 * (j % 8),
+                    w = j / 8
+                );
+            }
+        }
+        let head = |name: &str, ret: &str| {
+            format!(
+                "func @{name}(i64, i64, i64, i64, i64, i64, i64) -> {ret} export {{\n  ss0 = slot {size} align 1\n  ss1 = slot {size} align 1\nblock0(x0: i64, x1: i64, x2: i64, y0: i64, y1: i64, y2: i64, len: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n{body}  raw = call @memcmp(p0, p1, len)\n  z = iconst.i32 0\n"
+            )
+        };
+        let mut m = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\n");
+        m += &head("eq", "i8");
+        m += "  r = icmp eq raw, z\n  return r\n}\n";
+        m += &head("ne_rev", "i8");
+        m += "  r = icmp ne z, raw\n  return r\n}\n";
+        m += &head("br", "i64");
+        m += "  brif raw, block1, block2\nblock1:\n  one = iconst.i64 7\n  return one\nblock2:\n  two = iconst.i64 9\n  return two\n}\n";
+        m += &head("sel", "i64");
+        m += "  zero = iconst.i64 0\n  one = iconst.i64 1\n  r = select raw, zero, one\n  return r\n}\n";
+        m += &head("sign", "i8");
+        m += "  r = icmp slt raw, z\n  return r\n}\n";
+        m
+    }
+
+    fn eq_args(n: usize, a: &[u8; 24], b: &[u8; 24]) -> Vec<Val> {
+        let w = |s: &[u8; 24], k: usize| Val::u64(u64::from_le_bytes(s[8 * k..8 * k + 8].try_into().unwrap()));
+        vec![w(a, 0), w(a, 1), w(a, 2), w(b, 0), w(b, 1), w(b, 2), Val::u64(n as u64)]
+    }
+
+    #[test]
+    fn eq_ladder_matches_memcmp_for_every_len_0_to_24_inside_exact_slots() {
+        for n in 0..=24usize {
+            let orig = parse(&eq_module(n));
+            let mut opt = orig.clone();
+            assert!(apply_at(&mut opt, crate::OptLevel::O3), "n={n}");
+            for name in ["eq", "ne_rev", "br", "sel"] {
+                let (oid, nid) = (orig.decls.func_by_name(name).unwrap(), opt.decls.func_by_name(name).unwrap());
+                let f = opt.body(nid).unwrap();
+                let t = function_to_string(f, Some(&opt.decls));
+                let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
+                assert_eq!(calls, 1, "{name}: only the len > 16 fallback calls memcmp:\n{t}");
+                assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::I64, .. })), "{name}:\n{t}");
+                let base: [u8; 24] = std::array::from_fn(|k| (k as u8).wrapping_mul(37) ^ 0x5a);
+                let mut cases = vec![(base, base)];
+                for j in 0..n {
+                    for (u, v) in [(0x00u8, 0x80u8), (0xff, 0x7f), (0x01, 0x00)] {
+                        let (mut a, mut b) = (base, base);
+                        a[j] = u;
+                        b[j] = v;
+                        cases.push((a, b));
+                        cases.push((b, a));
+                    }
+                }
+                for (a, b) in cases {
+                    let args = eq_args(n, &a, &b);
+                    let before = run_outcome(&orig, oid, &args, 1_000_000);
+                    let after = run_outcome(&opt, nid, &args, 1_000_000);
+                    assert!(after.result.is_ok(), "{name} n={n} trapped: {:?}\n{t}", after.result);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{name} n={n} a={a:?} b={b:?}: {e}\n{t}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eq_ladder_leaves_sign_uses_and_lower_levels_alone() {
+        let src = eq_module(5);
+        let orig = parse(&src);
+        let mut opt = orig.clone();
+        apply_at(&mut opt, crate::OptLevel::O3);
+        let id = opt.decls.func_by_name("sign").unwrap();
+        assert_eq!(function_to_string(opt.body(id).unwrap(), Some(&opt.decls)), function_to_string(orig.body(id).unwrap(), Some(&orig.decls)));
+        for level in [crate::OptLevel::O1, crate::OptLevel::O2] {
+            let mut m = orig.clone();
+            assert!(!apply_at(&mut m, level), "{level:?}: the inline ladder is O3 only");
+        }
+    }
+
+    /// Negative control for [`zero_tested`]: forced onto a use that reads the
+    /// sign, the ladder's value (only zero-or-not like `memcmp`'s) gives the
+    /// wrong answer.
+    #[test]
+    fn eq_ladder_without_zero_tested_guard_miscompiles_a_sign_use() {
+        let orig = parse(&eq_module(5));
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("sign").unwrap();
+        let f = opt.bodies[id.index()].as_mut().unwrap();
+        assert_eq!(zero_tested(f, &[f.first_result(f.layout_insts().find(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).unwrap().1)]), [false]);
+        let (b, call) = f.layout_insts().find(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).unwrap();
+        let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
+        let &[a, rhs, len] = f.list(args) else { unreachable!() };
+        expand_eq(f, b, call, [a, rhs, len]);
+        crate::util::resolve_aliases(f);
+        verify_function(f, Some(&opt.decls)).unwrap();
+        // `memcmp(base, x)` is negative, `base ^ x` is not.
+        let base = [0u8; 24];
+        let mut x = base;
+        x[2] = 0x01;
+        let mut miscompiled = false;
+        for (p, q) in [(x, base), (base, x)] {
+            let args = eq_args(5, &p, &q);
+            let before = run_outcome(&orig, id, &args, 1_000_000);
+            let after = run_outcome(&opt, id, &args, 1_000_000);
+            miscompiled |= check_refines(&before, &after).is_err();
+        }
+        assert!(miscompiled, "the guard must be load-bearing");
+    }
+
+    #[test]
+    fn eq_sites_have_their_own_cap_and_keep_ordering_sites_unchanged() {
+        // 17 equality sites outside a loop: none expands (the cap); one
+        // ordering site beside them still gets the full short ladder (its own
+        // count is 1), exactly as without the equality sites.
+        let mut src = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @many(i64, i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, n: i64, k: i64):\n  z = iconst.i32 0\n  acc0 = iconst.i64 0\n");
+        for j in 0..17 {
+            src += &format!("  r{j} = call @memcmp(a, b, n)\n  e{j} = icmp eq r{j}, z\n  w{j} = uext.i64 e{j}\n  acc{} = iadd acc{j}, w{j}\n", j + 1);
+        }
+        src += "  len = umin n, k\n  o = call @memcmp(a, b, len)\n  g = icmp sgt o, z\n  gw = uext.i64 g\n  res = iadd acc17, gw\n  return res\n}\n";
+        let mut with_eq = parse(&src);
+        assert!(apply_at(&mut with_eq, crate::OptLevel::O3));
+        let f = with_eq.body(with_eq.decls.func_by_name("many").unwrap()).unwrap();
+        let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
+        assert_eq!(calls, 18, "17 capped equality calls plus the ordering fallback");
+        let bswaps = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bswap, .. })).count();
+        assert_eq!(bswaps, 8, "the ordering site keeps its short ladder");
+        // An ordering site and an equality site in one block: both expand
+        // (from the end of the block) and the result refines.
+        let mut src2 = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @two(i64, i64, i64, i64) -> i64 export {\n  ss0 = slot 16 align 1\n  ss1 = slot 16 align 1\nblock0(x: i64, y: i64, n: i64, k: i64):\n  a = stack_addr ss0\n  b = stack_addr ss1\n  store x, a\n  store x, a+8\n  store y, b\n  store x, b+8\n  z = iconst.i32 0\n");
+        src2 += "  r0 = call @memcmp(a, b, n)\n  e0 = icmp ne r0, z\n  len = umin n, k\n  o = call @memcmp(a, b, len)\n  ow = sext.i64 o\n  ew = uext.i64 e0\n  res = iadd ew, ow\n  return res\n}\n";
+        let orig = parse(&src2);
+        let mut opt = orig.clone();
+        assert!(apply_at(&mut opt, crate::OptLevel::O3));
+        let (oid, nid) = (orig.decls.func_by_name("two").unwrap(), opt.decls.func_by_name("two").unwrap());
+        for (x, y) in [(0u64, 0u64), (1, 0), (0x8000_0000_0000_0000, 0), (0x00ff, 0x01ff)] {
+            for (n, k) in [(0u64, 0u64), (3, 3), (8, 16), (16, 9), (16, 16)] {
+                let args = [Val::u64(x), Val::u64(y), Val::u64(n), Val::u64(k)];
+                let before = run_outcome(&orig, oid, &args, 1_000_000);
+                let after = run_outcome(&opt, nid, &args, 1_000_000);
+                assert!(after.result.is_ok());
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("x={x:#x} y={y:#x} n={n} k={k}: {e}"));
+            }
+        }
     }
 }
