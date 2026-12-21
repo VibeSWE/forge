@@ -389,6 +389,13 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
             out.push('\n');
         }
     }
+    if !f.ro_slice_loads.is_empty() {
+        out.push_str("  ro_slice_loads");
+        for &(p, l, e) in &f.ro_slice_loads {
+            write!(out, " {p} {l} {e}")?;
+        }
+        out.push('\n');
+    }
     writeln!(out, "}}")
 }
 

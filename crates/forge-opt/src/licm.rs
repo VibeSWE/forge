@@ -531,6 +531,18 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 // promise about the validity of a Rust bool at that point.
                 if is_load && (stack_proof || !guaranteed) {
                     crate::util::drop_speculation_unsafe_flags(f, &[i]);
+                } else if is_load && !f.ro_slice_loads.is_empty() {
+                    // Even a guaranteed-in-loop load may never execute if the
+                    // loop runs 0 times, so drop any slice-load witness on it.
+                    let mut kept = std::mem::take(&mut f.ro_slice_loads);
+                    kept.retain(|&(p, l, _)| {
+                        let hit = |v: Value| {
+                            let rv = f.resolve(v);
+                            matches!(f.values[rv.index()].def, ValueDef::Result(d, 0) if d == i)
+                        };
+                        !hit(p) && !hit(l)
+                    });
+                    f.ro_slice_loads = kept;
                 }
                 iblock[i.index()] = ph;
                 hoisted_set.insert(i.index());
