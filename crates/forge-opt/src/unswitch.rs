@@ -20,6 +20,8 @@
 //! mutually exclusive subgraphs. Only clone what a given arm can reach,
 //! including its exit edges. In particular, never replicate a nested loop.
 //! A preheader dispatches once with the original selector and case labels.
+//! An equality test on loop state also qualifies if every update in each
+//! arm preserves its truth value, even if the state itself changes.
 //! Effects, early exits and traps still occur in the selected loop, even
 //! when the switch itself was conditional.
 //!
@@ -101,6 +103,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     if thread_final_item(f, h).is_some() {
                         crate::run_pass("cfg_simplify", f, cx);
                         crate::run_pass("dce", f, cx);
+                        // Expose the next header after the flag disappears.
+                        crate::run_pass("cfg_simplify", f, cx);
                     }
                 }
             }
@@ -184,6 +188,8 @@ struct Candidate {
     branch: Inst,
     /// The invariant value tested by the branch.
     arg: Value,
+    /// Recreate a stable predicate from this entry argument and sentinel.
+    entry_cmp: Option<(usize, Value)>,
     /// One edge of the branch per copy; every edge belongs to the copy of
     /// the first edge to the same destination.
     edges: SmallVec<[usize; 4]>,
@@ -261,6 +267,47 @@ fn reachable_arm(f: &Function, h: Block, in_loop: &BitSet, branch: Inst, repeats
     blocks
 }
 
+// Wave29.stable_comparison_eq. A two-way search stores a sentinel in
+// one mode and a changing index in the other. Specialize on the mode
+// only if *each* reachable edge to the latch preserves it. This checks
+// the value actually returned to the header, not a selected predecessor.
+fn stable_comparison(
+    f: &Function, h: Block, arg: Value, arms: &[Vec<Block>], entry: Block, dom: &DomTree, blocks_of: &[Block],
+) -> Option<(usize, Value)> {
+    let &InstData::Icmp { cc: IntCC::Eq, args: [x, y] } = f.value_inst_data(arg)? else { return None };
+    let (param, constant) = if iconst_of(f, x).is_some() { (y, x) } else { (x, y) };
+    let k = iconst_of(f, constant)?;
+    let ValueDef::Param(owner, pi) = f.value_def(param) else { return None };
+    if owner != h || !dom.dominates(value_block(f, blocks_of, constant)?, entry) {
+        return None;
+    }
+    // Header brif edges 0 and 1 are true and false, respectively.
+    for (arm, blocks) in arms.iter().enumerate() {
+        for &b in blocks {
+            let t = f.terminator(b)?;
+            if !(0..num_edges(f, t)).any(|i| edge(f, t, i).block == h) {
+                continue;
+            }
+            let InstData::Jump { dest } = *f.inst(t) else { return None };
+            let v = f.list(dest.args)[pi as usize];
+            let ValueDef::Param(latch, j) = f.value_def(v) else { return None };
+            if latch != b || b == h {
+                return None;
+            }
+            for &p in blocks {
+                let pt = f.terminator(p)?;
+                for i in 0..num_edges(f, pt) {
+                    let e = edge(f, pt, i);
+                    if e.block == latch && (iconst_of(f, f.list(e.args)[j as usize])? == k) != (arm == 0) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some((pi as usize, constant))
+}
+
 fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize, multi: bool) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
@@ -305,7 +352,7 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
         let Some((et, ee)) = entry else { continue };
         let entry_block = blocks_of[et.index()];
         for &b in &l.blocks {
-            if b == h {
+            if b == h && (!extended || !nested) {
                 continue;
             }
             let Some(bt) = f.terminator(b) else { continue };
@@ -331,7 +378,7 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 _ => continue,
             };
             let partition = nested || size > max_body || edges.len() > 2;
-            if partition && (!extended || !matches!(f.inst(bt), InstData::Switch { .. })) {
+            if partition && (!extended || (b != h && !matches!(f.inst(bt), InstData::Switch { .. }))) {
                 continue;
             }
             // A cold trap default (an invalid enum discriminant) must stay
@@ -347,7 +394,7 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 continue;
             }
             let Some(ab) = value_block(f, &blocks_of, arg) else { continue };
-            if in_loop.contains(ab.index()) || !dt.dominates(ab, entry_block) {
+            if b != h && (in_loop.contains(ab.index()) || !dt.dominates(ab, entry_block)) {
                 continue;
             }
             let mut repeats = Vec::new();
@@ -374,6 +421,15 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                     continue;
                 }
             }
+            let entry_cmp = if b == h {
+                if !matches!(f.inst(bt), InstData::Brif { .. }) {
+                    continue;
+                }
+                let Some(eq) = stable_comparison(f, h, arg, &arms, entry_block, dt, &blocks_of) else { continue };
+                Some(eq)
+            } else {
+                None
+            };
             // A value of the loop used after it would be defined by the
             // copy too: carry it to those uses in block parameters, unless
             // a block is not dominated by its definition, a block has no
@@ -400,6 +456,7 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 branch_block: b,
                 branch: bt,
                 arg,
+                entry_cmp,
                 edges,
                 repeats,
                 arms,
@@ -573,7 +630,14 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
     // ownership, `forge_ir::verify::check_pool_ownership`).
     let term = match orig {
         InstData::Brif { cond, then_dest, else_dest } => InstData::Brif {
-            cond,
+            cond: if let Some((j, k)) = c.entry_cmp {
+                let cmp = InstData::Icmp { cc: IntCC::Eq, args: [params[j], k] };
+                let i = f.make_inst(cmp, &[f.value_type(cond)]);
+                f.append_inst(ph, i);
+                f.first_result(i)
+            } else {
+                cond
+            },
             then_dest: f.block_call(copy(f, then_dest), &params),
             else_dest: f.block_call(copy(f, else_dest), &params),
         },
@@ -1296,6 +1360,74 @@ block6(out: i64):
                     }
                     let args = [Val::i64(n), Val::i64(seed)];
                     check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_changing_index_must_stay_on_its_side_of_the_sentinel() {
+        let src = r#"
+func @kernel(i64, i64, i64) -> i64 export {
+block0(n: i64, init: i64, seed: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  sentinel = iconst.i64 -1
+  jump block1(zero, init, seed)
+block1(i: i64, state: i64, acc: i64):
+  mode = icmp eq state, sentinel
+  brif mode, block2, block5
+block2:
+  done = icmp eq i, n
+  brif done, block9, block3
+block3:
+  start = bxor acc, seed
+  x = iadd start, i
+  jump block4(zero, x)
+block4(j: i64, a: i64):
+  nj = iadd j, one
+  na = iadd a, nj
+  stop = icmp eq nj, two
+  brif stop, block8(na, sentinel), block4(nj, na)
+block5:
+  finished = icmp eq i, n
+  brif finished, block9, block6
+block6:
+  b = iadd state, acc
+  c = bxor b, i
+  d = imul c, two
+  bit = band i, one
+  odd = icmp ne bit, zero
+  brif odd, block8(d, zero), block7
+block7:
+  jump block8(c, one)
+block8(r: i64, next: i64):
+  ni = iadd i, one
+  jump block1(ni, next, r)
+block9:
+  return acc
+}
+"#;
+        for (source, expected) in [
+            (src.to_owned(), true),
+            (src.replace("c, one)", "c, sentinel)"), false),
+            (src.replace("d, zero)", "d, seed)"), false),
+            (src.replace("na, sentinel)", "na, one)"), false),
+        ] {
+            let orig = parse_module(&source).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert_eq!(run(m.bodies[id.index()].as_mut().unwrap(), &cx), expected, "{}", kernel(&m));
+            verify_module(&m).unwrap();
+            for n in [0, 1, 2, 7, 19] {
+                for init in [-1, 0, 1, 9, i64::MIN, i64::MAX] {
+                    for seed in [-1, 0, 31, i64::MIN, i64::MAX] {
+                        let args = [Val::i64(n), Val::i64(init), Val::i64(seed)];
+                        check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                    }
                 }
             }
         }
