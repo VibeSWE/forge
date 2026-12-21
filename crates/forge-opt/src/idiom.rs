@@ -53,16 +53,20 @@
 //!
 //! ```text
 //! H(i, l): x = load.i32 src + (i << 2)     G(i0, l0): t = n - i0
-//!          store x, dst + (l << 2)                    ok = (t - 1) <u (2^64 - 1) >> 2
-//!          l' = l + 1 ; i' = i + 1                         [ & (src0 - dst0 >=u t << 2)
-//!          c = icmp eq i', n                                 & (dst0 - src0 >=u t << 2) ]
+//!          store x, dst + (l << 2)                    hi = umax src0, dst0 ; lo = umin src0, dst0
+//!          l' = l + 1 ; i' = i + 1                    X = umin (hi - lo), (0 - hi)
+//!          c = icmp eq i', n                          ok = (t - 1) <u X >> 2
 //!          brif c, E(l'), H(i', l')                   brif ok, M, H(i0, l0)  (H cold)
 //!                                          M:         memcpy dst0, src0, t << 2
 //!                                                     jump E(l0 + t)
 //! ```
-//! It runs `t` times when `1 <= t`, and `t << 2` does not wrap; the
-//! bracketed test, when the alias analysis cannot tell the ranges apart,
-//! checks that they are (modulo the address width).
+//! It runs `t` times when `1 <= t`; `t << 2 <= X` so the byte count does
+//! not wrap, the upper range ends by the top of the address space (the
+//! call, and wasm's trapping `memory.copy`, take ranges that do not wrap)
+//! and the lower one by the upper start. When the alias analysis proves the
+//! ranges apart, `X = ~(src0 | dst0)`. Every idiom here makes a call of a C memory
+//! routine, so none runs in a `no_builtins` crate
+//! ([`ModuleDecls::no_builtins`]).
 
 use forge_ir::analysis::Cfg;
 use forge_ir::*;
@@ -72,6 +76,11 @@ use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // Every idiom here ends in a `memset`, `memcpy` or `memmove` call, which
+    // a `no_builtins` crate may define with such a loop or call into it.
+    if cx.decls.no_builtins {
+        return false;
+    }
     let x86_64 = cx.decls.x86_64;
     let mut changed = false;
     for (h, b) in crate::vectorize::two_block_loops(f) {
@@ -478,8 +487,9 @@ enum After {
 /// loads one element and stores it, both addresses moving up by its size.
 /// After the loop, header params and latch arguments only (values read
 /// directly after it become exit params, [`crate::lcssa::promote`]).
-/// Lean: `wave29_collect_copy.lean` (`Wave29Copy.copy_refines`, guards
-/// `Wave29Copy.guard_*`).
+/// Lean: `wave29_collect_copy.lean` (`Wave29Copy.copy_refines`: the loop
+/// is the call `bulk`, defined only on ranges that neither wrap nor
+/// overlap; guards `Wave29Copy.guard_*`).
 fn try_copy_bottom(f: &mut Function, cfg: &Cfg, h: Block) -> bool {
     let pty = f.ptr_ty();
     let params = f.block_params(h).to_vec();
@@ -623,10 +633,6 @@ fn try_copy_bottom(f: &mut Function, cfg: &Cfg, h: Block) -> bool {
     let m1 = k_of(f, &mut gi, u128::MAX);
     let tm1 = ins(f, &mut gi, binary(BinaryOp::Iadd, trips, m1), pty);
     let shift = size.trailing_zeros();
-    // `1 <= t <= (2^w - 1) >> shift`: `t << shift` does not wrap. Lean:
-    // `Wave29Copy.guard_trips_iff` (`guard_trips_zero`, `guard_trips_wrap`).
-    let lim = k_of(f, &mut gi, mask(pty, u128::MAX) >> shift);
-    let mut ok = ins(f, &mut gi, InstData::Icmp { cc: IntCC::Ult, args: [tm1, lim] }, Type::I8);
     let addr = |f: &mut Function, gi: &mut Vec<Inst>, a: Value, offset: i32| {
         let a = lp.at_entry(f, a, &entry, gi);
         if offset == 0 {
@@ -637,22 +643,40 @@ fn try_copy_bottom(f: &mut Function, cfg: &Cfg, h: Block) -> bool {
     };
     let src = addr(f, &mut gi, la, lo);
     let dst = addr(f, &mut gi, sa, so);
+    // One test for every guard: `t - 1 <u X >> shift` with `X = umin(hi - lo,
+    // 0 - hi)` over `lo, hi = umin, umax(src0, dst0)`, or `X = ~(src0 | dst0)`
+    // when the alias analysis proved the ranges apart. It holds when
+    // `1 <= t` and `t << shift <= X`: the byte count does not wrap, the upper
+    // range ends by the top of the address space and the lower one by the
+    // upper start. The call takes ranges that neither wrap nor overlap
+    // (wasm's `memory.copy` traps on a wrapping one), while the loop's
+    // addresses wrap and each of its accesses may be valid (NOTRAP). Lean:
+    // `Wave29Copy.guard_iff`, `Wave29Copy.guard_static` (counterexamples
+    // `guard_trips_zero`, `guard_trips_wrap`, `guard_overlap`, `guard_nowrap`).
+    let x = if disjoint {
+        let both = ins(f, &mut gi, binary(BinaryOp::Bor, src, dst), pty);
+        ins(f, &mut gi, InstData::Unary { op: UnaryOp::Bnot, ty: pty, arg: both }, pty)
+    } else {
+        let hi = ins(f, &mut gi, binary(BinaryOp::Umax, src, dst), pty);
+        let zero = k_of(f, &mut gi, 0);
+        let room = ins(f, &mut gi, binary(BinaryOp::Isub, zero, hi), pty);
+        let low = ins(f, &mut gi, binary(BinaryOp::Umin, src, dst), pty);
+        let gap = ins(f, &mut gi, binary(BinaryOp::Isub, hi, low), pty);
+        ins(f, &mut gi, binary(BinaryOp::Umin, gap, room), pty)
+    };
+    let lim = if shift == 0 {
+        x
+    } else {
+        let sc = k_of(f, &mut gi, u128::from(shift));
+        ins(f, &mut gi, binary(BinaryOp::Ushr, x, sc), pty)
+    };
+    let ok = ins(f, &mut gi, InstData::Icmp { cc: IntCC::Ult, args: [tm1, lim] }, Type::I8);
     let len = if shift == 0 {
         trips
     } else {
         let sc = k_of(f, &mut gi, u128::from(shift));
         ins(f, &mut gi, binary(BinaryOp::Ishl, trips, sc), pty)
     };
-    if !disjoint {
-        // The ranges are apart modulo 2^w both ways. Lean: `Wave29Copy.apart_of_check`
-        // (`guard_overlap`).
-        let d1 = ins(f, &mut gi, binary(BinaryOp::Isub, src, dst), pty);
-        let d2 = ins(f, &mut gi, binary(BinaryOp::Isub, dst, src), pty);
-        let c1 = ins(f, &mut gi, InstData::Icmp { cc: IntCC::Uge, args: [d1, len] }, Type::I8);
-        let c2 = ins(f, &mut gi, InstData::Icmp { cc: IntCC::Uge, args: [d2, len] }, Type::I8);
-        let c = ins(f, &mut gi, binary(BinaryOp::Band, c1, c2), Type::I8);
-        ok = ins(f, &mut gi, binary(BinaryOp::Band, ok, c), Type::I8);
-    }
     let to_m = f.block_call(m, &[]);
     let to_h = f.block_call(h, &entry);
     gi.push(f.make_inst(InstData::Brif { cond: ok, then_dest: to_m, else_dest: to_h }, &[]));
@@ -1920,14 +1944,18 @@ block3(r: i64):
         f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count()
     }
 
-    /// The loop became one `memcpy` that it falls back from, with or
-    /// without the overlap check (`uge` twice).
+    /// The loop became one `memcpy` that it falls back from, behind one
+    /// test: of the room above both starts (`bor`, `bnot`) when the ranges
+    /// are proven apart, else of the room above the upper start (`umax`)
+    /// and the gap between the starts (`umin` twice).
     fn copied(src: &str, checked: bool) -> Module {
         let (changed, m) = pass(src);
         let f = m.bodies[0].as_ref().unwrap();
         assert!(changed && count(&m, "memcpy") == 1, "{f}");
-        let uge = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Icmp { cc: IntCC::Uge, .. })).count();
-        assert_eq!(uge, if checked { 2 } else { 0 }, "{f}");
+        let ult = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Icmp { cc: IntCC::Ult, .. })).count();
+        assert_eq!(ult, 1, "{f}");
+        let shape = (count(&m, "umax"), count(&m, "umin"), count(&m, "bor"), count(&m, "bnot"));
+        assert_eq!(shape, if checked { (1, 2, 0, 0) } else { (0, 0, 1, 1) }, "{f}");
         // The loop stays, cold, for what the call cannot do.
         assert!(f.layout.iter().any(|&b| f.blocks[b.index()].cold && f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Store { .. }))), "{f}");
         m
@@ -1967,6 +1995,130 @@ block3(r: i64):
         (0..len).map(|i| (i * 37 + 11) as u8).collect()
     }
 
+    /// `bottom` with 32-bit pointers (wasm32): `i32` counts and addresses,
+    /// accesses that do not trap (NOTRAP), as the idiom needs there.
+    fn bottom32(size: u32, restrict: bool) -> String {
+        let ty = format!("i{}", 8 * size);
+        let src = bottom(size, restrict)
+            .replace("i64", "i32")
+            .replace("ptr", "i32")
+            .replace(&format!("load.{ty} from"), &format!("load.{ty} notrap from"))
+            .replace("store x, to", "store notrap x, to");
+        format!("ptr32\n{src}")
+    }
+
+    /// `Wave29Copy.guard_iff` (`guard_nowrap`): a range that goes
+    /// round the top of the address space takes the loop, as a wrapping
+    /// access may be valid (NOTRAP) where the call, wasm's `memory.copy`,
+    /// traps. The interpreter has no memory up there: the loop traps at its
+    /// first element (`size` bytes), the call would at the whole range. A
+    /// range that does not wrap takes the call.
+    #[test]
+    fn ranges_that_go_round_the_top_take_the_loop() {
+        for (ptr32, top) in [(false, 1u128 << 64), (true, 1u128 << 32)] {
+            for size in [1u32, 2] {
+                for restrict in [true, false] {
+                    let src = if ptr32 { bottom32(size, restrict) } else { bottom(size, restrict) };
+                    let m = copied(&src, !restrict);
+                    let mem = pattern(64);
+                    let val = |a: u64| if ptr32 { Val::new(Type::I32, u128::from(a)) } else { Val::ptr(a) };
+                    let n = 8u64;
+                    let len = n * u64::from(size);
+                    let trap = |addr: u64, size: u64| Err(format!("{:?}", forge_interp::Trap::OutOfBounds { addr, size }));
+                    for back in [len - 1, len / 2, u64::from(size)] {
+                        let high = (top - u128::from(back)) as u64;
+                        // The source wraps, then the destination.
+                        for args in [[8, high], [high, 8]] {
+                            let at = |base: u64| args.map(|a| if a == 8 { val(base + 8) } else { val(a) });
+                            let call = |base: u64| vec![at(base)[0], at(base)[1], val(n)];
+                            let (r, _) = agree(&src, &m, &mem, &call);
+                            assert_eq!(r, trap(high, u64::from(size)), "{ptr32} {size} {restrict} {back}");
+                            assert_eq!(outcome(&m, &mem, &call).0, r, "{ptr32} {size} {restrict} {back}");
+                        }
+                    }
+                    // `[top - len, top)`: the call behind the overlap test; ranges
+                    // proven apart (`~(src | dst)`) keep the top byte out, the loop.
+                    let high = (top - u128::from(len)) as u64;
+                    let (r, _) = outcome(&m, &mem, &|base| vec![val(base + 8), val(high), val(n)]);
+                    assert_eq!(r, trap(high, if restrict { u64::from(size) } else { len }), "{ptr32} {size} {restrict}");
+                    // A start in the upper half that does not wrap: the call.
+                    let half = (top / 2) as u64;
+                    let (r, _) = outcome(&m, &mem, &|base| vec![val(base + 8), val(half), val(n)]);
+                    assert_eq!(r, trap(half, len), "{ptr32} {size} {restrict}");
+                }
+            }
+        }
+    }
+
+    /// compiler_builtins' `memcpy` copies through a private helper with a
+    /// bottom-tested loop, its `memset` through a fill loop. In a
+    /// `no_builtins` crate ([`ModuleDecls::no_builtins`]) both stay loops:
+    /// as calls of `memcpy` and `memset` they would recurse for ever. Out of
+    /// one, the same module gets both calls.
+    #[test]
+    fn no_builtins_crates_keep_the_loops_their_memcpy_and_memset_call() {
+        let helper = bottom(1, false).replace("func @copy(ptr, ptr, i64) -> i64 export {", "func @copy_forward(ptr, ptr, i64) -> i64 local noinline {");
+        let module = format!(
+            "{helper}
+func @set_bytes(ptr, i8, i64) local noinline {{
+block0(d: ptr, c: i8, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  a = iadd d, i
+  store c, a
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @memcpy(ptr, ptr, i64) -> ptr export {{
+block0(d: ptr, s: ptr, n: i64):
+  r = call @copy_forward(d, s, n)
+  return d
+}}
+func @memset(ptr, i8, i64) -> ptr export {{
+block0(d: ptr, c: i8, n: i64):
+  call @set_bytes(d, c, n)
+  return d
+}}"
+        );
+        let memops = |m: &Module| -> usize {
+            m.bodies.iter().flatten().map(|f| f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { .. })).count()).sum()
+        };
+        let o3 = |src: &str| {
+            let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            crate::optimize_module_hooked_for_target(&mut m, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+            forge_ir::verify::verify_module(&m).unwrap();
+            m
+        };
+        let builtins = o3(&module);
+        assert!(memops(&builtins) >= 2, "{builtins}");
+        let src = format!("no_builtins\n{module}");
+        let m = o3(&src);
+        assert!(m.decls.no_builtins);
+        assert_eq!(memops(&m), 0, "{m}");
+        for n in [0u64, 1, 16, 17, 40] {
+            let mem = pattern(128);
+            let mut vm = Interpreter::new(&m);
+            vm.step_limit = 200_000;
+            let base = vm.mem.malloc(128).unwrap();
+            vm.mem.slice_mut(base, 128).unwrap().copy_from_slice(&mem);
+            vm.call("memcpy", &[Val::ptr(base), Val::ptr(base + 64), Val::u64(n)]).unwrap();
+            vm.call("memset", &[Val::ptr(base + 64), Val::new(Type::I8, 0xa5), Val::u64(n)]).unwrap();
+            let after = vm.mem.slice(base, 128).unwrap().to_vec();
+            let n = n as usize;
+            assert_eq!(after[..n], mem[64..64 + n]);
+            assert_eq!(after[n..64], mem[n..64]);
+            assert!(after[64..64 + n].iter().all(|&b| b == 0xa5));
+            assert_eq!(after[64 + n..], mem[64 + n..]);
+        }
+    }
+
     /// `Wave29Copy.copy_refines`: every width and length, proven apart or
     /// checked at run time, the count and the last index read after it.
     #[test]
@@ -1987,7 +2139,7 @@ block3(r: i64):
         }
     }
 
-    /// `Wave29Copy.apart_of_check`: ranges that overlap either way run
+    /// `Wave29Copy.guard_iff` (`guard_overlap`): ranges that overlap either way run
     /// the loop, which repeats elements going up.
     #[test]
     fn overlapping_ranges_take_the_loop() {

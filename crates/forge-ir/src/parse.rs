@@ -625,6 +625,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
+                "no_builtins" => m.decls.no_builtins = true,
                 "commute_float_nans" => m.decls.commute_float_nans = true,
                 "home" => {
                     while !p.at_eol() {

@@ -483,8 +483,9 @@ impl FunctionCache {
             // decisions (`tagsplit` in the early pipeline, the vectorizers
             // in the late one, both cached per function). Bit 1: aarch64
             // target (arch-dependent target-feature implications). Bit 2:
-            // whole-program visibility mode.
-            w.u8((d.x86_64 as u8) | ((d.aarch64 as u8) << 1) | ((d.whole_program as u8) << 2));
+            // whole-program visibility mode. Bit 3: no synthesized memory
+            // routine calls (`no_builtins`).
+            w.u8((d.x86_64 as u8) | ((d.aarch64 as u8) << 1) | ((d.whole_program as u8) << 2) | ((d.no_builtins as u8) << 3));
             if let Some(p) = d.personality {
                 w.varu32(p.0);
             }
@@ -1216,9 +1217,10 @@ mod tests {
         // on the same body: each must give the body another key, or the body
         // recorded above is restored for a module it was not optimized for.
         type Flip = (&'static str, fn(&mut Module));
-        let flips: [Flip; 10] = [
+        let flips: [Flip; 11] = [
             ("unwind", |m| m.decls.unwind = true),
             ("unreachable_traps", |m| m.decls.unreachable_traps = true),
+            ("no_builtins", |m| m.decls.no_builtins = true),
             ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
             ("commute_float_nans", |m| m.decls.commute_float_nans = true),
             ("personality", |m| m.decls.personality = Some(FuncId::new(1))),

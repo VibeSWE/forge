@@ -152,6 +152,11 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
+        // `memcpy` and friends may be what this crate defines (or call into
+        // it): no pass may synthesize a call of one (what LLVM's
+        // `no-builtins` function attribute does for rustc).
+        module.decls.no_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+            || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins);
         module.decls.commute_float_nans = true;
         if !crate::env_flag("FORGE_NO_DEBUGINFO") {
             let level = match tcx.sess.opts.debuginfo {

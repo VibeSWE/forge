@@ -1359,7 +1359,8 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((!decls.data_aliases.is_empty() as u8) << 1)
         | (((wasm_ext != 0) as u8) << 2)
         | ((has_debug_vars as u8) << 3)
-        | ((has_debug_level as u8) << 4);
+        | ((has_debug_level as u8) << 4)
+        | ((decls.no_builtins as u8) << 5);
     w.u8(flags2);
     if wasm_ext != 0 {
         w.u8(wasm_ext);
@@ -1428,7 +1429,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x1f != 0 {
+    if flags2 & !0x3f != 0 {
         return Err(invalid());
     }
     let has_debug_vars = (flags2 & 0x08) != 0;
@@ -1530,6 +1531,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     decls.ptr_32 = (flags & 0x40) != 0;
     decls.wasm_features = wasm_features;
     decls.commute_float_nans = (flags2 & 0x01) != 0;
+    decls.no_builtins = (flags2 & 0x20) != 0;
     decls.home = home;
     decls.debug = debug;
     Ok(decls)
