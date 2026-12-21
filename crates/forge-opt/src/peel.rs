@@ -34,6 +34,7 @@ const MAX_PEELS: usize = 8;
 const MAX_LOOP: usize = 200;
 const MAX_FIRST_ITER_LOOP: usize = 48;
 const MAX_ROUNDS: usize = 6;
+const MAX_LATE_PEEL: usize = 140;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -63,7 +64,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut tried_first: Vec<Block> = Vec::new();
     for _ in 0..4 {
-        match peel_first_iter_loop(f, cx, &mut tried_first) {
+        match peel_first_iter_loop(f, cx, &mut tried_first, false) {
             Some(true) => changed = true,
             Some(false) => {}
             None => break,
@@ -283,6 +284,48 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
     Some(false)
 }
 
+/// SROA can leave distinct definitions of the same integer on incoming
+/// edges (e.g. the length of both paths through a chunks_exact iterator).
+/// CFG simplification recognizes identical SSA values only. Materialize
+/// the common constant at the join, where it dominates all uses.
+/// Wave29.join_eq requires *every* incoming edge, including back edges.
+fn fold_equal_args(f: &mut Function, blocks: &[Block]) -> bool {
+    let incoming = incoming_edges(f);
+    let mut changed = false;
+    for &b in blocks {
+        let inc = &incoming[b.index()];
+        if inc.len() < 2 || f.block_params(b).is_empty() || f.entry_block() == Some(b) {
+            continue;
+        }
+        let mut keep = SmallVec::<[bool; 8]>::from_elem(true, f.block_params(b).len());
+        for (j, retain) in keep.iter_mut().enumerate() {
+            let arg = |&(t, e): &(Inst, u32)| f.resolve(f.list(edge(f, t, e as usize).args)[j]);
+            let v = arg(&inc[0]);
+            let Some(k) = iconst_of(f, v) else { continue };
+            if !inc.iter().all(|e| iconst_of(f, arg(e)) == Some(k)) {
+                continue;
+            }
+            let inst = f.make_inst(*f.value_inst_data(v).unwrap(), &[k.0]);
+            f.blocks[b.index()].insts.insert(0, inst);
+            f.replace_uses(f.block_params(b)[j], f.first_result(inst));
+            *retain = false;
+            changed = true;
+        }
+        remove_block_params(f, b, &keep, inc);
+    }
+    changed
+}
+
+/// After inlining, peel at most one first-iteration dispatch. Only the
+/// header is duplicated: its successors get their live-ins as arguments,
+/// and both copies share the large part of the iteration after dispatch.
+pub fn late(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.opt_size != OptSize::None || !may_have_loops(f) {
+        return false;
+    }
+    peel_first_iter_loop(f, cx, &mut Vec::new(), true).unwrap_or(false)
+}
+
 /// Checks if loop `h` has a header parameter with a constant initial value
 /// (`c_init`) on its single entry edge, a different steady-state constant
 /// (`c_back`) on back edges (every back edge passes `c_back` or the param
@@ -293,13 +336,27 @@ fn analyze_first_iter(
     h: Block,
     cfg: &Cfg,
     li: &LoopInfo,
+    late: bool,
 ) -> Option<(Vec<Block>, Inst, usize)> {
     let l = li.loops.iter().find(|l| l.header == h)?;
     if f.blocks[h.index()].cold {
         return None;
     }
-    let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
-    if size > MAX_FIRST_ITER_LOOP {
+    if late {
+        if f.block_insts(h).len() > MAX_LATE_PEEL
+            || !matches!(f.inst(f.terminator(h)?), InstData::Brif { .. } | InstData::Switch { .. })
+            || l.blocks.iter().any(|&b| {
+                f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::LandingPad | InstData::Invoke { .. }))
+            })
+        {
+            return None;
+        }
+        // The shared tail may need a parameter for each header live-out.
+        let live = f.block_params(h).len() + f.block_insts(h).iter().map(|&i| f.num_results(i)).sum::<usize>();
+        if f.successors(h).iter().any(|&b| f.block_params(b).len() + live > u16::MAX as usize + 1) {
+            return None;
+        }
+    } else if l.blocks.iter().map(|&b| f.block_insts(b).len()).sum::<usize>() > MAX_FIRST_ITER_LOOP {
         return None;
     }
     let mut in_loop = BitSet::new(f.blocks.len());
@@ -344,6 +401,10 @@ fn analyze_first_iter(
         return None;
     }
     let tested_in_loop = |p: Value| -> bool {
+        if late {
+            return f.terminator(h).is_some_and(|t| matches!(*f.inst(t),
+                InstData::Brif { cond, .. } | InstData::Switch { arg: cond, .. } if f.resolve(cond) == p));
+        }
         for &b in &l.blocks {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
@@ -365,7 +426,7 @@ fn analyze_first_iter(
         let mut ok = true;
         for &ba_list in &back_args {
             let ba = f.resolve(f.list(ba_list)[pi]);
-            if ba == p {
+            if !late && ba == p {
                 continue;
             }
             if let Some((_, k)) = iconst_of(f, ba) {
@@ -405,32 +466,35 @@ fn count_loop_branches(f: &Function, blocks: &[Block]) -> usize {
     n
 }
 
-fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
+fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>, late: bool) -> Option<bool> {
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let (h, blocks, t, e) = li.loops.iter().rev().find_map(|l| {
         if tried.contains(&l.header) {
             return None;
         }
-        let (blocks, t, e) = analyze_first_iter(f, l.header, cfg, li)?;
+        let (blocks, t, e) = analyze_first_iter(f, l.header, cfg, li, late)?;
         Some((l.header, blocks, t, e))
     })?;
     tried.push(h);
     let backup = f.clone();
     let branches_before = count_loop_branches(f, &blocks);
     let params_before = f.block_params(h).len();
+    // Wave29.peel_eq: a zero-trip exit is still taken in the copy. A
+    // continuation executes the same tail and returns to the old header.
+    let region = if late { &blocks[..1] } else { &blocks[..] };
     let mut in_loop = BitSet::new(f.blocks.len());
-    for &b in &blocks {
+    for &b in region {
         in_loop.insert(b.index());
     }
-    if !crate::unroll::carry_loop_exit_values(f, cfg, dt, &blocks, &in_loop) {
+    if !crate::unroll::carry_loop_exit_values(f, cfg, dt, region, &in_loop) {
         *f = backup;
         return Some(false);
     }
-    let bmap = clone_blocks(f, &blocks);
+    let bmap = clone_blocks(f, region);
     let hc = bmap[&h];
     // The peeled copy's back edges enter the steady-state loop `h`.
-    for &b in &blocks {
+    for &b in region {
         let c = bmap[&b];
         let Some(ct) = f.terminator(c) else { continue };
         for k in 0..num_edges(f, ct) {
@@ -441,6 +505,10 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) 
     }
     // Route the single loop entry edge through the peeled copy `hc`.
     edge_mut(f, t, e).block = hc;
+    pipe_fast_mark_cfg_dirty();
+    if late && fold_equal_args(f, &blocks) {
+        resolve_aliases(f);
+    }
     for _ in 0..3 {
         let mut ch = crate::run_pass("cfg_simplify", f, cx);
         ch |= crate::run_pass("instcombine", f, cx);
@@ -449,6 +517,30 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) 
         if !ch {
             break;
         }
+    }
+    if late {
+        // Specialization alone drops the tag parameter. Charge the copy
+        // and every surviving successor, even if cleanup merged away h.
+        // Require fewer conditional dispatches with no net IR growth.
+        let cost = |g: &Function| {
+            let mut size = 0;
+            let mut branches = 0;
+            for &b in &g.layout {
+                size += g.block_insts(b).len();
+                if g.terminator(b).is_some_and(|t| matches!(g.inst(t), InstData::Brif { .. } | InstData::Switch { .. })) {
+                    branches += 1;
+                }
+            }
+            (size, branches)
+        };
+        let (old_size, old_branches) = cost(&backup);
+        let (size, branches) = cost(f);
+        if size <= old_size && branches < old_branches {
+            return Some(true);
+        }
+        *f = backup;
+        pipe_fast_mark_cfg_dirty();
+        return Some(false);
     }
     let ana2 = crate::util::analyses_dom(f);
     let (cfg2, dt2) = (&ana2.cfg, ana2.dt());
@@ -467,6 +559,7 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) 
         Some(true)
     } else {
         *f = backup;
+        pipe_fast_mark_cfg_dirty();
         Some(false)
     }
 }
@@ -475,6 +568,73 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) 
 mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
+
+    #[test]
+    fn late_peel_shares_tail_and_folds_only_unanimous_inputs() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z, seed)
+block1(i: i64, tag: i64, value: i64):
+  done = icmp eq i, n
+  switch tag, block7 [0: block2, 1: block3]
+block2:
+  first = iadd value, one
+  a = iconst.i64 4
+  brif done, block6(value), block4(i, first, a)
+block3:
+  next = bxor value, seed
+  b = iconst.i64 4
+  brif done, block6(value), block4(i, next, b)
+block4(j: i64, x: i64, step: i64):
+  flag = iconst.i64 1
+  y = iadd x, step
+  j2 = iadd j, one
+  jump block1(j2, flag, y)
+block6(out: i64):
+  return out
+block7: cold
+  trap 1
+}
+"#;
+        // An expensive header still loses its tag, but copying the live
+        // arithmetic costs more than the eliminated dispatch saves.
+        let mut work = String::new();
+        let mut last = "value".to_string();
+        for i in 0..10 {
+            work.push_str(&format!("  m{i} = imul {last}, seed\n  x{i} = bxor m{i}, n\n"));
+            last = format!("x{i}");
+        }
+        let expensive = src.replace("  done =", &(work + "  done ="))
+            .replace("iadd value, one", "iadd x9, one").replace("bxor value, seed", "bxor x9, seed");
+        for (source, expected) in [
+            (src.to_owned(), true),
+            (expensive, false),
+            (src.replace("b = iconst.i64 4", "b = iconst.i64 5"), true),
+            (src.replace("j2, flag, y", "j2, j2, y"), false),
+            (src.replace("jump block1(j2, flag, y)", "brif seed, block1(j2, flag, y), block1(j2, z, y)"), false),
+        ] {
+            let orig = forge_ir::parse::parse_module(&source).unwrap();
+            forge_ir::verify::verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            assert_eq!(late(m.bodies[id.index()].as_mut().unwrap(), &cx), expected);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            if expected {
+                assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })), "{f}");
+            }
+            for n in [0, 1, 2, 3, 7, 13, 31] {
+                for seed in [0, 1, -1, 11, i64::MIN, i64::MAX] {
+                    let args = [Val::i64(n), Val::i64(seed)];
+                    check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn peels_first_iteration_skip_guard_out_of_hot_loop() {
