@@ -1671,7 +1671,9 @@ fn range_facts_from_brif(f: &Function, guard: Value, truth: bool) -> SmallVec<[(
 /// params, and its local results are not used outside `b` nor forwarded as
 /// target args.
 pub fn eq_thread(f: &mut Function) -> bool {
-    eq_thread_inner(f, None).0
+    // Report constant sinking too: it can unlock a later merge.
+    let (threaded, sunk) = eq_thread_inner(f, None);
+    threaded || sunk
 }
 
 fn eq_thread_inner(f: &mut Function, precomputed_use_block: Option<&[u32]>) -> (bool, bool) {
@@ -5202,6 +5204,13 @@ block3:
         let orig = parse_module(src).unwrap();
         verify_module(&orig).unwrap();
         let id = orig.decls.func_by_name("f").unwrap();
+        // The public `eq_thread` must report the sinking edit as a change.
+        let mut sunk_only = orig.clone();
+        assert!(
+            eq_thread(sunk_only.bodies[id.index()].as_mut().unwrap()),
+            "eq_thread must report a change when it only sinks constants"
+        );
+        verify_module(&sunk_only).unwrap();
         let mut opt = orig.clone();
         let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
         assert!(
