@@ -183,6 +183,25 @@ fn hoist_prefix(f: &mut Function, d: Block, arms: &[Block]) -> bool {
     if len == 0 {
         return false;
     }
+    // Hoisting a load above the branch merges all arms before the branch
+    // condition is known; drop any `ro_slice_loads` witness touching a hoisted
+    // load so a tagged arm can never certify an untagged sibling arm.
+    if !f.ro_slice_loads.is_empty() {
+        let mut hoisted_loads: SmallVec<[Value; MAX_PREFIX]> = SmallVec::new();
+        for &i in &f.block_insts(first)[..len] {
+            if matches!(f.inst(i), InstData::Load { .. }) {
+                hoisted_loads.push(f.resolve(f.first_result(i)));
+            }
+        }
+        if !hoisted_loads.is_empty() {
+            let mut kept = std::mem::take(&mut f.ro_slice_loads);
+            kept.retain(|&(p, l, _)| {
+                let (rp, rl) = (f.resolve(p), f.resolve(l));
+                !hoisted_loads.contains(&rp) && !hoisted_loads.contains(&rl)
+            });
+            f.ro_slice_loads = kept;
+        }
+    }
     let prefix: SmallVec<[Inst; MAX_PREFIX]> = f.blocks[first.index()].insts.drain(..len).collect();
     let at = f.block_insts(d).len() - 1;
     f.blocks[d.index()].insts.splice(at..at, prefix);

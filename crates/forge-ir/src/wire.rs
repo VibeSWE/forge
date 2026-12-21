@@ -1,4 +1,4 @@
-//! Compact binary codec for Forge IR (`forge-lto 7` sidecars, module digests,
+//! Compact binary codec for Forge IR (`forge-lto 8` / `forge-lto 7` sidecars, module digests,
 //! and `FunctionCache`).
 //!
 //! Uses a 1-byte-fast-path prefix varint (`0..250` in 1 byte, `251` + u16,
