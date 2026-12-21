@@ -384,7 +384,7 @@ pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
 
 /// Bottom-tested loops of one block `B`, which ends in a `brif` with one
 /// edge back to `B`: each a chain of that block alone.
-fn self_loops(f: &Function) -> impl Iterator<Item = Vec<Block>> + '_ {
+pub(crate) fn self_loops(f: &Function) -> impl Iterator<Item = Vec<Block>> + '_ {
     f.layout.iter().filter_map(move |&b| {
         let t = f.terminator(b)?;
         (matches!(f.inst(t), InstData::Brif { .. }) && edges_to(f, t, b) == 1).then(|| vec![b])
@@ -687,6 +687,10 @@ struct Plan {
     grouped: Option<GroupPlan>,
     /// The exit of a bottom-tested loop and its edge's arguments.
     exit: Option<(Block, SmallVec<[ExitArg; 4]>)>,
+    /// Values of a bottom-tested loop read after it but not through its
+    /// exit edge: [`transform`] makes them exit params first (their
+    /// [`ExitArg::Next`] ends `exit`'s arguments). See [`bottom_liveouts`].
+    liveouts: SmallVec<[Value; 2]>,
     /// By header param: the sum is wider than what it adds (see [`Widen`]).
     widen: Vec<Option<Widen>>,
     /// Emit 3-step `u8 -> u64` unsigned widening sums for SSE2/AVX2 `psadbw`.
@@ -1181,7 +1185,9 @@ impl Analyzer<'_> {
                 }
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
-                if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b)) {
+                if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b))
+                    && !(op == BinaryOp::Imul && ty == Type::I64 && x86_mul64_ok(f, self.target, a, b))
+                {
                     vbinary_ok(op, shape, self.target)?;
                 }
                 // On x86-64, avoid emitting slow scalarized shift loops:
@@ -1431,6 +1437,83 @@ fn match_mask_const_fold(
     }
 }
 
+/// How `forge-x86_64`'s `lower_mul64` multiplies 64-bit lanes by `c` (the
+/// constant splat operand, if any). x86 has no 64-bit lane multiply below
+/// AVX-512DQ; `pmuludq` multiplies the low 32 bits of each lane into 64.
+/// Keep in step with `forge_x86_64`'s copy; Lean: `wave29_collect_mul64.lean`
+/// (`Wave29Mul64.plan`, `Wave29Mul64.plan_valid`, `Wave29Mul64.lower_correct`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mul64 {
+    /// `c = 2^k`: one shift.
+    Shl(u8),
+    /// `c = 2^k + 1`, `1 <= k <= 63`: a shift and an add.
+    ShlAdd(u8),
+    /// `c = 2^k - 1`, `2 <= k <= 63`: a shift and a subtract.
+    ShlSub(u8),
+    /// `c = 2^64 - 1`: `0 - x`.
+    Neg,
+    /// `c < 2^32`: two `pmuludq`, two shifts, an add.
+    Lo32,
+    /// Three `pmuludq`, three shifts, two adds.
+    General,
+}
+
+pub(crate) fn mul64_plan(c: Option<u64>) -> Mul64 {
+    let Some(c) = c else { return Mul64::General };
+    if c.is_power_of_two() {
+        Mul64::Shl(c.trailing_zeros() as u8)
+    } else if c > 2 && (c - 1).is_power_of_two() {
+        Mul64::ShlAdd((c - 1).trailing_zeros() as u8)
+    } else if c == u64::MAX {
+        Mul64::Neg
+    } else if c > 2 && (c + 1).is_power_of_two() {
+        Mul64::ShlSub((c + 1).trailing_zeros() as u8)
+    } else if c <= u64::from(u32::MAX) {
+        Mul64::Lo32
+    } else {
+        Mul64::General
+    }
+}
+
+/// Whether to vectorize the 64-bit lane product `a * b` on x86-64, which
+/// lowers it with `pmuludq` ([`Mul64`]): any product with AVX2 (four lanes
+/// for at most eight instructions), and with 128-bit vectors only a
+/// constant that takes a shift and an add or a subtract.
+fn x86_mul64_ok(f: &Function, target: Target, a: Value, b: Value) -> bool {
+    if !target.x86_64 || f.ptr_32 || sub_dword_product(f, a, b) {
+        return false;
+    }
+    let c = iconst_of(f, f.resolve(b)).or_else(|| iconst_of(f, f.resolve(a))).map(|(_, c)| c as u64);
+    target.avx2 || matches!(mul64_plan(c), Mul64::Shl(_) | Mul64::ShlAdd(_) | Mul64::ShlSub(_) | Mul64::Neg)
+}
+
+/// A product of two zero extensions or small constants, one of them a
+/// byte or a halfword: such products keep their earlier route, widened
+/// loads or `slice_reduce`, which reads the narrow elements whole.
+fn sub_dword_product(f: &Function, a: Value, b: Value) -> bool {
+    let narrow = |v: Value| {
+        iconst_of(f, v).is_some_and(|(_, value)| value <= u128::from(u32::MAX))
+            || matches!(f.value_inst_data(f.resolve(v)), Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) if f.value_type(*arg).bits() <= 32)
+    };
+    narrow(a) && narrow(b) && !(unsigned_dword(f, a) && unsigned_dword(f, b))
+}
+
+/// Whether the vector plan multiplies 64-bit lanes by anything but a
+/// constant that a shift and an add or a subtract replace, or two unsigned
+/// dwords (`pmuludq` alone).
+fn costly_mul64(f: &Function, kinds: &FxHashMap<Value, Kind>) -> bool {
+    kinds.iter().any(|(&v, k)| {
+        *k == Kind::Vec
+            && f.value_type(v) == Type::I64
+            && matches!(f.value_inst_data(v), Some(&InstData::Binary { op: BinaryOp::Imul, args: [a, b] })
+                if !(unsigned_dword(f, a) && unsigned_dword(f, b))
+                    && !matches!(
+                        mul64_plan(iconst_of(f, f.resolve(b)).or_else(|| iconst_of(f, f.resolve(a))).map(|(_, c)| c as u64)),
+                        Mul64::Shl(_) | Mul64::ShlAdd(_) | Mul64::ShlSub(_) | Mul64::Neg
+                    ))
+    })
+}
+
 fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
@@ -1619,7 +1702,9 @@ fn avx2_v256_ok(
                 } else {
                     match op {
                         BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => true,
-                        BinaryOp::Imul => ty.bits() <= 32,
+                        // `forge-x86_64` multiplies 64-bit lanes with `vpmuludq` (`lower_mul64`);
+                        // products of bytes or halfwords keep their earlier route (`x86_mul64_ok`).
+                        BinaryOp::Imul => ty.bits() <= 32 || (ty == Type::I64 && !sub_dword_product(f, a, b)),
                         BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => ty.bits() <= 32,
                         BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr => {
                             if iconst_of(f, b).is_some() {
@@ -2420,7 +2505,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         return None;
     }
     // The exit edge of a bottom-tested loop gets the values of the last iteration.
-    let exit = if bottom {
+    let mut exit = if bottom {
         let arg = |&v: &Value| {
             let v = f.resolve(v);
             if defined_in_loop(v) { largs.iter().position(|&a| a == v).map(ExitArg::Next) } else { Some(ExitArg::Inv(v)) }
@@ -2901,6 +2986,11 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     } else {
         128
     };
+    // A 64-bit lane product by a variable costs eight 128-bit instructions
+    // for two lanes, more than two scalar `imul`s.
+    if x86_64 && vec_bits == 128 && costly_mul64(f, &kinds) {
+        return None;
+    }
     let vf = vec_bits / w;
     let vec_bytes = vec_bits / 8;
     // Keep the smaller body when Wasm has several widened accumulators.
@@ -3165,14 +3255,16 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         }
     }
     // The block after the vector loop is a second way out of a bottom-tested
-    // loop: nothing outside may use the loop's values but through the exit edge.
+    // loop: what is used outside but through the exit edge becomes an exit
+    // param that both ways pass (`bottom_liveouts`).
+    let mut liveouts = SmallVec::new();
     if bottom {
-        let mut blocks = BitSet::new(f.blocks.len());
-        blocks.insert(h.index());
-        if crate::unroll::loop_values_used_outside(f, &[h], &blocks) {
-            return None;
+        liveouts = bottom_liveouts(f, cfg, h, &largs, &entries)?;
+        if let Some((_, args)) = exit.as_mut() {
+            args.extend(liveouts.iter().map(|&(_, k)| ExitArg::Next(k)));
         }
     }
+    let liveouts: SmallVec<[Value; 2]> = liveouts.iter().map(|&(v, _)| v).collect();
     if part_major {
         // Both loads precede the only store. Their addresses are uniform
         // expressions emitted on demand by uni, independent of vector ops.
@@ -3204,6 +3296,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         guards,
         grouped: None,
         exit,
+        liveouts,
         widen,
         psadbw_widen,
         x86_64,
@@ -3222,6 +3315,39 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         }
     }
     Some(plan)
+}
+
+/// The values of the bottom-tested loop `h` read after it other than
+/// through its exit edge (`Vec::extend`'s new length, stored after the
+/// loop), each with the index `k` of the latch argument it is: the vector
+/// loop's exit passes it as [`ExitArg::Next`]`(k)`, the value the scalar
+/// loop would have handed to iteration `k + 1`, and [`transform`] first
+/// makes it an exit param ([`crate::lcssa::promote`]). `None` (decline)
+/// when one is not a latch argument (a header param or a temporary has no
+/// value after the vector loop), when the exit has another way in, or when
+/// an entry edge reads one.
+/// Lean: `wave29_collect_lcssa.lean` (`Wave29Lcssa.promote_refines`,
+/// `Wave29Lcssa.liveout_must_be_latch_arg`).
+fn bottom_liveouts(
+    f: &Function,
+    cfg: &Cfg,
+    h: Block,
+    largs: &[Value],
+    entries: &[(Inst, u32)],
+) -> Option<SmallVec<[(Value, usize); 2]>> {
+    let vals = crate::lcssa::outside_uses(f, h);
+    if vals.is_empty() {
+        return Some(SmallVec::new());
+    }
+    crate::lcssa::single_exit(f, cfg, h)?;
+    for &(t, _) in entries {
+        let mut reads = false;
+        f.for_each_arg(t, |v| reads |= vals.contains(&f.resolve(v)));
+        if reads {
+            return None;
+        }
+    }
+    vals.iter().map(|&v| largs.iter().position(|&a| a == v).map(|k| (v, k))).collect()
 }
 
 /// Analyzes a loop whose stores write contiguous `G`-element tuples with
@@ -3771,6 +3897,7 @@ fn analyze_grouped(
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
+        liveouts: SmallVec::new(),
         widen,
         psadbw_widen: false,
         x86_64: false,
@@ -4889,6 +5016,11 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
 }
 
 fn transform(f: &mut Function, plan: &Plan) {
+    if !plan.liveouts.is_empty() {
+        let cfg = Cfg::compute(f);
+        let ex = crate::lcssa::single_exit(f, &cfg, plan.h).expect("checked by bottom_liveouts");
+        crate::lcssa::promote(f, plan.h, ex, &plan.liveouts);
+    }
     if plan.uf as usize >= WIDE_UF {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
@@ -8324,8 +8456,9 @@ block0(skip: i64, n: i64):
             ("brif done, block3(next), block2(i2, next)", "brif done, block3(acc), block2(i2, next)"),
             // The last element.
             ("brif done, block3(next), block2(i2, next)", "brif done, block3(x), block2(i2, next)"),
-            // A loop value the exit block takes without an argument.
-            ("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(next)"),
+            // A loop value the exit block reads with no argument that is not a latch argument.
+            ("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(acc)"),
+            ("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(x)"),
             // The test on the induction itself: one more iteration.
             ("done = icmp eq n, i2", "done = icmp eq n, i"),
             // A bound that changes.
@@ -8343,6 +8476,25 @@ block0(skip: i64, n: i64):
         // Float sums keep their order.
         let float = base.replace("i32", "f32").replace("iconst.f32 0", "fconst.f32 0x0").replace("iadd acc, x", "fadd acc, x");
         assert!(float.contains("fadd acc, x") && !vectorize_kernel(&float).2, "{float}");
+    }
+
+    /// The exit block reads latch values straight, with no exit argument
+    /// (`Wave29Lcssa.promote_refines`): they become exit params first.
+    #[test]
+    fn bottom_tested_liveouts_without_exit_arguments_vectorize_and_refine() {
+        let sum32 = |v: &[u64], n: i64| vec![v[..n as usize].iter().fold(0, |acc, &x| fold_step(Type::I32, "iadd", acc, x))];
+        let base = fold_kernel(Type::I32, "iadd", 0);
+        let direct = base.replace("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(next)");
+        assert_ne!(direct, base);
+        check_fold(&direct, Type::I32, 8, sum32);
+        // Two of them, one the induction, read by an instruction.
+        let base = fold_kernel(Type::I64, "iadd", 5);
+        let two = base.replace(
+            "brif done, block3(next), block2(i2, next)",
+            "brif done, block4, block2(i2, next)\nblock4:\n  w = bxor next, i2\n  jump block3(w)",
+        );
+        assert_ne!(two, base);
+        check_fold(&two, Type::I64, 4, |v, n| vec![v[..n as usize].iter().fold(5u64, |acc, &x| acc.wrapping_add(x)) ^ n as u64]);
     }
 
     /// rustc's `slice.iter_mut().for_each(|x| *x += k)`.
@@ -8835,6 +8987,72 @@ block0(skip: i64, n: i64):
         crate::optimize_module_hooked_for_target(&mut optimized, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
         verify_module(&optimized).unwrap();
         (original, optimized)
+    }
+
+    /// `v.iter().map(|&x| x * k + 7).collect()` on `u64`: the 64-bit lane
+    /// product (`x86_mul64_ok`, `Wave29Mul64.lower_correct`). A constant that
+    /// a shift and a subtract replace vectorizes with or without AVX2; any
+    /// other only with AVX2 (eight 128-bit instructions for two lanes cost
+    /// more than two `imul`s).
+    fn mul64_kernel(features: &str, k: &str) -> String {
+        let attrs = if features.is_empty() { String::new() } else { format!(" target_features \"{features}\"") };
+        format!(
+            r#"
+data @mem local data align 16 = "{}"
+func @kernel(i64, i64, i64) export{attrs} {{
+block0(p: i64, n: i64, k: i64):
+  zero = iconst.i64 0
+  empty = icmp eq n, zero
+  brif empty, block2, block1(zero)
+block1(i: i64):
+  three = iconst.i64 3
+  off = ishl i, three
+  at = iadd p, off
+  x = load.i64 notrap at
+  {k}
+  y = imul x, m
+  seven = iconst.i64 7
+  z = iadd y, seven
+  store notrap z, at
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block2, block1(i2)
+block2:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  k = iconst.i64 -7046029254386353131
+  call @kernel(p, n, k)
+  return
+}}
+"#,
+            fold_data(Type::I64, &fold_values(80))
+        )
+    }
+
+    #[test]
+    fn i64_products_vectorize_on_x86_64_where_they_pay() {
+        let imuls = |m: &Module| {
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Imul, shape, .. } if matches!(shape, VecShape::I64x2 | VecShape::I64x4))).count()
+        };
+        for (features, k, vector) in [
+            ("avx2", "m = iconst.i64 31", true),
+            ("", "m = iconst.i64 31", true),
+            ("avx2", "m = iconst.i64 -7046029254386353131", true),
+            ("avx2", "m = iadd k, zero", true),
+            ("", "m = iadd k, zero", false),
+            ("", "m = iconst.i64 -7046029254386353131", false),
+        ] {
+            let source = mul64_kernel(features, k);
+            let (original, optimized) = o3_x86(&source);
+            assert_eq!(imuls(&optimized) != 0, vector, "{features:?} {k}: {}", optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap());
+            check_drive(&original, &optimized);
+        }
     }
 
     fn check_drive(original: &Module, optimized: &Module) {

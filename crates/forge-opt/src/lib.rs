@@ -91,6 +91,7 @@ mod switch_lut;
 pub mod vecload;
 pub mod fsched;
 pub mod idiom;
+pub(crate) mod lcssa;
 pub mod loop_fill;
 pub mod sroa;
 pub mod tagphi;
