@@ -538,6 +538,15 @@ mod tests {
     /// defined one: these two name `ext` and `g` in opposite order.
     #[test]
     fn swapped_import_and_definition_do_not_fold() {
+        assert_eq!(fold_swapped().0, [0, 1, 2]);
+    }
+
+    #[test]
+    fn tables_with_swapped_import_and_definition_do_not_fold() {
+        assert_eq!(fold_swapped().1, [0, 1]);
+    }
+
+    fn fold_swapped() -> (Vec<u32>, Vec<u32>) {
         let ir = r#"
 decl @ext() import
 func @g() local {
@@ -568,9 +577,7 @@ data @__forge_alloc.1 local rodata align 8 zero 16 reloc 0 @g reloc 8 @ext
             (id, cf)
         };
         let funcs = vec![calls(d, "g", "g", 1), two("ab", ["ext", "g"]), two("ba", ["g", "ext"])];
-        let (fcanon, dcanon) = fold_identical(d, &funcs, true);
-        assert_eq!(fcanon, [0, 1, 2]);
-        assert_eq!(dcanon, [0, 1]);
+        fold_identical(d, &funcs, true)
     }
 
     #[test]
