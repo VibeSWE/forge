@@ -9556,6 +9556,8 @@ fn inst_uses_ymm(mi: &MInst, wide: bool, avx: bool, avx2: bool, min_size: bool) 
         | MInst::VexBroadcastSym { wide: true, .. }
         | MInst::VexMaskLoad { wide: true, .. }
         | MInst::VexMaskStore { wide: true, .. }
+        | MInst::VexDot { wide: true, .. }
+        | MInst::VexGather { wide: true, .. }
         | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
@@ -9820,7 +9822,10 @@ pub(crate) fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::AESENC
         | sse::AESENCLAST
         | sse::AESDEC
-        | sse::AESDECLAST => Some(V3),
+        | sse::AESDECLAST
+        | sse::GF2P8MULB
+        | sse::GF2P8AFFINEQB
+        | sse::GF2P8AFFINEINVQB => Some(V3),
 
         // Explicitly kept legacy (SHA-NI has no VEX form; implicit-xmm0 blends are not listed).
         _ => None,
@@ -14337,15 +14342,52 @@ impl Emitter<'_> {
                 let at = enc::vex_rm(self.code, map, pp, w, wide, opc, h(rd), 0, Mem::rip());
                 self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
             }
-            MInst::VexMaskLoad { pd, wide, rd, mask, mem } => {
+            MInst::VexMaskLoad { pd, int, wide, rd, mask, mem } => {
                 let m = self.amode(mem);
-                let opc = if pd { 0x2D } else { 0x2C };
-                enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, false, wide, opc, h(rd), h(mask), m);
+                // `vpmaskmovd`/`q` (AVX2) select the lane size with `VEX.W`.
+                let (opc, w) = if int { (0x8C, pd) } else if pd { (0x2D, false) } else { (0x2C, false) };
+                enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, w, wide, opc, h(rd), h(mask), m);
             }
-            MInst::VexMaskStore { pd, wide, rs, mask, mem } => {
+            MInst::VexMaskStore { pd, int, wide, rs, mask, mem } => {
                 let m = self.amode(mem);
-                let opc = if pd { 0x2F } else { 0x2E };
-                enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, false, wide, opc, h(rs), h(mask), m);
+                let (opc, w) = if int { (0x8E, pd) } else if pd { (0x2F, false) } else { (0x2E, false) };
+                enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, w, wide, opc, h(rs), h(mask), m);
+            }
+            MInst::VexDot { op, wide, rd, ra, rb, rc } => {
+                let (d, a, b, c) = (h(rd), h(ra), h(rb), h(rc));
+                let dot = |me: &mut Self, d: u8| {
+                    enc::vex_rr(me.code, VexMap::Of38, VexPp::P66, false, wide, op.opcode(), d, b, c);
+                };
+                let copy = |me: &mut Self, d: u8, s: u8| {
+                    if wide { me.vmovaps256(d, s) } else { me.movaps(d, s) }
+                };
+                if d == a || (d != b && d != c) {
+                    copy(self, d, a);
+                    dot(self, d);
+                } else {
+                    // `rd` holds a multiplicand: accumulate in the scratch register.
+                    self.xscratch_mask = None;
+                    let x = self.frame.xscratch;
+                    copy(self, x, a);
+                    dot(self, x);
+                    copy(self, d, x);
+                }
+            }
+            MInst::VexGather { op, wide, rd, src, base, idx, scale, disp, mask, mt } => {
+                let (d, s, b, i, m, t) = (h(rd), h(src), h(base), h(idx), h(mask), h(mt));
+                // `rd` and `mt` are early defs: the allocator never gives them
+                // the register of an input or of each other, which is what
+                // keeps the gather from `#UD`.
+                assert!(d != i && d != t && i != t, "{}: destination, index and mask must differ", op.name());
+                let dst_wide = op.dst_wide(wide);
+                let copy = |me: &mut Self, d: u8, s: u8| {
+                    if dst_wide { me.vmovaps256(d, s) } else { me.movaps(d, s) }
+                };
+                copy(self, d, s);
+                // The gather zeroes its mask register: work on a copy.
+                copy(self, t, m);
+                let (opc, w) = op.encoding();
+                enc::vex_vsib(self.code, VexMap::Of38, VexPp::P66, w, wide, opc, d, t, b, i, scale, disp);
             }
             MInst::Fma { op, kind, rd, ra, rb, rc } => {
                 let (d, a, b, c) = (h(rd), h(ra), h(rb), h(rc));

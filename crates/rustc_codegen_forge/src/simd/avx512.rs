@@ -26,6 +26,8 @@ struct Evex {
     ifma: bool,
     vpclmulqdq: bool,
     vbmi: bool,
+    vnni: bool,
+    gfni: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -38,6 +40,8 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         ifma: f && has_x86_feature(fx, "avx512ifma"),
         vpclmulqdq: f && fn_has_vpclmulqdq(fx),
         vbmi: f && has_x86_feature(fx, "avx512vbmi"),
+        vnni: f && has_x86_feature(fx, "avx512vnni"),
+        gfni: f && has_x86_feature(fx, "gfni"),
     }
 }
 
@@ -50,6 +54,9 @@ impl Evex {
             && (!req.avx512ifma() || self.ifma)
             && (!req.vpclmulqdq() || self.vpclmulqdq)
             && (!req.avx512vbmi() || self.vbmi)
+            && (!req.avx512vnni() || self.vnni)
+            && (!req.gfni() || self.gfni)
+            && !req.avxvnni()
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists

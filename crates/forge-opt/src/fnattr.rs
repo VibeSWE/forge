@@ -1112,10 +1112,11 @@ fn summarize_on_paths(
             ptrs |= 1 << k;
         }
     }
+    let ret_fresh = ret_fresh_of(f, me, decls, lookup, paths);
     if ptrs == 0 {
         let assume = Summary { no_write: true, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 };
         let s = effects(f, me, decls, lookup, &|_| 0, &[], &[], assume, paths);
-        return Some(Summary { no_write: s.no_write, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 });
+        return Some(Summary { no_write: s.no_write, ret_fresh, nocapture: 0, readonly: 0, null_tested: 0 });
     }
     let mut sc = FNATTR_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // Taint: which pointer params each value is computed from.
@@ -1248,7 +1249,222 @@ fn summarize_on_paths(
         assume = s;
     }
     recycle_scratch(sc);
+    res.ret_fresh = ret_fresh;
     Some(res)
+}
+
+/// The signature returns exactly one pointer: the only shape `ret_fresh`
+/// describes.
+fn returns_one_ptr(sig: &Signature, ptr_ty: Type) -> bool {
+    sig.returns.len() == 1 && sig.returns[0].ty == ptr_ty && sig.returns[0].purpose == ArgPurpose::Normal
+}
+
+/// Most values of the returned pointer set [`ret_fresh_of`] follows.
+const RET_FRESH_MAX_VALUES: usize = 64;
+
+/// Wave 32 (Lean N3.3): the result of `f` is memory allocated during the
+/// call, an object the caller cannot name otherwise (`Box::new` and
+/// `Vec::with_capacity` wrappers once inlined into a shim).
+///
+/// * Every live `return` returns one value; resolving it through `nonnull`
+///   and block parameters whose every incoming value qualifies reaches a
+///   direct call whose summary is `ret_fresh` (the allocator entry points
+///   are, see [`well_known`]). Self calls use the current summary of `f`
+///   (greatest fixpoint, like the other properties: a call that returns
+///   returned fresh memory by induction on the call depth).
+/// * No pointer of that object leaks: every value equal to it (the set
+///   closed forward under `nonnull` and edges into block parameters) is
+///   only returned, null-tested (`brif`, `Eq`/`Ne` against 0), used as a
+///   load/store/`memcpy` address (also at constant offsets), or passed to a
+///   `nocapture` parameter (a `null_tested` one only at offset 0). It is
+///   never a stored value, never a capturing argument, never otherwise
+///   computed with: the callee or something else could keep it, and the
+///   caller's facts about "memory that existed before the call" would then
+///   cover it.
+fn ret_fresh_of(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(FuncId) -> Option<Summary>, paths: Option<&EffectPaths>) -> bool {
+    let ptr_ty = f.ptr_ty();
+    if !returns_one_ptr(&decls.func(me).sig, ptr_ty) || !returns_one_ptr(&f.sig, ptr_ty) {
+        return false;
+    }
+    let live = |b: Block| paths.is_none_or(|p| p.live.contains(b.index()));
+    let edges_of = |b: Block, t: Inst| if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, t) };
+    // Incoming arguments of block parameter `k` of `pb`, over live edges.
+    let incoming_args = |pb: Block, k: usize| -> Vec<Value> {
+        let mut v = Vec::new();
+        for &b in &f.layout {
+            if !live(b) {
+                continue;
+            }
+            let Some(t) = f.terminator(b) else { continue };
+            for e in 0..edges_of(b, t) {
+                let bc = edge(f, t, e);
+                if bc.block == pb {
+                    v.push(f.resolve(f.list(bc.args)[k]));
+                }
+            }
+        }
+        v
+    };
+    // 1. Backward: the returned values all come from fresh calls.
+    let mut must: Vec<Value> = Vec::new();
+    let mut work: Vec<Value> = Vec::new();
+    let mut any_return = false;
+    for &b in &f.layout {
+        if !live(b) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            if let InstData::Return { args } = *f.inst(i) {
+                let a = f.list(args);
+                if a.len() != 1 {
+                    return false;
+                }
+                any_return = true;
+                work.push(f.resolve(a[0]));
+            }
+        }
+    }
+    if !any_return {
+        return false;
+    }
+    while let Some(v) = work.pop() {
+        if must.contains(&v) {
+            continue;
+        }
+        if must.len() >= RET_FRESH_MAX_VALUES {
+            return false;
+        }
+        must.push(v);
+        match f.value_def(v) {
+            ValueDef::Result(i, 0) => match *f.inst(i) {
+                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => work.push(f.resolve(arg)),
+                InstData::Call { callee, .. } if f.num_results(i) == 1 => {
+                    if !lookup(callee).is_some_and(|s| s.ret_fresh) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+            ValueDef::Param(pb, k) => {
+                let k = k as usize;
+                if Some(pb) == f.entry_block() {
+                    return false;
+                }
+                let inc = incoming_args(pb, k);
+                if inc.is_empty() {
+                    return false;
+                }
+                work.extend(inc);
+            }
+            _ => return false,
+        }
+    }
+    // 2. Forward: every value equal to (or at a constant offset from) the
+    //    object is used only in the ways listed above. `(value, offset 0)`.
+    let mut alias: Vec<(Value, bool)> = must.iter().map(|&v| (v, true)).collect();
+    // Close forward under the value-producing uses, then check all uses.
+    let mut grew = true;
+    let mut rounds = 0;
+    while grew {
+        grew = false;
+        rounds += 1;
+        if rounds > 16 || alias.len() > 2 * RET_FRESH_MAX_VALUES {
+            return false;
+        }
+        for &b in &f.layout {
+            if !live(b) {
+                continue;
+            }
+            for &i in f.block_insts(b) {
+                let base_of = |v: Value| alias.iter().find(|x| x.0 == f.resolve(v)).map(|x| x.1);
+                let mut add: Vec<(Value, bool)> = Vec::new();
+                match *f.inst(i) {
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                        if let Some(bs) = base_of(arg) {
+                            add.push((f.first_result(i), bs));
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                        let k = |v: Value| f.iconst_value(f.resolve(v)).is_some();
+                        if (base_of(x).is_some() && k(y)) || (base_of(y).is_some() && k(x)) {
+                            add.push((f.first_result(i), false));
+                        }
+                    }
+                    ref d if d.is_terminator() => {
+                        let t = i;
+                        for e in 0..edges_of(b, t) {
+                            let bc = edge(f, t, e);
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                if let Some(bs) = base_of(a) {
+                                    add.push((f.block_params(bc.block)[k], bs));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for (v, bs) in add {
+                    match alias.iter_mut().find(|x| x.0 == v) {
+                        Some(x) => {
+                            if x.1 && !bs {
+                                x.1 = false;
+                                grew = true;
+                            }
+                        }
+                        None => {
+                            alias.push((v, bs));
+                            grew = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base_of = |v: Value| alias.iter().find(|x| x.0 == f.resolve(v)).map(|x| x.1);
+    let in_set = |v: Value| base_of(v).is_some();
+    let is_zero = |v: Value| iconst_of(f, f.resolve(v)).is_some_and(|(_, k)| k == 0);
+    for &b in &f.layout {
+        if !live(b) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            let ok = match *f.inst(i) {
+                InstData::Return { args } => f.list(args).iter().all(|&a| !in_set(a) || must.contains(&f.resolve(a))),
+                InstData::Unary { op: UnaryOp::NonNull, .. } => true,
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    // Only constant offsets (the result joined the set above).
+                    !(in_set(x) || in_set(y)) || in_set(f.first_result(i))
+                }
+                InstData::Icmp { cc, args: [x, y] } => match (base_of(x), base_of(y)) {
+                    (None, None) => true,
+                    (Some(true), None) => matches!(cc, IntCC::Eq | IntCC::Ne) && is_zero(y),
+                    (None, Some(true)) => matches!(cc, IntCC::Eq | IntCC::Ne) && is_zero(x),
+                    _ => false,
+                },
+                InstData::Brif { cond, .. } => base_of(cond) != Some(false),
+                InstData::Load { .. } => true,
+                InstData::Store { value, .. } => !in_set(value),
+                InstData::MemOp { kind, args: [_, src, n] } => !in_set(n) && !(kind == MemOpKind::Set && in_set(src)),
+                InstData::Call { callee, args } => {
+                    let s = lookup(callee);
+                    f.list(args).iter().enumerate().all(|(j, &a)| match base_of(a) {
+                        None => true,
+                        Some(bs) => s.is_some_and(|s| s.arg_nocapture(j) && (bs || !s.arg_null_tested(j))),
+                    })
+                }
+                ref d if d.is_terminator() => true,
+                _ => {
+                    let mut uses = false;
+                    f.for_each_arg(i, |v| uses |= in_set(v));
+                    !uses
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// One evaluation of the body with `me_sum` assumed for self calls.
@@ -1414,7 +1630,13 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
 fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, thread_limit: usize) -> Option<Summaries> {
     let n = decls.funcs.len();
     let all = (1u32 << MAX_ARGS) - 1;
-    let top = Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all, null_tested: 0 };
+    let top = |i: usize| Summary {
+        no_write: true,
+        ret_fresh: returns_one_ptr(&decls.funcs[i].sig, decls.ptr_ty()),
+        nocapture: all,
+        readonly: all,
+        null_tested: 0,
+    };
     let abi: Vec<u32> = decls.funcs.iter().map(|d| abi_nocapture(&d.sig)).collect();
     let abi_only = |i: usize| (abi[i] != 0).then_some(Summary { no_write: false, ret_fresh: false, nocapture: abi[i], readonly: 0, null_tested: abi[i] });
     let merge = |fi: usize, s: Option<Summary>, old: Option<Summary>| match (s, old) {
@@ -1424,7 +1646,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             let forced_abi = abi[fi] & !kept_nc;
             Some(Summary {
                 no_write: s.no_write && o.no_write,
-                ret_fresh: false,
+                ret_fresh: s.ret_fresh && o.ret_fresh,
                 nocapture,
                 readonly: s.readonly & o.readonly & nocapture,
                 null_tested: (s.null_tested | o.null_tested | forced_abi) & nocapture,
@@ -1438,7 +1660,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         bodies.get(i).is_some_and(|b| b.is_some()) && decls.funcs[i].linkage != Linkage::Weak
     };
     let mut cur: Vec<Option<Summary>> =
-        (0..n).map(|i| if analyzable(i) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
+        (0..n).map(|i| if analyzable(i) { Some(top(i)) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
     // Effects in a dead cleanup should not prevent proving readonly or
     // nocapture. Infer nounwind from local bodies because a call to an
     // interposable definition might behave differently at runtime.
@@ -2763,5 +2985,158 @@ block0(a: i64, b: i64):
         m.decls.funcs[ext.index()].nocapture = 0b10;
         let s = Summaries::new(&m.decls);
         assert_eq!(s.abi[ext.index()] & 0b11, 0b10);
+    }
+
+    const RET_FRESH: &str = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @keep(i64) import
+decl @look(i64) -> i64 import
+data @G local bss align 8 zero 8
+
+func @reader(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 p
+  return v
+}
+
+func @mk() -> i64 local noinline {
+block0:
+  n = iconst.i64 16
+  a = iconst.i64 8
+  p = call @__rust_alloc(n, a)
+  brif p, block1, block2
+block1:
+  q = nonnull.i64 p
+  k = iconst.i64 7
+  store k, q
+  store k, q+8
+  r = call @reader(q)
+  return q
+block2:
+  trap 1
+}
+
+func @mk_init(i64) -> i64 local noinline {
+block0(src: i64):
+  n = iconst.i64 16
+  a = iconst.i64 8
+  p = call @__rust_alloc(n, a)
+  store src, p
+  return p
+}
+
+func @outer() -> i64 local noinline {
+block0:
+  p = call @mk()
+  q = nonnull.i64 p
+  return q
+}
+
+func @either(i64) -> i64 local noinline {
+block0(c: i64):
+  brif c, block1, block2
+block1:
+  p = call @mk()
+  jump block3(p)
+block2:
+  q = call @outer()
+  jump block3(q)
+block3(r: i64):
+  return r
+}
+
+func @to_global() -> i64 local noinline {
+block0:
+  p = call @mk()
+  g = symbol_addr @G
+  store p, g
+  return p
+}
+
+func @to_keep() -> i64 local noinline {
+block0:
+  p = call @mk()
+  call @keep(p)
+  return p
+}
+
+func @to_param(i64) -> i64 local noinline {
+block0(out: i64):
+  p = call @mk()
+  store p, out
+  return p
+}
+
+func @maybe_dangling(i64) -> i64 local noinline {
+block0(c: i64):
+  brif c, block1, block2
+block1:
+  p = call @mk()
+  jump block3(p)
+block2:
+  d = iconst.i64 8
+  jump block3(d)
+block3(r: i64):
+  return r
+}
+
+func @passthru(i64) -> i64 local noinline {
+block0(x: i64):
+  return x
+}
+
+func @shifted() -> i64 local noinline {
+block0:
+  p = call @mk()
+  k = iconst.i64 8
+  q = iadd p, k
+  return q
+}
+
+func @leaks_bits() -> i64 local noinline {
+block0:
+  p = call @mk()
+  m = iconst.i64 255
+  b = band p, m
+  r = call @look(b)
+  return p
+}
+"#;
+
+    #[test]
+    fn wave32_ret_fresh_wrappers_and_escapes() {
+        let m = parse_module(RET_FRESH).unwrap();
+        verify_module(&m).unwrap();
+        let t = solve_module(&m.bodies, &m.decls).unwrap();
+        let fresh = |name: &str| t.get(m.decls.func_by_name(name).unwrap()).is_some_and(|s| s.ret_fresh);
+        // Positive: allocation wrappers (also with pointer params and nested).
+        assert!(fresh("mk"), "Box::new-like wrapper is ret_fresh");
+        assert!(fresh("mk_init"), "a wrapper storing a param INTO the box stays ret_fresh");
+        assert!(fresh("outer"), "a wrapper of a wrapper is ret_fresh");
+        assert!(fresh("either"), "a block param of fresh results is ret_fresh");
+        // Negative (Lean N3.3): any escape of the object, or a result that may be no new object.
+        assert!(!fresh("to_global"), "stored to a global: not fresh for the caller");
+        assert!(!fresh("to_keep"), "passed to a capturing callee");
+        assert!(!fresh("to_param"), "stored through a caller pointer");
+        assert!(!fresh("maybe_dangling"), "merged with a constant");
+        assert!(!fresh("passthru"), "returns its argument");
+        assert!(!fresh("shifted"), "returns an interior pointer");
+        assert!(!fresh("leaks_bits"), "address bits computed with");
+        assert!(!fresh("reader"), "returns a loaded value");
+    }
+
+    #[test]
+    fn wave32_ret_fresh_summarize_matches_module_solve() {
+        let m = parse_module(RET_FRESH).unwrap();
+        let t = solve_module(&m.bodies, &m.decls).unwrap();
+        for name in ["mk", "mk_init", "outer", "to_global", "to_keep", "maybe_dangling"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let s = summarize(m.body(id).unwrap(), id, &m.decls, &|g| t.get(g)).unwrap();
+            assert_eq!(s.ret_fresh, t.get(id).unwrap().ret_fresh, "{name}");
+        }
+        // The summary round-trips through the table encoding.
+        let id = m.decls.func_by_name("mk").unwrap();
+        let s = t.get(id).unwrap();
+        assert_eq!(Summary::decode(s.encode() as u64, s.null_tested), Some(s));
     }
 }

@@ -51,8 +51,10 @@ const MAX_BODY: usize = 96;
 const MAX_THIRD_BODY: usize = 48;
 /// Most distinct invariant conditions unswitched per function.
 const MAX_UNSWITCHES: usize = 3;
+/// Most distinct destination arms allowed when unswitching a loop-invariant `Switch`.
+const MAX_SWITCH_ARMS: usize = 6;
 /// Most loop clones created in one function.
-const MAX_CLONES: usize = 7;
+const MAX_CLONES: usize = 12;
 /// Most block parameters added to carry loop values past the loop's exits.
 const MAX_EXPORTED_PARAMS: usize = 32;
 /// Most parameters a block can have: they are indexed by `u16`.
@@ -70,26 +72,27 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         let max_body = if round < 2 { MAX_BODY } else { MAX_THIRD_BODY };
-        let Some(first) = pick(f, None, &tried, &[], max_body) else { break };
+        let Some(first) = pick(f, None, &tried, &[], max_body, MAX_CLONES - clones) else { break };
         let arg = first.arg;
         tried.push(arg);
         // Cover every existing family testing this condition, including the
         // original family when an earlier condition was unswitched in its
-        // clone first. `done` bounds the round to one clone per family.
+        // clone first. `done` bounds the round to one unswitch per family.
         let mut done: Vec<Block> = Vec::new();
         let mut next = Some(first);
         while let Some(cand) = next {
-            if clones >= MAX_CLONES {
+            let need = cand.edges.len().saturating_sub(1);
+            if clones + need > MAX_CLONES {
                 break;
             }
             own_switch_tables(f);
-            let Some(clone) = unswitch(f, &cand) else { break };
-            clones += 1;
+            let Some(new_clones) = unswitch(f, &cand) else { break };
+            clones += new_clones.len();
             changed = true;
             done.push(cand.header);
-            done.push(clone);
-            // The destination a copy cannot take is unreachable now: remove
-            // it so the copy is a chain, and fold and drop specialization.
+            done.extend(new_clones);
+            // The destinations a copy cannot take are unreachable now: remove
+            // them so each copy is a chain, and fold and drop specialization.
             for _ in 0..3 {
                 let mut ch = crate::run_pass("cfg_simplify", f, cx);
                 ch |= crate::run_pass("instcombine", f, cx);
@@ -98,7 +101,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     break;
                 }
             }
-            next = pick(f, Some(arg), &[], &done, max_body);
+            if clones >= MAX_CLONES {
+                break;
+            }
+            next = pick(f, Some(arg), &[], &done, max_body, MAX_CLONES - clones);
         }
     }
     changed
@@ -115,7 +121,7 @@ struct Candidate {
     arg: Value,
     /// One edge of the branch per copy; every edge belongs to the copy of
     /// the first edge to the same destination.
-    edges: [usize; 2],
+    edges: SmallVec<[usize; 6]>,
     /// The loop's single entry edge.
     entry: (Inst, usize),
     /// Values the loop defines that blocks after it use, and the blocks that
@@ -150,7 +156,7 @@ fn same_dest(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     }
 }
 
-fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize) -> Option<Candidate> {
+fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize, max_clones: usize) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let blocks_of = inst_blocks(f);
@@ -203,24 +209,32 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 continue;
             }
             let Some(bt) = f.terminator(b) else { continue };
-            let (arg, edges) = match *f.inst(bt) {
-                InstData::Brif { cond, .. } => (f.resolve(cond), [0, 1]),
+            let (arg, edges): (Value, SmallVec<[usize; 6]>) = match *f.inst(bt) {
+                InstData::Brif { cond, .. } => {
+                    if max_clones < 1 {
+                        continue;
+                    }
+                    (f.resolve(cond), SmallVec::from_slice(&[0, 1]))
+                }
                 InstData::Switch { arg, table } => {
                     let sw = &f.switches[table.index()];
-                    let mut reps: SmallVec<[usize; 4]> = SmallVec::new();
+                    let mut reps: SmallVec<[usize; 6]> = SmallVec::new();
                     for e in 0..sw.cases.len() + 1 {
                         let bc = edge(f, bt, e);
                         if !reps.iter().any(|&r| same_dest(f, bc, edge(f, bt, r))) {
                             reps.push(e);
-                            if reps.len() > 2 {
+                            if reps.len() > MAX_SWITCH_ARMS {
                                 break;
                             }
                         }
                     }
-                    if reps.len() != 2 {
+                    if !(2..=MAX_SWITCH_ARMS).contains(&reps.len()) || reps.len() - 1 > max_clones {
                         continue;
                     }
-                    (f.resolve(arg), [reps[0], reps[1]])
+                    if reps.len() > 2 && size * reps.len() > MAX_BODY * 3 {
+                        continue;
+                    }
+                    (f.resolve(arg), reps)
                 }
                 _ => continue,
             };
@@ -395,7 +409,7 @@ fn own_switch_tables(f: &mut Function) {
     }
 }
 
-fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
+fn unswitch(f: &mut Function, c: &Candidate) -> Option<SmallVec<[Block; 5]>> {
     let h = c.header;
     if !c.outs.is_empty() {
         let mut in_loop = BitSet::new(f.blocks.len());
@@ -405,30 +419,60 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
         export_outside_uses(f, &c.outs, &in_loop);
     }
     let orig = *f.inst(c.branch);
-    let target0 = edge(f, c.branch, c.edges[0]);
-    let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
-    let hc = bmap[&h];
-    let bt_c = f.terminator(bmap[&c.branch_block])?;
-    let target1 = edge(f, bt_c, c.edges[1]);
-    f.insts[c.branch.index()] = InstData::Jump { dest: target0 };
-    f.insts[bt_c.index()] = InstData::Jump { dest: target1 };
-    // A new preheader picks the copy with the same branch.
+    let k = c.edges.len();
+    debug_assert!(k >= 2);
+    let rep_targets: SmallVec<[BlockCall; 6]> = c.edges.iter().map(|&e| edge(f, c.branch, e)).collect();
+    let mut arm_headers: SmallVec<[Block; 6]> = SmallVec::with_capacity(k);
+    let mut arm_branches: SmallVec<[(Inst, BlockCall); 6]> = SmallVec::with_capacity(k);
+    arm_headers.push(h);
+    arm_branches.push((c.branch, rep_targets[0]));
+    for &arm_edge in &c.edges[1..] {
+        let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
+        let hc = bmap[&h];
+        let bt_c = f.terminator(bmap[&c.branch_block])?;
+        let target_c = edge(f, bt_c, arm_edge);
+        arm_headers.push(hc);
+        arm_branches.push((bt_c, target_c));
+    }
+    for &(br_inst, target) in &arm_branches {
+        f.insts[br_inst.index()] = InstData::Jump { dest: target };
+    }
+    // A new preheader picks the specialized arm copy with the same branch
+    // (Lean Wave 32 `kway_switch_unswitch_exact`).
     let ph = f.create_block();
     let tys: SmallVec<[Type; 4]> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
     let params: SmallVec<[Value; 4]> = tys.iter().map(|&t| f.append_block_param(ph, t)).collect();
-    let copy = |f: &Function, bc: BlockCall| if same_dest(f, bc, target0) { h } else { hc };
+    let arm_for = |f: &Function, bc: BlockCall| -> Block {
+        let idx = rep_targets
+            .iter()
+            .position(|&rep| same_dest(f, bc, rep))
+            .expect("every unswitched edge matches a representative destination");
+        arm_headers[idx]
+    };
     // Every edge of the preheader gets its own argument list (pool
     // ownership, `forge_ir::verify::check_pool_ownership`).
     let term = match orig {
-        InstData::Brif { cond, then_dest, else_dest } => InstData::Brif {
-            cond,
-            then_dest: f.block_call(copy(f, then_dest), &params),
-            else_dest: f.block_call(copy(f, else_dest), &params),
-        },
+        InstData::Brif { cond, then_dest, else_dest } => {
+            let t_blk = arm_for(f, then_dest);
+            let e_blk = arm_for(f, else_dest);
+            InstData::Brif {
+                cond,
+                then_dest: f.block_call(t_blk, &params),
+                else_dest: f.block_call(e_blk, &params),
+            }
+        }
         InstData::Switch { arg, table } => {
             let t = f.switches[table.index()].clone();
-            let cases = t.cases.iter().map(|&(v, bc)| (v, f.block_call(copy(f, bc), &params))).collect();
-            let default = f.block_call(copy(f, t.default), &params);
+            let cases = t
+                .cases
+                .iter()
+                .map(|&(v, bc)| {
+                    let blk = arm_for(f, bc);
+                    (v, f.block_call(blk, &params))
+                })
+                .collect();
+            let def_blk = arm_for(f, t.default);
+            let default = f.block_call(def_blk, &params);
             InstData::Switch { arg, table: f.create_switch(SwitchData { cases, default }) }
         }
         _ => unreachable!(),
@@ -439,7 +483,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, ph);
     pipe_fast_mark_cfg_dirty();
-    Some(hc)
+    Some(arm_headers[1..].iter().copied().collect())
 }
 
 const MAX_GUARD_ROUNDS: usize = 16;
@@ -2234,5 +2278,80 @@ block0(n: i64):
             check_refines(&run_outcome(&orig, did, &[Val::i64(n)], 10_000), &run_outcome(&opt, did, &[Val::i64(n)], 10_000))
                 .unwrap_or_else(|e| panic!("n={n}: {e}"));
         }
+    }
+
+    #[test]
+    fn wave32_kway_switch_unswitching_3_and_6_arms_and_7_rejected() {
+        let make_kway = |k: usize| -> String {
+            // `k` distinct arms: cases 0..(k-1) plus default arm (arm k-1).
+            let mut cases = Vec::new();
+            for c in 0..(k - 1) {
+                cases.push(format!("{c}: block{}", 10 + c));
+            }
+            let def_blk = format!("block{}", 10 + (k - 1));
+            let mut arms = String::new();
+            for c in 0..k {
+                let k_mul = c + 1;
+                arms.push_str(&format!(
+                    "block{}:\n  kc{c} = iconst.i64 {k_mul}\n  v{c} = imul i, kc{c}\n  jump block3(v{c})\n",
+                    10 + c
+                ));
+            }
+            format!(
+                r#"
+func @kernel(i64, i64) -> i64 export {{
+block0(n: i64, mode: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  switch mode, {def_blk} [{}]
+{arms}block3(delta: i64):
+  acc2 = iadd acc, delta
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block4:
+  return acc
+}}
+"#,
+                cases.join(", ")
+            )
+        };
+
+        // 3-way and 6-way invariant switches unswitch into k switch-free specialized loops.
+        for k in [3usize, 6] {
+            let src = make_kway(k);
+            let (orig, opt) = optimize(&src, &["loop_unswitch"]);
+            let f = kernel(&opt);
+            let ana = analyses_loops(f);
+            assert_eq!(ana.li().loops.len(), k, "k={k}: expected {k} specialized loops:\n{f}");
+            // No loop block retains a Switch!
+            for l in &ana.li().loops {
+                for &b in &l.blocks {
+                    assert!(
+                        !f.terminator(b).is_some_and(|t| matches!(*f.inst(t), InstData::Switch { .. })),
+                        "k={k}: switch must be hoisted out of loop:\n{f}"
+                    );
+                }
+            }
+            let kid = orig.decls.func_by_name("kernel").unwrap();
+            for mode in 0..=(k as i64 + 1) {
+                for n in [0i64, 1, 5, 13] {
+                    let args = [Val::i64(n), Val::i64(mode)];
+                    check_refines(&run_outcome(&orig, kid, &args, 50_000), &run_outcome(&opt, kid, &args, 50_000))
+                        .unwrap_or_else(|e| panic!("k={k} mode={mode} n={n}: {e}"));
+                }
+            }
+        }
+
+        // 7-way switch exceeds MAX_SWITCH_ARMS (6) and must NOT unswitch.
+        let src7 = make_kway(7);
+        let mut m7 = parse_module(&src7).unwrap();
+        let kid7 = m7.decls.func_by_name("kernel").unwrap();
+        let cx7 = PassCtx { decls: &m7.decls, level: OptLevel::O3, attrs: None };
+        assert!(!run(m7.bodies[kid7.index()].as_mut().unwrap(), &cx7), "7-way switch must not unswitch");
     }
 }

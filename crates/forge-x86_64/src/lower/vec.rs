@@ -334,6 +334,19 @@ impl<'a> Lower<'a> {
                     self.lower_vbinary256(inst, op, shape, args, rd)?;
                     return Ok(());
                 }
+                if op == BinaryOp::Swizzle && shape == VecShape::I8x16 {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    if self.swizzle_idx_lt16(args[1], shape) {
+                        self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn, rm });
+                    } else {
+                        self.swizzle_bytes(rd, rn, rm, false);
+                    }
+                    return Ok(());
+                }
+                if op == BinaryOp::Band && shape == VecShape::I8x16 && self.try_fuse_byte_ushr_band(inst, shape, args, rd, false) {
+                    return Ok(());
+                }
                 if op == BinaryOp::Imul && shape == VecShape::I64x2 && let Some(mul) = self.widening_mul(args) {
                     let rn = self.low_dwords_reg(args[0], inst);
                     let rm = self.low_dwords_reg(args[1], inst);
@@ -1332,6 +1345,91 @@ impl<'a> Lower<'a> {
 
     fn splat_const_of(&self, v: Value, shape: VecShape) -> Option<u64> {
         if shape.bits() == 256 { self.splat_const_256(v, shape) } else { self.splat_const(v, shape) }
+    }
+
+    /// True when every byte lane of `v` (of shape `I8x16` or `I8x32`) is statically
+    /// known to be `< 16`, so x86 `pshufb`/`vpshufb` matches Forge IR `Swizzle`
+    /// semantics directly in 1 instruction without clamping `16..=127` to zero.
+    fn swizzle_idx_lt16(&self, v: Value, shape: VecShape) -> bool {
+        let v = self.f.resolve(v);
+        if let Some(qwords) = self.const_qwords(v) {
+            return qwords.iter().all(|&q| q.to_le_bytes().iter().all(|&b| b < 16));
+        }
+        let Some(&InstData::VBinary { op, shape: s, args: [a, b] }) = self.f.value_inst_data(v) else {
+            return false;
+        };
+        if s.bits() != shape.bits() {
+            return false;
+        }
+        match op {
+            BinaryOp::Band => {
+                (s == shape
+                    && (self.splat_const_of(a, shape).is_some_and(|k| k <= 15)
+                        || self.splat_const_of(b, shape).is_some_and(|k| k <= 15)))
+                    || self.const_qwords(a).is_some_and(|qw| qw.iter().all(|&q| q.to_le_bytes().iter().all(|&x| x <= 15)))
+                    || self.const_qwords(b).is_some_and(|qw| qw.iter().all(|&q| q.to_le_bytes().iter().all(|&x| x <= 15)))
+            }
+            BinaryOp::Ushr if s == shape => self.splat_const_of(b, shape).is_some_and(|k| (k % 8) >= 4),
+            _ => false,
+        }
+    }
+
+    /// Fuses `Band(Ushr(x, k), splat(mask))` on `I8x16`/`I8x32` into a single
+    /// `psrlw/vpsrlw k` + `pand/vpand (mask & (0xff >> k))` (avoiding a double mask
+    /// when `Ushr(x, 4)` is followed by `Band(_, 0x0f)`).
+    fn try_fuse_byte_ushr_band(&mut self, inst: Inst, shape: VecShape, args: [Value; 2], rd: Reg, wide: bool) -> bool {
+        debug_assert!(!wide || self.c.avx2);
+        for (u_val, m_val) in [(args[0], args[1]), (args[1], args[0])] {
+            let Some(m) = self.splat_const_of(m_val, shape) else { continue };
+            let Some(u_inst) = self.fusable(u_val, inst) else { continue };
+            let InstData::VBinary { op: BinaryOp::Ushr, shape: us, args: [src, sh] } = *self.f.inst(u_inst) else {
+                continue;
+            };
+            if us != shape {
+                continue;
+            }
+            let Some(k_raw) = self.splat_const_of(sh, shape) else { continue };
+            let k = (k_raw % 8) as u8;
+            if k == 0 {
+                continue;
+            }
+            self.fuse(u_inst);
+            self.consume(sh);
+            self.consume(m_val);
+            let rn = self.reg(src);
+            let eff_mask = ((m as u8) & (0xffu8 >> k)) as u64;
+            let t = self.new_vec();
+            if wide {
+                self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: t, rn, amt: k });
+                let mv = self.vconst256(Self::lane_splat256(VecShape::I8x32, eff_mask));
+                self.emit(MInst::VexAlu256 { op: sse::PAND, rd, rn: t, rm: mv });
+            } else {
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: t, rn, amt: k });
+                let mv = self.vconst(Self::lane_splat(VecShape::I8x16, eff_mask));
+                self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd, rn: t, rm: mv });
+            }
+            return true;
+        }
+        false
+    }
+
+    /// General byte `Swizzle` (`i8x16`, or 2x16-byte in-lane `i8x32` with `wide` + AVX2):
+    /// `paddusb(idx, 0x70)` maps `0..=15` to `0x70..=0x7F` (bit 7 clear, low nibble preserved)
+    /// and every `16..=255` to `0x80..=0xFF` (bit 7 set), so `pshufb`/`vpshufb` outputs
+    /// `table[idx]` for `idx < 16` and `0` for `idx >= 16`.
+    fn swizzle_bytes(&mut self, rd: Reg, rn: Reg, rm: Reg, wide: bool) {
+        const CLAMP_ADD: u64 = 0x7070_7070_7070_7070;
+        let clamped = self.new_vec();
+        if wide {
+            debug_assert!(self.c.avx2);
+            let bias = self.vconst256([CLAMP_ADD; 4]);
+            self.emit(MInst::VexAlu256 { op: sse::PADDUSB, rd: clamped, rn: rm, rm: bias });
+            self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd, rn, rm: clamped });
+        } else {
+            let bias = self.vconst([CLAMP_ADD; 2]);
+            self.emit(MInst::VAlu { op: sse::PADDUSB, comm: true, rd: clamped, rn: rm, rm: bias });
+            self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn, rm: clamped });
+        }
     }
 
     /// `pmuludq` or `pmuldq` when it computes the 64-bit lane product of
@@ -2438,6 +2536,19 @@ impl<'a> Lower<'a> {
             }
         }
         if self.c.avx2 {
+            if op == BinaryOp::Swizzle && shape == VecShape::I8x32 {
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                if self.swizzle_idx_lt16(args[1], shape) {
+                    self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd, rn, rm });
+                } else {
+                    self.swizzle_bytes(rd, rn, rm, true);
+                }
+                return Ok(());
+            }
+            if op == BinaryOp::Band && shape == VecShape::I8x32 && self.try_fuse_byte_ushr_band(inst, shape, args, rd, true) {
+                return Ok(());
+            }
             // 64-bit multiplies whose lanes fit in u32 or i32 -> vpmuludq / vpmuldq.
             if op == BinaryOp::Imul && shape == VecShape::I64x4 && let Some(mul) = self.widening_mul(args) {
                 let rn = self.low_dwords_reg(args[0], inst);
@@ -2729,6 +2840,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Swizzle if self.c.avx2 && shape == VecShape::I8x32 => {
+                self.swizzle_bytes(rd, rn, rm, true);
+                return Ok(());
+            }
             BinaryOp::Imul if self.c.avx2 && shape == VecShape::I8x32 => {
                 self.mul_bytes(rd, rn, rm, true);
                 return Ok(());
@@ -2815,6 +2930,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Swizzle if shape == VecShape::I8x16 => self.swizzle_bytes(rd, rn, rm, false),
             BinaryOp::Imul if shape == VecShape::I8x16 => self.mul_bytes(rd, rn, rm, false),
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane: t1 = op(a, b), t2 = op(b, a) differ
@@ -4554,5 +4670,46 @@ block0(a: v128, p: i64):
             assert_eq!(wide, 1, "w={w}: {insts:#?}");
             assert_eq!(n(&insts, |i| matches!(i, MInst::VHalfHi { .. } | MInst::VConcat { .. })), 0, "w={w}: {insts:#?}");
         }
+    }
+
+    #[test]
+    fn wave32_vswizzle_i8x16_i8x32_and_ushr_band_lowering() {
+        // 1. General `vswizzle.i8x16` clamps `idx >= 16` via `paddusb 0x70` + `pshufb` (no scalarization).
+        let gen128 = f128("  r = vswizzle.i8x16 a, b");
+        assert!(!scalarized(&gen128), "{gen128:#?}");
+        assert_eq!(count(&gen128, sse::PADDUSB), 1, "{gen128:#?}");
+        assert_eq!(count(&gen128, sse::PSHUFB), 1, "{gen128:#?}");
+
+        // 2. Fast 1-op `vswizzle.i8x16` when index is `vband(_, splat(0x0f))` or `vushr(_, splat(4))`.
+        let fast_lo128 = f128("  k = iconst.i8 15\n  m = splat.i8x16 k\n  idx = vband.i8x16 b, m\n  r = vswizzle.i8x16 a, idx");
+        assert!(!scalarized(&fast_lo128), "{fast_lo128:#?}");
+        assert_eq!(count(&fast_lo128, sse::PADDUSB), 0, "{fast_lo128:#?}");
+        assert_eq!(count(&fast_lo128, sse::PSHUFB), 1, "{fast_lo128:#?}");
+
+        let fast_hi128 = f128("  k = iconst.i8 4\n  s = splat.i8x16 k\n  idx = vushr.i8x16 b, s\n  r = vswizzle.i8x16 a, idx");
+        assert!(!scalarized(&fast_hi128), "{fast_hi128:#?}");
+        assert_eq!(count(&fast_hi128, sse::PADDUSB), 0, "{fast_hi128:#?}");
+        assert_eq!(count(&fast_hi128, sse::PSHUFB), 1, "{fast_hi128:#?}");
+
+        // 3. `Band(Ushr(b, 4), 0x0f)` fuses to a single `psrlw 4` + single `pand 0x0f`.
+        let fused128 = f128("  k4 = iconst.i8 4\n  s4 = splat.i8x16 k4\n  u = vushr.i8x16 b, s4\n  kf = iconst.i8 15\n  mf = splat.i8x16 kf\n  r = vband.i8x16 u, mf");
+        assert_eq!(n(&fused128, |i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, amt: 4, .. })), 1, "{fused128:#?}");
+        assert_eq!(count(&fused128, sse::PAND), 1, "{fused128:#?}");
+
+        // 4. AVX2 `vswizzle.i8x32`: general (2 ops) and fast 1-op (`vband 0x0f` / `vushr 4`), plus fused `Band(Ushr(b, 4), 0x0f)`.
+        let gen256 = f256("  r = vswizzle.i8x32 a, b");
+        assert!(!scalarized(&gen256), "{gen256:#?}");
+        assert_eq!(n(&gen256, |i| matches!(i, MInst::VexAlu256 { op: sse::PADDUSB, .. })), 1, "{gen256:#?}");
+        assert_eq!(n(&gen256, |i| matches!(i, MInst::VexAlu256 { op: sse::PSHUFB, .. })), 1, "{gen256:#?}");
+
+        let fast_lo256 = f256("  k = iconst.i8 15\n  m = splat.i8x32 k\n  idx = vband.i8x32 b, m\n  r = vswizzle.i8x32 a, idx");
+        assert_eq!(n(&fast_lo256, |i| matches!(i, MInst::VexAlu256 { op: sse::PADDUSB, .. })), 0, "{fast_lo256:#?}");
+        assert_eq!(n(&fast_lo256, |i| matches!(i, MInst::VexAlu256 { op: sse::PSHUFB, .. })), 1, "{fast_lo256:#?}");
+
+        let fused256 = f256("  k4 = iconst.i8 4\n  s4 = splat.i8x32 k4\n  u = vushr.i8x32 b, s4\n  kf = iconst.i8 15\n  mf = splat.i8x32 kf\n  idx = vband.i8x32 u, mf\n  r = vswizzle.i8x32 a, idx");
+        assert_eq!(n(&fused256, |i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, amt: 4, .. })), 1, "{fused256:#?}");
+        assert_eq!(n(&fused256, |i| matches!(i, MInst::VexAlu256 { op: sse::PAND, .. })), 1, "{fused256:#?}");
+        assert_eq!(n(&fused256, |i| matches!(i, MInst::VexAlu256 { op: sse::PADDUSB, .. })), 0, "{fused256:#?}");
+        assert_eq!(n(&fused256, |i| matches!(i, MInst::VexAlu256 { op: sse::PSHUFB, .. })), 1, "{fused256:#?}");
     }
 }

@@ -706,6 +706,136 @@ pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
 }
 
+/// `simd_ctpop` and `simd_bswap` of a 16-, 32- or 64-byte integer vector
+/// as vector code instead of one scalar operation per lane.
+///
+/// * `ctpop`: the byte popcounts (`Popcnt` of `I8x16`, or of `I8x32` with
+///   AVX2), then for wider lanes the shift-add tree `t += t >> 8`,
+///   `t += t >> 16`, `t += t >> 32` up to the lane width, and `t & 0xff`.
+///   The low byte of each lane then holds the sum of its byte counts (at
+///   most 64, so no carry leaves it). Wasm has no vector shift here, so it
+///   only takes byte lanes.
+/// * `bswap`: one byte shuffle per 16 bytes reversing the bytes of every
+///   lane (`[1, 0, 3, 2, ..]`, `[3, 2, 1, 0, ..]`, `[7, .., 0, 15, .., 8]`);
+///   a 32-byte value in one `v256` is shuffled by halves and rejoined.
+///   Byte lanes are copied unchanged.
+///
+/// Returns false, having emitted nothing, when vector code is disabled or
+/// the operand does not fit.
+fn try_vector_ctpop_bswap<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ctpop: bool, x: CValue<'tcx>, ret: CPlace<'tcx>) -> bool {
+    if !vector_simd_enabled() || !wasm_simd_enabled(fx) {
+        return false;
+    }
+    let l = lanes(fx, x.layout().ty);
+    let bytes = x.layout().size.bytes();
+    let lb = l.layout.size.bytes();
+    if !l.ty.is_int()
+        || !matches!(lb, 1 | 2 | 4 | 8)
+        || lb * l.count != bytes
+        || !matches!(bytes, 16 | 32 | 64)
+        || ret.layout().size.bytes() != bytes
+    {
+        return false;
+    }
+    if !ctpop && lb == 1 {
+        ret.write_cvalue(fx, x);
+        return true;
+    }
+    if ctpop && lb > 1 && is_wasm32(fx) {
+        return false;
+    }
+    let Some(shape) = VecShape::with_lane(l.ty, 128) else { return false };
+    let lane_bits = (lb * 8) as u32;
+    let splat = |v: u64| (0..128 / lane_bits).fold(0u128, |a, i| a | u128::from(v) << (i * lane_bits));
+    if bytes == 32 && (if ctpop { v256_avx2_enabled(fx) } else { v256_enabled(fx) }) {
+        let v = load_v256(fx, x);
+        let r = if ctpop {
+            let wide = widen_shape(shape);
+            let mut t = fx.bcx.vunary(UnaryOp::Popcnt, VecShape::I8x32, v);
+            let mut sh = 8;
+            while sh < lane_bits {
+                let k = splat(u64::from(sh)).to_le_bytes();
+                let c = vconst256_bytes(fx, [k, k].concat().try_into().unwrap());
+                let s = fx.bcx.vbinary(BinaryOp::Ushr, wide, t, c);
+                t = fx.bcx.vbinary(BinaryOp::Iadd, wide, t, s);
+                sh *= 2;
+            }
+            if lb > 1 {
+                let k = splat(0xff).to_le_bytes();
+                let m = vconst256_bytes(fx, [k, k].concat().try_into().unwrap());
+                t = fx.bcx.vbinary(BinaryOp::Band, wide, t, m);
+            }
+            t
+        } else {
+            let idx = bswap_shuffle(lb as u8);
+            let (lo, hi) = (fx.bcx.vhalf(false, v), fx.bcx.vhalf(true, v));
+            let (lo, hi) = (fx.bcx.shuffle(lo, lo, idx), fx.bcx.shuffle(hi, hi, idx));
+            fx.bcx.vconcat(lo, hi)
+        };
+        store_v256(fx, ret, r);
+        return true;
+    }
+    let chunks = load_chunks(fx, x, bytes / 16);
+    let mut out = Vec::with_capacity(chunks.len());
+    for v in chunks {
+        let r = if ctpop {
+            let mut t = fx.bcx.vunary(UnaryOp::Popcnt, VecShape::I8x16, v);
+            let mut sh = 8;
+            while sh < lane_bits {
+                let c = fx.bcx.vconst(splat(u64::from(sh)));
+                let s = fx.bcx.vbinary(BinaryOp::Ushr, shape, t, c);
+                t = fx.bcx.vbinary(BinaryOp::Iadd, shape, t, s);
+                sh *= 2;
+            }
+            if lb > 1 {
+                let m = fx.bcx.vconst(splat(0xff));
+                t = fx.bcx.vbinary(BinaryOp::Band, shape, t, m);
+            }
+            t
+        } else {
+            fx.bcx.shuffle(v, v, bswap_shuffle(lb as u8))
+        };
+        out.push(r);
+    }
+    store_chunks(fx, ret, &out);
+    true
+}
+
+/// The byte shuffle of 16 bytes that reverses the bytes of each `lb`-byte lane.
+fn bswap_shuffle(lb: u8) -> [u8; 16] {
+    core::array::from_fn(|i| {
+        let i = i as u8;
+        (i / lb) * lb + (lb - 1 - i % lb)
+    })
+}
+
+/// The `VEX` masked move for a `simd_masked_load`/`store` of `bytes`
+/// bytes with lanes `l` and mask lanes `ml`: `(pd, int)` for
+/// `vmaskmovps`/`pd` (AVX, `f32`/`f64` lanes) or `vpmaskmovd`/`q` (AVX2,
+/// 32- or 64-bit integer and pointer lanes), `None` when the function lacks
+/// the feature or the operands do not fit one 16- or 32-byte register.
+fn vex_maskmov_form(fx: &FunctionCx<'_, '_, '_>, l: &Lanes<'_>, ml: &Lanes<'_>, bytes: u64) -> Option<(bool, bool)> {
+    if !matches!(bytes, 16 | 32) || ml.ty.bits() != l.ty.bits() || (bytes == 32 && !v256_allowed()) {
+        return None;
+    }
+    match l.ty {
+        Type::F32 | Type::F64 if has_x86_feature(fx, "avx") => Some((l.ty == Type::F64, false)),
+        Type::I32 | Type::I64 if has_x86_feature(fx, "avx2") => Some((l.ty == Type::I64, true)),
+        _ => None,
+    }
+}
+
+/// The `__forge_x86_mask{load,store}_*` pseudo-op of a [`vex_maskmov_form`].
+fn vex_maskmov_name(dir: &str, pd: bool, int: bool, wide: bool) -> String {
+    let elem = match (int, pd) {
+        (false, false) => "ps",
+        (false, true) => "pd",
+        (true, false) => "d",
+        (true, true) => "q",
+    };
+    format!("__forge_x86_mask{dir}_{elem}_{}", if wide { 256 } else { 128 })
+}
+
 fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
@@ -942,6 +1072,49 @@ fn emit_xar_fallback(bcx: &mut forge_ir::builder::FunctionBuilder<'_>, a: Value,
         out = bcx.insert_lane(VecShape::I64x2, out, lane, r);
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn wave32_pseudo_op_names_are_registered() {
+    use forge_ir::x86_intrinsic::{X86IntrinsicKind as K, lookup_x86_intrinsic};
+    let kind = |name: &str| lookup_x86_intrinsic(name).unwrap_or_else(|| panic!("{name} is not registered")).0.kind;
+    for dir in ["load", "store"] {
+        for (pd, int) in [(false, false), (true, false), (false, true), (true, true)] {
+            for wide in [false, true] {
+                let k = kind(&vex_maskmov_name(dir, pd, int, wide));
+                assert_eq!(k, if dir == "load" { K::AvxMaskLoad } else { K::AvxMaskStore });
+            }
+        }
+    }
+    for op in ["vgf2p8mulb", "vgf2p8affineqb", "vgf2p8affineinvqb"] {
+        let imm = (op != "vgf2p8mulb").then_some(0x63);
+        for chunk in [16, 32] {
+            assert_eq!(kind(&x86_gfni_name(op, chunk, imm).unwrap()), K::Gfni);
+        }
+        let k = kind(&x86_gfni_name(op, 64, imm).unwrap());
+        assert!(matches!(k, K::EvexBinary | K::EvexBinaryImm), "{op}: {k:?}");
+    }
+    for op in ["busd", "busds", "wssd", "wssds"] {
+        for w in [128, 256] {
+            assert_eq!(kind(&format!("__forge_x86_vpdp{op}_avx_{w}")), K::AvxVnni);
+            assert_eq!(kind(&format!("__forge_x86_vpdp{op}_{w}")), K::EvexMadd52);
+        }
+        assert_eq!(kind(&format!("__forge_x86_vpdp{op}_512")), K::EvexMadd52);
+    }
+    for e in ["d", "q"] {
+        for i in ["d", "q", "ps", "pd"] {
+            for wide in [false, true] {
+                for shift in 0..4 {
+                    let name = x86_gather_name(&format!("gather.{e}.{i}"), wide, shift).unwrap();
+                    assert_eq!(lookup_x86_intrinsic(&name).map(|(s, imm)| (s.kind, imm)), Some((K::Avx2Gather, Some(shift as u8))), "{name}");
+                }
+            }
+        }
+    }
+    assert_eq!(bswap_shuffle(2)[..4], [1, 0, 3, 2]);
+    assert_eq!(bswap_shuffle(4)[..8], [3, 2, 1, 0, 7, 6, 5, 4]);
+    assert_eq!(bswap_shuffle(8), [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8]);
 }
 
 #[cfg(test)]
@@ -3995,6 +4168,9 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
         "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_round" | "simd_trunc"
         | "simd_round_ties_even" | "simd_bswap" | "simd_bitreverse" | "simd_ctlz" | "simd_cttz" | "simd_ctpop" => {
             let x = op(fx, 0);
+            if matches!(n, "simd_ctpop" | "simd_bswap") && try_vector_ctpop_bswap(fx, n == "simd_ctpop", x, ret) {
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let px = mem(fx, x);
             let d = dest(fx, ret);
@@ -4344,22 +4520,17 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let base_ptr = ptr.load_scalar(fx);
             let ml = lanes(fx, mask.layout().ty);
             let l = lanes(fx, ret.layout().ty);
-            if has_x86_feature(fx, "avx")
-                && matches!(l.ty, Type::F32 | Type::F64)
-                && ml.ty.bits() == l.ty.bits()
-                && matches!(ret.layout().size.bytes(), 16 | 32)
-            {
+            // The AVX-512 opmask form (`try_evex_generic`) ran first; here
+            // the `VEX` `vmaskmovps`/`pd` (AVX) and `vpmaskmovd`/`q` (AVX2)
+            // forms, which select each lane by the sign bit of its mask
+            // lane (every mask lane is all ones or zero) and never touch a
+            // masked-off lane, so it cannot fault.
+            if let Some((pd, int)) = vex_maskmov_form(fx, &l, &ml, ret.layout().size.bytes()) {
                 let wide = ret.layout().size.bytes() == 32;
-                let pd = l.ty == Type::F64;
                 let vty = if wide { Type::V256 } else { Type::V128 };
                 let m = if wide { load_v256(fx, mask) } else { mask.load_scalar(fx) };
-                let name = match (pd, wide) {
-                    (false, false) => "__forge_x86_maskload_ps_128",
-                    (true, false) => "__forge_x86_maskload_pd_128",
-                    (false, true) => "__forge_x86_maskload_ps_256",
-                    (true, true) => "__forge_x86_maskload_pd_256",
-                };
-                let loaded = fx.lib_call(name, &[fx.ptr_ty(), vty], &[vty], &[base_ptr, m])[0];
+                let name = vex_maskmov_name("load", pd, int, wide);
+                let loaded = fx.lib_call(&name, &[fx.ptr_ty(), vty], &[vty], &[base_ptr, m])[0];
                 let zero_default = const_operand_bytes(fx, &args[2].node, ret.layout().size.bytes())
                     .is_some_and(|b| b.iter().all(|&byte| byte == 0));
                 let result = if zero_default {
@@ -4419,26 +4590,16 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let base_ptr = ptr.load_scalar(fx);
             let ml = lanes(fx, mask.layout().ty);
             let l = lanes(fx, val.layout().ty);
-            if has_x86_feature(fx, "avx")
-                && matches!(l.ty, Type::F32 | Type::F64)
-                && ml.ty.bits() == l.ty.bits()
-                && matches!(val.layout().size.bytes(), 16 | 32)
-            {
+            if let Some((pd, int)) = vex_maskmov_form(fx, &l, &ml, val.layout().size.bytes()) {
                 let wide = val.layout().size.bytes() == 32;
-                let pd = l.ty == Type::F64;
                 let vty = if wide { Type::V256 } else { Type::V128 };
                 let (m, v) = if wide {
                     (load_v256(fx, mask), load_v256(fx, val))
                 } else {
                     (mask.load_scalar(fx), val.load_scalar(fx))
                 };
-                let name = match (pd, wide) {
-                    (false, false) => "__forge_x86_maskstore_ps_128",
-                    (true, false) => "__forge_x86_maskstore_pd_128",
-                    (false, true) => "__forge_x86_maskstore_ps_256",
-                    (true, true) => "__forge_x86_maskstore_pd_256",
-                };
-                fx.lib_call(name, &[fx.ptr_ty(), vty, vty], &[], &[base_ptr, m, v]);
+                let name = vex_maskmov_name("store", pd, int, wide);
+                fx.lib_call(&name, &[fx.ptr_ty(), vty, vty], &[], &[base_ptr, m, v]);
                 return;
             }
             let (pm, pv) = (mem(fx, mask), mem(fx, val));
@@ -6843,6 +7004,144 @@ fn gf2p8_affine(fx: &mut FunctionCx<'_, '_, '_>, x: Value, m: Value, imm: Value)
     acc
 }
 
+/// The `v128`/`v256`/`v512` IR type of a `bytes`-byte vector.
+fn x86_vec_type(bytes: u64) -> Type {
+    match bytes {
+        16 => Type::V128,
+        32 => Type::V256,
+        _ => Type::V512,
+    }
+}
+
+/// Calls the vector pseudo-op `name` on `ops` (each as wide as `ret`) and
+/// writes its result to `ret`: in one call, or with `chunk` set to fewer
+/// bytes than `ret` holds, once per `chunk` bytes, every operand read
+/// before the first store (the result may share memory with an operand).
+fn x86_vec_call<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, name: &str, ops: &[CValue<'tcx>], chunk: u64, ret: CPlace<'tcx>) {
+    let bytes = ret.layout().size.bytes();
+    if chunk == 0 || chunk == bytes {
+        let vt = x86_vec_type(bytes);
+        let vals: Vec<Value> = ops
+            .iter()
+            .map(|&o| match bytes {
+                16 => o.load_scalar(fx),
+                32 => load_v256(fx, o),
+                _ => load_v512(fx, o),
+            })
+            .collect();
+        let r = fx.lib_call(name, &vec![vt; vals.len()], &[vt], &vals)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
+    let vt = x86_vec_type(chunk);
+    let ptrs: Vec<Pointer> = ops.iter().map(|&o| mem(fx, o)).collect();
+    let mut out = Vec::new();
+    for at in (0..bytes).step_by(chunk as usize) {
+        let vals: Vec<Value> =
+            ptrs.iter().map(|p| p.offset_i64(fx, at as i64).load(fx, vt, MemFlags::default())).collect();
+        out.push(fx.lib_call(name, &vec![vt; vals.len()], &[vt], &vals)[0]);
+    }
+    let d = dest(fx, ret);
+    for (k, r) in out.into_iter().enumerate() {
+        d.ptr.offset_i64(fx, k as i64 * chunk as i64).store(fx, r, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
+/// `FORGE_NO_NATIVE_GFNI_VNNI=1` keeps the exact models of the GFNI and
+/// VNNI intrinsics in functions that enable those features (for A/B checks,
+/// and for test programs that call such functions on a CPU without them).
+fn native_gfni_vnni_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_flag("FORGE_NO_NATIVE_GFNI_VNNI"))
+}
+
+/// The native GFNI pseudo-op for `op` (`vgf2p8mulb`, `vgf2p8affineqb` or
+/// `vgf2p8affineinvqb`, with `imm` for the affine forms) over a
+/// `bytes`-byte vector, and the bytes one call covers: the widest form the
+/// function may use (legacy SSE or `VEX.128` with GFNI, `VEX.256` with
+/// AVX too, `EVEX.512` with AVX512F too), at most `bytes`, the rest in
+/// equal chunks. `None` without GFNI.
+fn x86_gfni_native(fx: &FunctionCx<'_, '_, '_>, op: &str, bytes: u64, imm: Option<u8>) -> Option<(String, u64)> {
+    if !native_gfni_vnni_allowed() || !has_x86_feature(fx, "gfni") || !matches!(bytes, 16 | 32 | 64) {
+        return None;
+    }
+    let chunk = if bytes == 64 && has_x86_feature(fx, "avx512f") && v512_allowed() {
+        64
+    } else if bytes >= 32 && has_x86_feature(fx, "avx") && v256_allowed() {
+        32
+    } else {
+        16
+    };
+    Some((x86_gfni_name(op, chunk, imm)?, chunk))
+}
+
+/// The pseudo-op name of the GFNI `op` over `chunk` bytes.
+fn x86_gfni_name(op: &str, chunk: u64, imm: Option<u8>) -> Option<String> {
+    let base = op.strip_prefix('v')?;
+    Some(match imm {
+        None => format!("__forge_x86_{base}_{}", chunk * 8),
+        Some(imm) => format!("__forge_x86_{base}_{}_{imm}", chunk * 8),
+    })
+}
+
+/// The native VNNI pseudo-op for the dot product `op` (`busd`, `busds`,
+/// `wssd` or `wssds`) at `width` bits: `{vex} vpdp*` (AVX-VNNI) or `EVEX`
+/// `vpdp*` (AVX512VNNI, with AVX512VL below 512 bits). `None` when the
+/// function has neither, or for the other dot products (the exact model
+/// computes them).
+fn x86_vnni_native(fx: &FunctionCx<'_, '_, '_>, op: &str, width: &str) -> Option<String> {
+    if !native_gfni_vnni_allowed() || !matches!(op, "busd" | "busds" | "wssd" | "wssds") {
+        return None;
+    }
+    let evex = has_x86_feature(fx, "avx512vnni") && v512_allowed();
+    match width {
+        "512" if evex => Some(format!("__forge_x86_vpdp{op}_512")),
+        "128" | "256" if width == "128" || v256_allowed() => {
+            if has_x86_feature(fx, "avxvnni") && has_x86_feature(fx, "avx") {
+                Some(format!("__forge_x86_vpdp{op}_avx_{width}"))
+            } else if evex && has_x86_feature(fx, "avx512vl") {
+                Some(format!("__forge_x86_vpdp{op}_{width}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The native AVX2 gather pseudo-op for `llvm.x86.avx2.<base>` (`base` is
+/// `gather.{d,q}.{d,q,ps,pd}`) with a result of `ret_bytes` and indices of
+/// `idx_bytes`, scaling by `1 << shift`: `VEX.L` is set when either is 32
+/// bytes. `None` without AVX2 (or a 32-byte operand under
+/// `FORGE_NO_V256`).
+fn x86_gather_native(fx: &FunctionCx<'_, '_, '_>, base: &str, ret_bytes: u64, idx_bytes: u64, shift: usize) -> Option<String> {
+    if !has_x86_feature(fx, "avx2") || !matches!((ret_bytes, idx_bytes), (16 | 32, 16 | 32)) {
+        return None;
+    }
+    let wide = ret_bytes == 32 || idx_bytes == 32;
+    if wide && !v256_allowed() {
+        return None;
+    }
+    x86_gather_name(base, wide, shift)
+}
+
+/// The pseudo-op name of the AVX2 gather `gather.{d,q}.{d,q,ps,pd}`.
+fn x86_gather_name(base: &str, wide: bool, shift: usize) -> Option<String> {
+    let op = match base {
+        "gather.d.d" => "vpgatherdd",
+        "gather.d.q" => "vpgatherdq",
+        "gather.q.d" => "vpgatherqd",
+        "gather.q.q" => "vpgatherqq",
+        "gather.d.ps" => "vgatherdps",
+        "gather.d.pd" => "vgatherdpd",
+        "gather.q.ps" => "vgatherqps",
+        "gather.q.pd" => "vgatherqpd",
+        _ => return None,
+    };
+    Some(format!("__forge_x86_{op}_{}_{shift}", if wide { 256 } else { 128 }))
+}
+
 /// GFNI (`vgf2p8mulb`, `vgf2p8affineqb` and `vgf2p8affineinvqb` of every
 /// width): each 64-bit lane is computed eight bytes at a time.
 /// The GFNI intrinsics [`codegen_x86_gfni`] lowers (all of them).
@@ -6870,6 +7169,21 @@ fn codegen_x86_gfni<'tcx>(
         GfniOp::Affine { inverse: rest.starts_with("vgf2p8affineinvqb.") }
     };
     let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+    // The native instruction (GFNI), when the affine forms' `imm8` is a
+    // constant: the instruction encodes it.
+    let native_imm = match op {
+        GfniOp::Mul => Some(None),
+        GfniOp::Affine { .. } => {
+            let v = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            const_int_operand(fx.bcx.func, v).map(|imm| Some(imm as u8))
+        }
+    };
+    if let Some(imm) = native_imm
+        && let Some((name, chunk)) = x86_gfni_native(fx, rest.split_once('.').map_or(rest, |(o, _)| o), ret.layout().size.bytes(), imm)
+    {
+        x86_vec_call(fx, &name, &[x, y], chunk, ret);
+        return true;
+    }
     let (px, py) = (mem(fx, x), mem(fx, y));
     let imm = match op {
         GfniOp::Mul => None,
@@ -6962,9 +7276,14 @@ fn codegen_x86_vnni<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    let Some((op, _)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
+    let Some((op, width)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
         return false;
     };
+    if let Some(name) = x86_vnni_native(fx, op, width) {
+        let ops: Vec<CValue<'tcx>> = (0..3).map(|i| codegen_operand(fx, &args[i].node)).collect();
+        x86_vec_call(fx, &name, &ops, 0, ret);
+        return true;
+    }
     let f = op.as_bytes();
     let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
     let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
@@ -9851,6 +10170,26 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let (src, offsets, mask) = (op(fx, 0), op(fx, 2), op(fx, 3));
             let base_ptr = op(fx, 1).load_scalar(fx);
             let scale = op(fx, 4).load_scalar(fx);
+            // One `vpgather*`/`vgather*` when the scale is a constant 1, 2,
+            // 4 or 8 (the instruction encodes it): the same lanes, the same
+            // masked-off lanes left unread, and the operands' registers
+            // kept (the backend copies `src` and `mask` first).
+            if feature == "avx2"
+                && let Some(shift) = const_int_operand(fx.bcx.func, scale)
+                    .and_then(|s| [1, 2, 4, 8].iter().position(|&k| k == s))
+                && let Some(name) = x86_gather_native(fx, base, ret.layout().size.bytes(), offsets.layout().size.bytes(), shift)
+            {
+                let (db, ib) = (ret.layout().size.bytes(), offsets.layout().size.bytes());
+                let vt = |b: u64| if b == 32 { Type::V256 } else { Type::V128 };
+                let load = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, b: u64| {
+                    if b == 32 { load_v256(fx, v) } else { v.load_scalar(fx) }
+                };
+                let (s, i, m) = (load(fx, src, db), load(fx, offsets, ib), load(fx, mask, db));
+                let ptr_ty = fx.ptr_ty();
+                let r = fx.lib_call(&name, &[vt(db), ptr_ty, vt(ib), vt(db)], &[vt(db)], &[s, base_ptr, i, m])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let ptr_ty = fx.ptr_ty();
             let scale = fx.bcx.int_cast(scale, ptr_ty, false);
             let rl = lanes(fx, ret.layout().ty);

@@ -1402,23 +1402,34 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
 }
 
 fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pairs: bool, out: &mut RaOutput) {
+    let max_live_visits = 32usize.saturating_mul(f.blocks.len().max(1));
+    sink_spill_stores_with_limit(f, env, block_weight, has_pairs, max_live_visits, out);
+}
+
+fn sink_spill_stores_with_limit(
+    f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pairs: bool, max_live_visits: usize, out: &mut RaOutput,
+) {
+    const MAX_LIVE_WORDS: usize = 1 << 20;
     let nslots = out.num_spill_slots as usize;
     if nslots == 0 || !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
         return;
     }
     let nb = f.blocks.len();
+    let w = nslots.div_ceil(64);
+    if nb.saturating_mul(w) > MAX_LIVE_WORDS {
+        // Sound no-sink fallback (`capped_iteration_safe` at k = 0).
+        return;
+    }
     let ranges = block_edits(f, &out.edits);
     let orig_edits = std::mem::take(&mut out.edits);
     let mut block_edits_vec: Vec<Vec<Edit>> = (0..nb)
         .map(|b| orig_edits[ranges[b].0 as usize..ranges[b].1 as usize].to_vec())
         .collect();
-    let w = nslots.div_ceil(64);
     let units = |s: u32, c: RegClass| (s as usize..(s + env.slot_units(c)) as usize).filter(move |&u| u < nslots);
     let get = |set: &[u64], u: usize| set[u / 64] >> (u % 64) & 1 != 0;
 
     let mut npred = vec![0u32; nb];
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
-    let mut has_back = false;
     let mut has_invoke = vec![false; nb];
     // Per block: registers written by instructions (not edits), and vector partly-clobber set.
     let mut inst_written = vec![PRegSet::EMPTY; nb];
@@ -1427,7 +1438,6 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
         for &s in f.block_succs(b) {
             npred[s as usize] += 1;
             preds[s as usize].push(b as u32);
-            has_back |= (s as usize) <= b;
         }
         has_invoke[b] = after_invoking_call(f, b).is_some();
         let mut wr = PRegSet::EMPTY;
@@ -1452,6 +1462,8 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
     let mut defs = vec![0u64; nb * w];
     let mut local_reads = vec![0u64; nb * w];
     let mut live = vec![0u64; w];
+    let mut worklist: Vec<u32> = Vec::with_capacity(nb);
+    let mut in_worklist = vec![false; nb];
     let live_out = |live: &mut [u64], live_in: &[u64], b: usize| {
         live.fill(0);
         for &s in f.block_succs(b) {
@@ -1490,19 +1502,45 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                 }
             }
         }
-        loop {
-            let mut changed = false;
-            for b in (0..nb).rev() {
-                live_out(&mut live, &live_in, b);
-                for k in 0..w {
-                    let v = live_in[b * w + k] | (live[k] & !defs[b * w + k]);
-                    changed |= v != live_in[b * w + k];
-                    live_in[b * w + k] = v;
-                }
-            }
-            if !changed || !has_back {
+        // Backward worklist seeded so blocks pop in reverse layout order.
+        // Certified identical to round-robin at convergence (T4.2 `converged_unique`).
+        worklist.clear();
+        worklist.extend(0..nb as u32);
+        in_worklist.fill(true);
+        let mut visits = 0usize;
+        let mut converged = true;
+        while let Some(b) = worklist.pop() {
+            let bu = b as usize;
+            in_worklist[bu] = false;
+            if visits >= max_live_visits {
+                converged = false;
                 break;
             }
+            visits += 1;
+            live_out(&mut live, &live_in, bu);
+            let mut changed = false;
+            let base = bu * w;
+            for k in 0..w {
+                let v = live_in[base + k] | (live[k] & !defs[base + k]);
+                changed |= v != live_in[base + k];
+                live_in[base + k] = v;
+            }
+            if changed {
+                for &p in &preds[bu] {
+                    let pu = p as usize;
+                    if pu != bu && !in_worklist[pu] {
+                        in_worklist[pu] = true;
+                        worklist.push(p);
+                    }
+                }
+            }
+        }
+        if !converged {
+            // Soundness guard (N4.1 `cex_unconverged_drops_live_store`): never
+            // drop or sink stores using an unconverged optimistic bitset. Break
+            // before modifying edits, preserving the previous converged round
+            // (or the original un-sunk edits on round 0; T4.1 `capped_iteration_safe`).
+            break;
         }
 
         let mut fronts: Vec<Vec<Edit>> = Vec::new();
@@ -2766,19 +2804,56 @@ fn copy_holder(occ: &[(Range, u32)], ranges: &[Range], skip: u32) -> Result<Opti
 
 /// Removes the ranges of a piece from a register's occupation list.
 fn take(occ: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
-    for rg in ranges {
-        let k = occ.partition_point(|x| x.0.from < rg.from);
-        debug_assert_eq!(occ[k], (*rg, id));
-        occ.remove(k);
+    debug_assert!(ranges.windows(2).all(|w| w[0].from < w[1].from));
+    debug_assert!(occ.windows(2).all(|w| w[0].0.from <= w[1].0.from));
+    if ranges.len() <= 2 {
+        for rg in ranges {
+            let k = occ.partition_point(|x| x.0.from < rg.from);
+            debug_assert_eq!(occ[k], (*rg, id));
+            occ.remove(k);
+        }
+        return;
     }
+    // Single linear retain pass (T4.3 `batch_take_identical`).
+    let before = occ.len();
+    occ.retain(|e| e.1 != id);
+    debug_assert_eq!(before - occ.len(), ranges.len());
 }
 
 /// Adds the ranges of a piece to a register's occupation list.
-fn put(occ: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
-    for rg in ranges {
-        let k = occ.partition_point(|x| x.0.from < rg.from);
-        occ.insert(k, (*rg, id));
+fn put(occ: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32, scratch: &mut Vec<(Range, u32)>) {
+    debug_assert!(ranges.windows(2).all(|w| w[0].from < w[1].from));
+    debug_assert!(occ.windows(2).all(|w| w[0].0.from <= w[1].0.from));
+    if ranges.len() <= 2 {
+        for rg in ranges {
+            let k = occ.partition_point(|x| x.0.from < rg.from);
+            occ.insert(k, (*rg, id));
+        }
+        return;
     }
+    // Single linear sorted merge placing new entries BEFORE existing entries
+    // on equal `from` (matching `partition_point`; T4.3 `batch_put_identical`).
+    scratch.clear();
+    scratch.reserve(occ.len() + ranges.len());
+    let (mut oi, mut ri) = (0usize, 0usize);
+    while oi < occ.len() && ri < ranges.len() {
+        if ranges[ri].from <= occ[oi].0.from {
+            scratch.push((ranges[ri], id));
+            ri += 1;
+        } else {
+            scratch.push(occ[oi]);
+            oi += 1;
+        }
+    }
+    if oi < occ.len() {
+        scratch.extend_from_slice(&occ[oi..]);
+    }
+    while ri < ranges.len() {
+        scratch.push((ranges[ri], id));
+        ri += 1;
+    }
+    std::mem::swap(occ, scratch);
+    debug_assert!(occ.windows(2).all(|w| w[0].0.from <= w[1].0.from));
 }
 
 /// Compact active-interval entry kept inline so `allocate_bank` and
@@ -2980,6 +3055,8 @@ pub struct RegAllocator {
     affinities: Vec<(u32, u32)>,
     /// Per register, the ranges it is taken (see `recolor`).
     occ: Vec<Vec<(Range, u32)>>,
+    /// Scratch buffer reused by `put` for linear sorted merges into `occ[reg]`.
+    occ_scratch: Vec<(Range, u32)>,
     occ_nonempty: PRegSet,
     /// Single interval per vreg when `!has_splits` (`NONE` for dead vregs).
     vreg_interval: Vec<u32>,
@@ -3676,7 +3753,297 @@ impl RegAllocator {
 
     // ----------------------------------------------------------- liveness
 
+    /// Dense-liveness cliff threshold (`non_local_vregs * num_blocks`).
+    /// Above this product, `build_intervals` switches from per-vreg backward
+    /// BFS to a word-parallel `u64` bitset backward worklist (certified
+    /// identical by T4.2 `converged_unique`).
+    const DENSE_LIVENESS_THRESHOLD: usize = 1 << 22;
+
+    #[inline]
+    fn push_vreg_interval(&mut self, f: &RaFunc, v: usize, ranges: SmallVec<[Range; 2]>) {
+        let class = f.vreg_class[v];
+        self.has_vectors |= class == RegClass::Vector;
+        self.bank_count[class.bank()] += 1;
+        let id = self.intervals.len() as u32;
+        self.vreg_interval[v] = id;
+        self.intervals.push(Interval {
+            vreg: v as u32,
+            class,
+            ranges,
+            use_range: self.use_start[v]..self.use_start[v + 1],
+            reg: NO_REG,
+            spilled: false,
+            lazy_until: 0,
+            scan: 0,
+        });
+    }
+
+    fn push_local_or_dead_vreg(&mut self, f: &RaFunc, v: usize, contiguous_blocks: bool) -> Result<(), String> {
+        let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
+        let dp = self.def_pos[v];
+        if dp == NONE {
+            if !us.is_empty() {
+                return Err(format!("vreg %{v} used but never defined"));
+            }
+            return Ok(());
+        }
+        let db = self.def_block[v];
+        if us.is_empty()
+            && dp == Self::block_start_pos(f, db)
+            && f.block_params(db as usize).iter().any(|p| p.index() == v)
+        {
+            return Ok(());
+        }
+        let uses_sorted = &self.uses[us];
+        let mut ranges: SmallVec<[Range; 2]> = SmallVec::new();
+        if uses_sorted.is_empty() {
+            ranges.push(Range { from: dp, to: dp + 1 });
+        } else {
+            debug_assert!(contiguous_blocks);
+            if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
+                return Err(format!("vreg %{v} used before its definition"));
+            }
+            let last_pos = uses_sorted[uses_sorted.len() - 1] >> 1;
+            ranges.push(Range { from: dp, to: last_pos + 1 });
+        }
+        self.push_vreg_interval(f, v, ranges);
+        Ok(())
+    }
+
+    fn build_intervals_bitset(&mut self, f: &RaFunc, contiguous_blocks: bool, non_local: &[u32]) -> Result<(), String> {
+        const MAX_CHUNK_WORDS: usize = 64; // 4096 vregs per bitset chunk
+        const TARGET_LIVE_WORDS: usize = 1 << 18; // ~2 MiB per bitset
+        let nb = f.blocks.len();
+        let nv = f.vreg_class.len();
+        let chunk_words = (TARGET_LIVE_WORDS / nb.max(1)).clamp(1, MAX_CHUNK_WORDS);
+        let chunk_vregs = chunk_words * 64;
+
+        let mut live_in: Vec<u64> = Vec::new();
+        let mut kill: Vec<u64> = Vec::new();
+        let mut live_out_buf: Vec<u64> = Vec::new();
+        let mut in_worklist = vec![false; nb];
+        let mut use_before_def: Vec<bool> = Vec::new();
+        let mut chunk_offsets: Vec<u32> = Vec::new();
+        let mut chunk_fill: Vec<u32> = Vec::new();
+        let mut chunk_livein: Vec<u32> = Vec::new();
+
+        let mut v_cursor = 0usize;
+        for chunk in non_local.chunks(chunk_vregs) {
+            let chunk_len = chunk.len();
+            let words = chunk_len.div_ceil(64);
+            live_in.clear();
+            live_in.resize(nb * words, 0);
+            kill.clear();
+            kill.resize(nb * words, 0);
+            live_out_buf.resize(words, 0);
+            use_before_def.clear();
+            use_before_def.resize(chunk_len, false);
+
+            for (idx, &v) in chunk.iter().enumerate() {
+                let vu = v as usize;
+                let db = self.def_block[vu];
+                let dp = self.def_pos[vu];
+                let w_idx = idx >> 6;
+                let mask = 1u64 << (idx & 63);
+                kill[db as usize * words + w_idx] |= mask;
+                let us = self.use_start[vu] as usize..self.use_start[vu + 1] as usize;
+                let mut last_ub = NONE;
+                for k in us {
+                    let pos = self.uses[k] >> 1;
+                    let ub = self.inst_block[(pos / 2) as usize];
+                    if ub == db {
+                        if pos < dp {
+                            use_before_def[idx] = true;
+                        }
+                        continue;
+                    }
+                    if ub != last_ub {
+                        last_ub = ub;
+                        live_in[ub as usize * words + w_idx] |= mask;
+                    }
+                }
+            }
+
+            // Word-parallel backward worklist seeded so blocks pop in reverse
+            // block order (certified identical to per-vreg BFS by T4.2 `converged_unique`).
+            self.worklist.clear();
+            self.worklist.extend(0..nb as u32);
+            in_worklist.fill(true);
+            while let Some(b) = self.worklist.pop() {
+                let bu = b as usize;
+                in_worklist[bu] = false;
+                let succs = f.block_succs(bu);
+                if succs.is_empty() {
+                    continue;
+                }
+                let base = bu * words;
+                let mut changed = false;
+                if succs.len() == 1 {
+                    let sbase = succs[0] as usize * words;
+                    for k in 0..words {
+                        let old = live_in[base + k];
+                        let new = old | (live_in[sbase + k] & !kill[base + k]);
+                        changed |= new != old;
+                        live_in[base + k] = new;
+                    }
+                } else {
+                    live_out_buf.fill(0);
+                    for &s in succs {
+                        let sbase = s as usize * words;
+                        for k in 0..words {
+                            live_out_buf[k] |= live_in[sbase + k];
+                        }
+                    }
+                    for k in 0..words {
+                        let old = live_in[base + k];
+                        let new = old | (live_out_buf[k] & !kill[base + k]);
+                        changed |= new != old;
+                        live_in[base + k] = new;
+                    }
+                }
+                if changed {
+                    for pi in self.pred_start[bu]..self.pred_start[bu + 1] {
+                        let p = self.preds[pi as usize];
+                        let pu = p as usize;
+                        if pu != bu && !in_worklist[pu] {
+                            in_worklist[pu] = true;
+                            self.worklist.push(p);
+                        }
+                    }
+                }
+            }
+
+            // Extract per-vreg live-in blocks in ascending block order via 2-pass CSR.
+            chunk_offsets.clear();
+            chunk_offsets.resize(chunk_len + 1, 0);
+            for b in 0..nb {
+                let base = b * words;
+                for w in 0..words {
+                    let mut bits = live_in[base + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        chunk_offsets[w * 64 + tz + 1] += 1;
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            for i in 0..chunk_len {
+                chunk_offsets[i + 1] += chunk_offsets[i];
+            }
+            let total = chunk_offsets[chunk_len] as usize;
+            chunk_livein.resize(total, 0);
+            chunk_fill.clear();
+            chunk_fill.extend_from_slice(&chunk_offsets[..chunk_len]);
+            for b in 0..nb {
+                let base = b * words;
+                for w in 0..words {
+                    let mut bits = live_in[base + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        let idx = w * 64 + tz;
+                        let dst = &mut chunk_fill[idx];
+                        chunk_livein[*dst as usize] = b as u32;
+                        *dst += 1;
+                        bits &= bits - 1;
+                    }
+                }
+            }
+
+            let mut ci = 0usize;
+            let end_v = chunk[chunk_len - 1] as usize;
+            while v_cursor <= end_v {
+                let v = v_cursor;
+                v_cursor += 1;
+                self.livein_start[v] = self.livein.len() as u32;
+                if ci < chunk_len && chunk[ci] as usize == v {
+                    let idx = ci;
+                    ci += 1;
+                    if use_before_def[idx] {
+                        return Err(format!("vreg %{v} used before its definition"));
+                    }
+                    let db = self.def_block[v];
+                    let dp = self.def_pos[v];
+                    let w_idx = idx >> 6;
+                    let mask = 1u64 << (idx & 63);
+                    if db != 0 && (live_in[w_idx] & mask) != 0 {
+                        return Err(format!("vreg %{v} is live into the entry block (use not dominated by its def)"));
+                    }
+                    let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
+                    let uses_sorted = &self.uses[us];
+                    let mut ranges: SmallVec<[Range; 2]> = SmallVec::new();
+                    let li_slice = &chunk_livein[chunk_offsets[idx] as usize..chunk_offsets[idx + 1] as usize];
+                    if li_slice.is_empty() {
+                        let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
+                        ranges.push(Range { from: dp, to });
+                    } else {
+                        debug_assert_eq!(live_in[db as usize * words + w_idx] & mask, 0);
+                        self.livein.extend_from_slice(li_slice);
+                        let live_out = |b: u32| {
+                            f.block_succs(b as usize)
+                                .iter()
+                                .any(|&s| (live_in[s as usize * words + w_idx] & mask) != 0)
+                        };
+                        let mut ui = 0usize;
+                        let ulen = uses_sorted.len();
+                        let mut emit_block = |b: u32| {
+                            let from = if b == db { dp } else { Self::block_start_pos(f, b) };
+                            let to = if live_out(b) {
+                                Self::block_end_pos(f, b)
+                            } else {
+                                let bstart = Self::block_start_pos(f, b);
+                                let bend = Self::block_end_pos(f, b);
+                                while ui < ulen && (uses_sorted[ui] >> 1) < bend {
+                                    ui += 1;
+                                }
+                                let last = if ui > 0 {
+                                    let p = uses_sorted[ui - 1] >> 1;
+                                    if p >= bstart { Some(p) } else { None }
+                                } else {
+                                    None
+                                };
+                                last.unwrap_or(from).max(from) + 1
+                            };
+                            if let Some(last) = ranges.last_mut()
+                                && last.to >= from
+                            {
+                                last.to = last.to.max(to);
+                                return;
+                            }
+                            ranges.push(Range { from, to });
+                        };
+                        let mut db_done = false;
+                        for &b in li_slice {
+                            if !db_done && db < b {
+                                emit_block(db);
+                                db_done = true;
+                            }
+                            emit_block(b);
+                        }
+                        if !db_done {
+                            emit_block(db);
+                        }
+                    }
+                    self.push_vreg_interval(f, v, ranges);
+                } else {
+                    self.push_local_or_dead_vreg(f, v, contiguous_blocks)?;
+                }
+            }
+        }
+        while v_cursor < nv {
+            let v = v_cursor;
+            v_cursor += 1;
+            self.livein_start[v] = self.livein.len() as u32;
+            self.push_local_or_dead_vreg(f, v, contiguous_blocks)?;
+        }
+        self.livein_start[nv] = self.livein.len() as u32;
+        Ok(())
+    }
+
     fn build_intervals(&mut self, f: &RaFunc, env: &RegEnv) -> Result<(), String> {
+        self.build_intervals_with_threshold(f, env, Self::DENSE_LIVENESS_THRESHOLD)
+    }
+
+    fn build_intervals_with_threshold(&mut self, f: &RaFunc, env: &RegEnv, dense_threshold: usize) -> Result<(), String> {
         let nb = f.blocks.len();
         let nv = f.vreg_class.len();
         self.intervals.clear();
@@ -3711,207 +4078,181 @@ impl RegAllocator {
                 let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
                 let mut ranges: SmallVec<[Range; 2]> = SmallVec::new();
                 ranges.push(Range { from: dp, to });
-                let class = f.vreg_class[v];
-                self.has_vectors |= class == RegClass::Vector;
-                self.bank_count[class.bank()] += 1;
-                let id = self.intervals.len() as u32;
-                self.vreg_interval[v] = id;
-                self.intervals.push(Interval {
-                    vreg: v as u32,
-                    class,
-                    ranges,
-                    use_range: self.use_start[v]..self.use_start[v + 1],
-                    reg: NO_REG,
-                    spilled: false,
-                    lazy_until: 0,
-                    scan: 0,
-                });
+                self.push_vreg_interval(f, v, ranges);
             }
         } else {
             let contiguous_blocks = f.blocks.windows(2).all(|w| w[0].inst_end == w[1].inst_start);
-            self.block_mark.clear();
-            self.block_mark.resize(nb, NONE);
-            for v in 0..nv {
-                self.livein_start[v] = self.livein.len() as u32;
-                let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
-                let dp = self.def_pos[v];
-                if dp == NONE {
-                    if !us.is_empty() {
-                        return Err(format!("vreg %{v} used but never defined"));
-                    }
-                    continue;
-                }
-                let db = self.def_block[v];
-                if us.is_empty() && dp == Self::block_start_pos(f, db) && f.block_params(db as usize).iter().any(|p| p.index() == v) {
-                    continue; // dead block parameter: no interval needed
-                }
-                let uses_sorted = &self.uses[us.clone()];
-                let mut ranges: SmallVec<[Range; 2]> = SmallVec::new();
-                // Fast path: when blocks are laid out sequentially, a vreg whose
-                // first and last uses lie in `[dp, db_end)` is strictly local to `db`.
-                if contiguous_blocks {
-                    if uses_sorted.is_empty() {
-                        ranges.push(Range { from: dp, to: dp + 1 });
-                        let class = f.vreg_class[v];
-                        self.has_vectors |= class == RegClass::Vector;
-                        self.bank_count[class.bank()] += 1;
-                        let id = self.intervals.len() as u32;
-                        self.vreg_interval[v] = id;
-                        self.intervals.push(Interval {
-                            vreg: v as u32,
-                            class,
-                            ranges,
-                            use_range: self.use_start[v]..self.use_start[v + 1],
-                            reg: NO_REG,
-                            spilled: false,
-                            lazy_until: 0,
-                            scan: 0,
-                        });
+            let mut non_local: Vec<u32> = Vec::new();
+            let use_bitset = if nv.saturating_mul(nb) > dense_threshold {
+                for v in 0..nv {
+                    let dp = self.def_pos[v];
+                    if dp == NONE {
                         continue;
                     }
-                    let first_pos = uses_sorted[0] >> 1;
-                    let last_pos = uses_sorted[uses_sorted.len() - 1] >> 1;
-                    if first_pos >= dp && last_pos < Self::block_end_pos(f, db) {
-                        // A def can precede a same-instruction use in operand order.
-                        if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
+                    let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
+                    if us.is_empty() {
+                        continue;
+                    }
+                    if contiguous_blocks {
+                        let uses_sorted = &self.uses[us];
+                        let first_pos = uses_sorted[0] >> 1;
+                        let last_pos = uses_sorted[uses_sorted.len() - 1] >> 1;
+                        if first_pos >= dp && last_pos < Self::block_end_pos(f, self.def_block[v]) {
+                            continue;
+                        }
+                    }
+                    non_local.push(v as u32);
+                }
+                !non_local.is_empty() && non_local.len().saturating_mul(nb) > dense_threshold
+            } else {
+                false
+            };
+
+            if use_bitset {
+                self.build_intervals_bitset(f, contiguous_blocks, &non_local)?;
+            } else {
+                self.block_mark.clear();
+                self.block_mark.resize(nb, NONE);
+                for v in 0..nv {
+                    self.livein_start[v] = self.livein.len() as u32;
+                    let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
+                    let dp = self.def_pos[v];
+                    if dp == NONE {
+                        if !us.is_empty() {
+                            return Err(format!("vreg %{v} used but never defined"));
+                        }
+                        continue;
+                    }
+                    let db = self.def_block[v];
+                    if us.is_empty() && dp == Self::block_start_pos(f, db) && f.block_params(db as usize).iter().any(|p| p.index() == v) {
+                        continue; // dead block parameter: no interval needed
+                    }
+                    let uses_sorted = &self.uses[us.clone()];
+                    let mut ranges: SmallVec<[Range; 2]> = SmallVec::new();
+                    // Fast path: when blocks are laid out sequentially, a vreg whose
+                    // first and last uses lie in `[dp, db_end)` is strictly local to `db`.
+                    if contiguous_blocks {
+                        if uses_sorted.is_empty() {
+                            ranges.push(Range { from: dp, to: dp + 1 });
+                            self.push_vreg_interval(f, v, ranges);
+                            continue;
+                        }
+                        let first_pos = uses_sorted[0] >> 1;
+                        let last_pos = uses_sorted[uses_sorted.len() - 1] >> 1;
+                        if first_pos >= dp && last_pos < Self::block_end_pos(f, db) {
+                            // A def can precede a same-instruction use in operand order.
+                            if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
+                                return Err(format!("vreg %{v} used before its definition"));
+                            }
+                            ranges.push(Range { from: dp, to: last_pos + 1 });
+                            self.push_vreg_interval(f, v, ranges);
+                            continue;
+                        }
+                    }
+                    let stamp = v as u32;
+                    self.tmp_blocks.clear();
+                    self.worklist.clear();
+                    let mut last_ub = NONE;
+                    for k in us.clone() {
+                        let pos = self.uses[k] >> 1;
+                        let ub = self.inst_block[(pos / 2) as usize];
+                        if ub == db {
+                            if pos >= dp {
+                                continue;
+                            }
                             return Err(format!("vreg %{v} used before its definition"));
                         }
-                        ranges.push(Range { from: dp, to: last_pos + 1 });
-                        let class = f.vreg_class[v];
-                        self.has_vectors |= class == RegClass::Vector;
-                        self.bank_count[class.bank()] += 1;
-                        let id = self.intervals.len() as u32;
-                        self.vreg_interval[v] = id;
-                        self.intervals.push(Interval {
-                            vreg: v as u32,
-                            class,
-                            ranges,
-                            use_range: self.use_start[v]..self.use_start[v + 1],
-                            reg: NO_REG,
-                            spilled: false,
-                            lazy_until: 0,
-                            scan: 0,
-                        });
-                        continue;
-                    }
-                }
-                let stamp = v as u32;
-                self.tmp_blocks.clear();
-                self.worklist.clear();
-                let mut last_ub = NONE;
-                for k in us.clone() {
-                    let pos = self.uses[k] >> 1;
-                    let ub = self.inst_block[(pos / 2) as usize];
-                    if ub == db {
-                        if pos >= dp {
-                            continue;
-                        }
-                        return Err(format!("vreg %{v} used before its definition"));
-                    }
-                    if ub != last_ub {
-                        last_ub = ub;
-                        if self.block_mark[ub as usize] != stamp {
-                            self.block_mark[ub as usize] = stamp;
-                            self.tmp_blocks.push(ub);
-                            self.worklist.push(ub);
-                        }
-                    }
-                }
-                while let Some(b) = self.worklist.pop() {
-                    if b as usize == 0 && db != 0 {
-                        return Err(format!("vreg %{v} is live into the entry block (use not dominated by its def)"));
-                    }
-                    for pi in self.pred_start[b as usize]..self.pred_start[b as usize + 1] {
-                        let p = self.preds[pi as usize];
-                        if p == db {
-                            continue;
-                        }
-                        if self.block_mark[p as usize] != stamp {
-                            self.block_mark[p as usize] = stamp;
-                            self.tmp_blocks.push(p);
-                            self.worklist.push(p);
-                        }
-                    }
-                }
-                // Ranges.
-                if self.tmp_blocks.is_empty() {
-                    let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
-                    ranges.push(Range { from: dp, to });
-                } else {
-                    if self.block_mark[db as usize] == stamp {
-                        return Err(format!("vreg %{v} live-in at its own definition block"));
-                    }
-                    let mark = &self.block_mark;
-                    let live_out = |b: u32| f.block_succs(b as usize).iter().any(|&s| mark[s as usize] == stamp);
-                    match self.tmp_blocks.len() {
-                        0 | 1 => {}
-                        2 => {
-                            if self.tmp_blocks[0] > self.tmp_blocks[1] {
-                                self.tmp_blocks.swap(0, 1);
+                        if ub != last_ub {
+                            last_ub = ub;
+                            if self.block_mark[ub as usize] != stamp {
+                                self.block_mark[ub as usize] = stamp;
+                                self.tmp_blocks.push(ub);
+                                self.worklist.push(ub);
                             }
                         }
-                        _ => self.tmp_blocks.sort_unstable(),
                     }
-                    self.livein.extend_from_slice(&self.tmp_blocks);
-                    // Visit `db` and `self.tmp_blocks` in block order without shifting
-                    // `tmp_blocks`, advancing a monotonic cursor over `uses_sorted`.
-                    let mut ui = 0usize;
-                    let ulen = uses_sorted.len();
-                    let mut emit_block = |b: u32| {
-                        let from = if b == db { dp } else { Self::block_start_pos(f, b) };
-                        let to = if live_out(b) {
-                            Self::block_end_pos(f, b)
-                        } else {
-                            let bstart = Self::block_start_pos(f, b);
-                            let bend = Self::block_end_pos(f, b);
-                            while ui < ulen && (uses_sorted[ui] >> 1) < bend {
-                                ui += 1;
+                    while let Some(b) = self.worklist.pop() {
+                        if b as usize == 0 && db != 0 {
+                            return Err(format!("vreg %{v} is live into the entry block (use not dominated by its def)"));
+                        }
+                        for pi in self.pred_start[b as usize]..self.pred_start[b as usize + 1] {
+                            let p = self.preds[pi as usize];
+                            if p == db {
+                                continue;
                             }
-                            let last = if ui > 0 {
-                                let p = uses_sorted[ui - 1] >> 1;
-                                if p >= bstart { Some(p) } else { None }
+                            if self.block_mark[p as usize] != stamp {
+                                self.block_mark[p as usize] = stamp;
+                                self.tmp_blocks.push(p);
+                                self.worklist.push(p);
+                            }
+                        }
+                    }
+                    // Ranges.
+                    if self.tmp_blocks.is_empty() {
+                        let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
+                        ranges.push(Range { from: dp, to });
+                    } else {
+                        if self.block_mark[db as usize] == stamp {
+                            return Err(format!("vreg %{v} live-in at its own definition block"));
+                        }
+                        let mark = &self.block_mark;
+                        let live_out = |b: u32| f.block_succs(b as usize).iter().any(|&s| mark[s as usize] == stamp);
+                        match self.tmp_blocks.len() {
+                            0 | 1 => {}
+                            2 => {
+                                if self.tmp_blocks[0] > self.tmp_blocks[1] {
+                                    self.tmp_blocks.swap(0, 1);
+                                }
+                            }
+                            _ => self.tmp_blocks.sort_unstable(),
+                        }
+                        self.livein.extend_from_slice(&self.tmp_blocks);
+                        // Visit `db` and `self.tmp_blocks` in block order without shifting
+                        // `tmp_blocks`, advancing a monotonic cursor over `uses_sorted`.
+                        let mut ui = 0usize;
+                        let ulen = uses_sorted.len();
+                        let mut emit_block = |b: u32| {
+                            let from = if b == db { dp } else { Self::block_start_pos(f, b) };
+                            let to = if live_out(b) {
+                                Self::block_end_pos(f, b)
                             } else {
-                                None
+                                let bstart = Self::block_start_pos(f, b);
+                                let bend = Self::block_end_pos(f, b);
+                                while ui < ulen && (uses_sorted[ui] >> 1) < bend {
+                                    ui += 1;
+                                }
+                                let last = if ui > 0 {
+                                    let p = uses_sorted[ui - 1] >> 1;
+                                    if p >= bstart { Some(p) } else { None }
+                                } else {
+                                    None
+                                };
+                                last.unwrap_or(from).max(from) + 1
                             };
-                            last.unwrap_or(from).max(from) + 1
+                            if let Some(last) = ranges.last_mut()
+                                && last.to >= from
+                            {
+                                last.to = last.to.max(to);
+                                return;
+                            }
+                            ranges.push(Range { from, to });
                         };
-                        if let Some(last) = ranges.last_mut()
-                            && last.to >= from
-                        {
-                            last.to = last.to.max(to);
-                            return;
+                        let mut db_done = false;
+                        for &b in &self.tmp_blocks {
+                            if !db_done && db < b {
+                                emit_block(db);
+                                db_done = true;
+                            }
+                            emit_block(b);
                         }
-                        ranges.push(Range { from, to });
-                    };
-                    let mut db_done = false;
-                    for &b in &self.tmp_blocks {
-                        if !db_done && db < b {
+                        if !db_done {
                             emit_block(db);
-                            db_done = true;
                         }
-                        emit_block(b);
                     }
-                    if !db_done {
-                        emit_block(db);
-                    }
+                    self.push_vreg_interval(f, v, ranges);
                 }
-                let class = f.vreg_class[v];
-                self.has_vectors |= class == RegClass::Vector;
-                self.bank_count[class.bank()] += 1;
-                let id = self.intervals.len() as u32;
-                self.vreg_interval[v] = id;
-                self.intervals.push(Interval {
-                    vreg: v as u32,
-                    class,
-                    ranges,
-                    use_range: self.use_start[v]..self.use_start[v + 1],
-                    reg: NO_REG,
-                    spilled: false,
-                    lazy_until: 0,
-                    scan: 0,
-                });
+                self.livein_start[nv] = self.livein.len() as u32;
             }
-            self.livein_start[nv] = self.livein.len() as u32;
         }
 
         self.remat_base_covers.clear();
@@ -5987,7 +6328,7 @@ impl RegAllocator {
     fn recolor_piece(&mut self, occ: &mut [Vec<(Range, u32)>], id: u32, to: u8) {
         let it = &mut self.intervals[id as usize];
         take(&mut occ[it.reg as usize], &it.ranges, id);
-        put(&mut occ[to as usize], &it.ranges, id);
+        put(&mut occ[to as usize], &it.ranges, id, &mut self.occ_scratch);
         self.occ_nonempty.insert(PReg(to));
         it.reg = to;
     }
@@ -6103,7 +6444,7 @@ impl RegAllocator {
             self.occ_nonempty.insert(PReg(color));
             for &id in group {
                 let it = &mut self.intervals[id as usize];
-                put(&mut occ[color as usize], &it.ranges, id);
+                put(&mut occ[color as usize], &it.ranges, id, &mut self.occ_scratch);
                 it.reg = color;
             }
         }
@@ -6280,8 +6621,8 @@ impl RegAllocator {
                         let (x, yit) = (&self.intervals[id as usize], &self.intervals[y as usize]);
                         take(&mut occ[x.reg as usize], &x.ranges, id);
                         take(&mut occ[yit.reg as usize], &yit.ranges, y);
-                        put(&mut occ[to as usize], &x.ranges, id);
-                        put(&mut occ[q as usize], &yit.ranges, y);
+                        put(&mut occ[to as usize], &x.ranges, id, &mut self.occ_scratch);
+                        put(&mut occ[q as usize], &yit.ranges, y, &mut self.occ_scratch);
                         self.occ_nonempty.insert(PReg(to));
                         self.occ_nonempty.insert(PReg(q));
                         self.intervals[id as usize].reg = to;

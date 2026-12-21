@@ -145,6 +145,14 @@ fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
+    // Wave 32 (`loopG_no_grow`): a `Vec` whose header lives in a stack slot
+    // handed to `grow_one` keeps its buffer on the heap while any grow call
+    // is reachable. Prove the grow branches dead first; the header is then
+    // scalarized and the buffer below becomes a constant-size allocation.
+    if fold_dead_grow(f, cx) {
+        changed = true;
+        crate::run_passes(&["instcombine", "cfg_simplify", "dce", "sroa", "instcombine", "cse", "dce", "cfg_simplify"], f, cx);
+    }
     // A promoted buffer exposes what was stored in it (the message of the
     // error): clean up and look again.
     for _ in 0..3 {
@@ -155,6 +163,430 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_passes(&["sroa", "instcombine", "cse", "dse", "dce", "cfg_simplify"], f, cx);
     }
     changed
+}
+
+// ------------------------------------------------------------------------
+// Dead grow branches (Wave 32, Lean `loopG_no_grow`).
+//
+// ```text
+// store 8, s            ; cap        Optimistic propagation of what the
+// store p, s+8          ; ptr        slot holds (SCCP over the executable
+// store 0, s+16         ; len        edges): `grow_one(s)` is the only
+// c = load s                         code that may change `cap`, and it
+// brif (icmp eq c, 2), grow, ok      only runs when `cap == len`, which
+// grow: call grow_one(s)             the stored constants refute. Loads
+// ok:  q = load s+8                  of the slot are then replaced by the
+//      store x, q+8      ; q == p    values the slot provably holds: the
+//                                    compares fold, `grow` dies.
+// ```
+//
+// Soundness. The facts are "field `(off, ty)` of slot `ss` holds the
+// current value of SSA value `v`" at a program point, computed as the
+// greatest fixpoint over the edges found executable so far (an edge whose
+// condition evaluates to a constant under the facts is not executable):
+// the usual SCCP argument makes every runtime path follow executable
+// edges, along which the facts hold. The slot address may only be used as
+// a load/store address (with constant offsets) or as a call argument, so
+// it is never stored, compared or merged; until it is handed to a call
+// that may keep it (`escaped`) nothing but this function can name the
+// slot. Afterwards every call that may write, every store through a
+// pointer that is not a fresh allocation (`ret_fresh`: an object that is
+// not the slot), every `memcpy`/`memset` and every synchronizing atomic
+// clobbers all facts. A redefinition of `v` (loop) kills facts about `v`,
+// and a load is only replaced by a `v` whose definition dominates it.
+
+/// Largest function (blocks) the grow fold looks at.
+const GROW_MAX_BLOCKS: usize = 1024;
+/// Rounds of the grow fold fixpoint before giving up (no change).
+const GROW_MAX_ROUNDS: usize = 64;
+/// Slots per function the grow fold looks at.
+const GROW_MAX_SLOTS: usize = 4;
+
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+struct SlotFacts {
+    /// The slot address went to a call that may keep it.
+    escaped: bool,
+    /// `(offset, type, value)`: the field holds the current value of `value`.
+    fields: SmallVec<[(i64, Type, Value); 8]>,
+}
+
+impl SlotFacts {
+    fn meet(&mut self, o: &SlotFacts) {
+        self.escaped |= o.escaped;
+        self.fields.retain(|x| o.fields.contains(x));
+    }
+    fn kill_overlap(&mut self, off: i64, size: i64) {
+        self.fields.retain(|&mut (o, t, _)| o + t.bytes() as i64 <= off || off + size <= o);
+    }
+    fn get(&self, off: i64, ty: Type) -> Option<Value> {
+        self.fields.iter().find(|&&(o, t, _)| o == off && t == ty).map(|x| x.2)
+    }
+}
+
+/// Folds the loads of escaping stack slots whose contents are provably
+/// known (see above); returns whether anything changed.
+fn fold_dead_grow(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.slots.is_empty() || f.layout.len() > GROW_MAX_BLOCKS || f.layout.len() < 2 {
+        return false;
+    }
+    // Only functions that allocate: the payoff is the buffer.
+    let has_alloc = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if is_alloc_callee(cx.decls, callee).is_some()));
+    if !has_alloc {
+        return false;
+    }
+    // Candidate slots: their address is handed to a direct call.
+    let mut cands: SmallVec<[StackSlot; GROW_MAX_SLOTS]> = SmallVec::new();
+    {
+        let mut slot_of: FxHashMap<Value, StackSlot> = Default::default();
+        for (_, i) in f.layout_insts() {
+            if let InstData::StackAddr { slot, .. } = *f.inst(i) {
+                slot_of.insert(f.first_result(i), slot);
+            }
+        }
+        if slot_of.is_empty() {
+            return false;
+        }
+        for (_, i) in f.layout_insts() {
+            if let InstData::Call { args, .. } = *f.inst(i) {
+                for &a in f.list(args) {
+                    let mut a = f.resolve(a);
+                    for _ in 0..4 {
+                        match f.value_inst_data(a) {
+                            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) if f.iconst_value(y).is_some() => a = f.resolve(x),
+                            _ => break,
+                        }
+                    }
+                    if let Some(&s) = slot_of.get(&a)
+                        && !cands.contains(&s)
+                        && cands.len() < GROW_MAX_SLOTS
+                    {
+                        cands.push(s);
+                    }
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for ss in cands {
+        changed |= fold_slot_loads(f, cx, ss);
+    }
+    if changed {
+        resolve_aliases(f);
+    }
+    changed
+}
+
+/// Byte offset from the start of `ss` of every value derived from its
+/// address by constant additions; `None` if the address is used otherwise
+/// than as a load/store address or a call argument.
+fn slot_offsets(f: &Function, ss: StackSlot) -> Option<FxHashMap<Value, i64>> {
+    let mut off: FxHashMap<Value, i64> = Default::default();
+    for (_, i) in f.layout_insts() {
+        if let InstData::StackAddr { slot, offset } = *f.inst(i)
+            && slot == ss
+        {
+            off.insert(f.first_result(i), offset as i64);
+        }
+    }
+    // `iadd base, k` chains (any layout order).
+    for _ in 0..8 {
+        let mut grew = false;
+        for (_, i) in f.layout_insts() {
+            if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(i) {
+                let r = f.first_result(i);
+                if off.contains_key(&r) {
+                    continue;
+                }
+                let (x, y) = (f.resolve(x), f.resolve(y));
+                let d = match (off.get(&x), off.get(&y)) {
+                    (Some(&o), None) => f.iconst_value(y).and_then(|k| o.checked_add(k)),
+                    (None, Some(&o)) => f.iconst_value(x).and_then(|k| o.checked_add(k)),
+                    (None, None) => continue,
+                    (Some(_), Some(_)) => return None,
+                };
+                off.insert(r, d?);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let derived = |v: Value| off.contains_key(&f.resolve(v));
+    for (_, i) in f.layout_insts() {
+        let ok = match *f.inst(i) {
+            InstData::StackAddr { .. } | InstData::Load { .. } => true,
+            InstData::Store { value, .. } => !derived(value),
+            InstData::MemOp { kind, args: [_, src, n] } => !derived(n) && !(kind == MemOpKind::Set && derived(src)),
+            InstData::Call { .. } => true,
+            InstData::Binary { op: BinaryOp::Iadd, .. } => true,
+            _ => {
+                let mut uses = false;
+                f.for_each_arg(i, |v| uses |= derived(v));
+                !uses
+            }
+        };
+        if !ok {
+            return None;
+        }
+        // An `iadd` of the address with a non-constant is a use too.
+        if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(i)
+            && (derived(x) || derived(y))
+            && !derived(f.first_result(i))
+        {
+            return None;
+        }
+    }
+    Some(off)
+}
+
+/// The grow fold for one slot.
+fn fold_slot_loads(f: &mut Function, cx: &PassCtx, ss: StackSlot) -> bool {
+    let Some(off) = slot_offsets(f, ss) else { return false };
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = crate::util::analyses_dom(f);
+    let cfg = &ana.cfg;
+    if !cfg.preds(entry).is_empty() {
+        return false;
+    }
+    let dt = ana.dt();
+    let rpo: Vec<Block> = dt.rpo.clone();
+    let nb = f.blocks.len();
+    let mut out: Vec<Option<SlotFacts>> = vec![None; nb];
+    let mut exec_edges: rustc_hash::FxHashSet<(Block, Block)> = Default::default();
+    // Per load: the value it provably reads (from its last visit).
+    let mut loadval: FxHashMap<Inst, Option<Value>> = Default::default();
+    let derived_off = |f: &Function, v: Value| off.get(&f.resolve(v)).copied();
+
+    let mut converged = false;
+    for _ in 0..GROW_MAX_ROUNDS {
+        let mut round_changed = false;
+        for &b in &rpo {
+            let mut st = if b == entry {
+                SlotFacts::default()
+            } else {
+                let mut acc: Option<SlotFacts> = None;
+                for &p in cfg.preds(b) {
+                    if !exec_edges.contains(&(p, b)) {
+                        continue;
+                    }
+                    let Some(po) = out[p.index()].as_ref() else { continue };
+                    match acc.as_mut() {
+                        None => acc = Some(po.clone()),
+                        Some(a) => a.meet(po),
+                    }
+                }
+                match acc {
+                    Some(a) => a,
+                    None => continue, // not (yet) executable
+                }
+            };
+            for &pv in f.block_params(b) {
+                st.fields.retain(|x| x.2 != pv);
+            }
+            for &i in f.block_insts(b) {
+                grow_transfer(f, cx, ss, &derived_off, &mut st, &mut loadval, i);
+            }
+            // Successors reached under the facts.
+            if let Some(t) = f.terminator(b) {
+                let taken: SmallVec<[Block; 4]> = match *f.inst(t) {
+                    InstData::Brif { cond, then_dest, else_dest } => match grow_eval(f, &loadval, cond, 0) {
+                        Some(k) if k != 0 => smallvec::smallvec![then_dest.block],
+                        Some(_) => smallvec::smallvec![else_dest.block],
+                        None => smallvec::smallvec![then_dest.block, else_dest.block],
+                    },
+                    _ => {
+                        let mut v = SmallVec::new();
+                        f.for_each_dest(t, |d| v.push(d.block));
+                        v
+                    }
+                };
+                for s in taken {
+                    round_changed |= exec_edges.insert((b, s));
+                }
+            }
+            if out[b.index()].as_ref() != Some(&st) {
+                out[b.index()] = Some(st);
+                round_changed = true;
+            }
+        }
+        if !round_changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return false;
+    }
+
+    // Rewrite the loads of executable blocks.
+    let mut iblock: FxHashMap<Inst, (Block, usize)> = Default::default();
+    for &b in &f.layout {
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            iblock.insert(i, (b, k));
+        }
+    }
+    let param_block = |f: &Function, v: Value| f.layout.iter().copied().find(|&b| f.block_params(b).contains(&v));
+    let mut repl: SmallVec<[(Value, Value); 16]> = SmallVec::new();
+    let mut consts: SmallVec<[(Value, Type, u128); 8]> = SmallVec::new();
+    let mut ordered: Vec<(Inst, Value)> = loadval.iter().filter_map(|(&i, &v)| v.map(|v| (i, v))).collect();
+    ordered.sort_unstable_by_key(|x| x.0.index());
+    for (li, v) in ordered {
+        let Some(&(lb, lk)) = iblock.get(&li) else { continue };
+        if out[lb.index()].is_none() {
+            continue;
+        }
+        let lr = f.first_result(li);
+        let v = f.resolve(v);
+        if v == lr || f.value_type(v) != f.value_type(lr) {
+            continue;
+        }
+        if let Some((ty, bits)) = iconst_of(f, v) {
+            consts.push((lr, ty, bits));
+            continue;
+        }
+        let dominates = match f.value_inst(v) {
+            Some(di) => match iblock.get(&di) {
+                Some(&(db, dk)) => (db == lb && dk < lk) || (db != lb && dt.dominates(db, lb)),
+                None => false,
+            },
+            None => param_block(f, v).is_some_and(|pb| pb == lb || dt.dominates(pb, lb)),
+        };
+        if dominates {
+            repl.push((lr, v));
+        }
+    }
+    drop(ana);
+    if repl.is_empty() && consts.is_empty() {
+        return false;
+    }
+    for (lr, v) in repl {
+        f.replace_uses(lr, v);
+    }
+    for (lr, ty, bits) in consts {
+        let Some((ci, cv)) = make_const(f, ty, bits) else { continue };
+        f.blocks[entry.index()].insts.insert(0, ci);
+        f.replace_uses(lr, cv);
+    }
+    true
+}
+
+/// Whether `v` (through `nonnull`, constant offsets and loads of known
+/// values) is a fresh allocation: an object that is not any stack slot.
+fn grow_fresh(f: &Function, cx: &PassCtx, loadval: &FxHashMap<Inst, Option<Value>>, mut v: Value) -> bool {
+    for _ in 0..12 {
+        v = f.resolve(v);
+        let Some(i) = f.value_inst(v) else { return false };
+        match *f.inst(i) {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => v = arg,
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                if f.iconst_value(y).is_some() {
+                    v = x;
+                } else if f.iconst_value(x).is_some() {
+                    v = y;
+                } else {
+                    return false;
+                }
+            }
+            InstData::Load { .. } => match loadval.get(&i) {
+                Some(&Some(k)) => v = k,
+                _ => return false,
+            },
+            InstData::Call { callee, .. } => {
+                return f.num_results(i) == 1
+                    && (is_alloc_callee(cx.decls, callee).is_some()
+                        || crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.ret_fresh));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Integer value of `v` under the facts (constants, loads of known
+/// values, compares of those).
+fn grow_eval(f: &Function, loadval: &FxHashMap<Inst, Option<Value>>, v: Value, depth: u8) -> Option<u128> {
+    if depth > 8 {
+        return None;
+    }
+    let v = f.resolve(v);
+    if let Some((_, k)) = iconst_of(f, v) {
+        return Some(k);
+    }
+    let i = f.value_inst(v)?;
+    match *f.inst(i) {
+        InstData::Load { .. } => grow_eval(f, loadval, (*loadval.get(&i)?)?, depth + 1),
+        InstData::Icmp { cc, args: [a, b] } => {
+            let ty = f.value_type(a);
+            if !ty.is_int() || ty.bits() > 64 {
+                return None;
+            }
+            let x = grow_eval(f, loadval, a, depth + 1)?;
+            let y = grow_eval(f, loadval, b, depth + 1)?;
+            Some(crate::fold::icmp(cc, ty, x, y) as u128)
+        }
+        _ => None,
+    }
+}
+
+/// Effect of instruction `i` on the facts about slot `ss`.
+fn grow_transfer(
+    f: &Function,
+    cx: &PassCtx,
+    ss: StackSlot,
+    derived_off: &dyn Fn(&Function, Value) -> Option<i64>,
+    st: &mut SlotFacts,
+    loadval: &mut FxHashMap<Inst, Option<Value>>,
+    i: Inst,
+) {
+    match *f.inst(i) {
+        InstData::Load { ty, flags, addr, offset } => {
+            if let Some(o) = derived_off(f, addr) {
+                let known = (!flags.contains(MemFlags::VOLATILE)).then(|| st.get(o + offset as i64, ty)).flatten();
+                loadval.insert(i, known);
+            }
+        }
+        InstData::Store { flags, value, addr, offset } => {
+            let vty = f.value_type(value);
+            if let Some(o) = derived_off(f, addr) {
+                let at = o + offset as i64;
+                st.kill_overlap(at, vty.bytes() as i64);
+                if !flags.contains(MemFlags::VOLATILE) {
+                    st.fields.push((at, vty, f.resolve(value)));
+                }
+            } else if st.escaped && !grow_fresh(f, cx, loadval, addr) {
+                st.fields.clear();
+            }
+        }
+        InstData::MemOp { args: [dst, ..], .. } => {
+            if derived_off(f, dst).is_some() || (st.escaped && !grow_fresh(f, cx, loadval, dst)) {
+                st.fields.clear();
+            }
+        }
+        InstData::Call { callee, args } => {
+            let s = crate::fnattr::summary_of(cx, callee);
+            let mut writes_slot = false;
+            for (j, &a) in f.list(args).iter().enumerate() {
+                if let Some(o) = derived_off(f, a) {
+                    let keeps = !s.is_some_and(|s| s.arg_nocapture(j) && (!s.arg_null_tested(j) || o == 0));
+                    st.escaped |= keeps;
+                    writes_slot |= keeps || !s.is_some_and(|s| s.arg_readonly(j));
+                }
+            }
+            if writes_slot || (st.escaped && !s.is_some_and(|s| s.no_write)) {
+                st.fields.clear();
+            }
+        }
+        InstData::Lifetime { slot, .. } if slot == ss => st.fields.clear(),
+        ref d => {
+            if st.escaped && (d.writes_memory() || d.is_sync_barrier()) {
+                st.fields.clear();
+            }
+        }
+    }
+    for r in f.inst_results(i) {
+        st.fields.retain(|x| x.2 != r);
+    }
 }
 
 /// Whether `callee` is a promotable Rust allocator entry point; returns
@@ -738,6 +1170,11 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     // Some param also holds a constant (the dangling pointer of an empty
     // `String`): fine for an allocation that is removed, not for a slot.
     let mut const_merge = false;
+    // Wave 32 (Lean T1.1, N1.1–N1.2): the const-merged params `(pv, block,
+    // index)` and their constant, when every merged constant is one
+    // dangling sentinel `1 <= D <= 16` (`None` once that fails).
+    let mut cm_params: Vec<(Value, Block, usize)> = Vec::new();
+    let mut cm_const: Option<Option<u128>> = None;
     let mut has_dynamic = false;
     // Lazily computed CFG/DomTree/iblock only when dynamic analysis is needed.
     let mut lazy_ana: Option<(std::rc::Rc<crate::util::Analyses>, Vec<Block>)> = None;
@@ -873,6 +1310,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
             //    or constant for unread `const_merge`).
             let mut off: Option<i64> = None;
             let mut with_const = false;
+            let mut consts: SmallVec<[u128; 2]> = SmallVec::new();
             let exact_ok = incoming[b.index()].iter().all(|&(t, e)| {
                 let a = f.resolve(f.list(edge(f, t, e as usize).args)[k]);
                 if a == pv {
@@ -885,14 +1323,27 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                     }
                     Some(_) => false,
                     None => {
-                        let is_k = iconst_of(f, a).is_some();
-                        with_const |= is_k;
-                        is_k
+                        let k = iconst_of(f, a);
+                        if let Some((_, kv)) = k {
+                            consts.push(kv);
+                        }
+                        with_const |= k.is_some();
+                        k.is_some()
                     }
                 }
             });
             if exact_ok && let Some(o) = off && i32::try_from(o).is_ok() && (!has_dynamic || !with_const) {
                 const_merge |= with_const;
+                if with_const {
+                    cm_params.push((pv, b, k));
+                    let d = consts[0];
+                    let one = consts.iter().all(|&c| c == d) && (1..=16).contains(&d);
+                    cm_const = match cm_const {
+                        None if one => Some(Some(d)),
+                        Some(Some(x)) if one && x == d => Some(Some(d)),
+                        _ => Some(None),
+                    };
+                }
                 set.insert(pv, Origin::Exact(o));
                 all_params.push((pv, b));
                 exact_params.push((pv, b));
@@ -1008,6 +1459,28 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     if has_dynamic && (group.len() != 1 || const_merge || dyn_size.is_none()) {
         return false;
     }
+    // Wave 32 (Lean T1.4): a single allocation of a dynamic size proven to
+    // be at most `hi <= MAX_ONE` bytes gets a slot of `hi` bytes. Accesses are
+    // checked against `hi`; its deallocations must name the same size value.
+    let dyn_alloc: Option<(Value, i64)> = if size.is_none()
+        && group.len() == 1
+        && ai_size.is_none()
+        && !has_dynamic
+        && !const_merge
+        && ty == ptr_ty
+        && f.value_type(aargs[0]) == ptr_ty
+        && ai_align.is_some_and(|a| a <= 16 && a.is_power_of_two())
+    {
+        ensure_ana(f, &mut lazy_ana, incoming, has_incoming);
+        let (ana, iblock) = lazy_ana.as_ref().unwrap();
+        eval_dyn_int_range(f, aargs[0], ab, MAX_ONE as i64, &ana.cfg, ana.dt(), incoming, iblock, 0)
+            .filter(|&(_, hi)| hi > 0)
+            .map(|(_, hi)| (aargs[0], hi))
+    } else {
+        None
+    };
+    let size = size.or(dyn_alloc.map(|(_, hi)| hi as u128));
+    let mut dyn_dealloc_mismatch = false;
 
     // Classify every use.
     let in_set = |f: &Function, v: Value| set.contains_key(&f.resolve(v));
@@ -1033,6 +1506,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     let mut nonnull_oob = false;
     let mut has_same_inst_cmp = false;
     let mut has_ordered_cmp = false;
+    let mut has_sentinel_cmp = false;
     let mut writes: Vec<(Block, Inst)> = Vec::new();
     let mut deallocs: Vec<(Block, Inst)> = Vec::new();
     let mut seen: Vec<(Block, Inst)> = Vec::new();
@@ -1166,14 +1640,17 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                         }
                     }
                     (Some(optr), None) | (None, Some(optr)) => {
-                        let other = if ox.is_some() { y } else { x };
+                        let (mine, other) = if ox.is_some() { (x, y) } else { (y, x) };
                         // External comparison: ONLY Eq/Ne against null, ONLY at exact offset 0.
-                        if !matches!(cc, IntCC::Eq | IntCC::Ne)
-                            || optr != Origin::Exact(0)
-                            || iconst_of(f, other).is_none_or(|(_, k)| k != 0)
-                        {
+                        // Wave 32 (Lean T1.1): or a const-merged param (through `nonnull`)
+                        // against its dangling sentinel `D`; that compare keeps the param.
+                        let k = iconst_of(f, other).map(|(_, k)| k);
+                        let is_sentinel_cmp = matches!(cm_const, Some(Some(d)) if k == Some(d))
+                            && cm_params.iter().any(|c| c.0 == strip_nonnull_h2s(f, mine));
+                        if !matches!(cc, IntCC::Eq | IntCC::Ne) || optr != Origin::Exact(0) || (k != Some(0) && !is_sentinel_cmp) {
                             return false;
                         }
+                        has_sentinel_cmp |= is_sentinel_cmp;
                     }
                     (None, None) => return false,
                 }
@@ -1191,6 +1668,11 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                         {
                             return false;
                         }
+                    }
+                    if let Some((sv, _)) = dyn_alloc
+                        && (f.resolve(a[1]) != sv || iconst_of(f, a[2]).map(|(_, x)| x) != align)
+                    {
+                        dyn_dealloc_mismatch = true;
                     }
                     deallocs.push((b, i));
                 } else if is_mem_compare(decls, callee) {
@@ -1213,10 +1695,13 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                     let Some(s) = crate::fnattr::summary_of(cx, callee) else { return false };
                     for (k, &v) in a.iter().enumerate() {
                         if let Some(orig) = orig_of(f, v) {
-                            // Reject dynamic arguments to general `nocapture` calls without
-                            // a proven footprint (Astra 6 mandatory guard).
-                            if orig.is_dynamic()
-                                || !s.arg_nocapture(k)
+                            // Wave 32 (Lean T1.2, N1.3): a dynamic (in-bounds) pointer may go
+                            // to a `nocapture` parameter that is never null-tested: the callee
+                            // only reaches the object it points into, which the slot replaces
+                            // byte for byte. A null-tested one would compare an interior
+                            // pointer with null (the Astra 6 guard stays for that case).
+                            if !s.arg_nocapture(k)
+                                || (orig.is_dynamic() && s.arg_null_tested(k))
                                 || (s.arg_null_tested(k) && orig != Origin::Exact(0))
                             {
                                 return false;
@@ -1291,9 +1776,23 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         }
     }
 
+    // Wave 32 guarded const merge (Lean T1.1, N1.1–N1.2): the uses of the
+    // values that may hold the sentinel to point at the slot instead.
+    let mut cm_plan: Option<CmPlan> = None;
+    if read && const_merge {
+        if let ([cm], Some(Some(d)), 1, false) = (&cm_params[..], cm_const, group.len(), has_dynamic) {
+            ensure_ana(f, &mut lazy_ana, incoming, has_incoming);
+            let (ana, _) = lazy_ana.as_ref().unwrap();
+            cm_plan = guarded_cm_plan(f, decls, &set, *cm, d, &all_params, incoming, &ana.cfg, ana.dt(), &seen);
+        }
+        if cm_plan.is_none() {
+            return false;
+        }
+    }
+
     let mut slot_size = 0u32;
     let slot = if !read {
-        if nonnull_off_nonzero {
+        if nonnull_off_nonzero || has_sentinel_cmp {
             return false;
         }
         // When same-instance pointer comparisons exist on an unread allocation,
@@ -1309,7 +1808,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         }
         None
     } else {
-        if const_merge || nonnull_oob {
+        if nonnull_oob || (const_merge && cm_plan.is_none()) || (dyn_alloc.is_some() && dyn_dealloc_mismatch) {
             return false;
         }
         let (Some(size), Some(align)) = (size, align) else { return false };
@@ -1352,7 +1851,14 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         // handles loops (reallocation reset) and mixed plain+zeroed groups.
         if slot.is_some() && gzeroed {
             let (zbyte_i, zbyte_v) = make_const(f, Type::I8, 0).unwrap();
-            let (zlen_i, zlen_v) = make_const(f, ty, slot_size as u128).unwrap();
+            // A bounded dynamic size zeroes exactly the requested bytes (Lean T1.4).
+            let (zlen_i, zlen_v) = match dyn_alloc {
+                Some((sv, _)) => {
+                    let (ci, _) = make_const(f, ty, 0).unwrap();
+                    (ci, sv)
+                }
+                None => make_const(f, ty, slot_size as u128).unwrap(),
+            };
             let set_i = f.make_inst(InstData::MemOp { kind: MemOpKind::Set, args: [nv, zbyte_v, zlen_v] }, &[]);
             f.copy_loc(gi, zbyte_i);
             f.copy_loc(gi, zlen_i);
@@ -1362,6 +1868,37 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         f.blocks[gb.index()].insts.retain(|&x| Some(x) != shim);
         let gp = f.first_result(gi);
         f.replace_uses(gp, nv);
+    }
+    if let (Some(slot), Some(plan)) = (slot, cm_plan.as_ref()) {
+        // The const-merged param stays (it may hold the sentinel); its guarded
+        // dereferencing uses, and those of values derived from it, address the
+        // slot directly. Compares against the sentinel keep the param.
+        exact_params.retain(|p| p.0 != plan.param);
+        for &(ub, ui) in &plan.rewrite {
+            let mut ops: SmallVec<[Value; 4]> = SmallVec::new();
+            f.for_each_arg(ui, |v| {
+                let v = f.resolve(v);
+                if plan.maybe_d.contains(&v) && !ops.contains(&v) {
+                    ops.push(v);
+                }
+            });
+            let mut raw: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+            f.for_each_arg(ui, |v| raw.push((v, f.resolve(v))));
+            let mut map: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+            for v in ops {
+                let Some(off) = set[&v].exact_offset().and_then(|o| i32::try_from(o).ok()) else { continue };
+                let (ni, nv) = make1(f, InstData::StackAddr { slot, offset: off }, ty);
+                f.copy_loc(ui, ni);
+                let at = f.block_insts(ub).iter().position(|&x| x == ui).unwrap();
+                f.blocks[ub.index()].insts.insert(at, ni);
+                for &(r, rv) in &raw {
+                    if rv == v {
+                        map.push((r, nv));
+                    }
+                }
+            }
+            f.map_args(ui, |v| map.iter().find(|m| m.0 == v).map_or(v, |m| m.1));
+        }
     }
     if let Some(slot) = slot {
         // Replace ONLY exact-offset params with `StackAddr` and drop them from block
@@ -1389,6 +1926,162 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     }
     resolve_aliases(f);
     true
+}
+
+/// A guarded const merge (Wave 32, Lean T1.1, N1.1–N1.2).
+struct CmPlan {
+    /// The const-merged block parameter (allocation or sentinel `D`).
+    param: Value,
+    /// Values that may hold the sentinel: `param` and what is derived from it.
+    maybe_d: Vec<Value>,
+    /// Dereferencing uses of `maybe_d` values dominated by a guard.
+    rewrite: Vec<(Block, Inst)>,
+}
+
+/// Whether block `g` is entered only when the const-merged param `pv` is
+/// not its sentinel `d`: `g` is the only-pred successor of a `brif` on
+/// `pv != d` (through `nonnull`), or on `c != 0` for a partner param `c`
+/// of the same block that is 0 exactly on the edges passing the sentinel.
+fn cm_guard(f: &Function, cfg: &forge_ir::analysis::Cfg, g: Block, pv: Value, d: u128, partners: &[Value]) -> bool {
+    let [p] = cfg.preds(g) else { return false };
+    let Some(t) = f.terminator(*p) else { return false };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return false };
+    if then_dest.block == else_dest.block {
+        return false;
+    }
+    let on_then = then_dest.block == g;
+    let cond = f.resolve(cond);
+    if partners.contains(&cond) {
+        return on_then;
+    }
+    let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else { return false };
+    let (x, k) = match (iconst_of(f, f.resolve(a)), iconst_of(f, f.resolve(b))) {
+        (None, Some((_, k))) => (strip_nonnull_h2s(f, a), k),
+        (Some((_, k)), None) => (strip_nonnull_h2s(f, b), k),
+        _ => return false,
+    };
+    let tests = (x == pv && k == d) || (partners.contains(&x) && k == 0);
+    tests && match cc {
+        IntCC::Ne => on_then,
+        IntCC::Eq => !on_then,
+        _ => false,
+    }
+}
+
+/// The plan of a guarded const merge, or `None` when a value that may hold
+/// the sentinel reaches a dereferencing use not dominated by a guard, or
+/// flows anywhere but `nonnull`/constant offsets/null and sentinel tests.
+#[allow(clippy::too_many_arguments)]
+fn guarded_cm_plan(
+    f: &Function,
+    decls: &ModuleDecls,
+    set: &FxHashMap<Value, Origin>,
+    cm: (Value, Block, usize),
+    d: u128,
+    all_params: &[(Value, Block)],
+    incoming: &crate::util::IncomingEdges,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    seen: &[(Block, Inst)],
+) -> Option<CmPlan> {
+    let (pv, pb, k) = cm;
+    // Values derived from `pv` by `nonnull` and constant offsets.
+    let mut maybe_d: Vec<Value> = vec![pv];
+    let mut keys: Vec<Value> = set.keys().copied().collect();
+    keys.sort_unstable_by_key(|v| v.index());
+    loop {
+        let mut grew = false;
+        for &v in &keys {
+            if maybe_d.contains(&v) {
+                continue;
+            }
+            let from = match f.value_inst_data(v) {
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => maybe_d.contains(&f.resolve(arg)),
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                    maybe_d.contains(&f.resolve(x)) || maybe_d.contains(&f.resolve(y))
+                }
+                _ => false,
+            };
+            if from {
+                maybe_d.push(v);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // No other parameter may merge a value that can be the sentinel.
+    for &(q, qb) in all_params {
+        if q == pv {
+            continue;
+        }
+        let qk = f.block_params(qb).iter().position(|&x| x == q)?;
+        for &(t, e) in &incoming[qb.index()] {
+            if maybe_d.contains(&f.resolve(f.list(edge(f, t, e as usize).args)[qk])) {
+                return None;
+            }
+        }
+    }
+    // Partner params: 0 exactly where `pv` receives the sentinel.
+    let mut partners: SmallVec<[Value; 2]> = SmallVec::new();
+    for (j, &c) in f.block_params(pb).iter().enumerate() {
+        if j == k {
+            continue;
+        }
+        let ok = !incoming[pb.index()].is_empty()
+            && incoming[pb.index()].iter().all(|&(t, e)| {
+                let args = f.list(edge(f, t, e as usize).args);
+                let (ap, ac) = (f.resolve(args[k]), f.resolve(args[j]));
+                if ap == pv {
+                    return ac == c;
+                }
+                let kc = iconst_of(f, ac).map(|(_, x)| x);
+                if iconst_of(f, ap).is_some_and(|(_, x)| x == d) {
+                    kc == Some(0)
+                } else {
+                    set.contains_key(&ap) && kc.is_some_and(|x| x != 0)
+                }
+            });
+        if ok {
+            partners.push(c);
+        }
+    }
+    let guards: Vec<Block> = f.layout.iter().copied().filter(|&g| cm_guard(f, cfg, g, pv, d, &partners)).collect();
+    let guarded = |b: Block| guards.iter().any(|&g| dt.dominates(g, b));
+    let mut rewrite: Vec<(Block, Inst)> = Vec::new();
+    for &(ub, ui) in seen {
+        let mut touches = false;
+        f.for_each_arg(ui, |v| touches |= maybe_d.contains(&f.resolve(v)));
+        if !touches {
+            continue;
+        }
+        let d_arg = |v: Value| maybe_d.contains(&f.resolve(v));
+        match *f.inst(ui) {
+            // Classified already: null tests and sentinel tests keep the param.
+            InstData::Icmp { .. } => {}
+            InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {}
+            ref t if t.is_terminator() => {
+                for e in 0..num_edges(f, ui) {
+                    if f.list(edge(f, ui, e).args).iter().any(|&a| d_arg(a)) {
+                        return None;
+                    }
+                }
+                if !matches!(*t, InstData::Brif { .. } | InstData::Jump { .. } | InstData::Invoke { .. }) {
+                    return None;
+                }
+            }
+            InstData::Call { callee, .. } if callee_is(decls, callee, "__rust_dealloc") => {}
+            InstData::Load { .. } | InstData::Store { .. } | InstData::MemOp { .. } | InstData::Call { .. } => {
+                if !guarded(ub) {
+                    return None;
+                }
+                rewrite.push((ub, ui));
+            }
+            _ => return None,
+        }
+    }
+    Some(CmPlan { param: pv, maybe_d, rewrite })
 }
 
 /// No allocation of the group runs while a pointer of the group may still
@@ -1482,6 +2175,398 @@ mod tests {
     fn body_of<'a>(m: &'a Module, name: &str) -> &'a Function {
         let id = m.decls.func_by_name(name).unwrap();
         m.bodies[id.index()].as_ref().unwrap()
+    }
+
+    fn with_fn<R>(src: &str, name: &str, g: impl FnOnce(&mut Function, &PassCtx) -> R) -> (Module, R) {
+        let mut m = parse::parse_module(src).expect("parse");
+        verify::verify_module(&m).expect("verify input");
+        let id = m.decls.func_by_name(name).unwrap();
+        let decls = m.decls.clone();
+        let r = {
+            let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            g(f, &cx)
+        };
+        verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e}\n{}", body_of(&m, name)));
+        (m, r)
+    }
+
+    fn calls_named(m: &Module, f: &Function, name: &str) -> usize {
+        f.layout_insts()
+            .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if m.decls.func(callee).name == name))
+            .count()
+    }
+
+    fn run_h2s_attrs(src: &str, name: &str) -> (Module, bool) {
+        let mut m = parse::parse_module(src).expect("parse");
+        verify::verify_module(&m).expect("verify input");
+        let decls = m.decls.clone();
+        let table = crate::fnattr::solve_module(&m.bodies, &decls).unwrap();
+        let id = m.decls.func_by_name(name).unwrap();
+        let changed = {
+            let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }) };
+            run_once(m.bodies[id.index()].as_mut().unwrap(), &cx)
+        };
+        verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e}\n{}", body_of(&m, name)));
+        (m, changed)
+    }
+
+    const DYN_NOCAPTURE: &str = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+
+func @reader(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 p
+  return v
+}
+
+func @tester(i64) -> i64 local noinline {
+block0(p: i64):
+  brif p, block1, block2
+block1:
+  v = load.i64 p
+  return v
+block2:
+  z = iconst.i64 0
+  return z
+}
+
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 64
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  v4 = iconst.i64 7
+  v5 = band v0, v4
+  v6 = iconst.i64 3
+  v7 = ishl v5, v6
+  v8 = iadd v3, v7
+  store v0, v8
+  v9 = call @reader(v8)
+  call @__rust_dealloc(v3, v1, v2)
+  return v9
+}
+"#;
+
+    #[test]
+    fn wave32_dynamic_offset_to_nocapture_callee_promotes() {
+        let (m, changed) = run_h2s_attrs(DYN_NOCAPTURE, "f");
+        let f = body_of(&m, "f");
+        assert!(changed, "dynamic in-bounds pointer to a nocapture, non-null-tested callee must promote:\n{f}");
+        assert_eq!(f.slots.len(), 1);
+        assert_eq!(f.slots[0].size, 64);
+        assert_eq!(calls_named(&m, f, "__rust_alloc"), 0);
+        assert_eq!(calls_named(&m, f, "reader"), 1);
+    }
+
+    #[test]
+    fn wave32_dynamic_offset_to_null_tested_callee_stays_on_heap() {
+        // `tester` compares its argument with null: an interior pointer must not go there.
+        let src = DYN_NOCAPTURE.replace("  v9 = call @reader(v8)\n", "  v9 = call @tester(v8)\n");
+        let (m, changed) = run_h2s_attrs(&src, "f");
+        assert!(!changed, "null-tested parameter must reject a dynamic offset:\n{}", body_of(&m, "f"));
+    }
+
+    const DYN_SIZE: &str = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_alloc_zeroed(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+
+func @d(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 63
+  v2 = band v0, v1
+  v20 = iconst.i64 1
+  v21 = iadd v2, v20
+  v3 = iconst.i64 8
+  v4 = call @__rust_alloc(v21, v3)
+  store v0, v4
+  v5 = load.i64 v4
+  call @__rust_dealloc(v4, v21, v3)
+  return v5
+}
+"#;
+
+    #[test]
+    fn wave32_bounded_dynamic_size_gets_slot_of_upper_bound() {
+        let (m, changed) = run_h2s(DYN_SIZE, "d");
+        let f = body_of(&m, "d");
+        assert!(changed, "size `(x & 63) + 1` is at most 64 bytes:\n{f}");
+        assert_eq!(f.slots.len(), 1);
+        assert_eq!(f.slots[0].size, 64);
+        assert_eq!(calls_named(&m, f, "__rust_alloc") + calls_named(&m, f, "__rust_dealloc"), 0);
+        let out = forge_interp::run_outcome(&m, m.decls.func_by_name("d").unwrap(), &[forge_interp::Val::i64(41)], 1000);
+        assert_eq!(out.result, Ok(vec![forge_interp::Val::i64(41)]));
+    }
+
+    #[test]
+    fn wave32_bounded_dynamic_size_zeroed_memsets_requested_bytes() {
+        let src = DYN_SIZE.replace("call @__rust_alloc(v21, v3)", "call @__rust_alloc_zeroed(v21, v3)");
+        let (m, changed) = run_h2s(&src, "d");
+        let f = body_of(&m, "d");
+        assert!(changed, "{f}");
+        let lens: Vec<Value> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::MemOp { kind: MemOpKind::Set, args: [_, _, n], .. } => Some(f.resolve(n)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lens.len(), 1, "{f}");
+        assert!(iconst_of(f, lens[0]).is_none(), "memset length must be the dynamic size:\n{f}");
+    }
+
+    #[test]
+    fn wave32_bounded_dynamic_size_rejections() {
+        // Unbounded size.
+        let unbounded = DYN_SIZE.replace("call @__rust_alloc(v21, v3)", "call @__rust_alloc(v0, v3)").replace("call @__rust_dealloc(v4, v21, v3)", "call @__rust_dealloc(v4, v0, v3)");
+        let (_, changed) = run_h2s(&unbounded, "d");
+        assert!(!changed, "an unbounded size stays on the heap");
+        // Deallocation with another size value.
+        let mismatch = DYN_SIZE.replace("call @__rust_dealloc(v4, v21, v3)", "call @__rust_dealloc(v4, v2, v3)");
+        let (_, changed) = run_h2s(&mismatch, "d");
+        assert!(!changed, "dealloc must name the same size value");
+        // An access past the bound.
+        let oob = DYN_SIZE.replace("  store v0, v4\n", "  store v0, v4+64\n");
+        let (_, changed) = run_h2s(&oob, "d");
+        assert!(!changed, "an access past the upper bound is rejected");
+    }
+
+    const GUARDED_CM: &str = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+
+func @cm(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 32
+  v2 = iconst.i64 8
+  brif v0, block1, block2
+block1:
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  jump block3(v3, v1)
+block2:
+  v4 = iconst.i64 8
+  v5 = iconst.i64 0
+  jump block3(v4, v5)
+block3(v6: i64, v7: i64):
+  brif v7, block4, block5
+block4:
+  v8 = load.i64 v6
+  call @__rust_dealloc(v6, v7, v2)
+  jump block6(v8)
+block5:
+  v9 = iconst.i64 0
+  jump block6(v9)
+block6(v10: i64):
+  return v10
+}
+"#;
+
+    #[test]
+    fn wave32_guarded_const_merge_promotes_with_cap_guard() {
+        let (m, changed) = run_h2s(GUARDED_CM, "cm");
+        let f = body_of(&m, "cm");
+        assert!(changed, "a `cap != 0`-guarded load of a const-merged pointer must promote:\n{f}");
+        assert_eq!(calls_named(&m, f, "__rust_alloc") + calls_named(&m, f, "__rust_dealloc"), 0, "{f}");
+        let id = m.decls.func_by_name("cm").unwrap();
+        for x in [0i64, 5, -3] {
+            let out = forge_interp::run_outcome(&m, id, &[forge_interp::Val::i64(x)], 1000);
+            assert_eq!(out.result, Ok(vec![forge_interp::Val::i64(x)]), "x={x}\n{f}");
+        }
+    }
+
+    #[test]
+    fn wave32_guarded_const_merge_sentinel_compare_keeps_param() {
+        // Guard `pv == 8 ? skip : load`; the compare must still see the param.
+        let src = GUARDED_CM.replace(
+            "  brif v7, block4, block5\n",
+            "  v11 = iconst.i64 8\n  v12 = icmp eq v6, v11\n  brif v12, block5, block4\n",
+        );
+        let (m, changed) = run_h2s(&src, "cm");
+        let f = body_of(&m, "cm");
+        assert!(changed, "{f}");
+        let cmp_on_param = f.layout_insts().any(|(_, i)| {
+            matches!(*f.inst(i), InstData::Icmp { args: [a, _], .. } if f.value_def(a) == ValueDef::Param(f.layout[3], 0))
+        });
+        assert!(cmp_on_param, "sentinel compare operand must stay the block param:\n{f}");
+        let id = m.decls.func_by_name("cm").unwrap();
+        for x in [0i64, 9] {
+            let out = forge_interp::run_outcome(&m, id, &[forge_interp::Val::i64(x)], 1000);
+            assert_eq!(out.result, Ok(vec![forge_interp::Val::i64(x)]), "x={x}\n{f}");
+        }
+    }
+
+    #[test]
+    fn wave32_guarded_const_merge_rejections() {
+        // Unguarded dereference of the merged pointer.
+        let unguarded = GUARDED_CM.replace(
+            "block3(v6: i64, v7: i64):\n  brif v7, block4, block5\nblock4:\n  v8 = load.i64 v6\n",
+            "block3(v6: i64, v7: i64):\n  v8 = load.i64 v6\n  brif v7, block4, block5\nblock4:\n",
+        );
+        let (_, changed) = run_h2s(&unguarded, "cm");
+        assert!(!changed, "an unguarded load of a maybe-sentinel pointer must reject");
+        // A sentinel above 16 is no dangling pointer.
+        let big = GUARDED_CM.replace("  v4 = iconst.i64 8\n", "  v4 = iconst.i64 4096\n");
+        let (_, changed) = run_h2s(&big, "cm");
+        assert!(!changed, "sentinel > 16 must reject");
+        // A partner that is not 0 on the sentinel edge is no guard.
+        let bad_partner = GUARDED_CM.replace("  v5 = iconst.i64 0\n", "  v5 = iconst.i64 1\n");
+        let (_, changed) = run_h2s(&bad_partner, "cm");
+        assert!(!changed, "cap must be 0 exactly on the sentinel edge");
+    }
+
+    /// An unrolled `Vec::with_capacity(8)` + pushes: the header lives in a
+    /// slot handed to `grow_one` on the (dead) grow paths.
+    const GROW_UNROLLED: &str = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @grow_one(i64) import
+decl @keep(i64) import
+
+func @g(i64) -> i32 export {
+  ss0 = slot 24 align 8
+block0(v0: i64):
+  v1 = iconst.i64 32
+  v2 = iconst.i64 4
+  v3 = call @__rust_alloc(v1, v2)
+  brif v3, block5, block6
+block5:
+  v4 = stack_addr ss0
+  v5 = iconst.i64 8
+  v6 = iconst.i64 0
+  v20 = nonnull.i64 v3
+  store v5, v4
+  store v20, v4+8
+  store v6, v4+16
+  v7 = load.i64 v4
+  v8 = icmp eq v7, v6
+  brif v8, block1, block2
+block1:
+  call @grow_one(v4)
+  jump block2
+block2:
+  v9 = load.i64 v4+8
+  v10 = iconst.i32 7
+  store v10, v9
+  v11 = iconst.i64 1
+  store v11, v4+16
+  v12 = load.i64 v4
+  v13 = icmp eq v12, v11
+  brif v13, block3, block4
+block3:
+  call @grow_one(v4)
+  jump block4
+block4:
+  v14 = load.i64 v4+8
+  v21 = iconst.i32 9
+  store v21, v14+4
+  v15 = iconst.i64 2
+  store v15, v4+16
+  v16 = load.i32 v14
+  v22 = load.i32 v14+4
+  v23 = iadd v16, v22
+  v17 = load.i64 v4
+  v18 = iconst.i64 2
+  v19 = ishl v17, v18
+  call @__rust_dealloc(v14, v19, v2)
+  return v23
+block6:
+  trap 1
+}
+"#;
+
+    #[test]
+    fn wave32_grow_fold_kills_dead_grow_branches_and_promotes_buffer() {
+        let (m, changed) = with_fn(GROW_UNROLLED, "g", |f, cx| {
+            let c = fold_dead_grow(f, cx);
+            crate::run_passes(&["dce"], f, cx);
+            c
+        });
+        assert!(changed, "cap/ptr loads of the header slot must fold");
+        let f = body_of(&m, "g");
+        // Every load of the header slot is replaced (cap -> 8, ptr -> the allocation).
+        let header_loads = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I64, .. }))
+            .count();
+        assert_eq!(header_loads, 0, "header loads must be forwarded:\n{f}");
+        let (m2, _) = with_fn(GROW_UNROLLED, "g", run);
+        let f2 = body_of(&m2, "g");
+        assert_eq!(calls_named(&m2, f2, "grow_one"), 0, "grow branches must die:\n{f2}");
+        assert_eq!(calls_named(&m2, f2, "__rust_alloc"), 0, "buffer must leave the heap:\n{f2}");
+        assert_eq!(calls_named(&m2, f2, "__rust_dealloc"), 0, "dealloc must go too:\n{f2}");
+        // (The interpreter cannot allocate: run only the promoted body, 7 + 9.)
+        let id = m2.decls.func_by_name("g").unwrap();
+        let out = forge_interp::run_outcome(&m2, id, &[forge_interp::Val::i64(0)], 10_000);
+        assert_eq!(out.result, Ok(vec![forge_interp::Val::i32(16)]), "{out:?}\n{f2}");
+    }
+
+    #[test]
+    fn wave32_grow_fold_keeps_reachable_grow() {
+        // Capacity 1 and two pushes: the second grow runs; its call clobbers the
+        // header, so nothing after it may be forwarded.
+        let src = GROW_UNROLLED.replace("  v5 = iconst.i64 8\n", "  v5 = iconst.i64 1\n");
+        let (m, _) = with_fn(&src, "g", run);
+        let f = body_of(&m, "g");
+        assert_eq!(calls_named(&m, f, "grow_one"), 1, "the needed grow must stay:\n{f}");
+        assert_eq!(calls_named(&m, f, "__rust_alloc"), 1, "a growable buffer stays on the heap:\n{f}");
+        // The load of `ptr` after the reachable grow is not forwarded.
+        let ptr_reload = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I64, offset: 8, .. }));
+        assert!(ptr_reload, "ptr must be reloaded after grow_one:\n{f}");
+    }
+
+    #[test]
+    fn wave32_grow_fold_escaped_slot_clobbered_by_unknown_store_not_by_fresh_store() {
+        // The slot escapes to `keep` first: an unknown store may then write it.
+        let escaped = GROW_UNROLLED.replace(
+            "  v20 = nonnull.i64 v3\n",
+            "  v20 = nonnull.i64 v3\n  call @keep(v4)\n",
+        );
+        let unknown = escaped.replace("  v7 = load.i64 v4\n", "  store v6, v0\n  v7 = load.i64 v4\n");
+        let (_, changed) = with_fn(&unknown, "g", fold_dead_grow);
+        assert!(!changed, "a store through an unknown pointer after escape must clobber the header");
+        // A store through the fresh allocation cannot be the slot.
+        let fresh = escaped.replace("  v7 = load.i64 v4\n", "  store v6, v3+16\n  v7 = load.i64 v4\n");
+        let (m, changed) = with_fn(&fresh, "g", fold_dead_grow);
+        assert!(changed, "a store through the fresh buffer must not clobber the header:\n{}", body_of(&m, "g"));
+    }
+
+    #[test]
+    fn wave32_grow_fold_rejects_compared_or_merged_slot_address() {
+        // The slot address flows into a compare: not tracked at all.
+        let cmp = GROW_UNROLLED.replace("  v7 = load.i64 v4\n", "  v30 = icmp eq v4, v0\n  v7 = load.i64 v4\n");
+        let (_, changed) = with_fn(&cmp, "g", fold_dead_grow);
+        assert!(!changed);
+        // A loop-carried field (stored in the loop, loaded at the header) is never forwarded.
+        let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @grow_one(i64) import
+
+func @l(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = call @__rust_alloc(v1, v1)
+  v3 = stack_addr ss0
+  v4 = iconst.i64 0
+  store v4, v3
+  jump block1(v4)
+block1(v5: i64):
+  v6 = load.i64 v3
+  v7 = iconst.i64 1
+  v8 = iadd v5, v7
+  store v8, v3
+  v9 = icmp ult v8, v0
+  brif v9, block1(v8), block2
+block2:
+  call @grow_one(v3)
+  return v6
+}
+"#;
+        let (_, changed) = with_fn(src, "l", fold_dead_grow);
+        assert!(!changed, "a loop-carried field must not be forwarded");
     }
 
     #[test]

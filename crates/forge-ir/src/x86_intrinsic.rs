@@ -104,10 +104,32 @@ pub enum X86IntrinsicKind {
     AvxMovmsk256,
     /// AVX memory broadcast (`vbroadcastss`/`sd`/`f128`): `(ptr) -> v128|v256`.
     AvxBroadcastMem,
-    /// AVX masked float load (`vmaskmovps`/`pd`): `(ptr, mask) -> v128|v256`.
+    /// AVX masked load (`vmaskmovps`/`pd`, or the AVX2 integer
+    /// `vpmaskmovd`/`q` of the `maskload_{d,q}_*` names): `(ptr, mask) ->
+    /// v128|v256`. Lane `i` is loaded where the sign bit of mask lane `i`
+    /// is set and zero elsewhere; a lane the mask clears never faults.
     AvxMaskLoad,
-    /// AVX masked float store (`vmaskmovps`/`pd`): `(ptr, mask, val) -> ()`.
+    /// AVX masked store (`vmaskmovps`/`pd`, or the AVX2 integer
+    /// `vpmaskmovd`/`q`): `(ptr, mask, val) -> ()`. A lane the mask clears
+    /// is never written and never faults.
     AvxMaskStore,
+    /// AVX-VNNI dot product (`VEX` `vpdpbusd{,s}`/`vpdpwssd{,s}`,
+    /// `+avxvnni`): `(acc, a, b) -> v128|v256`, dword `i` is `acc[i]` plus the
+    /// four `u8 * s8` (or two `s16 * s16`) products of dword `i` of `a` and
+    /// `b`, wrapping (the `s` forms saturate to a signed dword).
+    AvxVnni,
+    /// GFNI byte op (`gf2p8mulb`, `gf2p8affineqb`, `gf2p8affineinvqb`,
+    /// `+gfni`) at 128 bits (legacy SSE, or `VEX.128` with AVX) or 256 bits
+    /// (`VEX.256`, which also needs AVX): `(v, v) -> v`, the affine forms
+    /// with the immediate byte that is XORed into every result byte.
+    Gfni,
+    /// AVX2 gather (`vpgather{dd,dq,qd,qq}`, `vgather{dps,dpd,qps,qpd}`):
+    /// `(src, ptr, idx, mask) -> v`, lane `i` is `[ptr + idx[i] << imm]`
+    /// where the sign bit of mask lane `i` is set and `src[i]` elsewhere
+    /// (the lanes past the ones the index vector covers are zero). The
+    /// immediate is the scale's shift (`0..4`). A lane the mask clears is
+    /// never read and never faults; the caller's mask is not changed.
+    Avx2Gather,
     /// AVX-512 two-operand op at the width of the name's suffix
     /// (`_128`, `_256`, `_512`): `(v, v) -> v`.
     EvexBinary,
@@ -129,7 +151,9 @@ pub enum X86IntrinsicKind {
     EvexFma,
     /// AVX512-IFMA `vpmadd52{l,h}uq`: `(acc, b, c) -> v`, per qword `acc`
     /// plus the low or high 52 bits of the 104-bit product of the low 52
-    /// bits of `b` and `c`.
+    /// bits of `b` and `c`. Also the AVX512-VNNI dot products
+    /// `vpdp{bus,wss}d{,s}` (`(acc, a, b) -> v`), which accumulate into
+    /// their destination the same way.
     EvexMadd52,
     /// AVX-512 shift by the count in the low quadword of an `xmm`:
     /// `(v, v128) -> v`.
@@ -172,7 +196,7 @@ pub enum X86IntrinsicKind {
 /// enable (`CodegenError::Unsupported`), so an `EVEX` instruction can never
 /// reach a function that may run on a CPU without it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub struct X86Req(u8);
+pub struct X86Req(u16);
 
 impl X86Req {
     /// Nothing beyond the kind's own gate.
@@ -191,6 +215,13 @@ impl X86Req {
     pub const VPCLMULQDQ: Self = Self(1 | 32);
     /// AVX512F and AVX512VBMI: byte permutes and `vpmultishiftqb`.
     pub const VBMI: Self = Self(1 | 64);
+    /// AVX512F and AVX512VNNI: the `EVEX` dot products `vpdp{bus,wss}d{,s}`.
+    pub const VNNI: Self = Self(1 | 128);
+    /// GFNI: `gf2p8mulb` and the affine transforms. Not an AVX-512
+    /// feature: with [`X86Req::F`] it asks for the `EVEX` forms.
+    pub const GFNI: Self = Self(256);
+    /// AVX-VNNI: the `VEX` dot products `vpdp{bus,wss}d{,s}` (no AVX-512).
+    pub const AVX_VNNI: Self = Self(512);
 
     /// Both sets of features.
     #[must_use]
@@ -237,6 +268,26 @@ impl X86Req {
     pub const fn avx512vbmi(self) -> bool {
         self.0 & 64 != 0
     }
+
+    /// Whether this needs AVX512VNNI.
+    pub const fn avx512vnni(self) -> bool {
+        self.0 & 128 != 0
+    }
+
+    /// Whether this needs GFNI.
+    pub const fn gfni(self) -> bool {
+        self.0 & 256 != 0
+    }
+
+    /// Whether this needs AVX-VNNI.
+    pub const fn avxvnni(self) -> bool {
+        self.0 & 512 != 0
+    }
+
+    /// The raw feature bits (stable: `cache_features`-style keys may hash them).
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
 }
 
 /// Declarative entry in [`X86_INTRINSICS`].
@@ -270,11 +321,18 @@ const fn evex_mem(name: &'static str, kind: X86IntrinsicKind, imm: X86ImmKind, r
     X86IntrinsicSpec { name, kind, imm, pure: false, req }
 }
 
+/// A pure non-`EVEX` entry that needs a CPU feature beyond its kind's
+/// gate (GFNI, AVX-VNNI): one register instruction.
+const fn feat(name: &'static str, kind: X86IntrinsicKind, imm: X86ImmKind, req: X86Req) -> X86IntrinsicSpec {
+    X86IntrinsicSpec { name, kind, imm, pure: true, req }
+}
+
 impl X86IntrinsicSpec {
-    /// The vector width in bits of an AVX-512 entry, from its `_128`,
-    /// `_256` or `_512` suffix (`None` for the other kinds).
+    /// The vector width in bits of an AVX-512 entry (one whose features
+    /// include AVX512F), from its `_128`, `_256` or `_512` suffix (`None`
+    /// for the other kinds, the `VEX` GFNI and AVX-VNNI entries included).
     pub fn evex_bits(&self) -> Option<u32> {
-        if self.req == X86Req::NONE {
+        if !self.req.avx512f() {
             return None;
         }
         match self.name.rsplit_once('_')?.1 {
@@ -661,12 +719,59 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("maskload_pd_128", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
     spec("maskload_ps_256", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
     spec("maskload_pd_256", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    // AVX2 integer masked loads (`vpmaskmovd`/`q`, `+avx2`): (ptr, mask) -> v128|v256.
+    spec("maskload_d_128", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    spec("maskload_q_128", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    spec("maskload_d_256", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
+    spec("maskload_q_256", X86IntrinsicKind::AvxMaskLoad, X86ImmKind::None, false),
 
     // AVX masked float stores (`+avx`, write memory -> not pure): (ptr, mask, val) -> ().
     spec("maskstore_ps_128", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
     spec("maskstore_pd_128", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
     spec("maskstore_ps_256", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
     spec("maskstore_pd_256", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    // AVX2 integer masked stores (`vpmaskmovd`/`q`, `+avx2`): (ptr, mask, val) -> ().
+    spec("maskstore_d_128", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    spec("maskstore_q_128", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    spec("maskstore_d_256", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+    spec("maskstore_q_256", X86IntrinsicKind::AvxMaskStore, X86ImmKind::None, false),
+
+    // AVX-VNNI `VEX` dot products (`+avxvnni`): (acc, a, b) -> v128|v256.
+    feat("vpdpbusd_avx_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpbusd_avx_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpbusds_avx_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpbusds_avx_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpwssd_avx_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpwssd_avx_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpwssds_avx_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+    feat("vpdpwssds_avx_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, X86Req::AVX_VNNI),
+
+    // GFNI legacy SSE / `VEX` byte ops (`+gfni`; 256 bits also `+avx`): (v, v) -> v.
+    feat("gf2p8mulb_128", X86IntrinsicKind::Gfni, X86ImmKind::None, X86Req::GFNI),
+    feat("gf2p8mulb_256", X86IntrinsicKind::Gfni, X86ImmKind::None, X86Req::GFNI),
+    feat("gf2p8affineqb_128", X86IntrinsicKind::Gfni, X86ImmKind::U8, X86Req::GFNI),
+    feat("gf2p8affineqb_256", X86IntrinsicKind::Gfni, X86ImmKind::U8, X86Req::GFNI),
+    feat("gf2p8affineinvqb_128", X86IntrinsicKind::Gfni, X86ImmKind::U8, X86Req::GFNI),
+    feat("gf2p8affineinvqb_256", X86IntrinsicKind::Gfni, X86ImmKind::U8, X86Req::GFNI),
+
+    // AVX2 gathers (`+avx2`, read memory -> not pure): (src, ptr, idx, mask) -> v,
+    // the immediate is the scale's shift; the width is `VEX.L`.
+    spec("vpgatherdd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherdd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherdq_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherdq_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqq_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqq_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdps_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdps_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdpd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdpd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqps_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqps_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqpd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqpd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
 
     // AVX-512 two-operand ops: (v, v) -> v at the width of the suffix.
     evex("vpshufb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::BW),
@@ -980,6 +1085,26 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpmovuswb_256", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex("vpmovuswb_512", X86IntrinsicKind::EvexNarrow, X86ImmKind::None, X86Req::BW),
 
+    // AVX512-VNNI `EVEX` dot products: (acc, a, b) -> v, dword i is acc[i] plus
+    // the products of dword i of a and b (the `s` forms saturate).
+    evex("vpdpbusd_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpbusd_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpbusd_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI),
+    evex("vpdpbusds_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpbusds_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpbusds_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI),
+    evex("vpdpwssd_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpwssd_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpwssd_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI),
+    evex("vpdpwssds_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpwssds_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI.with(X86Req::VL)),
+    evex("vpdpwssds_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::VNNI),
+
+    // GFNI `EVEX.512` byte ops (`+gfni` and `+avx512f`): (v512, v512) -> v512.
+    evex("gf2p8mulb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::F.with(X86Req::GFNI)),
+    evex("gf2p8affineqb_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::GFNI)),
+    evex("gf2p8affineinvqb_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::F.with(X86Req::GFNI)),
+
     // AVX-512 masked loads (fault-suppressing, read memory, not pure): (ptr, mask, src) -> v.
     evex_mem("maskload_epi8_128", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
     evex_mem("maskload_epi8_256", X86IntrinsicKind::EvexMaskLoad, X86ImmKind::None, X86Req::BW.with(X86Req::VL)),
@@ -1091,9 +1216,12 @@ mod tests {
         let mut count = 0;
         for entry in X86_INTRINSICS {
             let is_evex = evex_kinds.contains(&entry.kind);
-            assert_eq!(is_evex, entry.req != X86Req::NONE, "`{}`: an AVX-512 kind and its features go together", entry.name);
+            assert_eq!(is_evex, entry.req.avx512f(), "`{}`: an AVX-512 kind and its features go together", entry.name);
             if !is_evex {
                 assert_eq!(entry.evex_bits(), None);
+                // Only GFNI and AVX-VNNI gate a non-`EVEX` entry on a feature.
+                let feat = matches!(entry.kind, X86IntrinsicKind::Gfni | X86IntrinsicKind::AvxVnni);
+                assert_eq!(feat, entry.req != X86Req::NONE, "`{}`", entry.name);
                 continue;
             }
             count += 1;
@@ -1132,6 +1260,35 @@ mod tests {
             assert_eq!(spec.req, req, "`{sym}`");
             assert!(spec.pure, "`{sym}`");
         }
+    }
+
+    /// Wave 32: the GFNI, VNNI, integer masked and gather entries, and the
+    /// widened feature set (`X86Req` grew past eight bits).
+    #[test]
+    fn wave32_entries_and_features() {
+        assert!(X86Req::VNNI.avx512f() && X86Req::VNNI.avx512vnni() && !X86Req::VNNI.avxvnni());
+        assert!(X86Req::GFNI.gfni() && !X86Req::GFNI.avx512f());
+        assert!(X86Req::AVX_VNNI.avxvnni() && !X86Req::AVX_VNNI.avx512f() && !X86Req::AVX_VNNI.avx512vnni());
+        assert_eq!(X86Req::AVX_VNNI.bits(), 512, "a bit past u8");
+        for (sym, kind, req, pure) in [
+            ("__forge_x86_vpdpbusd_512", X86IntrinsicKind::EvexMadd52, X86Req::VNNI, true),
+            ("__forge_x86_vpdpwssds_128", X86IntrinsicKind::EvexMadd52, X86Req::VNNI.with(X86Req::VL), true),
+            ("__forge_x86_vpdpbusds_avx_256", X86IntrinsicKind::AvxVnni, X86Req::AVX_VNNI, true),
+            ("__forge_x86_gf2p8mulb_128", X86IntrinsicKind::Gfni, X86Req::GFNI, true),
+            ("__forge_x86_gf2p8affineqb_256_99", X86IntrinsicKind::Gfni, X86Req::GFNI, true),
+            ("__forge_x86_gf2p8affineinvqb_512_0", X86IntrinsicKind::EvexBinaryImm, X86Req::F.with(X86Req::GFNI), true),
+            ("__forge_x86_maskload_q_256", X86IntrinsicKind::AvxMaskLoad, X86Req::NONE, false),
+            ("__forge_x86_maskstore_d_128", X86IntrinsicKind::AvxMaskStore, X86Req::NONE, false),
+            ("__forge_x86_vpgatherqd_256_3", X86IntrinsicKind::Avx2Gather, X86Req::NONE, false),
+        ] {
+            let (spec, _) = lookup_x86_intrinsic(sym).unwrap_or_else(|| panic!("`{sym}`"));
+            assert_eq!((spec.kind, spec.req, spec.pure), (kind, req, pure), "`{sym}`");
+        }
+        assert_eq!(lookup_x86_intrinsic("__forge_x86_vpdpbusd_avx_128").unwrap().0.evex_bits(), None);
+        assert_eq!(lookup_x86_intrinsic("__forge_x86_gf2p8mulb_512").unwrap().0.evex_bits(), Some(512));
+        // A gather's scale is 1, 2, 4 or 8: shifts 0..4 only.
+        assert!(lookup_x86_intrinsic("__forge_x86_vgatherdps_256_4").is_none());
+        assert!(lookup_x86_intrinsic("__forge_x86_vgatherdps_256").is_none());
     }
 
     #[test]

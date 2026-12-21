@@ -495,6 +495,19 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> 
     lanewise(shape, |i| binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)))
 }
 
+/// Wide (128/256/512-bit) constant folder for vector binary ops.
+/// For `BinaryOp::Swizzle` on `VecShape::I8x32`, performs independent 2x16-byte
+/// in-lane lookups (`k < 16 ? a[w][k] : 0`) matching AVX2 `vpshufb` lanes.
+pub fn vbinary_wide(op: BinaryOp, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> Option<[u128; 4]> {
+    let h = shape.half();
+    let words = (shape.bits() / 128) as usize;
+    let mut out = [0u128; 4];
+    for w in 0..words {
+        out[w] = vbinary(op, h, a[w], b[w])?;
+    }
+    Some(out)
+}
+
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
     debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
@@ -583,5 +596,26 @@ mod tests {
         assert!(fcmp(FloatCC::Lt, Type::F16, 0xbc00, 0));
         assert!(fcmp(FloatCC::Eq, Type::F16, 0x8000, 0));
         assert!(fcmp(FloatCC::Uno, Type::F16, 0x7c01, 0));
+    }
+
+    #[test]
+    fn swizzle_i8x32_const_fold_in_lane() {
+        let lo_tbl = u128::from_le_bytes(std::array::from_fn(|i| 0x10u8 + i as u8));
+        let hi_tbl = u128::from_le_bytes(std::array::from_fn(|i| 0xA0u8 + i as u8));
+        let lo_idx = u128::from_le_bytes([0, 15, 16, 127, 128, 255, 3, 7, 1, 2, 4, 5, 6, 8, 9, 10]);
+        let hi_idx = u128::from_le_bytes([15, 0, 17, 128, 5, 200, 14, 16, 0, 1, 2, 3, 4, 5, 6, 7]);
+        let res = vbinary_wide(BinaryOp::Swizzle, VecShape::I8x32, [lo_tbl, hi_tbl, 0, 0], [lo_idx, hi_idx, 0, 0]).unwrap();
+        let lo_out = res[0].to_le_bytes();
+        let hi_out = res[1].to_le_bytes();
+        assert_eq!(lo_out[0], 0x10);
+        assert_eq!(lo_out[1], 0x1F);
+        assert_eq!(lo_out[2], 0); // idx 16 -> 0
+        assert_eq!(lo_out[3], 0); // idx 127 -> 0
+        assert_eq!(lo_out[4], 0); // idx 128 -> 0
+        assert_eq!(lo_out[5], 0); // idx 255 -> 0
+        assert_eq!(hi_out[0], 0xAF);
+        assert_eq!(hi_out[1], 0xA0);
+        assert_eq!(hi_out[2], 0); // idx 17 -> 0
+        assert_eq!(hi_out[4], 0xA5);
     }
 }

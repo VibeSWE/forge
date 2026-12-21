@@ -322,6 +322,105 @@ pub enum AMode {
     Spill(u32),
 }
 
+/// An AVX-VNNI / AVX512-VNNI dot product.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VnniOp {
+    /// `vpdpbusd`: four `u8 * s8` products, wrapping.
+    Busd,
+    /// `vpdpbusds`: four `u8 * s8` products, saturating to a signed dword.
+    Busds,
+    /// `vpdpwssd`: two `s16 * s16` products, wrapping.
+    Wssd,
+    /// `vpdpwssds`: two `s16 * s16` products, saturating to a signed dword.
+    Wssds,
+}
+
+impl VnniOp {
+    /// The opcode byte (`VEX`/`EVEX` `.66.0F38.W0`).
+    pub const fn opcode(self) -> u8 {
+        match self {
+            VnniOp::Busd => 0x50,
+            VnniOp::Busds => 0x51,
+            VnniOp::Wssd => 0x52,
+            VnniOp::Wssds => 0x53,
+        }
+    }
+
+    /// The mnemonic.
+    pub const fn name(self) -> &'static str {
+        match self {
+            VnniOp::Busd => "vpdpbusd",
+            VnniOp::Busds => "vpdpbusds",
+            VnniOp::Wssd => "vpdpwssd",
+            VnniOp::Wssds => "vpdpwssds",
+        }
+    }
+}
+
+/// An AVX2 gather: index and element sizes (`d` = 32, `q` = 64 bits).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum GatherOp {
+    /// `vpgatherdd`: dword indices, dword elements.
+    Dd,
+    /// `vpgatherdq`: dword indices, qword elements.
+    Dq,
+    /// `vpgatherqd`: qword indices, dword elements.
+    Qd,
+    /// `vpgatherqq`: qword indices, qword elements.
+    Qq,
+    /// `vgatherdps`.
+    Dps,
+    /// `vgatherdpd`.
+    Dpd,
+    /// `vgatherqps`.
+    Qps,
+    /// `vgatherqpd`.
+    Qpd,
+}
+
+impl GatherOp {
+    /// `(opcode, VEX.W)` of `VEX.66.0F38.W* 90..93 /r` (VSIB).
+    pub const fn encoding(self) -> (u8, bool) {
+        match self {
+            GatherOp::Dd => (0x90, false),
+            GatherOp::Dq => (0x90, true),
+            GatherOp::Qd => (0x91, false),
+            GatherOp::Qq => (0x91, true),
+            GatherOp::Dps => (0x92, false),
+            GatherOp::Dpd => (0x92, true),
+            GatherOp::Qps => (0x93, false),
+            GatherOp::Qpd => (0x93, true),
+        }
+    }
+
+    /// The mnemonic.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GatherOp::Dd => "vpgatherdd",
+            GatherOp::Dq => "vpgatherdq",
+            GatherOp::Qd => "vpgatherqd",
+            GatherOp::Qq => "vpgatherqq",
+            GatherOp::Dps => "vgatherdps",
+            GatherOp::Dpd => "vgatherdpd",
+            GatherOp::Qps => "vgatherqps",
+            GatherOp::Qpd => "vgatherqpd",
+        }
+    }
+
+    /// Whether the destination (and mask) is a `ymm` register at `VEX.L`
+    /// = `wide`: a qword-indexed gather of dwords fills half as many bytes
+    /// as its index vector.
+    pub const fn dst_wide(self, wide: bool) -> bool {
+        wide && !matches!(self, GatherOp::Qd | GatherOp::Qps)
+    }
+
+    /// Whether the index is a `ymm` register at `VEX.L` = `wide`: a
+    /// dword-indexed gather of qwords reads half as many index bytes.
+    pub const fn idx_wide(self, wide: bool) -> bool {
+        wide && !matches!(self, GatherOp::Dq | GatherOp::Dpd)
+    }
+}
+
 /// An SSE opcode: mandatory prefix (0, 0x66, 0xF2, 0xF3) in the top byte,
 /// opcode bytes (with their 0F / 0F38 / 0F3A escapes) below.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -619,6 +718,12 @@ pub mod sse {
     pub const PMOVMSKB: SseOp = p(0x0FD7);
     pub const AESIMC: SseOp = p(0x0F38DB);
     pub const AESENC: SseOp = p(0x0F38DC);
+    /// GFNI `gf2p8mulb` (`66 0F 38 CF /r`; `VEX.66.0F38.W0 CF`).
+    pub const GF2P8MULB: SseOp = p(0x0F38CF);
+    /// GFNI `gf2p8affineqb` (`66 0F 3A CE /r ib`; `VEX.66.0F3A.W1 CE`).
+    pub const GF2P8AFFINEQB: SseOp = pw(0x0F3ACE);
+    /// GFNI `gf2p8affineinvqb` (`66 0F 3A CF /r ib`; `VEX.66.0F3A.W1 CF`).
+    pub const GF2P8AFFINEINVQB: SseOp = pw(0x0F3ACF);
     pub const AESENCLAST: SseOp = p(0x0F38DD);
     pub const AESDEC: SseOp = p(0x0F38DE);
     pub const AESDECLAST: SseOp = p(0x0F38DF);
@@ -859,10 +964,34 @@ pub enum MInst {
     VexBroadcastMem { op: SseOp, wide: bool, rd: Reg, mem: AMode },
     /// AVX RIP-relative symbol broadcast (`vbroadcastss`/`sd`/`f128`/`i128`): `rd = broadcast([rip + target + offset])`.
     VexBroadcastSym { op: SseOp, wide: bool, rd: Reg, target: RelocTarget, offset: i32 },
-    /// AVX masked float load (`vmaskmovps`/`pd`): `rd = maskload([mem], mask)`.
-    VexMaskLoad { pd: bool, wide: bool, rd: Reg, mask: Reg, mem: AMode },
-    /// AVX masked float store (`vmaskmovps`/`pd`): `maskstore([mem], mask, rs)`.
-    VexMaskStore { pd: bool, wide: bool, rs: Reg, mask: Reg, mem: AMode },
+    /// AVX masked load: `rd = maskload([mem], mask)`, lane `i` loaded where
+    /// the sign bit of `mask[i]` is set and zero elsewhere (a lane the mask
+    /// clears never faults). `int: false` is AVX `vmaskmovps`/`pd`
+    /// (`VEX.66.0F38.W0 2C/2D`); `int: true` is AVX2 `vpmaskmovd`/`q`
+    /// (`VEX.66.0F38.W0/W1 8C`, `pd` selecting the quadword form).
+    VexMaskLoad { pd: bool, int: bool, wide: bool, rd: Reg, mask: Reg, mem: AMode },
+    /// AVX masked store: `maskstore([mem], mask, rs)`, a lane the mask clears
+    /// is never written and never faults. `int: false` is `vmaskmovps`/`pd`
+    /// (`2E/2F`); `int: true` is AVX2 `vpmaskmovd`/`q` (`W0/W1 8E`).
+    VexMaskStore { pd: bool, int: bool, wide: bool, rs: Reg, mask: Reg, mem: AMode },
+    /// AVX-VNNI dot product (`VEX.66.0F38.W0 50..53 /r`: `vpdpbusd`,
+    /// `vpdpbusds`, `vpdpwssd`, `vpdpwssds`): `rd = ra + dot(rb, rc)` per
+    /// dword. The instruction accumulates into its destination, so `rd`
+    /// wants `ra`'s register; the emitter copies `ra` into `rd` (through the
+    /// SSE scratch register when `rd` holds `rb` or `rc`).
+    VexDot { op: VnniOp, wide: bool, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
+    /// AVX2 gather (`vpgather{dd,dq,qd,qq}`, `vgather{dps,dpd,qps,qpd}`):
+    /// `rd = src` with lane `i` replaced by `[base + idx[i] << scale + disp]`
+    /// where the sign bit of `mask[i]` is set. `wide` is `VEX.L`.
+    ///
+    /// The hardware raises `#UD` when any two of its destination, index and
+    /// mask registers are the same, and zeroes the mask register it reads.
+    /// So `rd` and the mask scratch `mt` are early defs (never sharing a
+    /// register with `src`, `idx`, `mask` or each other) and the emitter
+    /// runs `rd = src; mt = mask; vpgather rd, [base + idx*s], mt`: no `#UD`
+    /// for any allocation, and the caller's `mask` survives
+    /// (`wave32_explicit_simd.lean`, `gather_alloc_safe`).
+    VexGather { op: GatherOp, wide: bool, rd: Reg, src: Reg, base: Reg, idx: Reg, scale: u8, disp: i32, mask: Reg, mt: Reg },
     /// 512-bit constant. The eight words would not fit in an `MInst`:
     /// `idx` indexes `LowerCtx::consts512`. `vpxord` for zero, `vpternlogd
     /// $0xff` for all ones, a 64-byte literal otherwise.
@@ -1281,6 +1410,21 @@ impl MInst {
                 v(mask, Use);
                 amode(mem, &mut v)
             }
+            MInst::VexDot { rd, ra, rb, rc, .. } => {
+                v(rd, Def);
+                v(ra, Use);
+                v(rb, Use);
+                v(rc, Use)
+            }
+            MInst::VexGather { rd, src, base, idx, mask, mt, .. } => {
+                // No reuse hint: `rd` and `mt` interfere with every input.
+                v(rd, EarlyDef);
+                v(mt, EarlyDef);
+                v(src, Use);
+                v(base, Use);
+                v(idx, Use);
+                v(mask, Use)
+            }
             MInst::TlsStore { rs, .. } => v(rs, Use),
             MInst::Store { rs, mem, .. } => {
                 v(rs, Use);
@@ -1457,7 +1601,8 @@ impl MInst {
             | MInst::EvexTernMem { .. }
             | MInst::EvexTernPoolBcst { .. }
             | MInst::EvexK { mode: KMode::Merge, .. }
-            | MInst::EvexMaskLoad { merge: true, .. } => true,
+            | MInst::EvexMaskLoad { merge: true, .. }
+            | MInst::VexDot { .. } => true,
             MInst::VAlu { op, .. } => {
                 !(avx && matches!(vex128_kind(op), Some(Vex128Kind::V3 | Vex128Kind::V2MemOnly)))
             }
@@ -1589,6 +1734,8 @@ impl MInst {
                 | MInst::VexBroadcastSym { .. }
                 | MInst::VexMaskLoad { .. }
                 | MInst::VexMaskStore { .. }
+                | MInst::VexDot { .. }
+                | MInst::VexGather { .. }
                 | MInst::Fma { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }

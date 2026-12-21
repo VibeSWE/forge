@@ -31,6 +31,11 @@ pub enum Feature {
     Vpclmulqdq,
     /// AVX512VBMI: byte permutes and `vpmultishiftqb`.
     Vbmi,
+    /// AVX512VNNI: the dot products `vpdp{bus,wss}d{,s}`.
+    Vnni,
+    /// GFNI, with AVX512F for the EVEX form: `vgf2p8mulb` and the affine
+    /// transforms.
+    Gfni,
 }
 
 /// Register class of one operand.
@@ -229,6 +234,8 @@ impl EvexOp {
             Feature::Ifma => features.avx512ifma,
             Feature::Vpclmulqdq => features.vpclmulqdq,
             Feature::Vbmi => features.avx512vbmi,
+            Feature::Vnni => features.avx512vnni,
+            Feature::Gfni => features.gfni,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -376,7 +383,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq};
+use Feature::{Bw, Dq, F, Gfni, Ifma, Vbmi, Vnni, Vpclmulqdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -735,6 +742,17 @@ evex_ops! {
 
     // ---- unaligned byte select from each quadword
     VPMULTISHIFTQB = "vpmultishiftqb", Of38, P66, W1, 0x83, RVM, Full, Vbmi, ANY, MZ, BC;
+
+    // ---- VNNI dot products: dword i += the products of dword i of the sources
+    VPDPBUSD = "vpdpbusd", Of38, P66, W0, 0x50, RVM, Full, Vnni, ANY, MZ, BC;
+    VPDPBUSDS = "vpdpbusds", Of38, P66, W0, 0x51, RVM, Full, Vnni, ANY, MZ, BC;
+    VPDPWSSD = "vpdpwssd", Of38, P66, W0, 0x52, RVM, Full, Vnni, ANY, MZ, BC;
+    VPDPWSSDS = "vpdpwssds", Of38, P66, W0, 0x53, RVM, Full, Vnni, ANY, MZ, BC;
+
+    // ---- GFNI: GF(2^8) products and affine transforms of each byte
+    VGF2P8MULB = "vgf2p8mulb", Of38, P66, W0, 0xCF, RVM, FullMem, Gfni, ANY, MZ, NB;
+    VGF2P8AFFINEQB = "vgf2p8affineqb", Of3a, P66, W1, 0xCE, RVMI, Full, Gfni, ANY, MZ, BC;
+    VGF2P8AFFINEINVQB = "vgf2p8affineinvqb", Of3a, P66, W1, 0xCF, RVMI, Full, Gfni, ANY, MZ, BC;
 }
 
 #[cfg(test)]
@@ -782,6 +800,14 @@ mod tests {
             [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
         );
         assert_eq!(bytes(&VPADDD, rr(L512, 16, 17, 18)), [0x62, 0xA1, 0x75, 0x40, 0xFE, 0xC2]);
+        // llvm-mc: vpdpbusd zmm0, zmm1, zmm2 / vgf2p8affineqb zmm0, zmm1, zmm2, 0x63.
+        assert_eq!(bytes(&VPDPBUSD, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x48, 0x50, 0xC2]);
+        assert_eq!(bytes(&VPDPWSSDS, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x53, 0xC2]);
+        assert_eq!(bytes(&VGF2P8MULB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x48, 0xCF, 0xC2]);
+        assert_eq!(
+            bytes(&VGF2P8AFFINEQB, EvexArgs { imm: 0x63, ..rr(L512, 0, 1, 2) }),
+            [0x62, 0xF3, 0xF5, 0x48, 0xCE, 0xC2, 0x63]
+        );
     }
 
     #[test]
@@ -907,7 +933,15 @@ mod tests {
         assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
         assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
         assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
-        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi"]);
+        assert!(!VPDPBUSD.enabled(VecLen::L512, &f), "dot products need avx512vnni");
+        assert!(VPDPBUSD.enabled(VecLen::L512, &X86Features::from_names(["avx512vnni"])));
+        assert!(!VPDPBUSD.enabled(VecLen::L256, &X86Features::from_names(["avx512vnni", "avxvnni"])), "AVX-VNNI is the VEX form");
+        assert!(!VGF2P8MULB.enabled(VecLen::L512, &f));
+        assert!(!VGF2P8MULB.enabled(VecLen::L128, &X86Features::from_names(["gfni", "avx2"])), "GFNI without AVX512F is SSE/VEX");
+        assert!(VGF2P8AFFINEQB.enabled(VecLen::L512, &X86Features::from_names(["gfni", "avx512f"])));
+        let all = X86Features::from_names([
+            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vnni", "gfni",
+        ]);
         for op in ALL {
             for ll in VecLen::ALL {
                 assert_eq!(op.enabled(ll, &all), op.has_len(ll), "{} {ll:?}", op.name);

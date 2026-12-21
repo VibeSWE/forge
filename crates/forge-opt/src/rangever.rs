@@ -311,10 +311,18 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
+    if cx.level == crate::OptLevel::O2 && f.opt_size != OptSize::None {
+        return false;
+    }
+    let (max_body, max_loops) = if cx.level <= crate::OptLevel::O2 {
+        (48, 4)
+    } else {
+        (MAX_BODY, MAX_LOOPS)
+    };
     let mut done: SmallVec<[Block; 8]> = SmallVec::new();
     let mut changed = false;
-    for _ in 0..MAX_LOOPS {
-        let Some(c) = pick(f, cx.decls, &done) else { break };
+    for _ in 0..max_loops {
+        let Some(c) = pick(f, cx.decls, &done, max_body) else { break };
         done.push(c.header);
         let copy = version(f, &c);
         done.push(copy);
@@ -387,7 +395,13 @@ struct Check {
     block: Block,
     /// The edge taken when the index is in range.
     keep: usize,
-    /// The index on the first trip.
+    /// Type of the checked index and length (`ty`, or `Type::I64` when peeling
+    /// `UnaryOp::Uext(I32 -> I64)` on an unsigned ascending no-wrap `I32` header).
+    check_ty: Type,
+    /// Non-zero when `check_ty == Type::I64`, `ty == Type::I32`, and `v0` is
+    /// dynamic: `version()` adds `uext_coef * uext.i64(v0)` to `x0` in `guard_blk`.
+    uext_coef: u64,
+    /// The index on the first trip (excluding dynamic `uext_coef * uext.i64(v0)`).
     x0: Lin,
     /// How the index advances per trip.
     step: CheckStep,
@@ -445,7 +459,7 @@ fn value_lin(f: &Function, v: Value) -> Option<Lin> {
     Some(lin(f, v, &mut budget)?.sorted())
 }
 
-fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> {
+fn pick(f: &Function, decls: &ModuleDecls, done: &[Block], max_body: usize) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let mut iblock: Option<Vec<Block>> = None;
@@ -462,7 +476,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             continue;
         }
         let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
-        if size > MAX_BODY {
+        if size > max_body {
             continue;
         }
         in_loop.clear();
@@ -530,26 +544,32 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         if !ty.is_int() || ty.bits() < 8 || ty.bits() > 64 || f.value_type(b) != ty {
             continue;
         }
-        // Range checks must live in a loop block other than the header, and
-        // every body exit edge (`bb != h`) must be a trap/panic exit so
-        // early-exit search loops (e.g. DFA match/dead exits) are not cloned.
+        // Range checks must live in a loop block other than the header.
+        // Allow up to 2 non-trapping early exits (`<= 2`); outside SSA safety
+        // is verified below and guard failure always falls back to the original
+        // unversioned loop (never traps eagerly; Wave 32 `partial_range_version_exact`).
         let mut body_trap_brifs = 0usize;
+        let mut body_early_exits = 0usize;
         for &bb in &l.blocks {
             if bb == h {
                 continue;
             }
             let Some(t) = f.terminator(bb) else { continue 'loops };
-            let mut exits = 0usize;
+            let mut trap_exits = 0usize;
             for e in 0..num_edges(f, t) {
                 let target = edge(f, t, e).block;
                 if !in_loop.contains(target.index()) {
-                    if !is_trap_exit(f, decls, target) {
-                        continue 'loops;
+                    if is_trap_exit(f, decls, target) {
+                        trap_exits += 1;
+                    } else {
+                        body_early_exits += 1;
+                        if body_early_exits > 2 {
+                            continue 'loops;
+                        }
                     }
-                    exits += 1;
                 }
             }
-            if matches!(*f.inst(t), InstData::Brif { .. }) && exits > 0 {
+            if matches!(*f.inst(t), InstData::Brif { .. }) && trap_exits > 0 {
                 body_trap_brifs += 1;
             }
         }
@@ -579,6 +599,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         // The condition that keeps the body running.
         let cc = if body_on_true { cc } else { cc.inverse() };
         let trip = |v: &Lin| at_trip(f, v, h, &entry_args, &steps, &invariant);
+        let mut hdr_uext_iv: Option<Value> = None;
         let exit = match cc {
             IntCC::Ne => {
                 let Some(mut d) = value_lin(f, a) else { continue };
@@ -614,6 +635,9 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
                         .and_then(|(v0, dx)| ordered_step(ty, dx, false).map(|step| (OrderedDir::Desc, v0, lo_v, step)))
                 };
                 let Some((dir, v0, bound, step)) = asc.or_else(desc) else { continue };
+                if ty == Type::I32 && !signed && dir == OrderedDir::Asc {
+                    hdr_uext_iv = Some(lo_v);
+                }
                 // Reject headers whose no-wrap guard or start condition is statically false.
                 if nowrap_truth(f, ty, dir, signed, inclusive, bound, step) == Some(false) {
                     continue;
@@ -672,22 +696,88 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             if !in_loop.contains(kept.index()) || in_loop.contains(failed.index()) || kept == failed {
                 continue;
             }
-            let len = f.resolve(len);
-            if f.value_type(x) != ty || f.value_type(len) != ty || !invariant(len) {
+            // Only treat genuine trap/panic exits as hoistable bounds checks
+            // (never eliminate a non-trapping early-exit branch!).
+            if !is_trap_exit(f, decls, failed) {
                 continue;
             }
-            let Some((x0, dx)) = value_lin(f, x).and_then(|x| trip(&x)) else { continue };
-            let Some(step) = classify_check_step(ty, dx) else { continue };
+            let len = f.resolve(len);
+            let check_ty = f.value_type(x);
+            if f.value_type(len) != check_ty || !invariant(len) {
+                continue;
+            }
+            let (x0, step, uext_coef) = if check_ty == ty {
+                let Some((x0, dx)) = value_lin(f, x).and_then(|x| trip(&x)) else { continue };
+                let Some(step) = classify_check_step(ty, dx) else { continue };
+                (x0, step, 0u64)
+            } else if ty == Type::I32
+                && check_ty == Type::I64
+                && let Some(lo_v) = hdr_uext_iv
+                && let ExitKind::Ordered { dir: OrderedDir::Asc, signed: false, v0, step: hdr_step, .. } = &exit
+            {
+                // Widened `u32 -> usize` loop counter: peel `UnaryOp::Uext(I32 -> I64)`
+                // on the unsigned ascending no-wrap header counter (`uext32_affine_guard_sound`).
+                let Some(xl) = value_lin(f, x) else { continue };
+                let mut x0_base = Lin { terms: SmallVec::new(), k: xl.k };
+                let mut uext_c = 0u64;
+                let mut valid = true;
+                for &(v, c) in &xl.terms {
+                    if let Some(&InstData::Unary { op: UnaryOp::Uext, arg, ty: Type::I64 }) = f.value_inst_data(v)
+                        && f.resolve(arg) == lo_v
+                        && f.value_type(lo_v) == Type::I32
+                    {
+                        uext_c = uext_c.wrapping_add(c);
+                    } else if invariant(v) && f.value_type(v) == Type::I64 {
+                        if x0_base.add_scaled(&Lin::atom(v), c).is_none() {
+                            valid = false;
+                            break;
+                        }
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || uext_c == 0 {
+                    continue;
+                }
+                let v0_const = v0.terms.is_empty().then(|| mask(Type::I32, u128::from(v0.k)) as u64);
+                let v0_is_zero = v0_const == Some(0);
+                let (step, dyn_uext_c) = if uext_c < (1u64 << 31) {
+                    let Some(dx64) = uext_c.checked_mul(*hdr_step) else { continue };
+                    let Some(st) = classify_check_step(Type::I64, dx64) else { continue };
+                    if let Some(k0) = v0_const {
+                        if !v0_is_zero {
+                            if !x0_base.terms.is_empty() || x0_base.k >= (1u64 << 63) {
+                                continue;
+                            }
+                            let Some(added) = uext_c.checked_mul(k0).and_then(|off| x0_base.k.checked_add(off)) else {
+                                continue;
+                            };
+                            x0_base.k = added;
+                        }
+                        (st, 0u64)
+                    } else {
+                        // Dynamic `v0`: require constant `x0_base < 2^63` so `x0_base + uext_c * uext64(v0) < 2^64`.
+                        if !x0_base.terms.is_empty() || x0_base.k >= (1u64 << 63) {
+                            continue;
+                        }
+                        (st, uext_c)
+                    }
+                } else if v0_is_zero && uext_c == u64::MAX && *hdr_step == 1 {
+                    (CheckStep::BackwardUnit, 0u64)
+                } else {
+                    continue;
+                };
+                (x0_base.sorted(), step, dyn_uext_c)
+            } else {
+                continue;
+            };
             if checks.len() == MAX_CHECKS {
                 break;
             }
-            checks.push(Check { block: bb, keep, x0, step, len });
+            checks.push(Check { block: bb, keep, check_ty, uext_coef, x0, step, len });
         }
-        // Only version when every trap-exit check in the loop body is proven
-        // by the guard: leaving uneliminated panic checks inside the cloned
-        // copy still blocks loop vectorization while paying guard + code-size
-        // overhead on every loop entry (e.g. short inner match-copy loops).
-        if checks.is_empty() || checks.len() != body_trap_brifs {
+        if checks.is_empty() {
             continue;
         }
         // For non-power-of-two ordered header steps, every check not statically
@@ -702,14 +792,13 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         {
             continue;
         }
-        // What the guard computes is made of values of the preheader's
-        // type.
-        let typed = |l: &Lin| l.terms.iter().all(|&(v, _)| f.value_type(v) == ty);
+        // What the guard computes is made of values of the matching type.
+        let typed_as = |l: &Lin, t: Type| l.terms.iter().all(|&(v, _)| f.value_type(v) == t);
         let exit_typed = match &exit {
-            ExitKind::NePow2 { dist, .. } => typed(dist),
-            ExitKind::Ordered { v0, .. } => typed(v0),
+            ExitKind::NePow2 { dist, .. } => typed_as(dist, ty),
+            ExitKind::Ordered { v0, .. } => typed_as(v0, ty),
         };
-        if !exit_typed || !checks.iter().all(|c| typed(&c.x0)) {
+        if !exit_typed || !checks.iter().all(|c| typed_as(&c.x0, c.check_ty)) {
             continue;
         }
         // Values of the loop used after it: either behind the failing side of
@@ -772,6 +861,17 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             ExitKind::Ordered { dir, signed, inclusive, bound, step, .. }
                 if nowrap_truth(f, ty, *dir, *signed, *inclusive, *bound, *step) == Some(true)
         ) && checks.iter().all(|ch| check_implied_by_header(f, ty, &exit, ch));
+        // Partial affine bounds-check hoisting (`partial_range_version_exact`):
+        // allow leaving non-affine checks intact in the cloned loop when either
+        // all trap checks are hoisted, the guard is trivial, at least 2 affine
+        // checks are eliminated, or the loop is compact with no live-outs.
+        let partial_ok = checks.len() == body_trap_brifs
+            || trivial_guard
+            || checks.len() >= 2
+            || (size <= 48 && live_outs.is_empty());
+        if !partial_ok {
+            continue;
+        }
         if !live_outs.is_empty()
             && !trivial_guard
             && constant_trips(f, ty, &exit).is_some_and(|n| n < MIN_CONST_LIVE_OUT_TRIPS)
@@ -943,6 +1043,9 @@ fn enter_truth(
 /// runs, and on `>= 1`-trip inputs `Enter && NoWrap` proves `x0 + a * t < len`).
 /// Matches `wave28_affine_range_bce.lean`: `ordered_header_implies_check`.
 fn check_implied_by_header(f: &Function, ty: Type, exit: &ExitKind, ch: &Check) -> bool {
+    if ch.check_ty != ty {
+        return false;
+    }
     let ExitKind::Ordered { dir, signed: false, inclusive, v0, bound, step } = exit else {
         return false;
     };
@@ -1172,7 +1275,6 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
         gb
     };
     let ty = c.ty;
-    let umax = mask(ty, u128::MAX);
     let emit = |f: &mut Function, d: InstData, t: Type| {
         let (i, v) = make1(f, d, t);
         f.append_inst(guard_blk, i);
@@ -1193,7 +1295,7 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
         }
     };
     // Filter out checks statically implied by an unsigned ordered header, and
-    // subsume smaller constant-offset forward checks sharing `(a, len)`.
+    // subsume smaller constant-offset forward checks sharing `(check_ty, uext_coef, a, len)`.
     let mut active_indices: SmallVec<[usize; 8]> = (0..c.checks.len())
         .filter(|&i| !check_implied_by_header(f, ty, &c.exit, &c.checks[i]))
         .collect();
@@ -1205,67 +1307,78 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
         if !ci.x0.terms.is_empty() {
             return true;
         }
-        let ki = mask(ty, u128::from(ci.x0.k));
+        let ki = mask(ci.check_ty, u128::from(ci.x0.k));
         !c.checks.iter().enumerate().any(|(j, cj)| {
             j != i
                 && !check_implied_by_header(f, ty, &c.exit, cj)
+                && cj.check_ty == ci.check_ty
+                && cj.uext_coef == ci.uext_coef
                 && cj.step == CheckStep::Forward(ai)
                 && cj.len == ci.len
                 && cj.x0.terms.is_empty()
                 && {
-                    let kj = mask(ty, u128::from(cj.x0.k));
+                    let kj = mask(cj.check_ty, u128::from(cj.x0.k));
                     kj > ki || (kj == ki && j > i)
                 }
         })
     });
 
-    // Helper: emit a check guard given `bound_trips` (`t_last` when `step_divisor == 1`,
-    // or `D` when scaling by `q = a / header_step` on a non-pow2 header step) for
-    // `x0 + eff_step * t <u len` across `0 <= t <= bound_trips`.
-    // Matches `wave28_affine_range_bce.lean`: `affine_check_guard_sound`,
-    // `pow2_shift_guard_sound`, `unit_count_guard_sound`,
-    // `divisible_step_guard_sound`, `const_x0_subsumption`, `range_version_refines`.
-    let mut one_val: Option<Value> = None;
+    // Helper: emit a check guard given `bound_trips` (already widened to `check_ty`
+    // when `check_ty == Type::I64 && ty == Type::I32`) for `x0 + eff_step * t <u len`
+    // across `0 <= t <= bound_trips`.
+    // Matches `wave28_affine_range_bce.lean` and Wave 32 `uext32_affine_guard_sound`.
+    let mut one_vals: SmallVec<[(Type, Value); 2]> = SmallVec::new();
+    let get_one = |f: &mut Function, one_vals: &mut SmallVec<[(Type, Value); 2]>, t: Type| -> Value {
+        if let Some(&(_, v)) = one_vals.iter().find(|&&(ot, _)| ot == t) {
+            v
+        } else {
+            let v = emit(f, const_data(t, 1).expect("integer constant"), t);
+            one_vals.push((t, v));
+            v
+        }
+    };
     let mut mul_cache: SmallVec<[(Value, u64, Value); 4]> = SmallVec::new();
     let emit_tlast_check = |f: &mut Function,
+                            check_ty: Type,
                             bound_trips: Value,
                             x0_lin: &Lin,
                             eff_step: CheckStep,
                             len: Value,
-                            one_val: &mut Option<Value>,
+                            one_vals: &mut SmallVec<[(Type, Value); 2]>,
                             mul_cache: &mut SmallVec<[(Value, u64, Value); 4]>,
                             and: &mut dyn FnMut(&mut Function, Value)| {
-        let x0_const = x0_lin.terms.is_empty().then(|| mask(ty, u128::from(x0_lin.k)));
+        let umax = mask(check_ty, u128::MAX);
+        let x0_const = x0_lin.terms.is_empty().then(|| mask(check_ty, u128::from(x0_lin.k)));
         match eff_step {
             CheckStep::Forward(1) => {
                 if x0_const == Some(0) {
                     let fits = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [bound_trips, len] }, Type::I8);
                     and(f, fits);
                 } else {
-                    let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                    let x0 = emit_lin(f, guard_blk, x0_lin, check_ty);
                     let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
                     and(f, in0);
-                    let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
-                    let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, ty);
-                    let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty);
+                    let one = get_one(f, one_vals, check_ty);
+                    let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, check_ty);
+                    let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, check_ty);
                     let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, room] }, Type::I8);
                     and(f, fits);
                 }
             }
             CheckStep::Forward(a) if a.is_power_of_two() => {
                 let k = a.trailing_zeros();
-                let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                let x0 = emit_lin(f, guard_blk, x0_lin, check_ty);
                 let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
                 and(f, in0);
-                let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
-                let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, ty);
+                let one = get_one(f, one_vals, check_ty);
+                let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, check_ty);
                 let room = if x0_const == Some(0) {
                     len_m1
                 } else {
-                    emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty)
+                    emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, check_ty)
                 };
-                let sh = emit(f, const_data(ty, u128::from(k)).expect("integer constant"), ty);
-                let max_steps = emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [room, sh] }, ty);
+                let sh = emit(f, const_data(check_ty, u128::from(k)).expect("integer constant"), check_ty);
+                let max_steps = emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [room, sh] }, check_ty);
                 let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, max_steps] }, Type::I8);
                 and(f, fits);
             }
@@ -1276,41 +1389,41 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                 let prod = if let Some(&(_, _, p)) = mul_cache.iter().find(|&&(bt, k, _)| bt == bound_trips && k == a) {
                     p
                 } else {
-                    let av = emit(f, const_data(ty, u128::from(a)).expect("integer constant"), ty);
-                    let p = emit(f, InstData::Binary { op: BinaryOp::Imul, args: [bound_trips, av] }, ty);
+                    let av = emit(f, const_data(check_ty, u128::from(a)).expect("integer constant"), check_ty);
+                    let p = emit(f, InstData::Binary { op: BinaryOp::Imul, args: [bound_trips, av] }, check_ty);
                     mul_cache.push((bound_trips, a, p));
                     p
                 };
                 if let Some(c_bits) = x0_const {
                     let lim = (umax - c_bits) / u128::from(a);
-                    let lim_v = emit(f, const_data(ty, lim).expect("integer constant"), ty);
+                    let lim_v = emit(f, const_data(check_ty, lim).expect("integer constant"), check_ty);
                     let no_ov = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, lim_v] }, Type::I8);
                     and(f, no_ov);
                     let last = if c_bits == 0 {
                         prod
                     } else {
-                        let cv = emit(f, const_data(ty, c_bits).expect("integer constant"), ty);
-                        emit(f, InstData::Binary { op: BinaryOp::Iadd, args: [prod, cv] }, ty)
+                        let cv = emit(f, const_data(check_ty, c_bits).expect("integer constant"), check_ty);
+                        emit(f, InstData::Binary { op: BinaryOp::Iadd, args: [prod, cv] }, check_ty)
                     };
                     let in_b = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [last, len] }, Type::I8);
                     and(f, in_b);
                 } else {
                     let lim = umax / u128::from(a);
-                    let lim_v = emit(f, const_data(ty, lim).expect("integer constant"), ty);
+                    let lim_v = emit(f, const_data(check_ty, lim).expect("integer constant"), check_ty);
                     let no_ov = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, lim_v] }, Type::I8);
                     and(f, no_ov);
-                    let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                    let x0 = emit_lin(f, guard_blk, x0_lin, check_ty);
                     let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
                     and(f, in0);
-                    let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
-                    let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, ty);
-                    let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty);
+                    let one = get_one(f, one_vals, check_ty);
+                    let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len, one] }, check_ty);
+                    let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, check_ty);
                     let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [prod, room] }, Type::I8);
                     and(f, fits);
                 }
             }
             CheckStep::BackwardUnit => {
-                let x0 = emit_lin(f, guard_blk, x0_lin, ty);
+                let x0 = emit_lin(f, guard_blk, x0_lin, check_ty);
                 let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, len] }, Type::I8);
                 and(f, in0);
                 let no_underflow = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [bound_trips, x0] }, Type::I8);
@@ -1357,7 +1470,7 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                 let z = emit(f, const_data(ty, 0).expect("integer constant"), ty);
                 let nonempty = emit(f, InstData::Icmp { cc: IntCC::Ne, args: [n, z] }, Type::I8);
                 and(f, nonempty);
-                let one = *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
+                let one = get_one(f, &mut one_vals, ty);
                 emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty)
             });
             for &i in &active_indices {
@@ -1378,11 +1491,12 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                 } else {
                     emit_tlast_check(
                         f,
+                        ty,
                         t_last.unwrap(),
                         &ch.x0,
                         ch.step,
                         ch.len,
-                        &mut one_val,
+                        &mut one_vals,
                         &mut mul_cache,
                         &mut and,
                     );
@@ -1402,6 +1516,36 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
             // 2. If all checks were statically implied by `Enter && NoWrap`,
             // no further guard is needed (0-trip inputs exit at the header).
             if !active_indices.is_empty() {
+                let mut v0_uext64: Option<Value> = None;
+                let mut uext_cache: SmallVec<[(Value, Value); 2]> = SmallVec::new();
+                let widen_for = |f: &mut Function,
+                                 uext_cache: &mut SmallVec<[(Value, Value); 2]>,
+                                 val: Value,
+                                 check_ty: Type|
+                 -> Value {
+                    if check_ty == ty {
+                        return val;
+                    }
+                    if let Some(&(_, w)) = uext_cache.iter().find(|&&(src, _)| src == val) {
+                        return w;
+                    }
+                    let w = emit(f, InstData::Unary { op: UnaryOp::Uext, arg: val, ty: check_ty }, check_ty);
+                    uext_cache.push((val, w));
+                    w
+                };
+                let check_x0 = |f: &mut Function, v0_uext64: &mut Option<Value>, ch: &Check| -> Lin {
+                    if ch.uext_coef == 0 {
+                        return ch.x0.clone();
+                    }
+                    let v0_64 = *v0_uext64.get_or_insert_with(|| {
+                        let v0_32 = emit_lin(f, guard_blk, v0, ty);
+                        emit(f, InstData::Unary { op: UnaryOp::Uext, arg: v0_32, ty: Type::I64 }, Type::I64)
+                    });
+                    let mut out = ch.x0.clone();
+                    out.add_scaled(&Lin::atom(v0_64), ch.uext_coef)
+                        .expect("uext check x0 fits Lin");
+                    out.sorted()
+                };
                 if !*inclusive && *step == 1 {
                     // Unit-step strict ordered header: exact trip count `n = |bound - v0|`
                     // under the weak start guard (`v0 <= bound` or `v0 >= bound`).
@@ -1441,33 +1585,36 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                             let nonempty = emit(f, InstData::Icmp { cc: IntCC::Ne, args: [n, z] }, Type::I8);
                             and(f, nonempty);
                         }
-                        let one =
-                            *one_val.get_or_insert_with(|| emit(f, const_data(ty, 1).expect("integer constant"), ty));
+                        let one = get_one(f, &mut one_vals, ty);
                         emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty)
                     });
                     for &i in &active_indices {
                         let ch = &c.checks[i];
+                        let x0_eff = check_x0(f, &mut v0_uext64, ch);
                         if matches!(ch.step, CheckStep::Forward(1)) {
-                            let x0_zero = ch.x0.terms.is_empty() && mask(ty, u128::from(ch.x0.k)) == 0;
+                            let n_chk = widen_for(f, &mut uext_cache, n, ch.check_ty);
+                            let x0_zero = x0_eff.terms.is_empty() && mask(ch.check_ty, u128::from(x0_eff.k)) == 0;
                             if x0_zero {
-                                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, ch.len] }, Type::I8);
+                                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n_chk, ch.len] }, Type::I8);
                                 and(f, all);
                             } else {
-                                let x0 = emit_lin(f, guard_blk, &ch.x0, ty);
+                                let x0 = emit_lin(f, guard_blk, &x0_eff, ch.check_ty);
                                 let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [x0, ch.len] }, Type::I8);
                                 and(f, fits);
-                                let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, x0] }, ty);
-                                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, room] }, Type::I8);
+                                let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, x0] }, ch.check_ty);
+                                let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n_chk, room] }, Type::I8);
                                 and(f, all);
                             }
                         } else {
+                            let bt = widen_for(f, &mut uext_cache, t_last.unwrap(), ch.check_ty);
                             emit_tlast_check(
                                 f,
-                                t_last.unwrap(),
-                                &ch.x0,
+                                ch.check_ty,
+                                bt,
+                                &x0_eff,
                                 ch.step,
                                 ch.len,
-                                &mut one_val,
+                                &mut one_vals,
                                 &mut mul_cache,
                                 &mut and,
                             );
@@ -1515,13 +1662,16 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                         };
                         for &i in &active_indices {
                             let ch = &c.checks[i];
+                            let x0_eff = check_x0(f, &mut v0_uext64, ch);
+                            let bt = widen_for(f, &mut uext_cache, t_last, ch.check_ty);
                             emit_tlast_check(
                                 f,
-                                t_last,
-                                &ch.x0,
+                                ch.check_ty,
+                                bt,
+                                &x0_eff,
                                 ch.step,
                                 ch.len,
-                                &mut one_val,
+                                &mut one_vals,
                                 &mut mul_cache,
                                 &mut and,
                             );
@@ -1533,13 +1683,16 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                                 unreachable!("non-pow2 ordered header only accepts divisible forward checks");
                             };
                             let q = a / *step;
+                            let x0_eff = check_x0(f, &mut v0_uext64, ch);
+                            let bt = widen_for(f, &mut uext_cache, d_val, ch.check_ty);
                             emit_tlast_check(
                                 f,
-                                d_val,
-                                &ch.x0,
+                                ch.check_ty,
+                                bt,
+                                &x0_eff,
                                 CheckStep::Forward(q),
                                 ch.len,
-                                &mut one_val,
+                                &mut one_vals,
                                 &mut mul_cache,
                                 &mut and,
                             );
@@ -1552,7 +1705,16 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
     let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
     let then_dest = f.block_call(copy, &args);
     let guard = match ok {
-        Some(cond) => f.make_inst(InstData::Brif { cond, then_dest, else_dest: dest }, &[]),
+        Some(cond) => {
+            // The original unversioned loop is now only entered when the preheader
+            // bounds guard fails (the cold slow/panic path): mark it cold so
+            // downstream `loop_vectorize`, `runroll`, and `layout` focus on the
+            // check-free hot clone.
+            for &b in &c.blocks {
+                f.blocks[b.index()].cold = true;
+            }
+            f.make_inst(InstData::Brif { cond, then_dest, else_dest: dest }, &[])
+        }
         // Every guard was trivially true: the check-free copy always runs.
         None => f.make_inst(InstData::Jump { dest: then_dest }, &[]),
     };
@@ -1877,11 +2039,134 @@ block6(res: i64):
   return res
 }
 "#;
+        // Wave 32C: `dfa_find_fwd` has a single early exit with safe block-arg
+        // forwarding (`block7(nsid)`), so it versions soundly while keeping OOB
+        // fallback semantics (`partial_range_version_exact`, `eager_hoist_past_early_exit_unsound`).
+        {
+            let orig = parse_module(multi_exit_dfa).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("dfa_find_fwd").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(
+                run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
+                "dfa_find_fwd with 1 safe early exit must version"
+            );
+            verify_module(&m).unwrap();
+            // Negative OOB-past-early-exit soundness check: when `end > len` but
+            // the early exit fires BEFORE reaching `len`, the versioned function
+            // MUST return the early-exit value and MUST NOT trap eagerly!
+            let hay_data = r#"
+data @hay local rodata align 1 = "\01\02\0a\03\04"
+func @drive(i64, i64, i64) -> i64 export {
+block0(len: i64, end: i64, special: i64):
+  p = symbol_addr @hay
+  r = call @dfa_find_fwd(p, len, end, special)
+  return r
+}
+"#;
+            let full_src = format!("{multi_exit_dfa}\n{hay_data}");
+            let orig2 = parse_module(&full_src).unwrap();
+            let mut opt2 = orig2.clone();
+            let fid = opt2.decls.func_by_name("dfa_find_fwd").unwrap();
+            let cx2 = PassCtx { decls: &opt2.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", opt2.bodies[fid.index()].as_mut().unwrap(), &cx2));
+            verify_module(&opt2).unwrap();
+            let did = orig2.decls.func_by_name("drive").unwrap();
+            // `hay = [1, 2, 10, 3, 4]`: at i=2, sid becomes 1+2+10 = 13 >= 10 -> early exit!
+            // With `len = 5, end = 10` (guard `10 <= 5` FAILS), MUST fall back and return 13, NOT trap!
+            // With `len = 2, end = 10, special = 100` (no early exit before i=2), MUST trap identically!
+            for (len, end, special) in [(5, 5, 10), (5, 5, 100), (5, 10, 10), (2, 10, 100), (5, 0, 10)] {
+                let args = [Val::i64(len), Val::i64(end), Val::i64(special)];
+                let before = run_outcome(&orig2, did, &args, 50_000);
+                let after = run_outcome(&opt2, did, &args, 50_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("len={len} end={end} sp={special}: {e}"));
+                if len == 5 && end == 10 && special == 10 {
+                    assert_eq!(
+                        after.result,
+                        Ok(vec![Val::i64(13)]),
+                        "expected early exit 13, got {after:?}"
+                    );
+                }
+            }
+        }
+        // Reject loops with > 2 non-trapping early exits or direct body-defined outside uses.
+        let three_early_exits = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @dfa_3exits(i64, i64, i64) -> i64 export {
+block0(hay: i64, len: i64, end: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(at: i64):
+  go = icmp ult at, end
+  brif go, block2, block9(at)
+block2:
+  ok = icmp ult at, len
+  brif ok, block3, block8
+block3:
+  p = iadd hay, at
+  byte = load.i8 notrap p
+  c1 = iconst.i8 1
+  e1 = icmp eq byte, c1
+  brif e1, block9(at), block4
+block4:
+  c2 = iconst.i8 2
+  e2 = icmp eq byte, c2
+  brif e2, block9(at), block5
+block5:
+  c3 = iconst.i8 3
+  e3 = icmp eq byte, c3
+  brif e3, block9(at), block6
+block6:
+  one = iconst.i64 1
+  next = iadd at, one
+  jump block1(next)
+block8: cold
+  call @panic_bounds(at, len)
+  trap 1
+block9(res: i64):
+  return res
+}
+"#;
+        let direct_body_use_early_exit = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @dfa_direct_use(i64, i64, i64) -> i64 export {
+block0(hay: i64, len: i64, end: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(at: i64):
+  go = icmp ult at, end
+  brif go, block2, block7
+block2:
+  ok = icmp ult at, len
+  brif ok, block3, block6
+block3:
+  p = iadd hay, at
+  byte = load.i8 notrap p
+  b64 = uext.i64 byte
+  c1 = iconst.i8 1
+  e1 = icmp eq byte, c1
+  brif e1, block5, block4
+block4:
+  one = iconst.i64 1
+  next = iadd at, one
+  jump block1(next)
+block5:
+  return b64
+block6: cold
+  call @panic_bounds(at, len)
+  trap 1
+block7:
+  z2 = iconst.i64 0
+  return z2
+}
+"#;
         for (name, src) in [
-            ("dfa_find_fwd", multi_exit_dfa),
             ("dfa_call", call_in_loop),
             ("dfa_switch", switch_in_loop),
             ("dfa_nested", outer_with_inner_loop),
+            ("dfa_3exits", three_early_exits),
+            ("dfa_direct_use", direct_body_use_early_exit),
         ] {
             let mut m = parse_module(src).unwrap();
             verify_module(&m).unwrap();
@@ -2053,15 +2338,25 @@ block6:
   return
 }
 "#;
-        let mut m = parse_module(partial).unwrap();
-        verify_module(&m).unwrap();
+        // Wave 32C partial affine bounds-check hoisting (`partial_range_version_exact`):
+        // `copy4` is compact (`size <= 48`, no live-outs), so `ok1` (`src_p + 3 < len`)
+        // is hoisted while the non-affine wrap check `ok2` (`src_p <= src_p + 4`) stays
+        // intact in the cloned loop.
+        let orig = parse_module(partial).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
         let id = m.decls.func_by_name("copy4").unwrap();
         let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
         assert!(
-            !run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
-            "partial trap-exit versioning must be skipped"
+            run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
+            "compact partial affine trap-exit loop must version"
         );
         verify_module(&m).unwrap();
+        let ir_p = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Guard adds 2 `icmp ule`; orig loop + cloned loop each keep the non-affine `icmp ule` (4 total),
+        // while the affine `ok1` trap brif was eliminated in the clone (6 brifs total instead of 7).
+        assert_eq!(ir_p.matches("icmp ule").count(), 4, "non-affine check must remain intact in clone:\n{ir_p}");
+        assert_eq!(ir_p.matches("brif ").count(), 6, "affine check brif must be eliminated in clone:\n{ir_p}");
 
         // A loop with a non-trap internal branch plus one provable trap check
         // versions cleanly and computes `end - start` via `isub` (no `imul`).
@@ -3057,6 +3352,72 @@ block13: cold
                 "{name} must not be versioned"
             );
             verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn wave32_u32_to_usize_widened_iv_and_o2_opt_size_bounds() {
+        let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+data @vals local rodata align 4 = "\01\00\00\00\02\00\00\00\03\00\00\00\04\00\00\00\05\00\00\00\06\00\00\00\07\00\00\00\08\00\00\00"
+func @sum_u32_iv(i64, i64, i32, i32) -> i32 export {
+block0(base: i64, len: i64, start: i32, end: i32):
+  z = iconst.i32 0
+  jump block1(start, z)
+block1(i: i32, acc: i32):
+  go = icmp ult i, end
+  brif go, block2, block5
+block2:
+  i64v = uext.i64 i
+  ok = icmp ult i64v, len
+  brif ok, block3, block4
+block3:
+  sh = iconst.i64 2
+  off = ishl i64v, sh
+  p = iadd base, off
+  v = load.i32 notrap p
+  acc2 = iadd acc, v
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block4: cold
+  call @panic_bounds(i64v, len)
+  trap 1
+block5:
+  return acc
+}
+func @drive(i64, i32, i32) -> i32 export {
+block0(len: i64, start: i32, end: i32):
+  p = symbol_addr @vals
+  r = call @sum_u32_iv(p, len, start, end)
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        // O2 with OptSize::Size must skip range_version.
+        {
+            let mut ms = orig.clone();
+            let id = ms.decls.func_by_name("sum_u32_iv").unwrap();
+            ms.bodies[id.index()].as_mut().unwrap().opt_size = forge_ir::OptSize::Size;
+            let cx = PassCtx { decls: &ms.decls, level: OptLevel::O2, attrs: None };
+            assert!(!run_pass("range_version", ms.bodies[id.index()].as_mut().unwrap(), &cx));
+        }
+        // O2 (OptSize::None) and O3 version cleanly with `uext.i64` in the guard.
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            let id = opt.decls.func_by_name("sum_u32_iv").unwrap();
+            let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+            assert!(run_pass("range_version", opt.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&opt).unwrap();
+            let ir = forge_ir::print::function_to_string(opt.body(id).unwrap(), Some(&opt.decls));
+            assert!(ir.contains("uext.i64"), "{level:?}: expected uext.i64 in guard:\n{ir}");
+            let did = orig.decls.func_by_name("drive").unwrap();
+            for (len, start, end) in [(8, 0, 0), (8, 0, 8), (8, 2, 7), (8, 5, 2), (4, 0, 6), (4, 3, 5)] {
+                let args = [Val::i64(len), Val::i32(start), Val::i32(end)];
+                check_refines(&run_outcome(&orig, did, &args, 50_000), &run_outcome(&opt, did, &args, 50_000))
+                    .unwrap_or_else(|e| panic!("{level:?} len={len} start={start} end={end}: {e}"));
+            }
         }
     }
 }

@@ -25,15 +25,25 @@ build() {
         "$ROOT/tests/rust/$test.rs" -o "$OUT/$name"
 }
 
-# Forge emulates AVX-VNNI, so its build runs the dot products whenever
-# LLVM's does (with AVX-VNNI, or AVX512-VNNI and AVX512VL).
+# Run AVX-VNNI dot products whenever LLVM does (with AVX-VNNI, or AVX512-VNNI
+# and AVX512VL). On hosts with AVX512-VNNI but not VEX AVX-VNNI (e.g. Zen 4,
+# Ice Lake), force the emulated path when passing --emulated so VEX vpdp*
+# does not SIGILL.
 vnni=
-if host_has avx_vnni || host_has avx512_vnni avx512vl; then
+vnni_env=
+if host_has avx_vnni; then
     vnni=--emulated
+elif host_has avx512_vnni avx512vl; then
+    vnni=--emulated
+    vnni_env=1
 fi
 for opt in ${OPTS:-0 1 2 3}; do
     build "$opt" "llvm-$opt" x86_cpu_extensions
-    build "$opt" "forge-$opt" x86_cpu_extensions "-Zcodegen-backend=$PLUGIN"
+    if [ -n "$vnni_env" ]; then
+        FORGE_NO_NATIVE_GFNI_VNNI=1 build "$opt" "forge-$opt" x86_cpu_extensions "-Zcodegen-backend=$PLUGIN"
+    else
+        build "$opt" "forge-$opt" x86_cpu_extensions "-Zcodegen-backend=$PLUGIN"
+    fi
     "$OUT/llvm-$opt" > "$OUT/llvm-$opt.txt"
     # shellcheck disable=SC2086 # $vnni is empty or one word
     "$OUT/forge-$opt" $vnni > "$OUT/forge-$opt.txt"

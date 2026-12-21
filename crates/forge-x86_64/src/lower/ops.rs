@@ -5094,13 +5094,20 @@ impl<'a> Lower<'a> {
                 if !self.c.avx {
                     return unsupported("AVX masked load instructions require the `avx` target feature on x86-64");
                 }
-                let (pd, wide, vty) = match spec.name {
-                    "maskload_ps_128" => (false, false, Type::V128),
-                    "maskload_pd_128" => (true, false, Type::V128),
-                    "maskload_ps_256" => (false, true, Type::V256),
-                    "maskload_pd_256" => (true, true, Type::V256),
+                let (pd, int, wide, vty) = match spec.name {
+                    "maskload_ps_128" => (false, false, false, Type::V128),
+                    "maskload_pd_128" => (true, false, false, Type::V128),
+                    "maskload_ps_256" => (false, false, true, Type::V256),
+                    "maskload_pd_256" => (true, false, true, Type::V256),
+                    "maskload_d_128" => (false, true, false, Type::V128),
+                    "maskload_q_128" => (true, true, false, Type::V128),
+                    "maskload_d_256" => (false, true, true, Type::V256),
+                    "maskload_q_256" => (true, true, true, Type::V256),
                     _ => return unsupported(format!("AVX masked load intrinsic {}", spec.name)),
                 };
+                if int && !self.c.avx2 {
+                    return unsupported(format!("AVX2 intrinsic `{}` requires the `avx2` target feature", spec.name));
+                }
                 if args.len() != 2
                     || sig.params.len() != 2
                     || sig.params[0].ty != Type::PTR
@@ -5113,19 +5120,26 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(self.f.first_result(inst));
                 let mask = self.reg(args[1]);
                 let mem = self.amode(args[0], 0, inst);
-                self.emit(MInst::VexMaskLoad { pd, wide, rd, mask, mem });
+                self.emit(MInst::VexMaskLoad { pd, int, wide, rd, mask, mem });
             }
             K::AvxMaskStore => {
                 if !self.c.avx {
                     return unsupported("AVX masked store instructions require the `avx` target feature on x86-64");
                 }
-                let (pd, wide, vty) = match spec.name {
-                    "maskstore_ps_128" => (false, false, Type::V128),
-                    "maskstore_pd_128" => (true, false, Type::V128),
-                    "maskstore_ps_256" => (false, true, Type::V256),
-                    "maskstore_pd_256" => (true, true, Type::V256),
+                let (pd, int, wide, vty) = match spec.name {
+                    "maskstore_ps_128" => (false, false, false, Type::V128),
+                    "maskstore_pd_128" => (true, false, false, Type::V128),
+                    "maskstore_ps_256" => (false, false, true, Type::V256),
+                    "maskstore_pd_256" => (true, false, true, Type::V256),
+                    "maskstore_d_128" => (false, true, false, Type::V128),
+                    "maskstore_q_128" => (true, true, false, Type::V128),
+                    "maskstore_d_256" => (false, true, true, Type::V256),
+                    "maskstore_q_256" => (true, true, true, Type::V256),
                     _ => return unsupported(format!("AVX masked store intrinsic {}", spec.name)),
                 };
+                if int && !self.c.avx2 {
+                    return unsupported(format!("AVX2 intrinsic `{}` requires the `avx2` target feature", spec.name));
+                }
                 if args.len() != 3
                     || sig.params.len() != 3
                     || sig.params[0].ty != Type::PTR
@@ -5138,7 +5152,115 @@ impl<'a> Lower<'a> {
                 let rs = self.reg(args[2]);
                 let mask = self.reg(args[1]);
                 let mem = self.amode(args[0], 0, inst);
-                self.emit(MInst::VexMaskStore { pd, wide, rs, mask, mem });
+                self.emit(MInst::VexMaskStore { pd, int, wide, rs, mask, mem });
+            }
+            K::AvxVnni => {
+                if !self.c.avx || !self.c.features.avxvnni {
+                    return unsupported(format!("AVX-VNNI intrinsic `{}` requires the `avxvnni` target feature", spec.name));
+                }
+                let Some((base, width)) = spec.name.split_once("_avx_") else {
+                    return unsupported(format!("AVX-VNNI intrinsic {}", spec.name));
+                };
+                let op = match base {
+                    "vpdpbusd" => VnniOp::Busd,
+                    "vpdpbusds" => VnniOp::Busds,
+                    "vpdpwssd" => VnniOp::Wssd,
+                    "vpdpwssds" => VnniOp::Wssds,
+                    _ => return unsupported(format!("AVX-VNNI intrinsic {}", spec.name)),
+                };
+                let (wide, vty) = if width == "256" { (true, Type::V256) } else { (false, Type::V128) };
+                if args.len() != 3
+                    || sig.params.len() != 3
+                    || sig.params.iter().any(|p| p.ty != vty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != vty
+                {
+                    return unsupported("AVX-VNNI intrinsic signature");
+                }
+                // The instruction accumulates into its destination: the
+                // first operand.
+                let rd = self.vreg(self.f.first_result(inst));
+                let (ra, rb, rc) = (self.overwritten_reg(args[0]), self.reg(args[1]), self.reg(args[2]));
+                self.emit(MInst::VexDot { op, wide, rd, ra, rb, rc });
+            }
+            K::Gfni => {
+                if !self.c.features.gfni {
+                    return unsupported(format!("GFNI intrinsic `{}` requires the `gfni` target feature", spec.name));
+                }
+                let (op, wide) = match spec.name {
+                    "gf2p8mulb_128" => (sse::GF2P8MULB, false),
+                    "gf2p8mulb_256" => (sse::GF2P8MULB, true),
+                    "gf2p8affineqb_128" => (sse::GF2P8AFFINEQB, false),
+                    "gf2p8affineqb_256" => (sse::GF2P8AFFINEQB, true),
+                    "gf2p8affineinvqb_128" => (sse::GF2P8AFFINEINVQB, false),
+                    "gf2p8affineinvqb_256" => (sse::GF2P8AFFINEINVQB, true),
+                    _ => return unsupported(format!("GFNI intrinsic {}", spec.name)),
+                };
+                if wide && !self.c.avx {
+                    return unsupported(format!("GFNI intrinsic `{}` requires the `avx` target feature", spec.name));
+                }
+                let vty = if wide { Type::V256 } else { Type::V128 };
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != vty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != vty
+                {
+                    return unsupported("GFNI intrinsic signature");
+                }
+                // `(x, b)`: the data in the first operand, the multiplier
+                // (or the affine matrix) in the second (ModRM.rm).
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                match (imm, wide) {
+                    (None, false) => self.emit(MInst::VAlu { op, comm: false, rd, rn, rm }),
+                    (Some(imm), false) => self.emit(MInst::VAluImm { op, rd, rn, rm, imm }),
+                    (None, true) => self.emit(MInst::VexAlu256 { op, rd, rn, rm }),
+                    (Some(imm), true) => self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm }),
+                }
+            }
+            K::Avx2Gather => {
+                if !self.c.avx2 {
+                    return unsupported(format!("AVX2 intrinsic `{}` requires the `avx2` target feature", spec.name));
+                }
+                let Some((base, width)) = spec.name.rsplit_once('_') else {
+                    return unsupported(format!("AVX2 gather intrinsic {}", spec.name));
+                };
+                let op = match base {
+                    "vpgatherdd" => GatherOp::Dd,
+                    "vpgatherdq" => GatherOp::Dq,
+                    "vpgatherqd" => GatherOp::Qd,
+                    "vpgatherqq" => GatherOp::Qq,
+                    "vgatherdps" => GatherOp::Dps,
+                    "vgatherdpd" => GatherOp::Dpd,
+                    "vgatherqps" => GatherOp::Qps,
+                    "vgatherqpd" => GatherOp::Qpd,
+                    _ => return unsupported(format!("AVX2 gather intrinsic {}", spec.name)),
+                };
+                let wide = width == "256";
+                let vt = |w: bool| if w { Type::V256 } else { Type::V128 };
+                let (dty, ity) = (vt(op.dst_wide(wide)), vt(op.idx_wide(wide)));
+                let scale = imm.unwrap_or(0);
+                if args.len() != 4
+                    || sig.params.len() != 4
+                    || sig.params[0].ty != dty
+                    || sig.params[1].ty != Type::PTR
+                    || sig.params[2].ty != ity
+                    || sig.params[3].ty != dty
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != dty
+                    || scale > 3
+                {
+                    return unsupported("AVX2 gather intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let src = self.reg(args[0]);
+                let base = self.reg(args[1]);
+                let idx = self.reg(args[2]);
+                let mask = self.reg(args[3]);
+                let mt = self.new_vec();
+                self.emit(MInst::VexGather { op, wide, rd, src, base, idx, scale, disp: 0, mask, mt });
             }
             K::EvexBinary
             | K::EvexBinaryImm
@@ -7027,8 +7149,25 @@ block0(s: f64, v: v128):
                     let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
                     (vec![Type::PTR, t, t], vec![])
                 }
+                K::AvxVnni => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![t, t, t], vec![t])
+                }
+                K::Gfni => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![t, t], vec![t])
+                }
+                K::Avx2Gather => {
+                    let (base, width) = spec.name.rsplit_once('_').unwrap();
+                    let wide = width == "256";
+                    let vt = |w: bool| if w { Type::V256 } else { Type::V128 };
+                    let qd = matches!(base, "vpgatherqd" | "vgatherqps");
+                    let dq = matches!(base, "vpgatherdq" | "vgatherdpd");
+                    let (d, i) = (vt(wide && !qd), vt(wide && !dq));
+                    (vec![d, Type::PTR, i, d], vec![d])
+                }
                 // Covered, with their features, by `lower::evex`'s tests.
-                _ if spec.req != crate::X86Req::NONE => continue,
+                _ if spec.req.avx512f() => continue,
                 _ => unreachable!("x86 intrinsic kind without a signature: `{}`", spec.name),
             };
 
@@ -7071,7 +7210,9 @@ block0(s: f64, v: v128):
                     | K::Avx2Insert128
                     | K::Avx2Blendv256
                     | K::Avx2Binary128
-            );
+                    | K::Avx2Gather
+            ) || (matches!(spec.kind, K::AvxMaskLoad | K::AvxMaskStore) && (spec.name.contains("_d_") || spec.name.contains("_q_")))
+                || spec.kind == K::AvxVnni;
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
             let needs_avx = needs_avx2
                 || matches!(
@@ -7093,15 +7234,24 @@ block0(s: f64, v: v128):
                         | K::AvxBroadcastMem
                         | K::AvxMaskLoad
                         | K::AvxMaskStore
-                );
+                )
+                || (spec.kind == K::Gfni && spec.name.ends_with("_256"));
             let needs_fma = spec.kind == K::Fma;
             let uses_v256 = f.uses_v256();
+            let features = crate::X86Features {
+                avx: needs_avx,
+                avx2: needs_avx2,
+                gfni: spec.kind == K::Gfni,
+                avxvnni: spec.kind == K::AvxVnni,
+                ..Default::default()
+            };
             let mut c = super::super::LowerCtx {
                 avx: needs_avx,
                 avx2: needs_avx2,
                 fma: needs_fma,
                 vpclmulqdq: needs_vpclmulqdq,
                 ymm: needs_avx && uses_v256,
+                features,
                 ..Default::default()
             };
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }
@@ -7146,8 +7296,23 @@ block0(s: f64, v: v128):
                         | MInst::VexBroadcastMem { .. }
                         | MInst::VexMaskLoad { .. }
                         | MInst::VexMaskStore { .. }
+                        | MInst::VexGather { .. }
                 )
             });
+            // GFNI and AVX-VNNI are their own CPUID bits: rejected without them.
+            if matches!(spec.kind, K::Gfni | K::AvxVnni) {
+                let mut without = super::super::LowerCtx {
+                    avx: needs_avx,
+                    avx2: needs_avx2,
+                    ymm: needs_avx && uses_v256,
+                    features: crate::X86Features { gfni: false, avxvnni: false, ..features },
+                    ..Default::default()
+                };
+                let err = Lower { f: &f, decls: &decls, c: &mut without, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err(&format!("`{sym}` must be rejected without its feature"));
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+            }
             if spec.pure {
                 assert!(!c.has_calls, "pure intrinsic `{sym}` must not mark has_calls");
                 assert!(!has_call_or_mem, "pure intrinsic `{sym}` lowered to call/mem: {:?}", c.insts);

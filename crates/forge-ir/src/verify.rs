@@ -764,7 +764,7 @@ fn check_vbinary(op: BinaryOp, shape: VecShape) -> Option<String> {
     } else {
         matches!(op, Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr | Smin | Smax | Umin | Umax)
             || (matches!(op, Sqdmulh | Sqrdmulh) && matches!(shape, VecShape::I16x8 | VecShape::I32x4))
-            || (op == Swizzle && shape == VecShape::I8x16)
+            || (op == Swizzle && matches!(shape, VecShape::I8x16 | VecShape::I8x32))
     };
     (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
 }

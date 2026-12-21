@@ -3340,17 +3340,162 @@ fn avx_float_and_fma3_encodings_match_clang() {
     for (k, &(mem, text)) in ams.iter().enumerate() {
         let r = xm(k);
         let m = xm(k + 5);
-        push(MInst::VexMaskLoad { pd: false, wide: false, rd: r, mask: m, mem }, false, false, &format!("vmaskmovps {}, {}, xmmword ptr {text}", xn(r), xn(m)));
-        push(MInst::VexMaskLoad { pd: true, wide: false, rd: r, mask: m, mem }, false, false, &format!("vmaskmovpd {}, {}, xmmword ptr {text}", xn(r), xn(m)));
-        push(MInst::VexMaskLoad { pd: false, wide: true, rd: r, mask: m, mem }, false, true, &format!("vmaskmovps {}, {}, ymmword ptr {text}", yn(r), yn(m)));
-        push(MInst::VexMaskLoad { pd: true, wide: true, rd: r, mask: m, mem }, false, true, &format!("vmaskmovpd {}, {}, ymmword ptr {text}", yn(r), yn(m)));
-        push(MInst::VexMaskStore { pd: false, wide: false, rs: r, mask: m, mem }, false, false, &format!("vmaskmovps xmmword ptr {text}, {}, {}", xn(m), xn(r)));
-        push(MInst::VexMaskStore { pd: true, wide: false, rs: r, mask: m, mem }, false, false, &format!("vmaskmovpd xmmword ptr {text}, {}, {}", xn(m), xn(r)));
-        push(MInst::VexMaskStore { pd: false, wide: true, rs: r, mask: m, mem }, false, true, &format!("vmaskmovps ymmword ptr {text}, {}, {}", yn(m), yn(r)));
-        push(MInst::VexMaskStore { pd: true, wide: true, rs: r, mask: m, mem }, false, true, &format!("vmaskmovpd ymmword ptr {text}, {}, {}", yn(m), yn(r)));
+        push(MInst::VexMaskLoad { pd: false, int: false, wide: false, rd: r, mask: m, mem }, false, false, &format!("vmaskmovps {}, {}, xmmword ptr {text}", xn(r), xn(m)));
+        push(MInst::VexMaskLoad { pd: true, int: false, wide: false, rd: r, mask: m, mem }, false, false, &format!("vmaskmovpd {}, {}, xmmword ptr {text}", xn(r), xn(m)));
+        push(MInst::VexMaskLoad { pd: false, int: false, wide: true, rd: r, mask: m, mem }, false, true, &format!("vmaskmovps {}, {}, ymmword ptr {text}", yn(r), yn(m)));
+        push(MInst::VexMaskLoad { pd: true, int: false, wide: true, rd: r, mask: m, mem }, false, true, &format!("vmaskmovpd {}, {}, ymmword ptr {text}", yn(r), yn(m)));
+        push(MInst::VexMaskStore { pd: false, int: false, wide: false, rs: r, mask: m, mem }, false, false, &format!("vmaskmovps xmmword ptr {text}, {}, {}", xn(m), xn(r)));
+        push(MInst::VexMaskStore { pd: true, int: false, wide: false, rs: r, mask: m, mem }, false, false, &format!("vmaskmovpd xmmword ptr {text}, {}, {}", xn(m), xn(r)));
+        push(MInst::VexMaskStore { pd: false, int: false, wide: true, rs: r, mask: m, mem }, false, true, &format!("vmaskmovps ymmword ptr {text}, {}, {}", yn(m), yn(r)));
+        push(MInst::VexMaskStore { pd: true, int: false, wide: true, rs: r, mask: m, mem }, false, true, &format!("vmaskmovpd ymmword ptr {text}, {}, {}", yn(m), yn(r)));
     }
 
     check_bytes("avx-float-fma3", &cases);
+}
+
+/// Wave 32: AVX2 `vpmaskmovd`/`q`, AVX-VNNI `{vex} vpdp*`, GFNI in its legacy
+/// SSE and `VEX` forms, and the AVX2 gathers (with their copies into the
+/// destination and the mask scratch), every one compared with clang.
+#[test]
+fn wave32_vnni_gfni_maskmov_gather_encodings_match_clang() {
+    let ams = amodes();
+    let xm = |k: usize| x((k % 15) as u8);
+    let yn = |r: Reg| format!("ymm{}", hwn(r));
+    let xn = |r: Reg| format!("xmm{}", hwn(r));
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut push = |mi: MInst, avx: bool, ymm: bool, asm: &str| {
+        let got = if avx { encode_inst_avx(&mi, false, true, ymm) } else { encode_inst(&mi, false) };
+        cases.push((got.unwrap_or_else(|e| panic!("{asm}: {e:?}")), asm.to_string()));
+    };
+
+    // ------------------------------------------------ vpmaskmovd / vpmaskmovq
+    for (k, &(mem, text)) in ams.iter().enumerate() {
+        let (r, m) = (xm(k), xm(k + 5));
+        for (pd, sfx) in [(false, "d"), (true, "q")] {
+            for wide in [false, true] {
+                let (rn, mn, ptr) = if wide { (yn(r), yn(m), "ymmword ptr") } else { (xn(r), xn(m), "xmmword ptr") };
+                push(MInst::VexMaskLoad { pd, int: true, wide, rd: r, mask: m, mem }, true, wide, &format!("vpmaskmov{sfx} {rn}, {mn}, {ptr} {text}"));
+                push(MInst::VexMaskStore { pd, int: true, wide, rs: r, mask: m, mem }, true, wide, &format!("vpmaskmov{sfx} {ptr} {text}, {mn}, {rn}"));
+            }
+        }
+    }
+
+    // ------------------------------------------------ AVX-VNNI (VEX), every register placement
+    for op in [VnniOp::Busd, VnniOp::Busds, VnniOp::Wssd, VnniOp::Wssds] {
+        let name = op.name();
+        for wide in [false, true] {
+            let rn = |r: Reg| if wide { yn(r) } else { xn(r) };
+            // The copies are `vmovaps` at either width (VEX under AVX).
+            let mv = "vmovaps";
+            for (d, a, b, c) in [(1, 1, 2, 3), (9, 9, 12, 14), (0, 8, 2, 11), (4, 1, 2, 3), (2, 1, 2, 3), (3, 1, 2, 3), (14, 13, 12, 14), (5, 5, 5, 5)] {
+                let (d, a, b, c) = (x(d), x(a), x(b), x(c));
+                let asm = if d == a {
+                    format!("{{vex}} {name} {}, {}, {}", rn(d), rn(b), rn(c))
+                } else if d != b && d != c {
+                    format!("{mv} {}, {}; {{vex}} {name} {}, {}, {}", rn(d), rn(a), rn(d), rn(b), rn(c))
+                } else {
+                    let s = x(15);
+                    format!("{mv} {}, {}; {{vex}} {name} {}, {}, {}; {mv} {}, {}", rn(s), rn(a), rn(s), rn(b), rn(c), rn(d), rn(s))
+                };
+                push(MInst::VexDot { op, wide, rd: d, ra: a, rb: b, rc: c }, true, wide, &asm);
+            }
+        }
+    }
+
+    // ------------------------------------------------ GFNI: legacy SSE, VEX.128, VEX.256, memory forms
+    for (op, name, imm) in [
+        (sse::GF2P8MULB, "gf2p8mulb", None),
+        (sse::GF2P8AFFINEQB, "gf2p8affineqb", Some(0x63u8)),
+        (sse::GF2P8AFFINEINVQB, "gf2p8affineinvqb", Some(0x00u8)),
+        (sse::GF2P8AFFINEQB, "gf2p8affineqb", Some(0xFFu8)),
+    ] {
+        let tail = imm.map(|i| format!(", {i}")).unwrap_or_default();
+        for (d, n, m) in [(1, 1, 2), (9, 9, 12), (0, 8, 15), (4, 1, 2), (11, 3, 10)] {
+            let (d, n, m) = (x(d), x(n), x(m));
+            let mi = match imm {
+                None => MInst::VAlu { op, comm: false, rd: d, rn: n, rm: m },
+                Some(imm) => MInst::VAluImm { op, rd: d, rn: n, rm: m, imm },
+            };
+            // Legacy SSE is two-address: `movaps rd, rn` first unless they match.
+            let sse = if d == n {
+                format!("{name} {}, {}{tail}", xn(d), xn(m))
+            } else {
+                format!("movaps {}, {}; {name} {}, {}{tail}", xn(d), xn(n), xn(d), xn(m))
+            };
+            push(mi, false, false, &sse);
+            push(mi, true, false, &format!("v{name} {}, {}, {}{tail}", xn(d), xn(n), xn(m)));
+            let wide = match imm {
+                None => MInst::VexAlu256 { op, rd: d, rn: n, rm: m },
+                Some(imm) => MInst::VexAluImm256 { op, rd: d, rn: n, rm: m, imm },
+            };
+            push(wide, true, true, &format!("v{name} {}, {}, {}{tail}", yn(d), yn(n), yn(m)));
+        }
+        if imm.is_none() {
+            for (k, &(mem, text)) in ams.iter().enumerate() {
+                let (d, n) = (xm(k), xm(k + 3));
+                push(MInst::VAluMem { op, rd: d, rn: n, mem }, true, false, &format!("v{name} {}, {}, xmmword ptr {text}", xn(d), xn(n)));
+            }
+        }
+    }
+
+    // ------------------------------------------------ AVX2 gathers (VSIB), with the destination and mask copies
+    let gathers = [
+        (GatherOp::Dd, "dword"),
+        (GatherOp::Dq, "qword"),
+        (GatherOp::Qd, "dword"),
+        (GatherOp::Qq, "qword"),
+        (GatherOp::Dps, "dword"),
+        (GatherOp::Dpd, "qword"),
+        (GatherOp::Qps, "dword"),
+        (GatherOp::Qpd, "qword"),
+    ];
+    let bases = [0u8, 1, 4, 5, 7, 8, 12, 13, 15];
+    for (gi, &(op, sz)) in gathers.iter().enumerate() {
+        for wide in [false, true] {
+            let dn = |r: Reg| if op.dst_wide(wide) { yn(r) } else { xn(r) };
+            let inr = |r: Reg| if op.idx_wide(wide) { yn(r) } else { xn(r) };
+            for (k, &base) in bases.iter().enumerate() {
+                for (scale, disp) in [(0u8, 0i32), (1, 8), (2, -128), (3, 0x1234), (2, 127), (0, -129)] {
+                    let n = gi + k + scale as usize;
+                    // Distinct destination, index and mask scratch; src and the
+                    // caller's mask anywhere else (here: also distinct, and once
+                    // equal to each other).
+                    let (rd, idx, mt) = (x((n % 16) as u8), x(((n + 5) % 16) as u8), x(((n + 11) % 16) as u8));
+                    let src = x(((n + 2) % 16) as u8);
+                    let mask = if scale == 1 { src } else { x(((n + 7) % 16) as u8) };
+                    let b = g(base);
+                    let mut asm = String::new();
+                    let mv = |d: Reg, s: Reg| if d == s { String::new() } else { format!("vmovaps {}, {}; ", dn(d), dn(s)) };
+                    asm += &mv(rd, src);
+                    asm += &mv(mt, mask);
+                    let mul = 1u32 << scale;
+                    let d = match disp {
+                        0 => String::new(),
+                        v if v < 0 => format!(" - {}", -v),
+                        v => format!(" + {v}"),
+                    };
+                    asm += &format!("{} {}, {sz} ptr [{} + {mul}*{}{d}], {}", op.name(), dn(rd), q(b), inr(idx), dn(mt));
+                    push(
+                        MInst::VexGather { op, wide, rd, src, base: b, idx, scale, disp, mask, mt },
+                        true,
+                        wide,
+                        &asm,
+                    );
+                }
+            }
+        }
+    }
+
+    check_bytes("wave32-vnni-gfni-maskmov-gather", &cases);
+}
+
+/// A gather whose destination, index and mask scratch are not distinct is
+/// refused at emission instead of encoded (`#UD` on the CPU).
+#[test]
+#[should_panic(expected = "destination, index and mask must differ")]
+fn gather_with_shared_registers_is_refused() {
+    let mi = MInst::VexGather { op: GatherOp::Dd, wide: false, rd: x(1), src: x(2), base: g(0), idx: x(1), scale: 2, disp: 0, mask: x(3), mt: x(4) };
+    let _ = encode_inst_avx(&mi, false, true, false);
 }
 
 fn disassemble_code(tag: &str, code: &[u8]) -> Option<String> {

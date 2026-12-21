@@ -133,6 +133,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpermvarb" => swapped(&VPERMB, 8),
             // `(control, data)`: the instruction takes the control in `vvvv`.
             "vpmultishiftqb" => sel(&VPMULTISHIFTQB, 8),
+            // GFNI: `(x, b)`, the data in `vvvv` and the multiplier in ModRM.rm.
+            "gf2p8mulb" => sel(&VGF2P8MULB, 8),
             _ => None,
         },
         K::EvexBinaryImm => match base {
@@ -142,6 +144,9 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vshufpd" => sel(&VSHUFPD, 64),
             "vpalignr" => sel(&VPALIGNR, 8),
             "vpclmulqdq" => sel(&VPCLMULQDQ, 64),
+            // GFNI: `(x, matrix)`, one 8x8 bit matrix per quadword in ModRM.rm.
+            "gf2p8affineqb" => sel(&VGF2P8AFFINEQB, 64),
+            "gf2p8affineinvqb" => sel(&VGF2P8AFFINEINVQB, 64),
             _ => None,
         },
         K::EvexUnaryImm => match base {
@@ -183,6 +188,11 @@ fn select(kind: K, base: &str) -> Option<Sel> {
         K::EvexMadd52 => match base {
             "vpmadd52luq" => sel(&VPMADD52LUQ, 64),
             "vpmadd52huq" => sel(&VPMADD52HUQ, 64),
+            // VNNI: `(acc, a, b)`, accumulating into the destination.
+            "vpdpbusd" => sel(&VPDPBUSD, 32),
+            "vpdpbusds" => sel(&VPDPBUSDS, 32),
+            "vpdpwssd" => sel(&VPDPWSSD, 32),
+            "vpdpwssds" => sel(&VPDPWSSDS, 32),
             _ => None,
         },
         K::EvexShiftCount => match base {
@@ -346,6 +356,9 @@ impl<'a> Lower<'a> {
             && (!req.avx512ifma() || f.avx512ifma)
             && (!req.vpclmulqdq() || f.vpclmulqdq)
             && (!req.avx512vbmi() || f.avx512vbmi)
+            && (!req.avx512vnni() || f.avx512vnni)
+            && (!req.gfni() || f.gfni)
+            && (!req.avxvnni() || f.avxvnni)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -1053,8 +1066,8 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
             }
             K::EvexTernaryImm | K::EvexMadd52 => {
-                // `vpternlog` and `vpmadd52*` read their destination: the
-                // first operand (the accumulator of `vpmadd52*`).
+                // `vpternlog`, `vpmadd52*` and `vpdp*` read their destination:
+                // the first operand (the accumulator of `vpmadd52*`/`vpdp*`).
                 let rd = self.vreg(self.f.first_result(inst));
                 let (a, b, c) = (self.overwritten_reg(args[0]), self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: a, rb: b, rc: c, imm });
@@ -1170,6 +1183,9 @@ mod tests {
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
             avx512vbmi: req.avx512vbmi(),
+            avx512vnni: req.avx512vnni(),
+            gfni: req.gfni(),
+            avxvnni: req.avxvnni(),
             ..Default::default()
         }
     }
@@ -1211,7 +1227,7 @@ mod tests {
     #[test]
     fn every_evex_pseudo_op_lowers_only_with_its_features() {
         let mut n = 0;
-        for spec in X86_INTRINSICS.iter().filter(|s| s.req != X86Req::NONE) {
+        for spec in X86_INTRINSICS.iter().filter(|s| s.req.avx512f()) {
             n += 1;
             let sym = match spec.imm {
                 X86ImmKind::None => format!("{X86_INTRINSIC_PREFIX}{}", spec.name),
@@ -1260,6 +1276,12 @@ mod tests {
             }
             if spec.req.avx512vbmi() {
                 missing.push(crate::X86Features { avx512vbmi: false, ..all });
+            }
+            if spec.req.avx512vnni() {
+                missing.push(crate::X86Features { avx512vnni: false, ..all });
+            }
+            if spec.req.gfni() {
+                missing.push(crate::X86Features { gfni: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);

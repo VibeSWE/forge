@@ -248,6 +248,53 @@ pub fn vex_rm(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: 
     modrm_mem(code, reg, mem)
 }
 
+/// VEX form with a VSIB memory operand `[base + vindex*2^shift + disp]`, the
+/// addressing of the AVX2 gathers: `ModRM.reg = reg`, `VEX.vvvv = vvvv`,
+/// `ModRM.rm = 100` with a SIB byte whose index field names the vector
+/// register `vindex` (`xmm`/`ymm`, 0-15, extended by `VEX.X`).
+///
+/// A SIB byte is always present (VSIB has no SIB-less form). `base` is a
+/// general register: `rbp`/`r13` take a displacement byte even at zero
+/// (`mod = 00` with base `101` would mean "no base"). There is no
+/// RIP-relative form.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn vex_vsib(
+    code: &mut Vec<u8>,
+    map: VexMap,
+    pp: VexPp,
+    w: bool,
+    l: bool,
+    op: u8,
+    reg: u8,
+    vvvv: u8,
+    base: u8,
+    vindex: u8,
+    shift: u8,
+    disp: i32,
+) {
+    debug_assert!(base < 16 && vindex < 16 && shift < 4);
+    // The 3-byte prefix: the 2-byte form cannot encode map 0F38 or `VEX.X`.
+    let r = (!reg & 8) << 4;
+    let b1 = r | ((!vindex & 8) << 3) | ((!base & 8) << 2) | (map as u8);
+    let b2 = ((w as u8) << 7) | ((!vvvv & 15) << 3) | ((l as u8) << 2) | (pp as u8);
+    code.extend_from_slice(&[0xC4, b1, b2, op]);
+    let md: u8 = if disp == 0 && (base & 7) != 5 {
+        0
+    } else if (-128..=127).contains(&disp) {
+        1
+    } else {
+        2
+    };
+    code.push(md << 6 | (reg & 7) << 3 | 4);
+    code.push(shift << 6 | (vindex & 7) << 3 | (base & 7));
+    match md {
+        1 => code.push(disp as u8),
+        2 => code.extend_from_slice(&disp.to_le_bytes()),
+        _ => {}
+    }
+}
+
 /// VEX register-register form with an `is4` 4th register operand in bits `[7:4]`
 /// of the trailing immediate byte (e.g. `vblendvps`/`vblendvpd`/`vpblendvb`).
 #[inline]
