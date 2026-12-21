@@ -862,12 +862,17 @@ impl Plan {
     }
 }
 
-/// Exact constant trip count of a single-entry loop with constant start and bound, if known.
+/// Heuristic lower-bound constant trip count of a single-entry loop with constant start
+/// and bound, if known (used only to pick vector width and unroll factor; may undercount
+/// wrapping countdowns, e.g. `Uge` with `p0 = 5, n = 0, s = 2` returns `3`).
 fn constant_trip_count(f: &Function, entries: &[(Inst, u32)], iv: usize, step: i64, bound: Value, cc: IntCC) -> Option<u64> {
     let [(t, e)] = entries[..] else { return None };
     let start = f.list(edge(f, t, e as usize).args).get(iv).copied()?;
     let (ty, p0) = iconst_of(f, f.resolve(start))?;
     let (_, n) = iconst_of(f, f.resolve(bound))?;
+    if step < 0 {
+        return countdown_constant_trips(ty, p0, n, step, cc).and_then(|v| u64::try_from(v).ok());
+    }
     let diff = match cc {
         IntCC::Ult => n.saturating_sub(p0),
         IntCC::Slt => {
@@ -880,6 +885,134 @@ fn constant_trip_count(f: &Function, entries: &[(Inst, u32)], iv: usize, step: i
     let step = step as u128;
     let trips = if cc == IntCC::Ne { diff / step } else { diff.div_ceil(step) };
     u64::try_from(trips).ok()
+}
+
+/// Heuristic lower-bound constant trip count for a countdown induction (`step < 0`,
+/// power-of-two `|step| <= 64`, used only for vector width and unroll sizing).
+/// Matches `emit_countdown_trips` (Lean `Wave29Stride.countdown_trips_sound`).
+fn countdown_constant_trips(ty: Type, p0: u128, n: u128, step: i64, cc: IntCC) -> Option<u128> {
+    let s = step.unsigned_abs() as u128;
+    match cc {
+        IntCC::Uge => {
+            if p0 < n {
+                return Some(0);
+            }
+            let d = p0 - n;
+            if s == 1 && d == mask(ty, u128::MAX) {
+                return None;
+            }
+            Some(d / s + 1)
+        }
+        IntCC::Ugt => Some(if p0 > n { (p0 - n).div_ceil(s) } else { 0 }),
+        IntCC::Sge => {
+            let (sp, sn) = (sext(ty, p0), sext(ty, n));
+            if sp < sn {
+                return Some(0);
+            }
+            let d = (sp - sn) as u128;
+            if s == 1 && d == mask(ty, u128::MAX) {
+                return None;
+            }
+            Some(d / s + 1)
+        }
+        IntCC::Sgt => {
+            let (sp, sn) = (sext(ty, p0), sext(ty, n));
+            Some(if sp > sn { ((sp - sn) as u128).div_ceil(s) } else { 0 })
+        }
+        IntCC::Ne => Some(mask(ty, p0.wrapping_sub(n)) / s),
+        _ => None,
+    }
+}
+
+/// Recognizes an affine induction update `a = nonnull?(nonnull?(p) + step)` or
+/// `nonnull?(nonnull?(p) - c)` with constant step (Lean `Wave29Stride.countdown_top_refine`).
+fn ind_step(f: &Function, a: Value, p: Value, ty: Type) -> Option<i64> {
+    let base = strip_nonnull(f, a);
+    let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(base)? else { return None };
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    match op {
+        BinaryOp::Iadd => {
+            let other = if strip_nonnull(f, x) == p {
+                Some(y)
+            } else if strip_nonnull(f, y) == p {
+                Some(x)
+            } else {
+                None
+            };
+            let (_, s) = iconst_of(f, other?)?;
+            Some(sext(ty, s) as i64)
+        }
+        BinaryOp::Isub if strip_nonnull(f, x) == p => {
+            let (_, s) = iconst_of(f, y)?;
+            Some(sext(ty, mask(ty, s.wrapping_neg())) as i64)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `(cc, step)` is a supported counted-loop induction exit (forward or countdown).
+/// Matches Lean `Wave29Stride.validCountdownStep` / `Wave29Stride.countdown_top_refine` / `countdown_bottom_refine`.
+fn iv_step_cc_ok(cc: IntCC, step: i64) -> bool {
+    if step > 0 {
+        matches!(cc, IntCC::Ult | IntCC::Slt | IntCC::Ne) && (step as u64).is_power_of_two() && step <= 64
+    } else if step < 0 {
+        let s = step.unsigned_abs();
+        matches!(cc, IntCC::Uge | IntCC::Ugt | IntCC::Sge | IntCC::Sgt | IntCC::Ne) && s.is_power_of_two() && s <= 64
+    } else {
+        false
+    }
+}
+
+/// Emits the safe vectorizable trip count for a countdown induction (`step < 0`,
+/// `|step|` a power of two `<= 64`, `cc` in `{Uge, Ugt, Sge, Sgt, Ne}`).
+/// Proved in Lean `Wave29Stride.countdown_trips_sound`, `countdown_top_refine`,
+/// `countdown_bottom_refine`, and `windows_k_exact`.
+fn emit_countdown_trips(f: &mut Function, gi: &mut Vec<Inst>, ivt: Type, p0: Value, n: Value, step: i64, cc: IntCC) -> Value {
+    let s = step.unsigned_abs();
+    let lg = s.trailing_zeros() as u128;
+    match cc {
+        IntCC::Uge | IntCC::Sge => {
+            let ok = push(f, gi, InstData::Icmp { cc, args: [p0, n] }, Type::I8);
+            let d = push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [p0, n] }, ivt);
+            let q = if s == 1 {
+                d
+            } else {
+                let sh = konst(f, gi, ivt, lg);
+                push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt)
+            };
+            let one = konst(f, gi, ivt, 1);
+            let raw = push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, one] }, ivt);
+            let z = konst(f, gi, ivt, 0);
+            push(f, gi, InstData::Select { cond: ok, args: [raw, z] }, ivt)
+        }
+        IntCC::Ugt | IntCC::Sgt => {
+            let op = if cc == IntCC::Ugt { BinaryOp::Umax } else { BinaryOp::Smax };
+            let m = push(f, gi, InstData::Binary { op, args: [p0, n] }, ivt);
+            let d = push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [m, n] }, ivt);
+            if s == 1 {
+                d
+            } else {
+                let sh = konst(f, gi, ivt, lg);
+                let q = push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt);
+                let mk = konst(f, gi, ivt, s as u128 - 1);
+                let rem = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [d, mk] }, ivt);
+                let z = konst(f, gi, ivt, 0);
+                let nz = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [rem, z] }, Type::I8);
+                let nz = if ivt == Type::I8 { nz } else { push(f, gi, InstData::Unary { op: UnaryOp::Uext, ty: ivt, arg: nz }, ivt) };
+                push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, nz] }, ivt)
+            }
+        }
+        IntCC::Ne => {
+            let d = push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [p0, n] }, ivt);
+            if s == 1 {
+                d
+            } else {
+                let sh = konst(f, gi, ivt, lg);
+                push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt)
+            }
+        }
+        _ => unreachable!(),
+    }
 }
 
 struct Analyzer<'a> {
@@ -2173,15 +2306,6 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let hparams = f.block_params(h);
     // `nonnull p` is `p`: rustc's slice iterators test and step it.
     let widen_loads = widen_loads && !body.iter().any(|&i| f.inst(i).writes_memory());
-    let thru = |v: Value| {
-        if widen_loads {
-            return strip_nonnull(f, v);
-        }
-        match f.value_inst_data(f.resolve(v)) {
-            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => f.resolve(arg),
-            _ => f.resolve(v),
-        }
-    };
     let largs: SmallVec<[Value; 8]> = f.list(latch.args).iter().map(|&v| f.resolve(v)).collect();
     let mut params: Vec<ParamKind> = Vec::with_capacity(hparams.len());
     for (k, &p) in hparams.iter().enumerate() {
@@ -2232,23 +2356,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             params.push(ParamKind::ZeroRed { kind, upd, val });
             continue;
         }
+        if let Some(step) = ind_step(f, a, p, ty) {
+            params.push(ParamKind::Ind { step });
+            continue;
+        }
         let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(a)? else { return None };
         let (x, y) = (f.resolve(x), f.resolve(y));
-        if op == BinaryOp::Iadd {
-            let other = if thru(x) == p {
-                Some(y)
-            } else if thru(y) == p {
-                Some(x)
-            } else {
-                None
-            };
-            if let Some(o) = other
-                && let Some((_, s)) = iconst_of(f, o)
-            {
-                params.push(ParamKind::Ind { step: sext(ty, s) as i64 });
-                continue;
-            }
-        }
         // `hit |= cond` / `ok &= cond` on a 0/1 value that starts as 0 or 1:
         // equivalent to unsigned maximum / minimum of 0/1 lanes.
         // On AArch64, 64-bit compares process only 2 lanes per vector and pay
@@ -2293,8 +2406,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let &InstData::Icmp { cc, args: [ca, cb] } = f.value_inst_data(cond)? else { return None };
     let (ca, cb) = (f.resolve(ca), f.resolve(cb));
     let tested: &[Value] = if bottom { &largs } else { hparams };
-    let pidx = |v: Value| tested.iter().position(|&p| p == v);
-    let (iv, bound, mut cc) = match (pidx(thru(ca)), pidx(thru(cb))) {
+    let pidx = |v: Value| tested.iter().position(|&p| strip_nonnull(f, p) == v);
+    let (iv, bound, mut cc) = match (pidx(strip_nonnull(f, ca)), pidx(strip_nonnull(f, cb))) {
         (Some(i), _) if matches!(params[i], ParamKind::Ind { .. }) => (i, cb, cc),
         (_, Some(i)) if matches!(params[i], ParamKind::Ind { .. }) => (i, ca, cc.swap()),
         _ => return None,
@@ -2303,7 +2416,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         cc = cc.inverse();
     }
     let ParamKind::Ind { step } = params[iv] else { unreachable!() };
-    if !matches!(cc, IntCC::Ult | IntCC::Slt | IntCC::Ne) || step <= 0 || !(step as u64).is_power_of_two() || step > 64 {
+    if !iv_step_cc_ok(cc, step) {
         return None;
     }
     // The exit edge of a bottom-tested loop gets the values of the last iteration.
@@ -4898,29 +5011,33 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let p0 = em.gparams[plan.iv];
     let n = em.uni(f, plan.bound, Ctx::Guard);
     let gi = &mut em.g_insts;
-    let d = match plan.cc {
-        IntCC::Ult | IntCC::Slt => {
-            let op = if plan.cc == IntCC::Ult { BinaryOp::Umax } else { BinaryOp::Smax };
-            let m = push(f, gi, InstData::Binary { op, args: [n, p0] }, ivt);
-            push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [m, p0] }, ivt)
-        }
-        _ => push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, ivt),
-    };
-    let lg = step.trailing_zeros() as u128;
-    let trips = if step == 1 {
-        d
+    let trips = if step < 0 {
+        emit_countdown_trips(f, gi, ivt, p0, n, step, plan.cc)
     } else {
-        let sh = konst(f, gi, ivt, lg);
-        let q = push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt);
-        if plan.cc == IntCC::Ne {
-            q
+        let d = match plan.cc {
+            IntCC::Ult | IntCC::Slt => {
+                let op = if plan.cc == IntCC::Ult { BinaryOp::Umax } else { BinaryOp::Smax };
+                let m = push(f, gi, InstData::Binary { op, args: [n, p0] }, ivt);
+                push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [m, p0] }, ivt)
+            }
+            _ => push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, ivt),
+        };
+        let lg = step.trailing_zeros() as u128;
+        if step == 1 {
+            d
         } else {
-            let mk = konst(f, gi, ivt, step as u128 - 1);
-            let rem = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [d, mk] }, ivt);
-            let z = konst(f, gi, ivt, 0);
-            let nz = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [rem, z] }, Type::I8);
-            let nz = if ivt == Type::I8 { nz } else { push(f, gi, InstData::Unary { op: UnaryOp::Uext, ty: ivt, arg: nz }, ivt) };
-            push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, nz] }, ivt)
+            let sh = konst(f, gi, ivt, lg);
+            let q = push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt);
+            if plan.cc == IntCC::Ne {
+                q
+            } else {
+                let mk = konst(f, gi, ivt, step as u128 - 1);
+                let rem = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [d, mk] }, ivt);
+                let z = konst(f, gi, ivt, 0);
+                let nz = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [rem, z] }, Type::I8);
+                let nz = if ivt == Type::I8 { nz } else { push(f, gi, InstData::Unary { op: UnaryOp::Uext, ty: ivt, arg: nz }, ivt) };
+                push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, nz] }, ivt)
+            }
         }
     };
     let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
@@ -10278,6 +10395,465 @@ block0(n: i64):
                 check_refines(&a, &b).unwrap_or_else(|e| panic!("{name}(n={n}): {e}"));
             }
         }
+    }
+
+    #[test]
+    fn countdown_windows_k_vectorizes_and_refines() {
+        let mut data = String::new();
+        for i in 0..160u32 {
+            let b = ((i * 73 + 19) & 0xff) as u8;
+            data.push_str(&format!("\\{b:02x}"));
+        }
+        // Exact rustc `a.windows(3)` IR shape: nonnull-wrapped pointer IV + countdown length IV.
+        let win3_src = format!(
+            r#"
+data @buf local rodata align 32 = "{data}"
+func @windows_3(i64, i64, i64) -> i64 export target_features "avx2" {{
+block0(v0: i64, v1: i64, seed: i64):
+  v2 = nonnull.i64 v0
+  jump block1(seed, v2, v1)
+block1(acc: i64, ptr: i64, rem: i64):
+  three = iconst.i64 3
+  done = icmp ugt three, rem
+  brif done, block3, block2
+block2:
+  p_nn = nonnull.i64 ptr
+  one = iconst.i64 1
+  m1 = iconst.i64 -1
+  rem2 = iadd m1, rem
+  ptr_inc = iadd p_nn, one
+  ptr2 = nonnull.i64 ptr_inc
+  a0 = load.i8 notrap ptr
+  a1 = load.i8 notrap ptr+1
+  t0 = bxor a0, a1
+  a2 = load.i8 notrap ptr+2
+  t1 = bxor t0, a2
+  w = uext.i64 t1
+  acc2 = iadd acc, w
+  jump block1(acc2, ptr2, rem2)
+block3:
+  return acc
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(n: i64, seed: i64):
+  base = symbol_addr @buf
+  r = call @windows_3(base, n, seed)
+  return r
+}}
+"#
+        );
+        let orig = parse_module(&win3_src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        opt.decls.x86_64 = true;
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "windows_3 should vectorize");
+        verify_module(&opt).unwrap();
+        let f = opt.bodies[0].as_ref().unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. })),
+            "windows_3 should emit v256 loads:\n{f}"
+        );
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for seed in [0i64, -100, i64::MAX - 50] {
+            for n in 0..=140i64 {
+                let a = run_outcome(&orig, drv, &[Val::i64(n), Val::i64(seed)], 100_000);
+                let b = run_outcome(&opt, drv, &[Val::i64(n), Val::i64(seed)], 100_000);
+                assert!(a.result.is_ok(), "n={n}: {:?}", a.result);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("windows_3(n={n}, seed={seed}): {e}"));
+            }
+        }
+        // Runtime window size `k`: tests len < k, len == k, len == k + 31, k + 32, remainders.
+        let wink_src = win3_src
+            .replace("func @windows_3(i64, i64, i64)", "func @windows_k(i64, i64, i64, i64)")
+            .replace("block0(v0: i64, v1: i64, seed: i64):", "block0(v0: i64, v1: i64, k: i64, seed: i64):")
+            .replace("  three = iconst.i64 3\n  done = icmp ugt three, rem", "  done = icmp ugt k, rem")
+            .replace("func @drive(i64, i64)", "func @drive(i64, i64, i64)")
+            .replace("block0(n: i64, seed: i64):", "block0(n: i64, k: i64, seed: i64):")
+            .replace("call @windows_3(base, n, seed)", "call @windows_k(base, n, k, seed)");
+        let orig_k = parse_module(&wink_src).unwrap();
+        let mut opt_k = orig_k.clone();
+        opt_k.decls.x86_64 = true;
+        let cx_k = PassCtx { decls: &opt_k.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt_k.bodies[0].as_mut().unwrap(), &cx_k), "windows_k should vectorize");
+        verify_module(&opt_k).unwrap();
+        let drv_k = orig_k.decls.func_by_name("drive").unwrap();
+        for k in [3i64, 4, 7, 17] {
+            for &n in &[0i64, 1, 2, 3, 4, 6, 7, 8, 16, 17, 18, 33, 34, 35, 38, 39, 48, 49, 65, 66, 67, 100, 140] {
+                let a = run_outcome(&orig_k, drv_k, &[Val::i64(n), Val::i64(k), Val::i64(-7)], 100_000);
+                let b = run_outcome(&opt_k, drv_k, &[Val::i64(n), Val::i64(k), Val::i64(-7)], 100_000);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("windows_k(n={n}, k={k}): {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn countdown_all_ccs_steps_and_bottom_tested_refine() {
+        let mut data = String::new();
+        for i in 0..200u32 {
+            let b = ((i * 131 + 7) & 0xff) as u8;
+            data.push_str(&format!("\\{b:02x}"));
+        }
+        // Top-tested countdown across all 5 CCs and power-of-two negative steps -1, -2, -4.
+        for cc in ["uge", "ugt", "sge", "sgt", "ne"] {
+            for step in [-1i64, -2, -4] {
+                let src = format!(
+                    r#"
+data @buf local rodata align 32 = "{data}"
+func @kernel(i64, i64, i64) -> i64 export target_features "avx2" {{
+block0(p0: i64, n0: i64, bnd: i64):
+  acc0 = iconst.i64 13
+  jump block1(acc0, p0, n0)
+block1(acc: i64, p: i64, rem: i64):
+  go = icmp {cc} rem, bnd
+  brif go, block2, block3
+block2:
+  x = load.i8 notrap p
+  w = uext.i64 x
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  st = iconst.i64 {step}
+  rem2 = iadd rem, st
+  jump block1(acc2, p2, rem2)
+block3:
+  return acc
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(n0: i64, bnd: i64):
+  base = symbol_addr @buf
+  r = call @kernel(base, n0, bnd)
+  return r
+}}
+"#
+                );
+                let orig = parse_module(&src).unwrap();
+                let mut opt = orig.clone();
+                opt.decls.x86_64 = true;
+                let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+                assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "top cc={cc} step={step} should vectorize");
+                verify_module(&opt).unwrap();
+                let drv = orig.decls.func_by_name("drive").unwrap();
+                let cases: Vec<(i64, i64)> = match cc {
+                    "ne" => (0..=45i64).map(|t| (t * (-step) + 5, 5)).collect(),
+                    "sge" | "sgt" => (-10..=150i64).step_by(3).map(|n0| (n0, -4)).chain([(-5, -4), (-4, -4), (-3, -4), (0, 0)]).collect(),
+                    _ => (0..=150i64).map(|n0| (n0, 4)).chain([(0, 0), (1, 0), (3, 4), (4, 4), (5, 4)]).collect(),
+                };
+                for (n0, bnd) in cases {
+                    // For unsigned countdowns with `bnd < |step|` (`uge`) or `bnd < |step| - 1` (`ugt`),
+                    // the scalar loop wraps past 0; verify refinement without requiring non-trap.
+                    let a = run_outcome(&orig, drv, &[Val::i64(n0), Val::i64(bnd)], 100_000);
+                    let b = run_outcome(&opt, drv, &[Val::i64(n0), Val::i64(bnd)], 100_000);
+                    let wraps = (cc == "uge" && bnd < -step) || (cc == "ugt" && bnd < -step - 1);
+                    if !wraps {
+                        assert!(a.result.is_ok(), "top cc={cc} step={step} n0={n0} bnd={bnd}: {:?}", a.result);
+                    }
+                    check_refines(&a, &b).unwrap_or_else(|e| panic!("top cc={cc} step={step} n0={n0} bnd={bnd}: {e}"));
+                }
+            }
+        }
+        // Bottom-tested countdown loop (`rem' cc bnd`) across uge/ugt/sge/sgt/ne.
+        for cc in ["uge", "ugt", "sge", "sgt", "ne"] {
+            for step in [-1i64, -2] {
+                let src = format!(
+                    r#"
+data @buf local rodata align 32 = "{data}"
+func @kernel(i64, i64, i64) -> i64 export target_features "avx2" {{
+block0(p0: i64, n0: i64, bnd: i64):
+  acc0 = iconst.i64 7
+  jump block1(acc0, p0, n0)
+block1(acc: i64, p: i64, rem: i64):
+  x = load.i8 notrap p
+  w = uext.i64 x
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  st = iconst.i64 {step}
+  rem2 = iadd rem, st
+  go = icmp {cc} rem2, bnd
+  brif go, block1(acc2, p2, rem2), block2(acc2)
+block2(res: i64):
+  return res
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(n0: i64, bnd: i64):
+  base = symbol_addr @buf
+  r = call @kernel(base, n0, bnd)
+  return r
+}}
+"#
+                );
+                let orig = parse_module(&src).unwrap();
+                let mut opt = orig.clone();
+                opt.decls.x86_64 = true;
+                let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+                assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "bottom cc={cc} step={step} should vectorize");
+                verify_module(&opt).unwrap();
+                let drv = orig.decls.func_by_name("drive").unwrap();
+                let cases: Vec<(i64, i64)> = match cc {
+                    "ne" => (1..=45i64).map(|t| (t * (-step) + 5, 5)).collect(),
+                    "sge" | "sgt" => (-6..=100i64).step_by(3).map(|n0| (n0, -3)).chain([(-3, -3), (-2, -3)]).collect(),
+                    _ => (2..=120i64).map(|n0| (n0, 3)).collect(),
+                };
+                for (n0, bnd) in cases {
+                    let a = run_outcome(&orig, drv, &[Val::i64(n0), Val::i64(bnd)], 100_000);
+                    let b = run_outcome(&opt, drv, &[Val::i64(n0), Val::i64(bnd)], 100_000);
+                    assert!(a.result.is_ok(), "bottom cc={cc} step={step} n0={n0} bnd={bnd}: {:?}", a.result);
+                    check_refines(&a, &b).unwrap_or_else(|e| panic!("bottom cc={cc} step={step} n0={n0} bnd={bnd}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn countdown_wrap_and_ne_nondividing_execute_cleanly_and_refine() {
+        let mut data = String::new();
+        for i in 0..256u32 {
+            let b = ((i * 197 + 13) & 0xff) as u8;
+            data.push_str(&format!("\\{b:02x}"));
+        }
+        // 1. 8-bit `Ne` countdown with `step = -2` that wraps past 0 (`p0 <u bnd`, e.g. 10 -> 0 -> 254 -> ... -> 12)
+        //    and also reads the countdown IV `rem` as data in the loop body (zero UB, exits cleanly with `Ok`).
+        let ne_wrap_src = format!(
+            r#"
+data @buf local rodata align 32 = "{data}"
+func @kernel(i64, i8, i8) -> i64 export target_features "avx2" {{
+block0(p0: i64, n0: i8, bnd: i8):
+  acc0 = iconst.i64 19
+  jump block1(acc0, p0, n0)
+block1(acc: i64, p: i64, rem: i8):
+  go = icmp ne rem, bnd
+  brif go, block2, block3
+block2:
+  x = load.i8 notrap p
+  xw = bxor x, rem
+  w = uext.i64 xw
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  st = iconst.i8 -2
+  rem2 = iadd rem, st
+  jump block1(acc2, p2, rem2)
+block3:
+  return acc
+}}
+func @drive(i8, i8) -> i64 export {{
+block0(n0: i8, bnd: i8):
+  base = symbol_addr @buf
+  r = call @kernel(base, n0, bnd)
+  return r
+}}
+"#
+        );
+        let orig_nw = parse_module(&ne_wrap_src).unwrap();
+        let mut opt_nw = orig_nw.clone();
+        opt_nw.decls.x86_64 = true;
+        let cx_nw = PassCtx { decls: &opt_nw.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt_nw.bodies[0].as_mut().unwrap(), &cx_nw), "i8 ne wrap countdown should vectorize");
+        verify_module(&opt_nw).unwrap();
+        let drv_nw = orig_nw.decls.func_by_name("drive").unwrap();
+        for (n0, bnd) in [(10u8, 12u8), (0, 2), (2, 4), (64, 66), (5, 7), (100, 100), (100, 20)] {
+            let a = run_outcome(&orig_nw, drv_nw, &[Val::i8(n0 as i8), Val::i8(bnd as i8)], 50_000);
+            let b = run_outcome(&opt_nw, drv_nw, &[Val::i8(n0 as i8), Val::i8(bnd as i8)], 50_000);
+            assert!(a.result.is_ok(), "ne wrap n0={n0} bnd={bnd}: {:?}", a.result);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("ne wrap n0={n0} bnd={bnd}: {e}"));
+        }
+
+        // 2. Cleanly terminating wraparound + `Ne` non-dividing step (`|step| ∤ (p0 - bnd)`),
+        //    bounded by a versioned `SideGuard::Range` exit (`i <u limit`) so every case runs
+        //    without UB and without hitting the interpreter step limit, while reading `rem` as data.
+        for (cc, step, cases) in [
+            (
+                "ne",
+                -2i8,
+                vec![
+                    // `|step| = 2` does NOT divide `p0 - bnd` (`101 - 0 = 101`, `100 - 1 = 99`, `1 - 0 = 1`):
+                    // vector runs `K >= 32` iters when `limit >= K`, then scalar wraps past 0 until `i == limit`.
+                    (101u8, 0u8, 80i64),
+                    (101, 0, 40),
+                    (101, 0, 20),
+                    (100, 1, 90),
+                    (1, 0, 70),
+                    (7, 2, 120),
+                ],
+            ),
+            (
+                "ne",
+                -4i8,
+                vec![(131u8, 0u8, 80i64), (130, 0, 80), (129, 0, 80), (5, 2, 100)],
+            ),
+            (
+                "uge",
+                -4i8,
+                vec![
+                    // `bnd = 3 < |step| = 4`: hits `rem = 3 >=u 3`, wraps `3 -> 255 -> 251 -> ...` cleanly to `i == limit`.
+                    (131u8, 3u8, 80i64),
+                    (131, 3, 40),
+                    (3, 3, 50),
+                    (5, 0, 60),
+                ],
+            ),
+            (
+                "uge",
+                -1i8,
+                vec![
+                    // `d = 255 - 0 = 255`, `d + 1` wraps to `0` (`K = 0` safe scalar fallback) -> runs to `i == limit`.
+                    (255u8, 0u8, 80i64),
+                    (100, 0, 120),
+                ],
+            ),
+            (
+                "ugt",
+                -2i8,
+                vec![
+                    // `bnd = 0 < |step| - 1 = 1`: `rem = 1 > 0` wraps `1 -> 255 -> 253 -> ...` cleanly to `i == limit`.
+                    (65u8, 0u8, 80i64),
+                    (65, 0, 40),
+                    (1, 0, 50),
+                ],
+            ),
+            (
+                "sge",
+                -2i8,
+                vec![
+                    // Signed wrap across `i8::MIN = -128` (`0x80`): `-60 -> ... -> -128 -> +126 -> ...` to `i == limit`.
+                    ((-60i8) as u8, (-128i8) as u8, 80i64),
+                    ((-128i8) as u8, (-128i8) as u8, 50),
+                ],
+            ),
+            (
+                "sgt",
+                -2i8,
+                vec![
+                    // Signed wrap across `i8::MIN = -128`: `-61 -> ... -> -127 > -128 -> +127 > -128 -> ...` to `i == limit`.
+                    ((-61i8) as u8, (-128i8) as u8, 80i64),
+                    ((-127i8) as u8, (-128i8) as u8, 50),
+                ],
+            ),
+        ] {
+            let src = format!(
+                r#"
+data @buf local rodata align 32 = "{data}"
+func @kernel(i64, i8, i8, i64) -> i64 export target_features "avx2" {{
+block0(p0: i64, n0: i8, bnd: i8, limit: i64):
+  acc0 = iconst.i64 31
+  z = iconst.i64 0
+  jump block1(acc0, p0, n0, z)
+block1(acc: i64, p: i64, rem: i8, i: i64):
+  go = icmp {cc} rem, bnd
+  brif go, block2, block4
+block2:
+  inb = icmp ult i, limit
+  brif inb, block3, block4
+block3:
+  x = load.i8 notrap p
+  xw = bxor x, rem
+  w = uext.i64 xw
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  i2 = iadd i, one
+  st = iconst.i8 {step}
+  rem2 = iadd rem, st
+  jump block1(acc2, p2, rem2, i2)
+block4:
+  return acc
+}}
+func @drive(i8, i8, i64) -> i64 export {{
+block0(n0: i8, bnd: i8, limit: i64):
+  base = symbol_addr @buf
+  r = call @kernel(base, n0, bnd, limit)
+  return r
+}}
+"#
+            );
+            let orig = parse_module(&src).unwrap();
+            let mut opt = orig.clone();
+            opt.decls.x86_64 = true;
+            let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(opt.bodies[0].as_mut().unwrap(), &cx), "wrap/ne cc={cc} step={step} should vectorize");
+            verify_module(&opt).unwrap();
+            let drv = orig.decls.func_by_name("drive").unwrap();
+            for (n0, bnd, limit) in cases {
+                let a = run_outcome(&orig, drv, &[Val::i8(n0 as i8), Val::i8(bnd as i8), Val::i64(limit)], 50_000);
+                let b = run_outcome(&opt, drv, &[Val::i8(n0 as i8), Val::i8(bnd as i8), Val::i64(limit)], 50_000);
+                assert!(a.result.is_ok(), "wrap/ne cc={cc} step={step} n0={n0} bnd={bnd} lim={limit}: {:?}", a.result);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("wrap/ne cc={cc} step={step} n0={n0} bnd={bnd} lim={limit}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn countdown_rejects_invalid_step_cc_and_preserves_fp_order() {
+        let base = r#"
+func @kernel(i64, i64, i64) -> i64 export target_features "avx2" {
+block0(p0: i64, n0: i64, bnd: i64):
+  acc0 = iconst.i64 0
+  jump block1(acc0, p0, n0)
+block1(acc: i64, p: i64, rem: i64):
+  go = icmp uge rem, bnd
+  brif go, block2, block3
+block2:
+  x = load.i8 notrap p
+  w = uext.i64 x
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  p2 = iadd p, one
+  st = iconst.i64 -1
+  rem2 = iadd rem, st
+  jump block1(acc2, p2, rem2)
+block3:
+  return acc
+}
+"#;
+        // Negative controls for `iv_step_cc_ok`: non-power-of-two negative step,
+        // |step| > 64, and ascending CCs paired with negative step.
+        for bad in [
+            base.replace("iconst.i64 -1", "iconst.i64 -3"),
+            base.replace("iconst.i64 -1", "iconst.i64 -128"),
+            base.replace("icmp uge rem, bnd", "icmp ult rem, bnd"),
+            base.replace("icmp uge rem, bnd", "icmp slt rem, bnd"),
+            base.replace("icmp uge rem, bnd", "icmp ule rem, bnd"),
+            base.replace("icmp uge rem, bnd", "icmp sle rem, bnd"),
+            base.replace("icmp uge rem, bnd", "icmp eq rem, bnd"),
+        ] {
+            let mut m = parse_module(&bad).unwrap();
+            m.decls.x86_64 = true;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(!run(m.bodies[0].as_mut().unwrap(), &cx), "should reject invalid countdown:\n{bad}");
+        }
+        // Floating-point sum with countdown IV MUST NOT reassociate (`VReduce Fadd` forbidden).
+        let fp_src = r#"
+func @fp_win(i64, i64) -> f32 export target_features "avx2" {
+block0(p0: i64, n0: i64):
+  acc0 = fconst.f32 0x0
+  jump block1(acc0, p0, n0)
+block1(acc: f32, p: i64, rem: i64):
+  three = iconst.i64 3
+  go = icmp uge rem, three
+  brif go, block2, block3
+block2:
+  x = load.f32 notrap p
+  acc2 = fadd acc, x
+  four = iconst.i64 4
+  p2 = iadd p, four
+  m1 = iconst.i64 -1
+  rem2 = iadd rem, m1
+  jump block1(acc2, p2, rem2)
+block3:
+  return acc
+}
+"#;
+        let mut fm = parse_module(fp_src).unwrap();
+        fm.decls.x86_64 = true;
+        let cx = PassCtx { decls: &fm.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = run(fm.bodies[0].as_mut().unwrap(), &cx);
+        verify_module(&fm).unwrap();
+        let f = fm.bodies[0].as_ref().unwrap();
+        assert!(
+            !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VReduce { op: BinaryOp::Fadd, .. })),
+            "countdown FP sum must never reassociate:\n{f}"
+        );
     }
 
 }
