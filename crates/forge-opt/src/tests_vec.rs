@@ -5092,7 +5092,7 @@ block0(skip: i64, n: i64):
 
 fn w31_values(n: usize, seed: u64, f: impl Fn(u64) -> u64) -> Vec<u64> {
     let b = w31_bytes(8 * n, seed);
-    b.chunks_exact(8).map(|c| f(u64::from_le_bytes(c.try_into().unwrap()))).collect()
+    b.as_chunks().0.iter().map(|&c| f(u64::from_le_bytes(c))).collect()
 }
 
 const W31_FOLD_LENS: [i64; 22] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 70, 99, 100];

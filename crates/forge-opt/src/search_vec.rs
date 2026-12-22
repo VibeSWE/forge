@@ -6361,7 +6361,7 @@ block4:
         let (opt64, ch64) = run_target(f64_eq, true, false, true, false);
         assert!(ch64, "F64 AVX2 search must vectorize");
         assert!(dump(&opt64).contains("vfcmp.f64x4 eq"));
-        let mut vals64 = vec![1.5f64; 20];
+        let mut vals64 = [1.5f64; 20];
         vals64[7] = f64::NAN;
         vals64[13] = -0.0f64;
         let bytes64: Vec<u8> = vals64.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -6638,10 +6638,7 @@ block4:
             assert!(ch_ws, "{name}: ws_skip_search must vectorize");
             let ir_ws = dump(&opt_ws);
             assert!(ir_ws.contains(expect_swizzle), "{name}: expected {expect_swizzle} in ws_skip_search:\n{ir_ws}");
-            let mut ws_buf = vec![b' '; 70];
-            for k in 0..70 {
-                ws_buf[k] = [b' ', b'\t', b'\n', b'\r'][k % 4];
-            }
+            let mut ws_buf: Vec<u8> = b" \t\n\r".iter().copied().cycle().take(70).collect();
             assert_eq!(eval_slice_u64(&opt_ws, fid_ws, &ws_buf, &[]), 70);
             ws_buf[41] = b'Q';
             assert_eq!(eval_slice_u64(&opt_ws, fid_ws, &ws_buf, &[]), 41);
