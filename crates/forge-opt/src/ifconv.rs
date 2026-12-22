@@ -230,10 +230,10 @@ const MAX_LOOP_SHARED_PURE_INSTS: usize = 5;
 const MAX_LOOP_DIAMOND_COST: usize = 14;
 const MAX_SELECTS: usize = 3;
 const MAX_LOOP_SELECTS: usize = 4;
-/// Instructions that one round may walk to compute [`CondStoreFacts`]; all
-/// [`MAX_ROUNDS`] together take some 0.2 s. A round converts thousands of
-/// conditional stores in a function of 1000 instructions, and some twenty in
-/// one of 100000.
+/// Instructions and blocks that one round may walk to answer the questions
+/// [`try_cond_store_ifconv`] asks about the function; all [`MAX_ROUNDS`]
+/// together take some 0.2 s. A round converts thousands of conditional stores
+/// in a function of 1000 instructions, and some twenty in one of 100000.
 const MAX_COND_STORE_WORK: usize = 1 << 22;
 
 /// The budget a side block needed. `FloatLoop` is for float diamonds, and for
@@ -457,14 +457,23 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
         return false;
     }
-    let (b1, o1) = decompose(f, addr, offset as i64);
-    if matches!(b1, Base::Unknown) {
-        return false;
-    }
-    let s1 = ty.bytes() as i64;
+    let (base, off) = decompose(f, addr, offset as i64);
+    let size = ty.bytes() as i64;
     // In-bounds loads from this function's stack slots cannot fault.
-    if let Base::Slot(s) = b1 {
-        return within(o1, s1, 0, f.slots[s.index()].size as i64);
+    if let Base::Slot(s) = base {
+        return within(off, size, 0, f.slots[s.index()].size as i64);
+    }
+    covered_access_at_join(f, base, off, size, join)
+}
+
+/// Whether the code from `join` on reads `size` bytes at `base + off` before
+/// any side effect. The jumps may lead back to a loop header: once a block
+/// defines the base again, its load is the next trip's and proves nothing here
+/// (Lean `Wave29CoveredLoad.covered_sound`, `old_check_counterexample`).
+fn covered_access_at_join(f: &Function, base: crate::alias::Base, off: i64, size: i64, join: Block) -> bool {
+    use crate::alias::{Base, decompose};
+    if matches!(base, Base::Unknown) {
+        return false;
     }
     // Follow unconditional jumps from the join (inlined comparators end in
     // a block that jumps on to the code using the result).
@@ -472,11 +481,16 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     for _ in 0..4 {
         let insts = f.block_insts(blk);
         let Some((&last, body)) = insts.split_last() else { return false };
+        if let Base::Val(b) = base
+            && (f.block_params(blk).contains(&b) || insts.iter().any(|&j| f.inst_results(j).any(|r| r == b)))
+        {
+            return false;
+        }
         for &j in body {
             match *f.inst(j) {
                 InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
                     let (b2, o2) = decompose(f, a2, off2 as i64);
-                    if b2 == b1 && within(o1, s1, o2, t2.bytes() as i64) {
+                    if b2 == base && within(off, size, o2, t2.bytes() as i64) {
                         return true;
                     }
                 }
@@ -486,7 +500,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
                     let (b2, o2) = decompose(f, src, 0);
                     return crate::util::iconst_of(f, n)
                         .and_then(|(_, len)| i64::try_from(len).ok())
-                        .is_some_and(|len| b2 == b1 && within(o1, s1, o2, len));
+                        .is_some_and(|len| b2 == base && within(off, size, o2, len));
                 }
                 ref d if d.is_pure() => {}
                 _ => return false,
@@ -1049,6 +1063,7 @@ fn find_dominating_reusable_load(
     target_base: crate::alias::Base,
     target_off: i64,
     an: &mut Option<Analyses>,
+    work_done: &mut usize,
 ) -> Option<(Value, MemFlags)> {
     use crate::alias::{Base, decompose};
     if matches!(target_base, Base::Unknown) {
@@ -1063,6 +1078,9 @@ fn find_dominating_reusable_load(
     };
     // Fast path: scan backward in `h` before its terminator.
     let h_insts = f.block_insts(h);
+    if !walk_within(work_done, h_insts.len()) {
+        return None;
+    }
     let h_body = &h_insts[..h_insts.len().saturating_sub(1)];
     for &j in h_body.iter().rev() {
         if let InstData::Load { ty: lty, flags, addr, offset } = *f.inst(j)
@@ -1084,6 +1102,9 @@ fn find_dominating_reusable_load(
     for _ in 0..16 {
         let db = d?;
         let ins = f.block_insts(db);
+        if !walk_within(work_done, ins.len()) {
+            return None;
+        }
         let body = &ins[..ins.len().saturating_sub(1)];
         let mut found = None;
         for (idx, &j) in body.iter().enumerate().rev() {
@@ -1101,25 +1122,18 @@ fn find_dominating_reusable_load(
         }
         if let Some((_, load_inst, flags)) = found {
             // Check every block strictly between `db` and `h` (inclusive of `h`, already checked).
-            let mut seen = vec![false; f.blocks.len()];
-            let mut work: SmallVec<[Block; 8]> = SmallVec::new();
-            seen[h.index()] = true;
-            for &p in cfg.preds(h) {
-                if p != db && !seen[p.index()] {
-                    seen[p.index()] = true;
-                    work.push(p);
-                }
+            if !walk_within(work_done, f.blocks.len() / 64) {
+                return None;
             }
+            let mut seen = BitSet::new(f.blocks.len());
+            seen.insert(h.index());
+            seen.insert(db.index());
+            let mut work: SmallVec<[Block; 8]> = cfg.preds(h).iter().copied().filter(|p| seen.insert(p.index())).collect();
             while let Some(b) = work.pop() {
-                if f.block_insts(b).iter().any(|&j| blocks_reuse(j)) {
+                if !walk_within(work_done, f.block_insts(b).len()) || f.block_insts(b).iter().any(|&j| blocks_reuse(j)) {
                     return None;
                 }
-                for &p in cfg.preds(b) {
-                    if p != db && !seen[p.index()] {
-                        seen[p.index()] = true;
-                        work.push(p);
-                    }
-                }
+                work.extend(cfg.preds(b).iter().copied().filter(|p| seen.insert(p.index())));
             }
             return Some((f.first_result(load_inst), flags));
         }
@@ -1316,52 +1330,22 @@ fn accessed_before_in(
     false
 }
 
-/// Checks if `join` unconditionally loads (or copies from) a range covering
-/// `(b1, o1, s1)` before any side effect.
-fn covered_access_at_join(f: &Function, b1: crate::alias::Base, o1: i64, s1: i64, join: Block) -> bool {
-    use crate::alias::{Base, decompose};
-    if matches!(b1, Base::Unknown) {
-        return false;
-    }
-    let mut blk = join;
-    for _ in 0..4 {
-        let insts = f.block_insts(blk);
-        let Some((&last, body)) = insts.split_last() else { return false };
-        for &j in body {
-            match *f.inst(j) {
-                InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
-                    let (b2, o2) = decompose(f, a2, off2 as i64);
-                    if b2 == b1 && within(o1, s1, o2, t2.bytes() as i64) {
-                        return true;
-                    }
-                }
-                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, src, n] } => {
-                    let (b2, o2) = decompose(f, src, 0);
-                    return crate::util::iconst_of(f, n)
-                        .and_then(|(_, len)| i64::try_from(len).ok())
-                        .is_some_and(|len| b2 == b1 && within(o1, s1, o2, len));
-                }
-                ref d if d.is_pure() => {}
-                _ => return false,
-            }
-        }
-        match *f.inst(last) {
-            InstData::Jump { dest } if dest.block != blk => blk = dest.block,
-            InstData::Brif { then_dest, else_dest, .. } if then_dest.block == else_dest.block && then_dest.block != blk => {
-                blk = then_dest.block
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Whether slot `s` is live at the end of `h`, on every path. A slot without
 /// lifetime markers is live as long as the frame. One with markers is dead when
 /// the function starts, so every path back from `h` has to meet a
 /// `lifetime_start` of it, and no `lifetime_end` first. Slots with disjoint
 /// lifetimes share their storage: a store to a dead one can land in another.
-fn slot_live_at(f: &Function, s: StackSlot, h: Block, scoped: &mut Option<BitSet>, an: &mut Option<Analyses>) -> bool {
+fn slot_live_at(
+    f: &Function,
+    s: StackSlot,
+    h: Block,
+    scoped: &mut Option<BitSet>,
+    an: &mut Option<Analyses>,
+    work_done: &mut usize,
+) -> bool {
+    if scoped.is_none() && !walk_within(work_done, f.insts.len()) {
+        return false;
+    }
     let scoped = scoped.get_or_insert_with(|| {
         let mut set = BitSet::new(f.slots.len());
         for (_, i) in f.layout_insts() {
@@ -1376,10 +1360,16 @@ fn slot_live_at(f: &Function, s: StackSlot, h: Block, scoped: &mut Option<BitSet
     }
     let cfg = &an.get_or_insert_with(|| crate::util::analyses_dom(f)).cfg;
     let entry = f.entry_block();
+    if !walk_within(work_done, f.blocks.len() / 64) {
+        return false;
+    }
     let mut seen = BitSet::new(f.blocks.len());
     seen.insert(h.index());
     let mut work = vec![h];
     while let Some(b) = work.pop() {
+        if !walk_within(work_done, f.block_insts(b).len()) {
+            return false;
+        }
         let last = f.block_insts(b).iter().rev().find_map(|&i| match *f.inst(i) {
             InstData::Lifetime { kind, slot } if slot == s => Some(kind),
             _ => None,
@@ -1402,15 +1392,21 @@ struct CondStoreFacts {
     alias: Option<crate::alias::AliasInfo>,
     /// The slots that have lifetime markers. No rewrite moves a marker.
     scoped: Option<BitSet>,
-    /// Instructions walked so far.
+    /// Instructions and blocks walked so far.
     work: usize,
+}
+
+/// Whether another walk over `n` instructions or blocks is within
+/// [`MAX_COND_STORE_WORK`], added to the `work` done.
+fn walk_within(work: &mut usize, n: usize) -> bool {
+    *work = work.saturating_add(n);
+    *work <= MAX_COND_STORE_WORK
 }
 
 impl CondStoreFacts {
     /// Whether one more walk over `f` is within [`MAX_COND_STORE_WORK`].
     fn may_walk(&mut self, f: &Function) -> bool {
-        self.work += f.insts.len();
-        self.work <= MAX_COND_STORE_WORK
+        walk_within(&mut self.work, f.insts.len())
     }
 }
 
@@ -1548,13 +1544,13 @@ fn try_cond_store_ifconv(
             _ => None,
         };
         let Some(slot) = slot else { continue };
-        if !alias.slot_unseen_in(slot, &[h, side]) || !slot_live_at(f, slot, h, &mut facts.scoped, an) {
+        if !alias.slot_unseen_in(slot, &[h, side]) || !slot_live_at(f, slot, h, &mut facts.scoped, an, &mut facts.work) {
             continue;
         }
 
         // Guard 2: Dereferenceability at `h` + obtaining `old` (`neg2b`, `neg3`).
         // Path A: reuse a dominating non-volatile Load of exact `(base, off, ty)`.
-        let dom_load = find_dominating_reusable_load(f, h, ty, base, off, an);
+        let dom_load = find_dominating_reusable_load(f, h, ty, base, off, an, &mut facts.work);
 
         // Determine if dereferenceability is independently proven for Path B.
         let mut deref_proven = dom_load.is_some() || is_in_bounds_slot;
@@ -1565,7 +1561,7 @@ fn try_cond_store_ifconv(
             if indexed_deref_proven(f, cfg, dt, addr, offset as i64, size, h) {
                 deref_proven = true;
                 proven_notrap = true;
-            } else if accessed_before_in(f, cfg, dt, base, off, size, h)
+            } else if (facts.may_walk(f) && accessed_before_in(f, cfg, dt, base, off, size, h))
                 || covered_access_at_join(f, base, off, size, join)
             {
                 deref_proven = true;
@@ -1587,7 +1583,7 @@ fn try_cond_store_ifconv(
                 side_old_load = Some(f.first_result(i));
             } else if !(dereferenceable_load(f, i)
                 || covered_load(f, i, join)
-                || loaded_before_cached(f, i, h, an))
+                || (facts.may_walk(f) && loaded_before_cached(f, i, h, an)))
             {
                 loads_ok = false;
                 break;
@@ -2117,6 +2113,81 @@ block3:
         .unwrap();
         for f in m.bodies.iter_mut().flatten() {
             assert!(!ifconv(f), "{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        }
+    }
+
+    /// The join runs on to the loop header, whose load is of the next trip's
+    /// address: `@step` may have freed this one. `p` is a header parameter in
+    /// `@param` and computed in the header in `@index`. In `@same`, the header
+    /// loads an address the loop never changes, and the side load may run early.
+    #[test]
+    fn the_next_trips_load_does_not_cover_a_side_load() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+decl @step(i64) -> i8 import
+func @param(i64) -> i64 export {
+block0(p0: i64):
+  zero = iconst.i64 0
+  jump block1(p0, zero)
+block1(p: i64, acc: i64):
+  x = load.i64 p
+  t = iadd acc, x
+  c = call @step(p)
+  brif c, block2, block3(zero)
+block2:
+  y = load.i64 p
+  jump block3(y)
+block3(z: i64):
+  u = iadd t, z
+  step = iconst.i64 4096
+  q = iadd p, step
+  jump block1(q, u)
+}
+func @index(i64) -> i64 export {
+block0(base: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  twelve = iconst.i64 12
+  o = ishl i, twelve
+  p = iadd base, o
+  x = load.i64 p
+  t = iadd acc, x
+  c = call @step(p)
+  brif c, block2, block3(zero)
+block2:
+  y = load.i64 p
+  jump block3(y)
+block3(z: i64):
+  u = iadd t, z
+  one = iconst.i64 1
+  n = iadd i, one
+  jump block1(n, u)
+}
+func @same(i64) -> i64 export {
+block0(p: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(acc: i64):
+  x = load.i64 p
+  t = iadd acc, x
+  c = call @step(p)
+  brif c, block2, block3(zero)
+block2:
+  y = load.i64 p
+  jump block3(y)
+block3(z: i64):
+  u = iadd t, z
+  jump block1(u)
+}
+"#,
+        )
+        .unwrap();
+        for (name, converted) in [("param", false), ("index", false), ("same", true)] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(ifconv(f), converted, "{name}: {}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
         }
     }
 
@@ -3042,6 +3113,147 @@ block0(p: ptr, v: i32, k: i32):
         let mem: Vec<u8> = (0..=255).collect();
         let args = [forge_interp::Val::i32(5), forge_interp::Val::i32(0x4000_0000)];
         assert_eq!(run_on(&large, "f", &[&mem], &args), run_on(&orig, "f", &[&mem], &args));
+    }
+
+    /// Triangles that fail after a long walk count too: the one at the end,
+    /// which takes a short walk, converts in a small function and not in a huge
+    /// one. In `slots`, each walk looks for the marker of a dead slot, back to
+    /// the entry. In `loads`, each goes from an arm of a switch round the loop
+    /// to the load before it.
+    #[test]
+    fn cond_store_walks_that_find_nothing_are_bounded() {
+        const HEAD: &str = "func @f(ptr, i32, i32) export {
+  ss0 = slot 65536 align 4
+  ss1 = slot 4 align 4
+  ss2 = slot 4 align 4
+block0(p: ptr, v: i32, k: i32):
+  a = stack_addr ss0
+  d = stack_addr ss1
+  e = stack_addr ss2
+  nb = iconst.i64 65536
+  memcpy a, p, nb
+";
+        let last = |b: usize, end: &str| {
+            let (side, join) = (b + 1, b + 2);
+            format!(
+                "block{b}:
+  lifetime_start ss2
+  store k, e
+  x = load.i32 p
+  c = icmp ult x, k
+  brif c, block{side}, block{join}
+block{side}:
+  store v, e
+  jump block{join}
+block{join}:
+  r = load.i32 e
+  store r, p
+{end}  return
+}}
+"
+            )
+        };
+        let slots = |n: usize| {
+            let mut s = format!("{HEAD}  jump block1\n");
+            for h in (1..2 * n).step_by(2) {
+                let (side, join) = (h + 1, h + 2);
+                s += &format!(
+                    "block{h}:
+  x{h} = load.i32 p
+  c{h} = icmp ult x{h}, k
+  brif c{h}, block{side}, block{join}
+block{side}:
+  store v, d
+  jump block{join}
+"
+                );
+            }
+            s + &last(1 + 2 * n, "  lifetime_start ss1\n  lifetime_end ss1\n")
+        };
+        let loads = |n: usize| {
+            let (latch, exit) = (2 + 2 * n, 3 + 2 * n);
+            let mut s = HEAD.to_string();
+            for i in 0..n {
+                s += &format!("  o{i} = load.i32 a+{}\n", 4 * i);
+            }
+            let cases: Vec<_> = (0..n).map(|i| format!("{i}: block{}", 2 + 2 * i)).collect();
+            s += &format!(
+                "  jump block1
+block1:
+  q = load.i64 p
+  sel = load.i32 p
+  switch sel, block{latch} [{}]
+",
+                cases.join(", ")
+            );
+            for i in 0..n {
+                let h = 2 + 2 * i;
+                let side = h + 1;
+                s += &format!(
+                    "block{h}:
+  c{i} = icmp ult o{i}, k
+  brif c{i}, block{side}, block{latch}
+block{side}:
+  y{i} = load.i32 q
+  store y{i}, a+{}
+  jump block{latch}
+",
+                    4 * i
+                );
+            }
+            s += &format!("block{latch}:\n  more = load.i8 p\n  brif more, block1, block{exit}\n");
+            s + &last(exit, "")
+        };
+        let branches = |m: &Module| count(m, |d| matches!(d, InstData::Brif { .. }));
+        for (name, src, left) in [("slots", slots(20), 20), ("loads", loads(20), 21)] {
+            let (_, m) = converts(&src).unwrap_or_else(|| panic!("{name}: the last triangle converts\n{src}"));
+            assert_eq!(branches(&m), left, "{name}: and only that one\n{m}");
+        }
+        assert!(converts(&slots(4000)).is_none());
+        assert!(converts(&loads(4000)).is_none());
+    }
+
+    /// As `the_next_trips_load_does_not_cover_a_side_load`, for a side block
+    /// that also stores to a private slot.
+    #[test]
+    fn the_next_trips_load_does_not_cover_the_load_next_to_a_conditional_store() {
+        let src = |addr: &str, entry: &str, next: &str| {
+            format!(
+                "decl @step(i64) -> i8 import
+func @f(i64) -> i64 export {{
+  ss0 = slot 32 align 8
+block0(base: i64):
+  a = stack_addr ss0
+  size = iconst.i64 32
+  zero = iconst.i64 0
+  zb = iconst.i8 0
+  memset a, zb, size
+  jump block1({entry}, zero)
+block1(n: i64, acc: i64):
+{addr}  x = load.i64 p
+  t = iadd acc, x
+  w = load.i64 a+8
+  u = iadd t, w
+  c = call @step(p)
+  brif c, block2, block3
+block2:
+  y = load.i64 p
+  store y, a+8
+  jump block3
+block3:
+  k = iconst.i64 {next}
+  m = iadd n, k
+  jump block1(m, u)
+}}
+"
+            )
+        };
+        const COPY: &str = "  p = iadd n, zero\n";
+        const INDEX: &str = "  twelve = iconst.i64 12\n  o = ishl n, twelve\n  p = iadd base, o\n";
+        const SAME: &str = "  p = iadd base, zero\n";
+        for (src, converted) in [(src(COPY, "base", "4096"), false), (src(INDEX, "zero", "1"), false), (src(SAME, "zero", "1"), true)] {
+            assert_eq!(converts(&src).is_some(), converted, "{src}");
+        }
     }
 
     #[test]
