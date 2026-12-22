@@ -893,7 +893,7 @@ pub(crate) fn options() -> &'static Options {
                 cfg_preserving: matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "modiv" | "poly_iv" | "scale_iv"
+                        | "memcpyopt" | "heapfwd" | "modiv" | "poly_iv" | "scale_iv"
                         | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm" | "countdown"
                 ),
@@ -961,9 +961,14 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     }
     let idx = pass_index(name);
     let step = opts.steps[idx];
+    // A nested `run_pass` inside a non-`cfg_preserving` outer pass (such as
+    // `ifconv`, `peel`, or `unswitch`) may run after the outer pass already
+    // mutated `func`'s CFG; drop any pre-mutation cached CFG so a no-op
+    // sub-pass cannot promote a stale `cached = true` into `fast = true`.
+    util::pipe_fast_mark_cfg_dirty();
     util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
     let changed = run_pass_at(idx, func, cx, opts, true, cx.decls.unwind, cx.decls.unwind);
-    util::pipe_fast_after_pass(func, changed, step.cfg_preserving, step.is_compact);
+    util::pipe_fast_after_pass(func, PASSES[idx].name, changed, step.cfg_preserving, step.is_compact);
     changed
 }
 
@@ -1476,7 +1481,7 @@ fn run_pipeline(
         check_incoming_invoke_tails = false;
         util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
         let pass_changed = run_pass_at(idx, func, cx, opts, run_body, force_invoke, may_have_invoke);
-        util::pipe_fast_after_pass(func, pass_changed, step.cfg_preserving, step.is_compact);
+        util::pipe_fast_after_pass(func, PASSES[idx].name, pass_changed, step.cfg_preserving, step.is_compact);
         if pass_changed {
             if step.is_compact {
                 // Compacting only renumbers live arenas and drops dead entries;

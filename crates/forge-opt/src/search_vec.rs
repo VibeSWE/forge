@@ -2841,6 +2841,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         new_blks.push(tc);
     }
     f.layout.splice(insert_pos..insert_pos, new_blks);
+    crate::util::pipe_fast_mark_cfg_dirty();
     let _ = plan.not_found_edge_idx;
 }
 
@@ -4214,6 +4215,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         new_blks.push(tc);
     }
     f.layout.splice(insert_pos..insert_pos, new_blks);
+    crate::util::pipe_fast_mark_cfg_dirty();
     (vec_hdr, plan.header)
 }
 
@@ -6218,6 +6220,104 @@ block3(res: i64):
         };
         verify_module(&cse_m).unwrap();
         assert!(vec_ok, "CSE-deduplicated ro_slice_loads in same block must survive compact and vectorize");
+    }
+
+    #[test]
+    fn wave29_load_ro_slice_hit_flags_stripped() {
+        // P3: 2-stream `ro_slice_loads` search passing BOTH mismatching elements
+        // `(xa, xb)` to `found_exit`, exercising `CertKind::LoadRoSlice::hit_flags`
+        // (`search_vec.rs:170`) for both primary and secondary scalar loads in `vec_hit`.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block4
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap readonly aligned aa
+  xb = load.i8 notrap readonly aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i, xa, xb)
+block3(idx: i64, va: i8, vb: i8):
+  ea = uext.i64 va
+  eb = uext.i64 vb
+  k256 = iconst.i64 256
+  t1 = imul idx, k256
+  t2 = iadd t1, ea
+  t3 = imul t2, k256
+  res = iadd t3, eb
+  return res
+block4:
+  return lim
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let (opt, changed) = run_target(src, true, false, true, false);
+        assert!(changed, "2-stream ro_slice_loads find-mismatch returning (i, xa, xb) must vectorize");
+        verify_module(&opt).unwrap();
+
+        let f = opt.body(opt.decls.func_by_name("f").unwrap()).unwrap();
+        let vec_hit = f
+            .layout
+            .iter()
+            .copied()
+            .find(|&b| f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Ctz, .. })))
+            .expect("expected vec_hit block containing ctz");
+        let hit_loads: Vec<MemFlags> = f
+            .block_insts(vec_hit)
+            .iter()
+            .filter_map(|&i| match *f.inst(i) {
+                InstData::Load { ty: Type::I8, flags, .. } => Some(flags),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hit_loads.len(), 2, "expected 2 scalar hit loads in vec_hit (primary + secondary)");
+        for fl in hit_loads {
+            assert!(!fl.contains(MemFlags::READONLY), "LoadRoSlice hit load must not set READONLY: {fl:?}");
+            assert!(!fl.contains(MemFlags::SCOPED), "LoadRoSlice hit load must not set SCOPED: {fl:?}");
+            assert!(!fl.contains(MemFlags::NOTRAP), "LoadRoSlice hit load must not set NOTRAP: {fl:?}");
+        }
+
+        // Interpreter parity across lengths and mismatch positions.
+        let fid = orig.decls.func_by_name("f").unwrap();
+        for &(len, mm) in &[(0usize, 0usize), (1, 0), (15, 7), (31, 30), (32, 0), (32, 19), (32, 31), (32, 32), (65, 33), (97, 96)] {
+            let a_buf = vec![b'A'; len];
+            let mut b_buf = a_buf.clone();
+            if mm < len {
+                b_buf[mm] = b'Z';
+            }
+            let eval = |m: &Module| {
+                let mut it = forge_interp::Interpreter::new(m);
+                let pa = it.mem.malloc(a_buf.len().max(1) as u64).unwrap();
+                if !a_buf.is_empty() {
+                    it.mem.slice_mut(pa, a_buf.len() as u64).unwrap().copy_from_slice(&a_buf);
+                }
+                let pb = it.mem.malloc(b_buf.len().max(1) as u64).unwrap();
+                if !b_buf.is_empty() {
+                    it.mem.slice_mut(pb, b_buf.len() as u64).unwrap().copy_from_slice(&b_buf);
+                }
+                let sa = it.mem.malloc(16).unwrap();
+                it.mem.write_uint(sa, 8, pa as u128).unwrap();
+                it.mem.write_uint(sa + 8, 8, len as u128).unwrap();
+                let sb = it.mem.malloc(16).unwrap();
+                it.mem.write_uint(sb, 8, pb as u128).unwrap();
+                it.mem.write_uint(sb + 8, 8, len as u128).unwrap();
+                it.call(fid, &[forge_interp::Val::u64(sa), forge_interp::Val::u64(sb)]).unwrap()
+            };
+            assert_eq!(eval(&opt), eval(&orig), "len={len} mm={mm}");
+        }
     }
 
     #[test]

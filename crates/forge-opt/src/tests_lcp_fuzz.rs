@@ -1586,3 +1586,841 @@ block7:
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Round 4: extended coiv (`tag2`/`take2`), `nowrap` O2/O3 pipeline fuzzer,
+// `dom_ok` / `tag_exit_is_join` / block-merge `ro_slice_loads` / pred-local
+// dominance tests.
+// ---------------------------------------------------------------------------
+
+fn gen_tag2(r: &mut Rng) -> String {
+    let nj = 1 + r.n(3);
+    let mut s = String::from(
+        "decl @obs(i64) import\nfunc @f(i64, i64, i8) -> i64 export {\nblock0(n: i64, x: i64, sel: i8):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  k0 = iconst.i8 0\n  k1 = iconst.i8 1\n  k2 = iconst.i8 2\n  k3 = iconst.i8 3\n  three = iconst.i64 3\n  jump block1(z, x)\n",
+    );
+    writeln!(
+        s,
+        "block1(i: i64, a: i64):\n  i1 = iadd i, one\n  a1 = imul a, i1\n  a2 = bxor a1, x\n  m = urem i, three\n  mt = trunc.i8 m\n  lt = icmp ult i, n\n  odd = band mt, k1\n  jump block100"
+    )
+    .unwrap();
+    let vals = ["i", "i1", "a", "a1", "a2", "x", "n", "one"];
+    let tags = ["k0", "k1", "k0", "k1", "k2", "k3", "sel", "mt"];
+    let conds = ["lt", "sel", "mt", "odd", "lt", "odd"];
+    let exparams = r.n(3);
+    let exk = r.n(3);
+    for j in 0..nj {
+        let b = 100 * (j + 1);
+        let nv = 1 + r.n(2);
+        let tagpos = r.n(nv + 1);
+        let mut pool: Vec<String> = vals.iter().map(|v| (*v).to_string()).collect();
+        for q in 0..j {
+            pool.push(format!("v{q}_0"));
+            pool.push(format!("v{q}_0"));
+        }
+        let arg = |r: &mut Rng| -> String {
+            let t = tags[{
+                let l = if r.p(88) { 6 } else { 8 };
+                r.n(l)
+            }];
+            let mut v: Vec<String> = (0..nv).map(|_| pool[r.n(pool.len())].clone()).collect();
+            v.insert(tagpos, t.into());
+            format!("block{}({})", b + 4, v.join(", "))
+        };
+        writeln!(s, "block{b}:").unwrap();
+        let c = conds[r.n(6)];
+        match r.n(6) {
+            0 => {
+                let (p, q) = (arg(r), arg(r));
+                writeln!(s, "  brif {c}, {p}, {q}").unwrap();
+            }
+            1 => {
+                let (p, q, t) = (arg(r), arg(r), arg(r));
+                writeln!(s, "  switch mt, {p} [0: {q}, 1: {t}]").unwrap();
+            }
+            2 => {
+                let (p, q) = (arg(r), arg(r));
+                writeln!(s, "  brif {c}, {p}, block{}\nblock{}:\n  jump {q}", b + 1, b + 1).unwrap();
+            }
+            3 => {
+                let p = arg(r);
+                writeln!(s, "  jump {p}").unwrap();
+            }
+            4 => {
+                let (p, q, t) = (arg(r), arg(r), arg(r));
+                writeln!(s, "  brif {c}, block{}, block{}\nblock{}:\n  jump {p}\nblock{}:\n  brif odd, {q}, {t}", b + 1, b + 2, b + 1, b + 2).unwrap();
+            }
+            _ => {
+                let (p, q) = (arg(r), arg(r));
+                writeln!(s, "  brif {c}, block{}, block{}\nblock{}:\n  jump {p}\nblock{}:\n  w{j} = imul a2, i1\n  call @obs(w{j})\n  jump {q}", b + 1, b + 2, b + 1, b + 2).unwrap();
+            }
+        }
+        let mut ps: Vec<String> = (0..nv).map(|k| format!("v{j}_{k}: i64")).collect();
+        ps.insert(tagpos, format!("t{j}: i8"));
+        writeln!(s, "block{}({}):", b + 4, ps.join(", ")).unwrap();
+        let jc = match r.n(7) {
+            0 | 1 => "lt".to_string(),
+            2 => "sel".into(),
+            3 => format!("t{j}"),
+            4 => "odd".into(),
+            5 => format!("v{j}_0"),
+            _ => "mt".into(),
+        };
+        let jv = |r: &mut Rng| -> String {
+            match r.n(8) {
+                0..=4 => format!("v{j}_{}", r.n(nv)),
+                5 => "i".into(),
+                6 => "a2".into(),
+                _ => "x".into(),
+            }
+        };
+        let exargs: Vec<String> = (0..exparams).map(|_| jv(r)).collect();
+        let next = if j + 1 < nj {
+            format!("block{}", b + 100)
+        } else {
+            let p = jv(r);
+            format!("block1(i1, {p})")
+        };
+        let exb = match r.n(12) {
+            0 => next.clone(),
+            1 if j + 1 < nj => format!("block{}", b + 100),
+            _ => {
+                if exparams == 0 {
+                    "block6".to_string()
+                } else {
+                    format!("block6({})", exargs.join(", "))
+                }
+            }
+        };
+        if r.p(50) {
+            writeln!(s, "  brif {jc}, block{}, {exb}", b + 5).unwrap();
+        } else {
+            writeln!(s, "  brif {jc}, {exb}, block{}", b + 5).unwrap();
+        }
+        let exb2 = if r.p(80) {
+            exb
+        } else if exparams == 0 {
+            "block7".into()
+        } else {
+            format!("block6({})", (0..exparams).map(|_| jv(r)).collect::<Vec<_>>().join(", "))
+        };
+        let (c0, c1) = if r.p(50) { (next.clone(), exb2.clone()) } else { (exb2.clone(), next.clone()) };
+        let d = match r.n(5) {
+            0 => next.clone(),
+            1 => exb2.clone(),
+            _ => "block7".into(),
+        };
+        let c2 = match r.n(4) {
+            0 => format!(", 2: {next}"),
+            1 => format!(", 2: {exb2}"),
+            _ => String::new(),
+        };
+        writeln!(s, "block{}:\n  switch t{j}, {d} [0: {c0}, 1: {c1}{c2}]", b + 5).unwrap();
+    }
+    let eps: Vec<String> = (0..exparams).map(|k| format!("e{k}: i64")).collect();
+    if exparams == 0 {
+        writeln!(s, "block6:").unwrap();
+    } else {
+        writeln!(s, "block6({}):", eps.join(", ")).unwrap();
+    }
+    writeln!(s, "  o0 = iconst.i64 11").unwrap();
+    let mut o = "o0".to_string();
+    for k in 0..exparams {
+        writeln!(s, "  mm{k} = imul {o}, e{k}\n  o{} = iadd mm{k}, one", k + 1).unwrap();
+        o = format!("o{}", k + 1);
+    }
+    let dr = |r: &mut Rng| -> String {
+        match r.n(6) {
+            0 | 1 => "v0_0".into(),
+            2 => "a2".into(),
+            3 => "i".into(),
+            4 => "z".into(),
+            _ => "a".into(),
+        }
+    };
+    if r.p(30) {
+        let v = dr(r);
+        writeln!(s, "  od = iadd {o}, {v}").unwrap();
+        o = "od".into();
+    }
+    match exk {
+        0 => writeln!(s, "  return {o}").unwrap(),
+        1 => {
+            writeln!(s, "  lx = icmp ult i, three\n  ix = iadd i, three\n  brif lx, block1(ix, {o}), block8").unwrap();
+            let v = dr(r);
+            writeln!(s, "block8:\n  oy = bxor {o}, {v}\n  return oy").unwrap();
+        }
+        _ => {
+            let v = dr(r);
+            writeln!(s, "  jump block8\nblock8:\n  oy = bxor {o}, {v}\n  return oy").unwrap();
+        }
+    }
+    writeln!(s, "block7:\n  trap 1\n}}").unwrap();
+    s
+}
+
+fn gen_take2(r: &mut Rng, ty: Type) -> String {
+    let t = format!("{ty}");
+    let wd = |v: &str| if ty == Type::I64 { format!("bor {v}, {v}") } else { format!("uext.i64 {v}") };
+    let mut s = format!(
+        "decl @obs(i64) import\nfunc @f({t}, {t}, {t}, i64) -> i64 export {{\nblock0(n: {t}, len: {t}, x: {t}, seed: i64):\n  z = iconst.{t} 0\n  one = iconst.{t} 1\n  m1 = iconst.{t} -1\n  z64 = iconst.i64 0\n  one64 = iconst.i64 1\n  two64 = iconst.i64 2\n"
+    );
+    let nest = r.p(45);
+    let two = r.p(35);
+    let dec_in_h = r.p(20);
+    let ety = r.p(60);
+    let nn = ["n", "n", "n", "x", "len"][r.n(5)];
+    let (pre_acc, exit) = if nest {
+        writeln!(s, "  jump block20(z64, seed)\nblock20(oi: i64, oacc: i64):").unwrap();
+        ("oacc", "block21")
+    } else {
+        ("seed", "block9")
+    };
+    let lim = if r.p(25) {
+        let o = ["umin", "umax", "band", "iadd"][r.n(4)];
+        writeln!(s, "  lim = {o} len, x").unwrap();
+        "lim"
+    } else {
+        "len"
+    };
+    let ex = |a: &str, b: &str| if ety { format!("{exit}({a}, {b})") } else { format!("{exit}({a})") };
+    let init = |two: bool| {
+        let mut v = vec!["z".to_string(), nn.to_string(), pre_acc.to_string()];
+        if two {
+            v.push("n".to_string());
+        }
+        v.join(", ")
+    };
+    let e0 = ["z", "n", "x"][r.n(3)];
+    let tgt = format!("block1({})", init(two));
+    match r.n(6) {
+        0 | 1 => writeln!(s, "  brif {nn}, {tgt}, {}", ex(pre_acc, e0)).unwrap(),
+        2 => writeln!(s, "  g = icmp ugt {nn}, z\n  brif g, {tgt}, {}", ex(pre_acc, e0)).unwrap(),
+        3 => writeln!(s, "  g = icmp eq {nn}, z\n  brif g, {}, block8\nblock8:\n  call @obs({pre_acc})\n  jump {tgt}", ex(pre_acc, e0)).unwrap(),
+        4 => writeln!(s, "  g = icmp ne z, {nn}\n  brif g, block8, {}\nblock8:\n  jump {tgt}", ex(pre_acc, e0)).unwrap(),
+        _ => writeln!(s, "  g = icmp uge {nn}, one\n  brif g, {tgt}, {}", ex(pre_acc, e0)).unwrap(),
+    }
+    writeln!(s, "block1(i: {t}, rem: {t}, acc: i64{}):", if two { format!(", rb: {t}") } else { String::new() }).unwrap();
+    if dec_in_h {
+        writeln!(s, "  rem1 = {}", ["iadd rem, m1", "isub rem, one"][r.n(2)]).unwrap();
+    }
+    if r.p(15) {
+        writeln!(s, "  hx = {} i, x", ["iadd", "bxor", "umin", "umax", "isub"][r.n(5)]).unwrap();
+    } else {
+        writeln!(s, "  hx = band i, x").unwrap();
+    }
+    let hexb = ["i", "i", "i", "hx", "n", "x", "rem"][r.n(7)];
+    let hexit = ex("acc", hexb);
+    match r.n(4) {
+        0 => writeln!(s, "  c = icmp ult i, {lim}\n  brif c, block2, {hexit}").unwrap(),
+        1 => writeln!(s, "  c = icmp ugt {lim}, i\n  brif c, block2, {hexit}").unwrap(),
+        2 => writeln!(s, "  c = icmp uge i, {lim}\n  brif c, {hexit}, block2").unwrap(),
+        _ => writeln!(s, "  c = icmp ule {lim}, i\n  brif c, {hexit}, block2").unwrap(),
+    }
+    writeln!(s, "block2:\n  w = {}\n  a1 = imul acc, two64\n  a2 = iadd a1, w", wd("i")).unwrap();
+    let mut a = "a2".to_string();
+    if r.p(25) {
+        writeln!(s, "  cw = uext.i64 c\n  a3 = bxor {a}, cw").unwrap();
+        a = "a3".into();
+    }
+    if r.p(25) {
+        writeln!(s, "  hw = {}\n  a4 = iadd {a}, hw", wd("hx")).unwrap();
+        a = "a4".into();
+    }
+    if r.p(25) {
+        writeln!(s, "  call @obs({a})").unwrap();
+    }
+    match r.n(5) {
+        0 => {
+            let v = ["i", "hx", "x"][r.n(3)];
+            writeln!(s, "  q = icmp eq i, x\n  brif q, {}, block3\nblock3:", ex(&a, v)).unwrap();
+        }
+        1 => {
+            let v = ["i", "rem", "x"][r.n(3)];
+            writeln!(s, "  q = icmp eq i, x\n  brif q, block7, block3\nblock7:\n  kk = {}\n  return kk\nblock3:", wd(v)).unwrap();
+        }
+        2 => writeln!(s, "  q = icmp ult i, x\n  brif q, block4, block3\nblock4:\n  call @obs(acc)\n  jump block3\nblock3:").unwrap(),
+        _ => {}
+    }
+    writeln!(s, "  i1 = iadd i, one").unwrap();
+    if !dec_in_h {
+        writeln!(s, "  rem1 = {}", ["iadd rem, m1", "isub rem, one", "iadd m1, rem"][r.n(3)]).unwrap();
+    }
+    if two {
+        writeln!(s, "  rb1 = isub rb, one").unwrap();
+    }
+    let rslot = match r.n(12) {
+        0 => "rem",
+        1 => "n",
+        _ => "rem1",
+    };
+    let back = format!(
+        "block1(i1, {rslot}, {a}{})",
+        if two { format!(", {}", ["rb1", "rb1", "rem1", "rb"][r.n(4)]) } else { String::new() }
+    );
+    let lb = match hexb {
+        "i" => ["i1", "i1", "i1", "i", "rem1"][r.n(5)],
+        "rem" => "rem1",
+        o => o,
+    };
+    let lexit = ex(&a, lb);
+    let dv = if two && r.p(30) { "rb1" } else { "rem1" };
+    match r.n(7) {
+        0..=2 => writeln!(s, "  brif {dv}, {back}, {lexit}").unwrap(),
+        3 | 4 => writeln!(s, "  lc = icmp ne {dv}, z\n  brif lc, {back}, {lexit}").unwrap(),
+        5 => writeln!(s, "  lc = icmp eq z, {dv}\n  brif lc, {lexit}, {back}").unwrap(),
+        _ => writeln!(s, "  lc = icmp ne {dv}, z\n  brif lc, {back}, {}", ex(&a, "x")).unwrap(),
+    }
+    if nest {
+        writeln!(s, "block21(o: i64{}):", if ety { format!(", p: {t}") } else { String::new() }).unwrap();
+        if ety {
+            writeln!(s, "  pw = {}\n  o2 = bxor o, pw", wd("p")).unwrap();
+        } else {
+            writeln!(s, "  o2 = iadd o, one64").unwrap();
+        }
+        writeln!(s, "  oi1 = iadd oi, one64\n  lx = icmp ult oi1, two64\n  brif lx, block20(oi1, o2), block22\nblock22:\n  return o2\n}}").unwrap();
+    } else {
+        writeln!(s, "block9(o: i64{}):", if ety { format!(", p: {t}") } else { String::new() }).unwrap();
+        if ety {
+            writeln!(s, "  pw = {}\n  o2 = bxor o, pw\n  return o2\n}}", wd("p")).unwrap();
+        } else {
+            writeln!(s, "  return o\n}}").unwrap();
+        }
+    }
+    s
+}
+
+/// `i + k <=u limit` + wrap-check loop template (exercises `eqprop::nowrap_add_bound_once`
+/// followed by post-exit compares of `limit` and recomputed expressions in full O2/O3).
+fn gen_nowrap(r: &mut Rng, ty: Type) -> String {
+    let t = format!("{ty}");
+    let wd = |v: &str| if ty == Type::I64 { format!("bor {v}, {v}") } else { format!("uext.i64 {v}") };
+    let mut s = format!("decl @obs(i64) import\nfunc @f({t}, {t}, {t}) -> i64 export {{\nblock0(limit: {t}, x: {t}, y: {t}):\n  z = iconst.{t} 0\n");
+    let k = [1u64, 2, 4, 8, 8, 16, 100][r.n(7)];
+    let kin = r.p(70);
+    if kin {
+        writeln!(s, "  k = iconst.{t} {k}\n  px = bxor x, k").unwrap();
+    } else {
+        writeln!(s, "  px = bxor x, y").unwrap();
+    }
+    let nest = r.p(35);
+    if r.p(30) {
+        writeln!(s, "  ps = isub limit, x").unwrap();
+    } else {
+        writeln!(s, "  ps = umin limit, x").unwrap();
+    }
+    let lim = ["limit", "limit", "limit", "ps", "x"][r.n(5)];
+    if nest {
+        writeln!(s, "  oz = iconst.i64 0\n  jump block20(oz)\nblock20(oi: i64):\n  jump block30\nblock30:").unwrap();
+    }
+    let i0 = ["z", "z", "z", "y", "px"][r.n(5)];
+    let j0 = ["z", "x", "limit"][r.n(3)];
+    writeln!(s, "  s0 = iconst.i64 7\n  jump block1({i0}, {j0}, s0)\nblock1(i: {t}, j: {t}, acc: i64):").unwrap();
+    if !kin {
+        writeln!(s, "  k = iconst.{t} {k}").unwrap();
+    }
+    writeln!(s, "  r = iadd i, k").unwrap();
+    if r.p(50) {
+        writeln!(s, "  hq = {} {lim}, x", ["iadd", "bxor", "imul"][r.n(3)]).unwrap();
+    } else {
+        writeln!(s, "  hq = bxor x, y").unwrap();
+    }
+    let ep = r.n(3);
+    let eargs = ["", "(acc)", "(acc, i)"][ep];
+    let eargs = if ep == 2 && r.p(40) { "(acc, x)" } else { eargs };
+    let exit = format!("block9{eargs}");
+    match r.n(4) {
+        0 => writeln!(s, "  c = icmp ule r, {lim}\n  brif c, block2, {exit}").unwrap(),
+        1 => writeln!(s, "  c = icmp uge {lim}, r\n  brif c, block2, {exit}").unwrap(),
+        2 => writeln!(s, "  c = icmp ult {lim}, r\n  brif c, {exit}, block2").unwrap(),
+        _ => writeln!(s, "  c = icmp ugt r, {lim}\n  brif c, {exit}, block2").unwrap(),
+    }
+    match r.n(4) {
+        0 => writeln!(s, "block2:\n  d = icmp ugt i, r\n  brif d, {exit}, block3").unwrap(),
+        1 => writeln!(s, "block2:\n  d = icmp ult r, i\n  brif d, {exit}, block3").unwrap(),
+        2 => writeln!(s, "block2:\n  d = icmp ule i, r\n  brif d, block3, {exit}").unwrap(),
+        _ => writeln!(s, "block2:\n  d = icmp uge r, i\n  brif d, block3, {exit}").unwrap(),
+    }
+    writeln!(s, "block3:\n  three = iconst.i64 3\n  iw = {}\n  a1 = imul acc, three\n  a2 = iadd a1, iw", wd("i")).unwrap();
+    writeln!(
+        s,
+        "  bc = icmp {} r, {}\n  bw = uext.i64 bc\n  a3 = bxor a2, bw",
+        ["ult", "ule", "ugt", "uge"][r.n(4)],
+        ["limit", lim, "x"][r.n(3)]
+    )
+    .unwrap();
+    if r.p(50) {
+        writeln!(s, "  call @obs(a3)").unwrap();
+    }
+    if r.p(35) {
+        writeln!(s, "  mq = icmp eq i, y\n  brif mq, block5, block4\nblock5:\n  return a3\nblock4:").unwrap();
+    }
+    let jn = ["j", "i", "r", "hq"][r.n(4)];
+    writeln!(s, "  jump block1(r, {jn}, a3)").unwrap();
+    writeln!(s, "block9{}:", ["", "(e0: i64)", &format!("(e0: i64, e1: {t})")][ep]).unwrap();
+    let mut o = if ep == 0 {
+        writeln!(s, "  q0 = iconst.i64 5").unwrap();
+        "q0".to_string()
+    } else {
+        "e0".into()
+    };
+    if ep == 2 {
+        writeln!(s, "  e1w = {}\n  q1 = bxor {o}, e1w", wd("e1")).unwrap();
+        o = "q1".into();
+    }
+    if !kin || r.p(30) {
+        writeln!(s, "  kk = iconst.{t} {}", [k, k, k + 1, k.wrapping_sub(1)][r.n(4)]).unwrap();
+    } else {
+        writeln!(s, "  kk = bor k, z").unwrap();
+    }
+    let kk = if kin && r.p(60) { "k" } else { "kk" };
+    for q in 0..2 {
+        let (p1, p2) = match r.n(5) {
+            0 | 1 => (lim, kk),
+            2 => (kk, lim),
+            3 => ("limit", kk),
+            _ => (lim, "x"),
+        };
+        writeln!(s, "  tc{q} = icmp {} {p1}, {p2}", ["ult", "ule", "ugt", "uge"][r.n(4)]).unwrap();
+        if r.p(50) {
+            writeln!(s, "  tw{q} = uext.i64 tc{q}\n  tk{q} = iconst.i64 {}\n  tm{q} = imul {o}, tk{q}\n  ta{q} = iadd tm{q}, tw{q}", 5 + 2 * q).unwrap();
+            o = format!("ta{q}");
+        } else {
+            writeln!(s, "  brif tc{q}, block4{q}, block5{q}\nblock4{q}:\n  call @obs({o})\n  jump block5{q}\nblock5{q}:").unwrap();
+        }
+    }
+    if r.p(50) {
+        writeln!(s, "  hr = {} {lim}, x\n  hv = {}\n  oh = bxor {o}, hv", ["iadd", "bxor", "imul"][r.n(3)], wd("hr")).unwrap();
+        o = "oh".into();
+    }
+    if nest {
+        writeln!(s, "  o1 = iconst.i64 1\n  o2 = iconst.i64 2\n  oi1 = iadd oi, o1\n  ol = icmp ult oi1, o2\n  call @obs({o})\n  brif ol, block20(oi1), block22\nblock22:\n  return {o}\n}}").unwrap();
+    } else {
+        writeln!(s, "  return {o}\n}}").unwrap();
+    }
+    s
+}
+
+fn pipe_fuzz_nowrap(n: usize, seed: u64, level: OptLevel) -> (usize, usize, Vec<String>) {
+    let (mut runs, mut bad_n, mut fails) = (0, 0, vec![]);
+    let pool = [0u64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 99, 100, 101, 200, 248, 254, 255, u64::MAX];
+    for i in 0..n {
+        let mut r = Rng::new(seed + i as u64);
+        let ty = [Type::I8, Type::I64, Type::I32][r.n(3)];
+        let src = gen_nowrap(&mut r, ty);
+        let Ok(orig) = parse_module(&src) else { continue };
+        if verify_module(&orig).is_err() {
+            continue;
+        }
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::optimize_module(&mut m, level))) {
+            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
+            bad_n += 1;
+            if fails.len() < 3 {
+                fails.push(format!("seed {}: PANIC {msg}\n{src}", seed + i as u64));
+            }
+            continue;
+        }
+        let id = orig.decls.func_by_name("f").unwrap();
+        let Some(id2) = m.decls.func_by_name("f") else { continue };
+        let mut bad = verify_module(&m).err().map(|e| format!("verify {e}"));
+        if bad.is_none() {
+            'g: for &a in &pool[..10] {
+                for _ in 0..3 {
+                    let args = vec![val(ty, a), val(ty, pool[r.n(pool.len())]), val(ty, pool[r.n(pool.len())])];
+                    runs += 1;
+                    if let Err(e) = refines(&run_outcome(&orig, id, &args, 4000), &run_outcome(&m, id2, &args, 9000)) {
+                        bad = Some(format!("args {args:?}: {e}"));
+                        break 'g;
+                    }
+                }
+            }
+        }
+        if let Some(b) = bad {
+            bad_n += 1;
+            if fails.len() < 3 {
+                fails.push(format!("seed {}: {b}\n{src}\n--- opt\n{}", seed + i as u64, show(&m, id2)));
+            }
+        }
+    }
+    (runs, bad_n, fails)
+}
+
+#[test]
+fn nowrap_pipeline_o2_o3_fuzz() {
+    let n = env_n("FORGE_LCP_PIPE_N", 120);
+    let seed = env_n("FORGE_LCP_FUZZ_SEED", 1) as u64 * 9_300_000;
+    let mut total_bad = 0;
+    for (lv, lname) in [(OptLevel::O2, "O2"), (OptLevel::O3, "O3")] {
+        let (runs, bad, fails) = pipe_fuzz_nowrap(n, seed, lv);
+        eprintln!("pipeline nowrap {lname}: {n} fns, {runs} runs, bad {bad}");
+        for f in &fails {
+            eprintln!("FAIL nowrap {lname}: {f}");
+        }
+        total_bad += bad;
+    }
+    assert_eq!(total_bad, 0);
+}
+
+#[test]
+fn coiv_tag2_and_take2_fuzz() {
+    let n = env_n("FORGE_LCP_FUZZ_N", 200);
+    let seed = env_n("FORGE_LCP_FUZZ_SEED", 1) as u64 * 9_100_000;
+    let (mut bad, mut runs) = (0usize, 0usize);
+    for (kind, name) in [(0usize, "tag2"), (1usize, "take2")] {
+        let mut ch_n = 0usize;
+        let mut fails: Vec<String> = vec![];
+        for i in 0..n {
+            let mut r = Rng::new(seed + (kind as u64) * 100_000 + i as u64);
+            let ty = [Type::I8, Type::I64, Type::I32, Type::I16][r.n(4)];
+            let src = if kind == 0 { gen_tag2(&mut r) } else { gen_take2(&mut r, ty) };
+            let (o, m, id, ch) = coiv_run(&src).unwrap();
+            if !ch {
+                continue;
+            }
+            ch_n += 1;
+            if let Err(e) = verify_module(&m) {
+                bad += 1;
+                if fails.len() < 3 {
+                    fails.push(format!("seed {}: verify {e}\n{src}\n--- opt\n{}", i, show(&m, id)));
+                }
+                continue;
+            }
+            if kind == 0 {
+                'g0: for a in [0u64, 1, 2, 3, 5] {
+                    for b in [0u64, 1, 5, u64::MAX] {
+                        for c in [0u64, 1, 2, 3] {
+                            let args = [Val::u64(a), Val::u64(b), val(Type::I8, c)];
+                            runs += 1;
+                            if let Err(e) = refines(&run_outcome(&o, id, &args, 4000), &run_outcome(&m, id, &args, 8000)) {
+                                bad += 1;
+                                if fails.len() < 3 {
+                                    fails.push(format!("seed {i} args {args:?}: {e}\n{src}\n--- opt\n{}", show(&m, id)));
+                                }
+                                break 'g0;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let g: &[u64] = if ty == Type::I8 { &[0, 1, 2, 3, 5, 255] } else { &[0, 1, 2, 3, 5, 17] };
+                'g1: for &a in g {
+                    for &b in g {
+                        for &c in &[0u64, 1, 4, u64::MAX] {
+                            let args = [val(ty, a), val(ty, b), val(ty, c), Val::i64(0x1234_5678_9abc_def1)];
+                            runs += 1;
+                            if let Err(e) = refines(&run_outcome(&o, id, &args, 4000), &run_outcome(&m, id, &args, 8000)) {
+                                bad += 1;
+                                if fails.len() < 3 {
+                                    fails.push(format!("seed {i} args {args:?}: {e}\n{src}\n--- opt\n{}", show(&m, id)));
+                                }
+                                break 'g1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("coiv_{name}: {n} fns, {ch_n} changed, {runs} runs, fails {}", fails.len());
+        for f in &fails {
+            eprintln!("FAIL {name}: {f}");
+        }
+    }
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn nowrap_exit_reads_i_and_r_refused_by_dom_ok() {
+    let cases = [
+        (
+            "nowrap_exit_reads_i",
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(limit: i64, x: i64):
+  k = iconst.i64 8
+  jump block1(x)
+block1(i: i64):
+  r = iadd i, k
+  c = icmp ule r, limit
+  brif c, block2, block4
+block2:
+  d = icmp ugt i, r
+  brif d, block4, block3
+block3:
+  jump block1(r)
+block4:
+  return i
+}
+"#,
+        ),
+        (
+            "nowrap_exit_reads_r",
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(limit: i64, x: i64):
+  k = iconst.i64 8
+  jump block1(x)
+block1(i: i64):
+  r = iadd i, k
+  c = icmp ule r, limit
+  brif c, block2, block4
+block2:
+  d = icmp ugt i, r
+  brif d, block4, block3
+block3:
+  jump block1(r)
+block4:
+  return r
+}
+"#,
+        ),
+    ];
+    let g = [0u64, 1, 2, 7, 8, 9, 16, 40, u64::MAX - 7, u64::MAX];
+    for (name, src) in cases {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+
+        // Single-pass eqprop must refuse `nowrap_add_bound_once` via `dom_ok` (eqprop.rs:326).
+        let mut m1 = orig.clone();
+        let ch = {
+            let f = m1.bodies[id.index()].as_mut().unwrap();
+            crate::eqprop::run_ule_and_nowrap(f)
+        };
+        assert!(!ch, "{name}: dom_ok must refuse nowrap_add_bound_once when exit reads loop-header def directly");
+        verify_module(&m1).unwrap();
+
+        // Full O2 and O3 pipelines must also preserve exact semantics.
+        for lv in [OptLevel::O2, OptLevel::O3] {
+            let mut mp = orig.clone();
+            mp.decls.x86_64 = true;
+            crate::optimize_module(&mut mp, lv);
+            verify_module(&mp).unwrap();
+            let nid = mp.decls.func_by_name("f").unwrap();
+            for &lim in &g {
+                for &x in &g {
+                    let args = [Val::u64(lim), Val::u64(x)];
+                    refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&mp, nid, &args, 9000))
+                        .unwrap_or_else(|e| panic!("{name} [{lv:?}] ({lim}, {x}): {e}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coiv_tag_exit_is_join_preserves_semantics() {
+    let src = r#"
+func @f(i64, i64, i8) -> i64 export {
+block0(n: i64, x: i64, s: i8):
+  k0 = iconst.i8 0
+  k1 = iconst.i8 1
+  brif s, block4(k0, x, k1), block4(k1, n, s)
+block4(t: i8, v: i64, c: i8):
+  brif c, block5, block4(k0, v, k1)
+block5:
+  switch t, block7 [0: block6, 1: block4(k0, v, k1)]
+block6:
+  return v
+block7:
+  trap 1
+}
+"#;
+    let orig = parse_module(src).unwrap();
+    verify_module(&orig).unwrap();
+    let id = orig.decls.func_by_name("f").unwrap();
+    let (_, m1, _, _) = coiv_run(src).unwrap();
+    verify_module(&m1).unwrap();
+    for lv in [None, Some(OptLevel::O2), Some(OptLevel::O3)] {
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        if let Some(level) = lv {
+            crate::optimize_module(&mut m, level);
+        } else {
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            crate::run_pass("coiv", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let nid = m.decls.func_by_name("f").unwrap();
+        for n in [0u64, 1, 7] {
+            for x in [0u64, 2, 9] {
+                for s in [0i8, 1] {
+                    let args = [Val::u64(n), Val::u64(x), Val::i8(s)];
+                    refines(&run_outcome(&orig, id, &args, 4000), &run_outcome(&m, nid, &args, 8000)).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn block_merges_drop_ro_slice_loads() {
+    let arm = |p: &str| {
+        format!(
+            "  p{p} = load.i64 notrap aligned slot_a\n  l{p} = load.i64 notrap aligned slot_a+8\n  q{p} = load.i64 notrap aligned slot_b\n  m{p} = load.i64 notrap aligned slot_b+8\n"
+        )
+    };
+    let tail = "block9(pa: i64, la: i64, pb: i64, lb: i64):\n  lim = umin la, lb\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z)\nblock1(i: i64):\n  lt = icmp ult i, lim\n  brif lt, block3, block4(i)\nblock3:\n  aa = iadd pa, i\n  ba = iadd pb, i\n  xa = load.i8 notrap aligned aa\n  xb = load.i8 notrap aligned ba\n  eq = icmp eq xa, xb\n  i2 = iadd i, one\n  brif eq, block1(i2), block4(i)\nblock4(res: i64):\n  return res\n";
+    let seqs: &[&[&str]] = &[
+        &["cfg_simplify"],
+        &["merge_ends", "cfg_simplify"],
+        &["merge_tails", "cfg_simplify"],
+        &["jump_thread", "cfg_simplify"],
+        &["hoist", "cfg_simplify"],
+        &["ifconv", "cfg_simplify"],
+        &["hoist", "cfg_simplify", "cse", "dce", "compact"],
+        &["sink", "cfg_simplify", "instcombine", "cse"],
+    ];
+    for first in [false, true] {
+        let (x, y) = if first { ("5", "2") } else { ("2", "5") };
+        let src = format!(
+            "func @f(i64, i64, i8) -> i64 export {{\nblock0(slot_a: i64, slot_b: i64, s: i8):\n  brif s, block{x}, block{y}\nblock{x}:\n{}  jump block9(p{x}, l{x}, q{x}, m{x})\nblock{y}:\n{}  jump block9(p{y}, l{y}, q{y}, m{y})\n{tail}  ro_slice_loads p5 l5 1 q5 m5 1\n}}\n",
+            arm(x),
+            arm(y)
+        );
+        for &seq in seqs {
+            let mut m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            m.decls.x86_64 = true;
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let v = {
+                let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                for &p in seq {
+                    crate::run_pass(p, f, &cx);
+                }
+                crate::search_vec::run(f, &cx, true)
+            };
+            verify_module(&m).unwrap();
+            assert!(!v, "block merge (tagged_first={first}, seq={seq:?}) must NOT vectorize when one arm is untagged");
+        }
+    }
+}
+
+#[test]
+fn eqprop_acyclic_join_rejects_pred_local_bound() {
+    // At acyclic join `block3(v)`, `block1` defines `u_local` (which does NOT
+    // dominate `block3`) and passes `a <=u u_local` on `block1 -> block3`;
+    // `block2` passes `b` with no relation to `u_local`. The dominance guard at
+    // `eqprop.rs:929-938` must reject `u_local` as a candidate bound at `block3`.
+    let src = r#"
+func @f(i64, i64, i8) -> i64 export {
+block0(a: i64, b: i64, s: i8):
+  brif s, block1, block2
+block1:
+  one = iconst.i64 1
+  u_local = iadd a, one
+  lt = icmp ult a, u_local
+  brif lt, block3(a), block4
+block2:
+  jump block3(b)
+block3(v: i64):
+  return v
+block4:
+  z = iconst.i64 0
+  return z
+}
+"#;
+    let orig = parse_module(src).unwrap();
+    verify_module(&orig).unwrap();
+    let mut m = orig.clone();
+    let id = m.decls.func_by_name("f").unwrap();
+    let _ = crate::eqprop::run_ule_and_nowrap(m.bodies[id.index()].as_mut().unwrap());
+    verify_module(&m).unwrap();
+    for a in [0u64, 5, u64::MAX] {
+        for b in [0u64, 7] {
+            for s in [0i8, 1] {
+                let args = [Val::u64(a), Val::u64(b), Val::i8(s)];
+                refines(&run_outcome(&orig, id, &args, 2000), &run_outcome(&m, id, &args, 2000)).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn eqprop_p0_nowrap_stale_cfg_and_debug_cfg_guard() {
+    // 1. `eqprop` mutates the CFG and must NOT be registered `cfg_preserving`.
+    let eq_idx = crate::pass_index("eqprop");
+    assert!(!crate::options().steps[eq_idx].cfg_preserving, "eqprop modifies CFG and must not be cfg_preserving");
+
+    // 2. Direct IR repro of `p0_eqprop_stale_cfg.rs::h1` across O2 and O3:
+    //    `limit = 0` must return `7` (NOT `100` from stale domtree after `nowrap_add_bound_once`).
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(limit: i64):
+  z = iconst.i64 0
+  k8 = iconst.i64 8
+  jump block1(z)
+block1(i: i64):
+  r = iadd i, k8
+  c = icmp ule r, limit
+  brif c, block2, block4
+block2:
+  d = icmp ugt i, r
+  brif d, block4, block3
+block3:
+  jump block1(r)
+block4:
+  ge = icmp uge limit, k8
+  c100 = iconst.i64 100
+  c7 = iconst.i64 7
+  res = select ge, c100, c7
+  return res
+}
+"#;
+    let orig = parse_module(src).unwrap();
+    verify_module(&orig).unwrap();
+    let oid = orig.decls.func_by_name("f").unwrap();
+    for lv in [OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        crate::optimize_module(&mut m, lv);
+        verify_module(&m).unwrap();
+        let nid = m.decls.func_by_name("f").unwrap();
+        for lim in [0u64, 1, 7, 8, 9, 16, 40] {
+            let expected = if lim >= 8 { 100 } else { 7 };
+            let got = run_outcome(&m, nid, &[Val::u64(lim)], 5000);
+            assert_eq!(got.result, Ok(vec![Val::u64(expected)]), "lv={lv:?} lim={lim}");
+            refines(&run_outcome(&orig, oid, &[Val::u64(lim)], 5000), &got).unwrap();
+        }
+    }
+
+    // 3. Pass-runner debug check (`util::pipe_fast_after_pass`): if a pass
+    //    marked `cfg_preserving` mutates a terminator without calling
+    //    `pipe_fast_mark_cfg_dirty()`, `pipe_fast_after_pass` panics immediately.
+    let mut m_bad = orig.clone();
+    let f_bad = m_bad.bodies[oid.index()].as_mut().unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = crate::util::pipe_fast_enter(f_bad, false);
+        let _ = crate::util::analyses_dom(f_bad);
+        crate::util::pipe_fast_before_pass(true, false);
+        let b1 = f_bad.layout[1];
+        let term = f_bad.terminator(b1).unwrap();
+        let b4 = f_bad.layout[4];
+        *f_bad.inst_mut(term) = InstData::Jump { dest: BlockCall { block: b4, args: ValueList::EMPTY } };
+        crate::util::pipe_fast_after_pass(f_bad, "synthetic_stale_cfg", true, true, false);
+    }));
+    assert!(caught.is_err(), "pipe_fast_after_pass must panic when a cfg_preserving pass mutates the CFG");
+
+    // 4. Nested `run_pass` inside a non-`cfg_preserving` outer pass (e.g. `ifconv`
+    //    mutating CFG then calling `run_pass("cfg_simplify")` which returns `false`):
+    //    `run_pass` must invalidate the outer pass's pre-mutation cached CFG so the
+    //    no-op sub-pass cannot promote stale `cached=true` into `fast=true`.
+    let mut m_nested = orig.clone();
+    let cx_nested = PassCtx { decls: &m_nested.decls, level: OptLevel::O3, attrs: None };
+    let f_nested = m_nested.bodies[oid.index()].as_mut().unwrap();
+    {
+        let _guard = crate::util::pipe_fast_enter(f_nested, false);
+        let _ = crate::util::analyses_dom(f_nested);
+        crate::util::pipe_fast_before_pass(false, false);
+        // Simulate outer non-`cfg_preserving` CFG edit followed by a no-op nested `run_pass`.
+        let b1 = f_nested.layout[1];
+        let term = f_nested.terminator(b1).unwrap();
+        let b4 = f_nested.layout[4];
+        *f_nested.inst_mut(term) = InstData::Jump { dest: BlockCall { block: b4, args: ValueList::EMPTY } };
+        let _ = crate::run_pass("dce", f_nested, &cx_nested);
+        // A subsequent `analyses_dom` inside the outer pass must see the NEW CFG, not the stale one.
+        let ana = crate::util::analyses_dom(f_nested);
+        assert_eq!(ana.cfg.succs(b1), &[b4], "nested run_pass must not leave stale CFG cached");
+    }
+}
