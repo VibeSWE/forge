@@ -855,6 +855,7 @@ fn ule_rel_run(f: &mut Function) -> bool {
         let mut out: Vec<RelFacts> = vec![RelFacts::default(); nb];
         for &b in &dt.rpo {
             let mut cur = RelFacts::default();
+            // Case 1: inherit facts from immediate dominator (`UleRelProp.dom_fact_preserved`).
             if let Some(idom) = dt.idom(b) {
                 cur = out[idom.index()].clone();
             }
@@ -869,9 +870,11 @@ fn ule_rel_run(f: &mut Function) -> bool {
                     expand_sub_edge_fact(f, preds[0], x, y, &mut cur);
                 }
             } else if preds.len() >= 2 {
-                // Loop header with a unique non-dominated entry predecessor `entry_p`:
-                // every execution reaching `b` must first traverse `entry_p -> b`, so
-                // loop-invariant branch guards on `entry_p -> b` hold throughout `b`.
+                // Case 2: loop header with a unique non-dominated entry predecessor `ep`:
+                // every execution reaching `b` must traverse `ep -> b` on its last visit
+                // to `ep`, so loop-invariant branch guards on `ep -> b` hold throughout `b`
+                // (`UleRelProp.single_ext_entry_edge_fact_preserved`,
+                // `UleRelProp.ssa_gfp_sound_with_dom_and_entry_facts`).
                 let mut ext_preds: SmallVec<[Block; 2]> = SmallVec::new();
                 for &p in preds {
                     if dt.is_reachable(p) && !dt.dominates(b, p) {

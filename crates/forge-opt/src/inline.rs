@@ -7056,6 +7056,14 @@ fn inline_call_ex(
         }
     }
     if !callee.ro_slice_loads.is_empty() {
+        let mut cloned_iblock = vec![Block::INVALID; f.insts.len() - first_clone];
+        for &nb in &blocks {
+            for &i in f.block_insts(nb) {
+                if let Some(off) = i.index().checked_sub(first_clone) {
+                    cloned_iblock[off] = nb;
+                }
+            }
+        }
         for &(p, l, elem) in &callee.ro_slice_loads {
             let p_unaliased = !matches!(callee.values[p.index()].def, ValueDef::Alias(_));
             let l_unaliased = !matches!(callee.values[l.index()].def, ValueDef::Alias(_));
@@ -7077,7 +7085,10 @@ fn inline_call_ex(
                     && np != nl
                     && let ValueDef::Result(nip, 0) = f.values[np.index()].def
                     && let ValueDef::Result(nil, 0) = f.values[nl.index()].def
-                    && blocks.iter().any(|&b| f.block_insts(b).contains(&nip) && f.block_insts(b).contains(&nil))
+                    && let Some(op) = nip.index().checked_sub(first_clone)
+                    && let Some(ol) = nil.index().checked_sub(first_clone)
+                    && cloned_iblock[op].is_valid()
+                    && cloned_iblock[op] == cloned_iblock[ol]
                     && !f.ro_slice_loads.contains(&(np, nl, elem))
                 {
                     f.ro_slice_loads.push((np, nl, elem));
