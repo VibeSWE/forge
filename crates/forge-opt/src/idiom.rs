@@ -972,13 +972,21 @@ enum AccStep {
     Const(u128),
 }
 
-/// True if `cond` with branch polarity `stay_is_then` tests `v != 0` (or `v >u 0`).
+/// True if a branch on `cond` with polarity `stay_is_then` tests `v != 0` (or `v >u 0`).
+/// `v` itself counts, because a branch asks whether its condition is nonzero.
+/// Under `band` that is not enough: see [`icmp_is_ne_zero`].
 fn cond_is_ne_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
-    let cond = f.resolve(cond);
-    let v = f.resolve(v);
-    if cond == v {
+    if f.resolve(cond) == f.resolve(v) {
         return stay_is_then;
     }
+    icmp_is_ne_zero(f, cond, stay_is_then, v)
+}
+
+/// True if `cond` is a comparison, so 0 or 1, that is `v != 0` for `stay_is_then`
+/// and `v == 0` otherwise.
+fn icmp_is_ne_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    let cond = f.resolve(cond);
+    let v = f.resolve(v);
     let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else {
         return false;
     };
@@ -1088,17 +1096,22 @@ fn cond_is_low_bit_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value)
 }
 
 /// True if `cond` with branch polarity `stay_is_then` tests `v != 0 && (v & 1) == 0`.
+///
+/// `a & b` is nonzero exactly when both are only if both are 0 or 1, so the
+/// `band` operands have to be comparisons (`ctzLoop_zero_safe_eq`): `v & (v & 1 == 0)`
+/// is 0 for every even `v` (`ctz_band_bare_word_counterexample`). `a | b` is zero
+/// exactly when both are, whatever their values (`bor_zero_iff`).
 fn cond_is_ne_zero_and_low_bit_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
     let cond = f.resolve(cond);
     let Some(&InstData::Binary { op, args: [a, b] }) = f.value_inst_data(cond) else {
         return false;
     };
     if stay_is_then && op == BinaryOp::Band {
-        (cond_is_ne_zero(f, a, true, v) && cond_is_low_bit_zero(f, b, true, v))
-            || (cond_is_ne_zero(f, b, true, v) && cond_is_low_bit_zero(f, a, true, v))
+        (icmp_is_ne_zero(f, a, true, v) && cond_is_low_bit_zero(f, b, true, v))
+            || (icmp_is_ne_zero(f, b, true, v) && cond_is_low_bit_zero(f, a, true, v))
     } else if !stay_is_then && op == BinaryOp::Bor {
-        (cond_is_ne_zero(f, a, false, v) && cond_is_low_bit_zero(f, b, false, v))
-            || (cond_is_ne_zero(f, b, false, v) && cond_is_low_bit_zero(f, a, false, v))
+        (icmp_is_ne_zero(f, a, false, v) && cond_is_low_bit_zero(f, b, false, v))
+            || (icmp_is_ne_zero(f, b, false, v) && cond_is_low_bit_zero(f, a, false, v))
     } else {
         false
     }

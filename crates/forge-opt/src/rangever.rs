@@ -41,9 +41,10 @@
 //!     `1 <= s <= MAX_EXIT_STEP`, guarded by the exact no-wrap condition
 //!     (`nowrap_spec`) and either weak start (`v0 <= bound` / `v0 >= bound`,
 //!     for strict unit-step headers) or trip-0 `Enter`;
-//! * every exit edge from a loop block other than the header goes to a
-//!   trap/panic exit (`Trap` or `noreturn` call), so early-exit search loops
-//!   (such as DFA state machines) are never cloned;
+//! * at most two exit edges from loop blocks other than the header go
+//!   anywhere but to a trap/panic exit (`Trap` or `noreturn` call). Such an
+//!   early exit (the match of a search loop or DFA) is cloned with the loop
+//!   and never dropped: only checks whose failing side traps are;
 //! * each check is a `brif` of an unsigned `x < len` (any of its four
 //!   spellings) in a block of the loop other than the header, whose failing
 //!   side leaves the loop, with `len` defined before it and `x` an affine

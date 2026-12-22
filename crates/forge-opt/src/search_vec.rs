@@ -181,6 +181,8 @@ struct SearchPlan {
     /// True when every external entry satisfies `init <=u end` (`Forward`) or
     /// `end <=u init` (`Reverse`), eliminating the preheader ordering guard.
     known_start_le_end: bool,
+    /// What the certificates of both loads assume, for `vec_pre` to test.
+    subslice_checks: SmallVec<[SubsliceCheck; 2]>,
     /// True when certified by an immutable local `ReadOnly` static (`DataDecl`)
     /// rather than a call-local `ro_slices` argument (controls `SCOPED` + `NOTRAP` flags).
     from_static_rodata: bool,
@@ -534,6 +536,83 @@ enum PtrElemCount {
     Const(u128),
 }
 
+/// `k <=u m` for a subslice `[k, m)` of a slice parameter.
+type SubsliceCheck = (PtrElemCount, Value);
+
+/// What [`certify_footprint`] says about the elements a loop reads.
+struct Footprint {
+    /// Every external entry satisfies `init <=u end` (`Forward`) or
+    /// `end <=u init` (`Reverse`).
+    ordered: bool,
+    /// The object is a local `ReadOnly` static, not a slice parameter.
+    static_rodata: bool,
+    /// What the certificate takes for granted and the vector preheader has to
+    /// test. The loop does not say that `k <=u m`: when it is false the count
+    /// `m - k` wraps, or `ptr + k * E` lies before the slice, and the scalar
+    /// loop is still fine if it leaves on a match inside the slice.
+    checks: SmallVec<[SubsliceCheck; 2]>,
+}
+
+impl Footprint {
+    fn whole(ordered: bool, static_rodata: bool) -> Option<Self> {
+        Some(Self { ordered, static_rodata, checks: SmallVec::new() })
+    }
+    fn subslice(checks: SmallVec<[SubsliceCheck; 2]>) -> Option<Self> {
+        Some(Self { ordered: false, static_rodata: false, checks })
+    }
+}
+
+fn add_check(checks: &mut SmallVec<[SubsliceCheck; 2]>, check: SubsliceCheck) {
+    if !checks.contains(&check) {
+        checks.push(check);
+    }
+}
+
+/// Whether the preheader of `header` can compute `checks`. An operand of one
+/// of several external initial values need not reach it.
+fn checks_available(f: &Function, iblock: &[Block], dt: &forge_ir::analysis::DomTree, header: Block, checks: &[SubsliceCheck]) -> bool {
+    let ptr_ty = f.ptr_ty();
+    let available = |v: Value| {
+        let def = match f.value_def(v) {
+            ValueDef::Param(b, _) => b,
+            ValueDef::Result(i, _) => iblock[i.index()],
+            ValueDef::Alias(_) => return false,
+        };
+        f.value_type(v) == ptr_ty && def != Block::INVALID && def != header && dt.dominates(def, header)
+    };
+    checks.iter().all(|&(k, m)| available(f.resolve(m)) && !matches!(k, PtrElemCount::Dyn(k) if !available(f.resolve(k))))
+}
+
+/// Computes the conjunction of `guard` and `checks` in `blk`.
+fn emit_subslice_checks(f: &mut Function, blk: Block, checks: &[SubsliceCheck], mut guard: Option<Value>, loc_from: Inst) -> Option<Value> {
+    let ptr_ty = f.ptr_ty();
+    for &(k, m) in checks {
+        let k = match k {
+            PtrElemCount::Dyn(k) => f.resolve(k),
+            PtrElemCount::Const(k) => {
+                let (ci, cv) = make_const(f, ptr_ty, k).unwrap();
+                f.copy_loc(loc_from, ci);
+                f.append_inst(blk, ci);
+                cv
+            }
+        };
+        let m = f.resolve(m);
+        let (ci, ok) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [k, m] }, Type::I8);
+        f.copy_loc(loc_from, ci);
+        f.append_inst(blk, ci);
+        guard = Some(match guard {
+            None => ok,
+            Some(prev) => {
+                let (bi, both) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [prev, ok] }, Type::I8);
+                f.copy_loc(loc_from, bi);
+                f.append_inst(blk, bi);
+                both
+            }
+        });
+    }
+    guard
+}
+
 /// Extracts `count` from `end_val == ptr_base + count * elem_bytes` (unwrapping `NonNull`).
 fn extract_ptr_elem_count(f: &Function, ptr_base: Value, elem_bytes: u32, end_val: Value) -> Option<PtrElemCount> {
     let ptr_base = strip_nonnull(f, ptr_base);
@@ -577,54 +656,56 @@ fn extract_ptr_elem_count(f: &Function, ptr_base: Value, elem_bytes: u32, end_va
     }
 }
 
-/// Checks if `end_val == ptr_base + c * elem_bytes` where `c <=u len_val` (Lean Wave 28 T1–T2).
-fn match_ptr_end(f: &Function, ptr_base: Value, len_val: Value, elem_bytes: u32, end_val: Value) -> bool {
+/// `c` when `end_val == ptr_base + c * elem_bytes` and `c <=u len_val` (Lean Wave 28 T1–T2).
+fn match_ptr_end(f: &Function, ptr_base: Value, len_val: Value, elem_bytes: u32, end_val: Value) -> Option<Value> {
     match extract_ptr_elem_count(f, ptr_base, elem_bytes, end_val) {
-        Some(PtrElemCount::Dyn(c)) => proved_ule_val(f, c, len_val, 0),
-        _ => false,
+        Some(PtrElemCount::Dyn(c)) if proved_ule_val(f, c, len_val, 0) => Some(c),
+        _ => None,
     }
 }
 
-/// Proves `val <=u len_v - k` for a subslice `&s[k..]` / `&s[k..m]` (`k <= len_v`),
-/// matching `m - k` (or `m + (-k)` for constant `k`) with `m <=u len_v`, or
-/// `Umin`/`Select`-umin over such values (`subslice_simd_reads_in_backing`).
-fn proved_ule_sub(f: &Function, val: Value, len_v: Value, k: PtrElemCount, depth: u8) -> bool {
+/// For a subslice `&s[k..m]` of a slice with `len_v` elements: matches `m - k`
+/// (or `m + (-k)` for constant `k`) with `m <=u len_v`, or `Umin`/`Select`-umin
+/// over such a value, and returns `m`. Then `k <=u m` implies
+/// `val <=u m - k <=u len_v - k` without wrapping; if `k >u m`, `val` can be
+/// almost the whole address space. The caller has to test `k <=u m`
+/// (`subslice_simd_reads_in_backing`, `subslice_wrapped_count_counterexample`).
+fn match_subslice_count(f: &Function, val: Value, len_v: Value, k: PtrElemCount, depth: u8) -> Option<Value> {
     if depth >= 4 {
-        return false;
+        return None;
     }
     let val = strip_nonnull(f, val);
-    let Some(inst) = f.value_inst(val) else { return false };
-    match *f.inst(inst) {
+    let either = |a: Value, b: Value| {
+        match_subslice_count(f, a, len_v, k, depth + 1).or_else(|| match_subslice_count(f, b, len_v, k, depth + 1))
+    };
+    match *f.inst(f.value_inst(val)?) {
         InstData::Binary { op: BinaryOp::Isub, args: [m, sub_k] } => {
             let sub_k = f.resolve(sub_k);
             let k_matches = match k {
                 PtrElemCount::Dyn(kv) => strip_nonnull(f, sub_k) == strip_nonnull(f, kv),
                 PtrElemCount::Const(kc) => iconst_of(f, sub_k).is_some_and(|(_, c)| c == kc),
             };
-            k_matches && proved_ule_val(f, m, len_v, 0)
+            (k_matches && proved_ule_val(f, m, len_v, 0)).then(|| f.resolve(m))
         }
         InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
-            let PtrElemCount::Const(kc) = k else { return false };
-            let ty = f.value_type(val);
-            let neg_k = util::mask(ty, kc.wrapping_neg());
+            let PtrElemCount::Const(kc) = k else { return None };
+            let neg_k = util::mask(f.value_type(val), kc.wrapping_neg());
             let (a, b) = (f.resolve(a), f.resolve(b));
-            (iconst_of(f, b).is_some_and(|(_, c)| c == neg_k) && proved_ule_val(f, a, len_v, 0))
-                || (iconst_of(f, a).is_some_and(|(_, c)| c == neg_k) && proved_ule_val(f, b, len_v, 0))
+            [(a, b), (b, a)]
+                .into_iter()
+                .find(|&(m, c)| iconst_of(f, c).is_some_and(|(_, c)| c == neg_k) && proved_ule_val(f, m, len_v, 0))
+                .map(|(m, _)| m)
         }
-        InstData::Binary { op: BinaryOp::Umin, args: [a, b] } => {
-            proved_ule_sub(f, a, len_v, k, depth + 1) || proved_ule_sub(f, b, len_v, k, depth + 1)
-        }
+        InstData::Binary { op: BinaryOp::Umin, args: [a, b] } => either(a, b),
         InstData::Select { cond, args: [t_val, f_val] } => {
-            let Some(cinst) = f.value_inst(f.resolve(cond)) else { return false };
-            let InstData::Icmp { cc, args: [ca, cb] } = *f.inst(cinst) else { return false };
+            let InstData::Icmp { cc, args: [ca, cb] } = *f.inst(f.value_inst(f.resolve(cond))?) else { return None };
             let (ca, cb) = (strip_nonnull(f, ca), strip_nonnull(f, cb));
             let (tv, fv) = (strip_nonnull(f, t_val), strip_nonnull(f, f_val));
             let is_umin = (matches!(cc, IntCC::Ult | IntCC::Ule) && tv == ca && fv == cb)
                 || (matches!(cc, IntCC::Ugt | IntCC::Uge) && tv == cb && fv == ca);
-            is_umin
-                && (proved_ule_sub(f, ca, len_v, k, depth + 1) || proved_ule_sub(f, cb, len_v, k, depth + 1))
+            if is_umin { either(ca, cb) } else { None }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -795,7 +876,8 @@ fn match_any_ptr_stride_congruent(f: &Function, ptr_base: Value, elem_bytes: u32
 /// or `[0 .. start)` / `[lo .. ptr_init)` (`Reverse`) stay strictly within an immutable,
 /// initialized, non-trapping object (Lean Wave 26 T1–T4, Wave 27 T1–T2).
 ///
-/// Returns `Some((known_ordered, from_static_rodata))` on certification.
+/// A subslice certificate holds only where the returned
+/// [`Footprint::checks`] do.
 fn certify_footprint(
     f: &Function,
     decls: &ModuleDecls,
@@ -804,7 +886,7 @@ fn certify_footprint(
     ext_inits: &[Value],
     end_val: Option<Value>,
     elem_bytes: u32,
-) -> Option<(bool, bool)> {
+) -> Option<Footprint> {
     let entry = f.entry_block()?;
     let entry_params = f.block_params(entry);
     let end_val_resolved = end_val.map(|v| f.resolve(v));
@@ -814,8 +896,8 @@ fn certify_footprint(
         (Direction::Forward, IvKind::Index { base }) => {
             let end_val = end_val_resolved?;
             // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with `end_val <=u len_v`
-            // (Lean W28 T1–T2) or subslice `base == ptr_v + k * elem_bytes` with `end_val <=u len_v - k`
-            // (`subslice_simd_reads_in_backing`, `known_start_le_end = false` when `k != 0`).
+            // (Lean W28 T1–T2) or subslice `base == ptr_v + k * elem_bytes` with `end_val <=u m - k` and
+            // `m <=u len_v` (`subslice_simd_reads_in_backing`; `vec_pre` tests `k <=u m` and the order).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
@@ -824,12 +906,12 @@ fn certify_footprint(
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if base == ptr_v && proved_ule_val(f, end_val, len_v, 0) {
                     let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                    return Some((all_zero, false));
+                    return Footprint::whole(all_zero, false);
                 }
-                if let Some(k_cnt) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
-                    && proved_ule_sub(f, end_val, len_v, k_cnt, 0)
+                if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
+                    && let Some(m) = match_subslice_count(f, end_val, len_v, k, 0)
                 {
-                    return Some((false, false));
+                    return Footprint::subslice(smallvec::smallvec![(k, m)]);
                 }
             }
             // Certificate B: local non-interposable `ReadOnly` `DataDecl` (zero relocs) + constant bound.
@@ -845,7 +927,7 @@ fn certify_footprint(
                     let end_off = (offset as u128).checked_add(total)?;
                     if end_off <= d.bytes.len() as u128 && total <= max_bytes {
                         let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                        return Some((all_zero, true));
+                        return Footprint::whole(all_zero, true);
                     }
                 }
             }
@@ -854,34 +936,36 @@ fn certify_footprint(
         (Direction::Forward, IvKind::Pointer) => {
             let end_val = end_val_resolved?;
             // Certificate A: `Function::ro_slices` with every external init == `ptr_v`
-            // (or subslice `ptr_v + k * elem_bytes`, setting `known_start_le_end = false`
-            // so `vec_pre` guards `pre_iv <=u end_val`) and `end_val` within `[ptr_v .. ptr_v + len_v * E]`.
+            // (or subslice `ptr_v + k * elem_bytes`, for which `vec_pre` tests `k <=u m` and
+            // `pre_iv <=u end_val`) and `end_val` within `[ptr_v .. ptr_v + len_v * E]`.
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
                 }
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
-                let all_base = ext_inits.iter().all(|&v| strip_nonnull(f, v) == ptr_v);
-                if all_base && match_ptr_end(f, ptr_v, len_v, elem_bytes, end_val) {
-                    return Some((true, false));
-                }
-                if !ext_inits.is_empty()
-                    && ext_inits.iter().all(|&v| {
-                        strip_nonnull(f, v) == ptr_v || extract_ptr_elem_count(f, ptr_v, elem_bytes, v).is_some()
-                    })
-                    && match_ptr_end(f, ptr_v, len_v, elem_bytes, end_val)
-                {
-                    return Some((false, false));
+                if let Some(m) = match_ptr_end(f, ptr_v, len_v, elem_bytes, end_val) {
+                    if ext_inits.iter().all(|&v| strip_nonnull(f, v) == ptr_v) {
+                        return Footprint::whole(true, false);
+                    }
+                    let mut checks = SmallVec::new();
+                    if ext_inits.iter().all(|&v| {
+                        strip_nonnull(f, v) == ptr_v
+                            || extract_ptr_elem_count(f, ptr_v, elem_bytes, v)
+                                .map(|k| add_check(&mut checks, (k, m)))
+                                .is_some()
+                    }) {
+                        return Footprint::subslice(checks);
+                    }
                 }
                 if let Some(&first_init) = ext_inits.first() {
                     let p0 = strip_nonnull(f, first_init);
                     if ext_inits.iter().all(|&v| strip_nonnull(f, v) == p0)
-                        && let Some(k_cnt) = extract_ptr_elem_count(f, ptr_v, elem_bytes, p0)
+                        && let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, p0)
                         && let Some(PtrElemCount::Dyn(sub_len)) = extract_ptr_elem_count(f, p0, elem_bytes, end_val)
-                        && proved_ule_sub(f, sub_len, len_v, k_cnt, 0)
+                        && let Some(m) = match_subslice_count(f, sub_len, len_v, k, 0)
                     {
-                        return Some((false, false));
+                        return Footprint::subslice(smallvec::smallvec![(k, m)]);
                     }
                 }
             }
@@ -909,7 +993,7 @@ fn certify_footprint(
                                 && end_off <= d.bytes.len() as u128
                                 && total <= max_bytes
                             {
-                                return Some((true, true));
+                                return Footprint::whole(true, true);
                             }
                         }
                     }
@@ -922,7 +1006,7 @@ fn certify_footprint(
             // and descends down to `end_val` (`0` or non-zero subslice lower bound `lo`).
             let end_is_zero = end_val_resolved.is_none_or(|ev| is_const_zero(f, ev));
             // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with all inits `<=u len_v`
-            // (or subslice `base == ptr_v + k * elem_bytes` with all inits `<=u len_v - k`).
+            // (or subslice `base == ptr_v + k * elem_bytes` with all inits `<=u m - k`, `m <=u len_v`).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
@@ -930,12 +1014,15 @@ fn certify_footprint(
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if base == ptr_v && ext_inits.iter().all(|&v| proved_ule_val(f, v, len_v, 0)) {
-                    return Some((end_is_zero, false));
+                    return Footprint::whole(end_is_zero, false);
                 }
-                if let Some(k_cnt) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
-                    && ext_inits.iter().all(|&v| proved_ule_sub(f, v, len_v, k_cnt, 0))
+                let mut checks = SmallVec::new();
+                if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
+                    && ext_inits.iter().all(|&v| {
+                        match_subslice_count(f, v, len_v, k, 0).map(|m| add_check(&mut checks, (k, m))).is_some()
+                    })
                 {
-                    return Some((false, false));
+                    return Footprint::subslice(checks);
                 }
             }
             if !end_is_zero {
@@ -954,7 +1041,7 @@ fn certify_footprint(
                         })
                     });
                     if all_ok {
-                        return Some((true, true));
+                        return Footprint::whole(true, true);
                     }
                 }
             }
@@ -973,20 +1060,25 @@ fn certify_footprint(
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if lo_clean == ptr_v
-                    && ext_inits.iter().all(|&v| match_ptr_end(f, ptr_v, len_v, elem_bytes, v))
+                    && ext_inits.iter().all(|&v| match_ptr_end(f, ptr_v, len_v, elem_bytes, v).is_some())
                 {
-                    return Some((true, false));
+                    return Footprint::whole(true, false);
                 }
-                if let Some(k_cnt) = extract_ptr_elem_count(f, ptr_v, elem_bytes, lo_clean)
+                // Here `k` alone decides where the reads stop, whatever proves
+                // the init: a wrapped `k * E` puts `lo` before the slice.
+                let mut checks = SmallVec::new();
+                if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, lo_clean)
                     && ext_inits.iter().all(|&init| {
                         match_ptr_end(f, ptr_v, len_v, elem_bytes, init)
-                            || matches!(
-                                extract_ptr_elem_count(f, lo_clean, elem_bytes, init),
-                                Some(PtrElemCount::Dyn(sub_len)) if proved_ule_sub(f, sub_len, len_v, k_cnt, 0)
-                            )
+                            .or_else(|| match extract_ptr_elem_count(f, lo_clean, elem_bytes, init) {
+                                Some(PtrElemCount::Dyn(sub_len)) => match_subslice_count(f, sub_len, len_v, k, 0),
+                                _ => None,
+                            })
+                            .map(|m| add_check(&mut checks, (k, m)))
+                            .is_some()
                     })
                 {
-                    return Some((false, false));
+                    return Footprint::subslice(checks);
                 }
             }
             // Certificate B: local `ReadOnly` `DataDecl` with `lo == sym` and every init `== sym + N * elem`.
@@ -1013,7 +1105,7 @@ fn certify_footprint(
                         })
                     });
                     if all_ok {
-                        return Some((true, true));
+                        return Footprint::whole(true, true);
                     }
                 }
             }
@@ -1667,7 +1759,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             .iter()
             .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
             .collect();
-        let Some((known_start_le_end, from_static_rodata)) =
+        let Some(Footprint { ordered: known_start_le_end, static_rodata: from_static_rodata, checks: mut subslice_checks }) =
             certify_footprint(f, cx.decls, dir, iv_kind, &ext_inits, end_val, elem_bytes)
         else {
             continue;
@@ -1687,17 +1779,18 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                     let Some(base2) = match_index_addr(f, &iblock, &lp.blocks, addr_iv, elem_bytes, addr2) else {
                         continue;
                     };
-                    let Some((_known2, static2)) =
+                    let Some(cert2) =
                         certify_footprint(f, cx.decls, dir, IvKind::Index { base: base2 }, &ext_inits, end_val, elem_bytes)
                     else {
                         continue;
                     };
+                    cert2.checks.iter().for_each(|&c| add_check(&mut subslice_checks, c));
                     Some(SecondLoad {
                         inst: i2,
                         val: val2,
                         flags: flags2,
                         index_base: Some(base2),
-                        cert_static_rodata: Some(static2),
+                        cert_static_rodata: Some(cert2.static_rodata),
                     })
                 }
                 IvKind::Pointer => {
@@ -1768,6 +1861,9 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
         } else {
             None
         };
+        if !checks_available(f, &iblock, dt, header, &subslice_checks) {
+            continue;
+        }
 
         // Match pure vectorizable predicate tree (single block, OR-chain, or AND-chain).
         let mc = PredMatchCtx {
@@ -1904,6 +2000,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             iv_step,
             end_val,
             known_start_le_end,
+            subslice_checks,
             from_static_rodata,
             comp,
             load_inst,
@@ -2919,13 +3016,11 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
     f.append_inst(vec_hit, jmp_hit);
 
     // Finish `vec_pre` terminator: if `known_start_le_end` is false (or `BodyLatch`
-    // where entry needs strict ordering), guard before entering `vec_hdr`.
+    // where entry needs strict ordering), guard before entering `vec_hdr`. A
+    // subslice certificate also needs its `k <=u m`.
     let pre_list = f.make_list(&pre_params);
-    if plan.known_start_le_end && plan.shape_kind != LoopShape::BodyLatch {
-        let jmp_pre = f.make_inst(InstData::Jump { dest: BlockCall { block: vec_hdr, args: pre_list } }, &[]);
-        f.copy_loc(loc_from, jmp_pre);
-        f.append_inst(vec_pre, jmp_pre);
-    } else {
+    let mut pre_guard: Option<Value> = None;
+    if !plan.known_start_le_end || plan.shape_kind == LoopShape::BodyLatch {
         let cc = match (plan.dir, plan.shape_kind == LoopShape::BodyLatch) {
             (Direction::Forward, true) => IntCC::Ult,
             (Direction::Forward, false) => IntCC::Ule,
@@ -2935,17 +3030,20 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         let (gi, gv) = make1(f, InstData::Icmp { cc, args: [pre_iv, end_val_pre] }, Type::I8);
         f.copy_loc(loc_from, gi);
         f.append_inst(vec_pre, gi);
-        let br_pre = f.make_inst(
-            InstData::Brif {
-                cond: gv,
-                then_dest: BlockCall { block: vec_hdr, args: pre_list },
-                else_dest: BlockCall { block: plan.header, args: pre_list },
-            },
-            &[],
-        );
-        f.copy_loc(loc_from, br_pre);
-        f.append_inst(vec_pre, br_pre);
+        pre_guard = Some(gv);
     }
+    pre_guard = emit_subslice_checks(f, vec_pre, &plan.subslice_checks, pre_guard, loc_from);
+    let pre_term = match pre_guard {
+        None => InstData::Jump { dest: BlockCall { block: vec_hdr, args: pre_list } },
+        Some(cond) => InstData::Brif {
+            cond,
+            then_dest: BlockCall { block: vec_hdr, args: pre_list },
+            else_dest: BlockCall { block: plan.header, args: pre_list },
+        },
+    };
+    let pre_term = f.make_inst(pre_term, &[]);
+    f.copy_loc(loc_from, pre_term);
+    f.append_inst(vec_pre, pre_term);
 
     // Splice new blocks into `f.layout` right before `plan.header` (keeping the
     // entry block at index 0 untouched).
@@ -3012,6 +3110,8 @@ struct CountPlan {
     /// Optional companion pointer IV `(param_idx, param_val, next_val)` for 2-input pointer count (Wave 28.1).
     comp_ptr: Option<(usize, Value, Value)>,
     known_start_le_end: bool,
+    /// What the certificates of both loads assume, for `vec_pre` to test.
+    subslice_checks: SmallVec<[SubsliceCheck; 2]>,
     /// `None` = uncertified full-traversal (keep original `load_flags.widened()`);
     /// `Some(false)` = `ro_slices` (`READONLY | SCOPED`, no `NOTRAP`);
     /// `Some(true)` = local static `ReadOnly` (`READONLY | NOTRAP`).
@@ -3734,9 +3834,14 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             .iter()
             .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
             .collect();
-        let cert = certify_footprint(f, cx.decls, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes);
+        let cert = certify_footprint(f, cx.decls, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes)
+            .filter(|c| checks_available(f, &iblock, dt, header, &c.checks));
+        let mut subslice_checks = SmallVec::new();
         let (known_start_le_end, cert_static_rodata) = match cert {
-            Some((known, is_static)) => (known, Some(is_static)),
+            Some(c) => {
+                subslice_checks = c.checks;
+                (c.ordered, Some(c.static_rodata))
+            }
             None => {
                 if iv_kind == IvKind::Pointer
                     && !ext_inits
@@ -3769,7 +3874,11 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         Some(end_val),
                         elem_bytes,
                     )
-                    .map(|(_, is_static)| is_static);
+                    .filter(|c| checks_available(f, &iblock, dt, header, &c.checks))
+                    .map(|c| {
+                        c.checks.iter().for_each(|&c| add_check(&mut subslice_checks, c));
+                        c.static_rodata
+                    });
                     if !uncond_b && cert_b.is_none() {
                         continue;
                     }
@@ -3951,6 +4060,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             acc_ty,
             comp_ptr,
             known_start_le_end,
+            subslice_checks,
             cert_static_rodata,
             load_inst,
             load_ty,
@@ -4266,6 +4376,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         f.append_inst(vec_pre, gi);
         pre_guard = Some(gv);
     }
+    pre_guard = emit_subslice_checks(f, vec_pre, &plan.subslice_checks, pre_guard, loc_from);
     let emit_index_nonwrap = |f: &mut Function, base: Value, pre_guard: &mut Option<Value>| {
         let max_ptr: u128 = if f.ptr_32 { u32::MAX as u128 } else { u64::MAX as u128 };
         let (mi, mv) = make_const(f, ptr_ty, max_ptr).unwrap();

@@ -655,6 +655,10 @@ fn cond_proves_rel(
     };
     let eff = if is_then { cc } else { cc.inverse() };
     let (a, b) = (f.resolve(a), f.resolve(b));
+    // Constants are matched by value below: `256` as an `i64` is not `0` as an `i8`.
+    if f.value_type(a) != ty {
+        return false;
+    }
     let matches_rhs = |v: Value| match rhs {
         InvVal::Val(rv) => v == rv,
         InvVal::Const(c) => iconst_of(f, v).is_some_and(|(_, vc)| mask(ty, vc) == c),
@@ -1456,6 +1460,33 @@ mod tests {
     use super::*;
     use crate::OptLevel;
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    /// The guard and the loop have to compare in the same type: `0 <u 256` as
+    /// `i64` says nothing about `0 <u 0`, which is what is left of it in `i8`.
+    #[test]
+    fn guard_in_another_type_proves_nothing_about_the_loop() {
+        let m = parse_module(
+            r#"
+func @f() -> i8, i8 export {
+block0:
+  z = iconst.i8 0
+  z64 = iconst.i64 0
+  k = iconst.i64 256
+  other = icmp ult z64, k
+  one = iconst.i8 1
+  same = icmp ult z, one
+  return other, same
+}
+"#,
+        )
+        .unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let named = |n: usize| f.first_result(f.block_insts(f.layout[0])[n]);
+        let (zero, other, same) = (named(0), named(3), named(5));
+        let proves = |cond, bound| cond_proves_rel(f, cond, true, zero, InvVal::Const(bound), Type::I8, GuardRel::Ult);
+        assert!(!proves(other, 0));
+        assert!(proves(same, 1) && !proves(same, 0));
+    }
 
     #[test]
     fn eliminates_empty_counting_loop_and_keeps_possibly_infinite_ones() {

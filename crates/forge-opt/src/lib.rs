@@ -1923,6 +1923,9 @@ mod tests;
 mod tests_ir;
 
 #[cfg(test)]
+mod tests_loops;
+
+#[cfg(test)]
 mod tests_vec;
 
 #[cfg(test)]
