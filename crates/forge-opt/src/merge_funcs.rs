@@ -170,6 +170,7 @@ fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
         && f.ro_slices == g.ro_slices
+        && f.ro_slice_loads == g.ro_slice_loads
 }
 
 /// Deterministic DFS preorder of `f`'s blocks starting from `entry_block()`,
@@ -339,6 +340,7 @@ fn coarse_pgo_fingerprint(
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
         f.ro_slices.hash(&mut h);
+        f.ro_slice_loads.len().hash(&mut h);
     }
     f.layout.len().hash(&mut h);
     let mut total_params = 0usize;
@@ -465,6 +467,7 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
         f.ro_slices.hash(&mut h);
+        f.ro_slice_loads.hash(&mut h);
     }
     f.pool.hash(&mut h);
     f.insts.len().hash(&mut h);
@@ -1508,6 +1511,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         body.noalias_args.clear();
         body.deref_args.clear();
         body.ro_slices.clear();
+        body.ro_slice_loads.clear();
         body.name = format!("forge.shared.{}", rep.0);
         while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
             body.name.push('_');
@@ -2689,6 +2693,7 @@ fn prepare_parameterized(
     body.noalias_args.clear();
     body.deref_args.clear();
     body.ro_slices.clear();
+    body.ro_slice_loads.clear();
     body.name = format!("forge.param.{}", rep.0);
     while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
         body.name.push('_');

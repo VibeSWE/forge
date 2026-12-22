@@ -1,4 +1,4 @@
-//! Compact binary codec for Forge IR (`forge-lto 7` sidecars, module digests,
+//! Compact binary codec for Forge IR (`forge-lto 8` / `forge-lto 7` sidecars, module digests,
 //! and `FunctionCache`).
 //!
 //! Uses a 1-byte-fast-path prefix varint (`0..250` in 1 byte, `251` + u16,
@@ -1575,6 +1575,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         || !f.noalias_args.is_empty()
         || !f.deref_args.is_empty()
         || !f.ro_slices.is_empty()
+        || !f.ro_slice_loads.is_empty()
         || !f.emit_order.is_empty()
         || !f.locs.is_empty()
         || f.heap_promoted != 0;
@@ -1586,7 +1587,13 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
     debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
     let has_ro_slices = !f.ro_slices.is_empty();
-    w.u8((f.opt_cap & 0x03) | ((has_ro_slices as u8) << 2) | ((f.opt_size.bits() & 0x03) << 4));
+    let has_ro_slice_loads = !f.ro_slice_loads.is_empty();
+    w.u8(
+        (f.opt_cap & 0x03)
+            | ((has_ro_slices as u8) << 2)
+            | ((has_ro_slice_loads as u8) << 3)
+            | ((f.opt_size.bits() & 0x03) << 4),
+    );
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1745,6 +1752,14 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
                 w.varu32(e);
             }
         }
+        if has_ro_slice_loads {
+            w.len(f.ro_slice_loads.len());
+            for &(p, l, e) in &f.ro_slice_loads {
+                w.varu32(p.0);
+                w.varu32(l.0);
+                w.varu32(e);
+            }
+        }
     }
 }
 
@@ -1772,13 +1787,17 @@ pub(crate) fn read_function(
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
     let opt_byte = r.u8()?;
-    if (opt_byte & !0x37) != 0 {
-        return Err(invalid());
+    if (opt_byte & !0x3F) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Forge IR wire data (built by a newer forge)",
+        ));
     }
     let opt_cap = opt_byte & 0x03;
     let has_ro_slices = (opt_byte & 0x04) != 0;
+    let has_ro_slice_loads = (opt_byte & 0x08) != 0;
     let opt_size = crate::OptSize::from_bits((opt_byte >> 4) & 0x03).ok_or_else(invalid)?;
-    if has_ro_slices && !has_tail {
+    if (has_ro_slices || has_ro_slice_loads) && !has_tail {
         return Err(invalid());
     }
 
@@ -1893,7 +1912,7 @@ pub(crate) fn read_function(
         prev_b = id.wrapping_add(1);
     }
 
-    let (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, ro_slices, emit_order, locs) =
+    let (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, ro_slices, ro_slice_loads, emit_order, locs) =
         if has_tail {
             let heap_promoted = r.varu32()?;
 
@@ -1962,9 +1981,18 @@ pub(crate) fn read_function(
             } else {
                 Vec::new()
             };
-            (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, ro_slices, emit_order, locs)
+            let ro_slice_loads = if has_ro_slice_loads {
+                let (n_rsl, mut rsl) = r.vec(3)?;
+                for _ in 0..n_rsl {
+                    rsl.push((Value(r.varu32()?), Value(r.varu32()?), r.varu32()?));
+                }
+                rsl
+            } else {
+                Vec::new()
+            };
+            (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, ro_slices, ro_slice_loads, emit_order, locs)
         } else {
-            (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
     Ok((
@@ -1987,6 +2015,7 @@ pub(crate) fn read_function(
             noalias_args,
             deref_args,
             ro_slices,
+            ro_slice_loads,
             emit_order,
             heap_promoted,
             opt_cap,
