@@ -776,6 +776,20 @@ pub struct ModuleDecls {
     /// `unreachable`): a `switch` whose default only is that trap need not
     /// test for it. When false (the default) the trap is reached.
     pub unreachable_traps: bool,
+    /// The crate may not call the C memory routines it did not call itself
+    /// (`#![no_builtins]`, and `compiler_builtins`, which defines them): no
+    /// pass turns a loop or stores into a `memcpy`, `memmove` or `memset`
+    /// ([`InstData::MemOp`](crate::InstData::MemOp)), where the routine may
+    /// be the function being optimized or call into it. When false (the
+    /// default) they may.
+    ///
+    /// Also set for a module of an ordinary crate that holds code of such a
+    /// crate (a generic it instantiates, a function rustc inlined). A
+    /// `no_builtins` library never enters LTO, but such a module does, and so
+    /// does a `no_builtins` executable: a merged module has the flag when any
+    /// of its parts has it.
+    #[serde(skip)]
+    pub no_builtins: bool,
     /// Floating-point `fadd` and `fmul` may commute their operands even when
     /// both could be NaN (Rust RFC 3514 leaves arithmetic NaN sign and
     /// payload unspecified). When false (the default), strict IEEE-754
@@ -1300,6 +1314,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         out.decls.unwind |= decls.unwind;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
+        out.decls.no_builtins |= decls.no_builtins;
         // Function declarations: moved into the result, not copied (a
         // whole program is half a million of them, most seen first here).
         let funcs = std::mem::take(&mut decls.funcs);

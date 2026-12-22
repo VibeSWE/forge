@@ -14120,6 +14120,9 @@ block5:
 "#;
     let m = passes(src, &["append_copy"]);
     assert_has(&text(&m, "copy"), "memmove");
+    // `no_builtins` (`ModuleDecls::no_builtins`): no `memmove` call.
+    let kept = passes(&format!("no_builtins\n{src}"), &["append_copy"]);
+    assert!(!text(&kept, "copy").contains("memmove") && !text(&kept, "copy").contains("memcpy"), "{}", text(&kept, "copy"));
     let mut runs = vec![];
     for dst in [0, 1, 8] {
         for (available, count, cap) in [(8, 0, 8), (8, 8, 8), (5, 8, 8), (8, 8, 3)] {

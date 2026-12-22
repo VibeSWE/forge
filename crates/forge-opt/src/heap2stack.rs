@@ -1325,8 +1325,9 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         {
             return false;
         }
-        // Zeroed allocations need valid pointer-sized `MemOp::Set` operands.
-        if group.iter().any(|g| g.4) && ty != ptr_ty {
+        // Zeroed allocations need valid pointer-sized `MemOp::Set` operands,
+        // and the `memset` is a call a `no_builtins` crate may not make.
+        if group.iter().any(|g| g.4) && (ty != ptr_ty || decls.no_builtins) {
             return false;
         }
         slot_size = size;
@@ -1514,6 +1515,11 @@ block0(v0: i64):
         assert!(has_memset, "promoted __rust_alloc_zeroed must emit MemOp::Set");
         let has_call = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Call { .. }));
         assert!(!has_call, "heap alloc/dealloc calls should be eliminated");
+        // `no_builtins` (`ModuleDecls::no_builtins`): the zeroing would be a
+        // `memset` call the crate may not make; the allocation stays.
+        let (m, changed) = run_h2s(&format!("no_builtins\n{src}"), "f");
+        let f = body_of(&m, "f");
+        assert!(!changed && !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { .. })), "{f}");
     }
 
     #[test]

@@ -717,6 +717,9 @@ fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
     m.decls.commute_float_nans = true;
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("commute_float_nans"));
     let mut m = parse_module(source).unwrap();
+    m.decls.no_builtins = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("no_builtins"));
+    let mut m = parse_module(source).unwrap();
     m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
     for (feature, name, _) in crate::WasmFeatures::ALL {
@@ -953,6 +956,29 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     // Body cache digest distinguishes strict vs RFC 3514 NaN commutativity.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&strict));
+}
+
+/// `#![no_builtins]` (and `compiler_builtins`): no pass may make a call of
+/// `memcpy`/`memset` there, so the flag survives every form of a module and
+/// keys cached bodies; a merge with such a module is one.
+#[test]
+fn no_builtins_roundtrips_through_text_wire_merge_and_cache() {
+    assert!(!crate::ModuleDecls::default().no_builtins);
+    let body = "func @f() export {\nblock0:\n  return\n}\n";
+    let m = parse_module(&format!("no_builtins\n{body}")).unwrap();
+    let plain = parse_module(body).unwrap();
+    assert!(m.decls.no_builtins && !plain.decls.no_builtins);
+    assert!(module_to_string(&m).contains("no_builtins\n"));
+    assert!(parse_module(&module_to_string(&m)).unwrap().decls.no_builtins);
+    for (module, want) in [(&m, true), (&plain, false)] {
+        let payload = crate::sidecar::encode_wire_module(module).unwrap();
+        assert_eq!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.no_builtins, want);
+    }
+    let other = parse_module("func @g() export {\nblock0:\n  return\n}\n").unwrap();
+    assert!(crate::try_merge_modules(vec![other.clone(), m.clone()]).unwrap().decls.no_builtins);
+    assert!(!crate::try_merge_modules(vec![other, plain.clone()]).unwrap().decls.no_builtins);
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&plain));
 }
 
 #[test]

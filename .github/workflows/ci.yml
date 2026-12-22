@@ -297,6 +297,7 @@ jobs:
             tests/run_x86_avx512_fma.sh
             tests/run_x86_mulhi_avg.sh
             tests/run_inline_asm.sh
+            tests/run_no_builtins.sh
           )
 
           printf '%s\n' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -n 1 -P "$jobs" sh -c '

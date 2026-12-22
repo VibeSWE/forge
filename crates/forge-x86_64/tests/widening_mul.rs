@@ -106,8 +106,10 @@ fn constant_and_shifted_operands_multiply_without_scalar_code() {
 fn full_64_bit_multiply_is_not_narrowed() {
     for (ty, features, body) in [("v128", "", "  r = vimul.i64x2 a, b"), ("v256", "avx2", "  r = vimul.i64x4 a, b")] {
         let code = compile(ty, features, body);
-        // Two `imul r64, r64` for each 128 bits, lane by lane.
+        // Every bit of the product: three `pmuludq`, `al bl + ((ah bl + al bh) << 32)`
+        // (`lower_mul64`, tests/mul64_lanes.rs runs it), and no lane-by-lane `imul r64, r64`.
         let imul = code.windows(3).filter(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]).count();
-        assert_eq!(imul, if ty == "v128" { 2 } else { 4 }, "{code:02x?}");
+        let pmuludq = code.windows(3).filter(|w| *w == [0x66, 0x0f, 0xf4] || (w[0] == 0xc5 && w[1] & 3 == 1 && w[2] == 0xf4)).count();
+        assert_eq!((imul, pmuludq), (0, 3), "{code:02x?}");
     }
 }
