@@ -407,7 +407,8 @@ fn within(off: i64, size: i64, base: i64, len: i64) -> bool {
 /// A load that may run early: the join block loads a range covering it
 /// before any side effect, so if it could fault the program faults anyway
 /// (e.g. `(a.0, a.1) < (b.0, b.1)` on slice elements that are then copied
-/// as a whole).
+/// as a whole). The jumps may lead back to a loop header: once a block defines
+/// the address again, its load is the next trip's and proves nothing here.
 fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
@@ -429,6 +430,11 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     for _ in 0..4 {
         let insts = f.block_insts(blk);
         let Some((&last, body)) = insts.split_last() else { return false };
+        if let Base::Val(b) = b1
+            && (f.block_params(blk).contains(&b) || insts.iter().any(|&j| f.inst_results(j).any(|r| r == b)))
+        {
+            return false;
+        }
         for &j in body {
             match *f.inst(j) {
                 InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
@@ -1356,6 +1362,81 @@ block3:
         .unwrap();
         for f in m.bodies.iter_mut().flatten() {
             assert!(!ifconv(f), "{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        }
+    }
+
+    /// The join runs on to the loop header, whose load is of the next trip's
+    /// address: `@step` may have freed this one. `p` is a header parameter in
+    /// `@param` and computed in the header in `@index`. In `@same`, the header
+    /// loads an address the loop never changes, and the side load may run early.
+    #[test]
+    fn the_next_trips_load_does_not_cover_a_side_load() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+decl @step(i64) -> i8 import
+func @param(i64) -> i64 export {
+block0(p0: i64):
+  zero = iconst.i64 0
+  jump block1(p0, zero)
+block1(p: i64, acc: i64):
+  x = load.i64 p
+  t = iadd acc, x
+  c = call @step(p)
+  brif c, block2, block3(zero)
+block2:
+  y = load.i64 p
+  jump block3(y)
+block3(z: i64):
+  u = iadd t, z
+  step = iconst.i64 4096
+  q = iadd p, step
+  jump block1(q, u)
+}
+func @index(i64) -> i64 export {
+block0(base: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  twelve = iconst.i64 12
+  o = ishl i, twelve
+  p = iadd base, o
+  x = load.i64 p
+  t = iadd acc, x
+  c = call @step(p)
+  brif c, block2, block3(zero)
+block2:
+  y = load.i64 p
+  jump block3(y)
+block3(z: i64):
+  u = iadd t, z
+  one = iconst.i64 1
+  n = iadd i, one
+  jump block1(n, u)
+}
+func @same(i64) -> i64 export {
+block0(p: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(acc: i64):
+  x = load.i64 p
+  t = iadd acc, x
+  c = call @step(p)
+  brif c, block2, block3(zero)
+block2:
+  y = load.i64 p
+  jump block3(y)
+block3(z: i64):
+  u = iadd t, z
+  jump block1(u)
+}
+"#,
+        )
+        .unwrap();
+        for (name, converted) in [("param", false), ("index", false), ("same", true)] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(ifconv(f), converted, "{name}: {}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
         }
     }
 
