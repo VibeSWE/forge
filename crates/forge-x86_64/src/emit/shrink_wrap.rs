@@ -187,6 +187,11 @@ fn rewrite_pre_inst(
         | MInst::TlsLoad { .. }
         | MInst::TlsStore { .. }
         | MInst::Trap { .. } => return false,
+        // An AVX2 gather is never moved ahead of the prologue: its VSIB
+        // address has no `AMode` to rebase, and its early-def destination
+        // and mask scratch must keep the registers the allocator proved
+        // distinct from every input (`gather_alloc_safe`).
+        MInst::VexGather { .. } => return false,
         MInst::AluMem { mem, .. }
         | MInst::AluMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }

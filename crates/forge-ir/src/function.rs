@@ -110,7 +110,7 @@ impl StackProtector {
 }
 
 /// Per-function size optimization preference (rustc's `-Copt-level=s` / `z`).
-/// Carried by the text and wire (`forge-lto 8`, compatible with `forge-lto 7`)
+/// Carried by the text and wire (`forge-lto 7` and later)
 /// formats; legacy bincode `forge-lto 3` bodies predate it and keep their layout.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub enum OptSize {
@@ -203,7 +203,9 @@ pub struct Function {
     pub switches: Vec<SwitchData>,
     /// Entry params (by index) pointing to memory that stays unchanged and
     /// dereferenceable for this many bytes while the function runs (`&T`
-    /// arguments with T free of interior mutability).
+    /// arguments with T free of interior mutability). 0 bytes is allowed
+    /// (`&[T]`: the type does not say how long it is) and promises only that
+    /// the memory stays unchanged.
     pub ro_args: Vec<(u32, u32)>,
     /// Entry params that are `noalias` pointers (`&mut T`, `&T` of a
     /// `Freeze` type, `Box<T>`, and the data pointers of such slices): while
@@ -250,7 +252,7 @@ pub struct Function {
     pub opt_cap: u8,
     /// Per-function size optimization level (`-Copt-level=s`/`z`), preserved
     /// across whole-program LTO when a dependency crate was compiled for size.
-    /// Carried by the text and wire (`forge-lto 8` / `forge-lto 7` and
+    /// Carried by the text and wire (`forge-lto 7` and later, and
     /// `FunctionCache`) formats; legacy bincode `forge-lto 3` bodies predate it
     /// and keep their layout.
     #[serde(skip)]

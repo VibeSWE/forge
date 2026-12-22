@@ -843,6 +843,11 @@ pub struct ModuleDecls {
 /// [`ModuleDecls::home`] of a function several modules defined.
 pub const HOME_SHARED: u32 = u32::MAX - 1;
 
+/// The functions that return the address of `errno` in the C libraries forge
+/// targets.
+pub const ERRNO_ACCESSORS: [&str; 5] = ["__errno_location", "__error", "_errno", "___errno", "__errno"];
+const _: () = assert!(ERRNO_ACCESSORS.len() <= u8::BITS as usize);
+
 impl ModuleDecls {
     #[inline]
     pub fn ptr_ty(&self) -> Type {
@@ -972,6 +977,15 @@ impl ModuleDecls {
     pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
         let funcs = &self.funcs;
         self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId)
+    }
+    /// Which of libc's `errno` accessors this module defines itself, one bit
+    /// for each [`ERRNO_ACCESSORS`] entry. A module that defines one may keep
+    /// `errno` in a data or TLS object of its own, so alias analysis asks this
+    /// about the module, not about a symbol a body names, and the function
+    /// cache has it in every key.
+    pub fn errno_accessors_defined(&self) -> u8 {
+        let defined = |name: &str| self.func_by_name(name).is_some_and(|id| self.func(id).linkage.is_definition());
+        ERRNO_ACCESSORS.iter().enumerate().fold(0, |bits, (i, name)| bits | (defined(name) as u8) << i)
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         let datas = &self.datas;

@@ -472,6 +472,39 @@ pub struct CompiledFunction {
     pub jump_tables: Vec<JumpTable>,
 }
 
+/// The module-level names of compiled code, for `FunctionCache`: it stores
+/// code with every function, data object and debug file renamed to its
+/// local index in the input's symbol table, and renames a hit back to the
+/// current module's ids. Relocations to functions and data, the files of
+/// the line-table rows, and the type descriptors of MSVC C++ catch clauses
+/// name them; nothing else in the code does.
+impl forge_ir::body_cache::SymRemap for CompiledFunction {
+    fn map_syms(
+        &mut self,
+        f: &mut dyn FnMut(forge_ir::body_cache::SymRef) -> Option<forge_ir::body_cache::SymRef>,
+    ) -> Option<()> {
+        use forge_ir::body_cache::{remap_data, remap_func, remap_loc};
+        for r in &mut self.relocs {
+            r.target = match r.target {
+                RelocTarget::Func(g) => RelocTarget::Func(remap_func(g, f)?),
+                RelocTarget::Data(d) => RelocTarget::Data(remap_data(d, f)?),
+                other => other,
+            };
+        }
+        for (_, loc) in &mut self.lines {
+            *loc = remap_loc(*loc, f)?;
+        }
+        if let UnwindInfo::WindowsX64 { cxx: Some(info), .. } = &mut self.unwind {
+            for h in info.try_blocks.iter_mut().flat_map(|t| &mut t.handlers) {
+                if let Some(d) = h.type_descriptor {
+                    h.type_descriptor = Some(remap_data(d, f)?);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 /// A call instruction with an unwind edge: byte offsets in the function's code.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CallSite {
@@ -772,5 +805,61 @@ mod literal256_tests {
         let mut code = vec![0x90; 5];
         assert_eq!(append_literals(&mut code, &mut empty, 0xCC), 4);
         assert_eq!(code.len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod sym_remap_tests {
+    use super::*;
+    use forge_ir::body_cache::{SymRef, SymRemap};
+
+    #[test]
+    fn compiled_function_renames_relocations_lines_and_catch_types() {
+        let reloc = |target| Reloc { offset: 0, kind: RelocKind::X86CallPc32, target, addend: 0 };
+        let handler = |d: Option<u32>| CxxHandler { adjectives: 0, type_descriptor: d.map(DataId), catch_obj: 0, handler: 0, frame: 0 };
+        let mut cf = CompiledFunction {
+            relocs: vec![
+                reloc(RelocTarget::Func(FuncId(5))),
+                reloc(RelocTarget::Data(DataId(7))),
+                reloc(RelocTarget::LibCall(LibCall::Memcpy)),
+            ],
+            lines: vec![(0, forge_ir::pack_loc(3, 10, 2)), (4, 0), (8, forge_ir::pack_loc(3, 0, 0))],
+            unwind: UnwindInfo::WindowsX64 {
+                record: Vec::new(),
+                code_len: 0,
+                ranges: Vec::new(),
+                cxx: Some(Box::new(CxxFuncInfo {
+                    try_blocks: vec![CxxTryBlock { try_low: 0, try_high: 0, catch_high: 1, handlers: vec![handler(Some(7)), handler(None)] }],
+                    ..Default::default()
+                })),
+            },
+            ..Default::default()
+        };
+        // Module ids to local indices (files: local index + 1), and back.
+        let local = |r| match r {
+            SymRef::Func(FuncId(5)) => Some(SymRef::Func(FuncId(0))),
+            SymRef::Data(DataId(7)) => Some(SymRef::Data(DataId(0))),
+            SymRef::File(3) => Some(SymRef::File(1)),
+            _ => None,
+        };
+        let shifted = |r| match r {
+            SymRef::Func(FuncId(0)) => Some(SymRef::Func(FuncId(9))),
+            SymRef::Data(DataId(0)) => Some(SymRef::Data(DataId(2))),
+            SymRef::File(1) => Some(SymRef::File(4)),
+            _ => None,
+        };
+        cf.map_syms(&mut |r| local(r)).unwrap();
+        assert_eq!(cf.relocs[0].target, RelocTarget::Func(FuncId(0)));
+        assert_eq!(cf.relocs[1].target, RelocTarget::Data(DataId(0)));
+        cf.map_syms(&mut |r| shifted(r)).unwrap();
+        assert_eq!(cf.relocs[0].target, RelocTarget::Func(FuncId(9)));
+        assert_eq!(cf.relocs[1].target, RelocTarget::Data(DataId(2)));
+        assert_eq!(cf.relocs[2].target, RelocTarget::LibCall(LibCall::Memcpy));
+        assert_eq!(cf.lines, [(0, forge_ir::pack_loc(4, 10, 2)), (4, 0), (8, forge_ir::pack_loc(4, 0, 0))]);
+        let UnwindInfo::WindowsX64 { cxx: Some(info), .. } = &cf.unwind else { unreachable!() };
+        assert_eq!(info.try_blocks[0].handlers[0].type_descriptor, Some(DataId(2)));
+        assert_eq!(info.try_blocks[0].handlers[1].type_descriptor, None);
+        // A name outside the table: refused.
+        assert!(cf.clone().map_syms(&mut |r| local(r)).is_none());
     }
 }

@@ -1632,9 +1632,9 @@ fn v256_verifier_rejects_invalid_ir() {
         ("func @f(v256, v128) -> v256 export {\nblock0(v0: v256, v1: v128):\n  v2 = vselect v0, v1, v0\n  return v2\n}\n", "vselect"),
         // shuffle rejects v256.
         ("func @f(v256) -> v128 export {\nblock0(v0: v256):\n  v1 = shuffle v0, v0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]\n  return v1\n}\n", "shuffle"),
-        // 128-bit-only vector ops rejected on wide shapes.
-        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vpopcnt.i8x32 v0\n  return v1\n}\n", "invalid"),
-        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vswizzle.i8x32 v0, v0\n  return v1\n}\n", "invalid"),
+        // Unsupported vector shapes rejected on wide shapes (i8x32 vpopcnt is valid since Wave 31C, vswizzle since Wave 32C).
+        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vpopcnt.i16x16 v0\n  return v1\n}\n", "invalid"),
+        ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vswizzle.i16x16 v0, v0\n  return v1\n}\n", "invalid"),
         ("func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vsqdmulh.i16x16 v0, v0\n  return v1\n}\n", "invalid"),
         // bitcast and scalar select reject v256.
         ("func @f(v256) -> i128 export {\nblock0(v0: v256):\n  v1 = bitcast.i128 v0\n  return v1\n}\n", "bitcast"),

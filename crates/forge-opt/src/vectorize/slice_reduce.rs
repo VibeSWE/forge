@@ -34,7 +34,8 @@ struct Plan {
     len: Value,
     bytes: u32,
     iv: usize,
-    entry: Inst,
+    /// The terminator and edge that enter the loop.
+    entry: (Inst, usize),
     header: Block,
 }
 
@@ -400,8 +401,16 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     if f.ro_slices.is_empty() || chain.contains(&pre) || chain.contains(&f.entry_block()?) || f.ptr_32 {
         return None;
     }
-    let entry = f.terminator(pre)?;
-    let InstData::Jump { dest: init } = *f.inst(entry) else { return None };
+    // A versioned loop is entered from an arm of the test for its fast copy.
+    // Only that edge moves to the vector guard, so the branch stays as it is.
+    let term = f.terminator(pre)?;
+    let arm = match f.inst(term) {
+        InstData::Jump { .. } => 0,
+        InstData::Brif { then_dest, .. } => usize::from(then_dest.block != header),
+        _ => return None,
+    };
+    let entry = (term, arm);
+    let init = edge(f, term, arm);
     let InstData::Jump { dest: back } = *f.inst(f.terminator(latch)?) else { return None };
     let params = f.block_params(header);
     if init.block != header
@@ -616,8 +625,8 @@ fn emit_group3(f: &mut Function, plan: Plan) -> bool {
     let pre = f.create_block();
     let body = f.create_block();
     let mid = f.create_block();
-    let init = f.list(edge(f, entry, 0).args).to_vec();
-    *edge_mut(f, entry, 0) = f.block_call(guard, &[]);
+    let init = f.list(edge(f, entry.0, entry.1).args).to_vec();
+    *edge_mut(f, entry.0, entry.1) = f.block_call(guard, &[]);
     let mut g = Vec::new();
     let mut v = Vectors::default();
     let mut m = Vec::new();
@@ -716,8 +725,8 @@ pub(super) fn try_vectorize(f: &mut Function, cfg: &Cfg, chain: &[Block]) -> boo
     let pre = f.create_block();
     let body = f.create_block();
     let mid = f.create_block();
-    let init = f.list(edge(f, entry, 0).args).to_vec();
-    *edge_mut(f, entry, 0) = f.block_call(guard, &[]);
+    let init = f.list(edge(f, entry.0, entry.1).args).to_vec();
+    *edge_mut(f, entry.0, entry.1) = f.block_call(guard, &[]);
     let mut g = Vec::new();
     let bin = |f: &mut Function, out: &mut Vec<Inst>, op, x, y| push(f, out, InstData::Binary { op, args: [x, y] }, Type::I64);
     let zero = konst(f, &mut g, Type::I64, 0);
@@ -1257,6 +1266,36 @@ block0(n: i64, extra: i64):
             let scalar = run_outcome(&before_p, drive_p, &args, 5000);
             check_refines(&scalar, &run_outcome(&after_p, drive_p, &args, 5000))
                 .unwrap_or_else(|e| panic!("ptr n={n} rem0={rem0}: {e}"));
+        }
+    }
+
+    /// A loop that `range_version` freed of its bounds checks is entered from
+    /// an arm of the version test: both arms, and the other arm keeps its target.
+    #[test]
+    fn group3_enters_from_a_version_test() {
+        let free = GROUP3_IDX
+            .replace("brif c0, block3, block7", "jump block3")
+            .replace("brif c1, block4, block7", "jump block4")
+            .replace("brif c2, block5, block7", "jump block5")
+            .replace("block7:\n  trap 1", "block7:\n  return minus");
+        assert_eq!(free.matches("brif").count(), 1);
+        for brif in ["fits = icmp ule b3, n\n  brif fits, block1(z, seed), block7", "over = icmp ugt b3, n\n  brif over, block7, block1(z, seed)"] {
+            let body = free
+                .replace("bound = udiv n, three", "bound = iadd extra, z\n  b3 = imul bound, three")
+                .replace("jump block1(z, seed)", brif)
+                .replace("return minus", "return z");
+            assert_eq!(body.matches(brif).count(), 1);
+            let (before, after) = optimize(&source_arg3(&body, 210), true);
+            let driver = before.decls.func_by_name("drive").unwrap();
+            for n in [0i64, 1, 95, 96, 97, 100, 191, 192, 210] {
+                for bound in 0..=71 {
+                    let args = [Val::i64(n), Val::i64(bound)];
+                    let scalar = run_outcome(&before, driver, &args, 20000);
+                    assert!(scalar.result.is_ok(), "scalar failed n={n} bound={bound}: {:?}", scalar.result);
+                    check_refines(&scalar, &run_outcome(&after, driver, &args, 20000))
+                        .unwrap_or_else(|e| panic!("n={n} bound={bound}: {e}"));
+                }
+            }
         }
     }
 

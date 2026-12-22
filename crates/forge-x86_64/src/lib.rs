@@ -133,6 +133,13 @@ pub struct X86Features {
     pub avx512ifma: bool,
     /// AVX-512 byte permutes (`vpermb`, `vpermi2b`) and `vpmultishiftqb`.
     pub avx512vbmi: bool,
+    /// AVX-512 VNNI: the `EVEX` dot products `vpdp{bus,wss}d{,s}`.
+    pub avx512vnni: bool,
+    /// AVX-VNNI: the `VEX` dot products `vpdp{bus,wss}d{,s}` (128 and 256 bits).
+    pub avxvnni: bool,
+    /// GFNI: `gf2p8mulb` and the GF(2^8) affine transforms (legacy SSE; the
+    /// `VEX` forms with AVX, the `EVEX` forms with AVX512F).
+    pub gfni: bool,
     /// BMI1 (`tzcnt`, `bextr`, `andn`, `blsr`, `blsi`, `blsmsk`, ...).
     pub bmi1: bool,
     /// BMI2 (`shlx`, `shrx`, `sarx`, `rorx`, `mulx`, `bzhi`, `pdep`, `pext`, ...).
@@ -142,6 +149,11 @@ pub struct X86Features {
     /// MOVBE (`movbe` big-endian load/store).
     pub movbe: bool,
 }
+
+/// Generation of the target-feature names [`X86Features::from_names`]
+/// reads, folded into [`X64Isa`]'s `cache_features` (bit 25): bump it when a
+/// feature name starts to change the code selected for a function.
+const X86_FEATURE_GENERATION: u64 = 1;
 
 impl X86Features {
     /// The features a list of target feature names enables.
@@ -166,6 +178,14 @@ impl X86Features {
                     f.avx512vbmi = true;
                     f.avx512bw = true;
                 }
+                "avx512vnni" => f.avx512vnni = true,
+                // AVX-VNNI implies AVX2.
+                "avxvnni" => {
+                    f.avxvnni = true;
+                    f.avx2 = true;
+                }
+                // GFNI implies SSE2 only.
+                "gfni" => f.gfni = true,
                 "bmi1" => f.bmi1 = true,
                 "bmi2" => f.bmi2 = true,
                 "lzcnt" => f.lzcnt = true,
@@ -173,7 +193,7 @@ impl X86Features {
                 _ => {}
             }
         }
-        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi;
+        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi | f.avx512vnni;
         f.avx2 |= f.avx512f;
         f.fma |= f.avx512f;
         f.f16c |= f.avx512f;
@@ -296,9 +316,13 @@ impl TargetIsa for X64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        // SIMD features are encoded in the input IR. The triple selects the ABI.
+        // SIMD features are encoded in the input IR (each function's
+        // `target_features`, hashed per body by the cache). The triple
+        // selects the ABI. Bit 25 is the feature-set generation: set since
+        // `gfni`, `avxvnni` and `avx512vnni` select instructions (Wave 32),
+        // so code cached by a backend that ignored those names never hits.
         let base = if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 };
-        Some(base | u64::from(self.disable_redzone) << 24)
+        Some(base | u64::from(self.disable_redzone) << 24 | X86_FEATURE_GENERATION << 25)
     }
     fn compile_function(
         &self,
@@ -720,6 +744,27 @@ mod wide_vector_tests {
         let f = features(&["avx512vbmi"]);
         assert!(f.avx512vbmi && f.avx512bw && f.avx512f && f.avx2 && !f.avx512vl && !f.avx512dq && !f.avx512ifma);
         assert!(!features(&["avx512bw", "avx512vl"]).avx512vbmi);
+        // AVX512VNNI implies the foundation; AVX-VNNI implies AVX2; GFNI implies nothing wider.
+        let f = features(&["avx512vnni"]);
+        assert!(f.avx512vnni && f.avx512f && f.avx2 && !f.avxvnni && !f.gfni && !f.avx512vl);
+        let f = features(&["avxvnni"]);
+        assert!(f.avxvnni && f.avx2 && f.avx && !f.avx512f && !f.avx512vnni);
+        let f = features(&["gfni"]);
+        assert_eq!(f, X86Features { gfni: true, ..X86Features::default() });
+        let f = features(&["gfni", "avx"]);
+        assert!(f.gfni && f.avx && !f.avx2);
+    }
+
+    /// The cache key carries the feature-set generation, on every format.
+    #[test]
+    fn cache_features_carry_the_feature_generation() {
+        for t in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let isa = X64Isa::new(Triple::parse(t).unwrap());
+            let key = isa.cache_features().unwrap();
+            assert_eq!(key >> 25 & 0x7f, X86_FEATURE_GENERATION, "{t}");
+            let red = X64Isa::new(Triple::parse(t).unwrap()).with_disable_redzone(true).cache_features().unwrap();
+            assert_ne!(key, red, "{t}");
+        }
     }
 
     /// The flags that select code before AVX-512 (`avx`, `avx2`, `fma`,

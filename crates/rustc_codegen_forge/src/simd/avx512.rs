@@ -26,6 +26,8 @@ struct Evex {
     ifma: bool,
     vpclmulqdq: bool,
     vbmi: bool,
+    vnni: bool,
+    gfni: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -38,6 +40,8 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         ifma: f && has_x86_feature(fx, "avx512ifma"),
         vpclmulqdq: f && fn_has_vpclmulqdq(fx),
         vbmi: f && has_x86_feature(fx, "avx512vbmi"),
+        vnni: f && has_x86_feature(fx, "avx512vnni"),
+        gfni: f && has_x86_feature(fx, "gfni"),
     }
 }
 
@@ -50,6 +54,9 @@ impl Evex {
             && (!req.avx512ifma() || self.ifma)
             && (!req.vpclmulqdq() || self.vpclmulqdq)
             && (!req.avx512vbmi() || self.vbmi)
+            && (!req.avx512vnni() || self.vnni)
+            && (!req.gfni() || self.gfni)
+            && !req.avxvnni()
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -2046,7 +2053,13 @@ pub(super) fn try_evex_generic<'tcx>(
             // Every mask lane is all ones or zero: its sign bit is the lane's bit.
             let mv = load_vec(fx, m, bits);
             let shape = VecShape::with_lane(int_ty(w), bits).expect("integer shape");
-            let k = fx.bcx.vbitmask(shape, mv);
+            let mut k = fx.bcx.vbitmask(shape, mv);
+            // The padding of a three-lane vector is not a lane: LLVM's mask
+            // for it is `0x7` too.
+            let (n, _) = vt.simd_size_and_type(fx.tcx);
+            if n < u64::from(bits / w) {
+                k = fx.bcx.band_imm(k, (1i64 << n) - 1);
+            }
             let kt = fx.bcx.ty(k);
             let x = load_vec(fx, v, bits);
             if load {

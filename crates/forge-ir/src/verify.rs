@@ -693,7 +693,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     let ok = if shape.is_float() {
                         matches!(op, Fadd | Fmin | Fmax)
                     } else {
-                        matches!(op, Iadd | Smin | Smax | Umin | Umax)
+                        matches!(op, Iadd | Smin | Smax | Umin | Umax | Band | Bor | Bxor | Imul)
                     };
                     let vty = shape.vec_type();
                     if t(arg) != vty || res(0) != shape.lane_ty() {
@@ -764,7 +764,7 @@ fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
     use UnaryOp::*;
     let ok = match op {
         Ineg | Bnot => !shape.is_float(),
-        Popcnt => shape == VecShape::I8x16,
+        Popcnt => matches!(shape, VecShape::I8x16 | VecShape::I8x32),
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => shape.is_float(),
         SToF | UToF => shape.is_float(),
         FToSSat | FToUSat => matches!(shape.half(), VecShape::I32x4 | VecShape::I64x2),
@@ -780,7 +780,7 @@ fn check_vbinary(op: BinaryOp, shape: VecShape) -> Option<String> {
     } else {
         matches!(op, Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr | Smin | Smax | Umin | Umax)
             || (matches!(op, Sqdmulh | Sqrdmulh) && matches!(shape, VecShape::I16x8 | VecShape::I32x4))
-            || (op == Swizzle && shape == VecShape::I8x16)
+            || (op == Swizzle && matches!(shape, VecShape::I8x16 | VecShape::I8x32))
     };
     (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
 }

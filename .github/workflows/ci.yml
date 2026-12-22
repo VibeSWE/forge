@@ -291,6 +291,7 @@ jobs:
             tests/run_x86_simd_p1.sh
             tests/run_x86_gfni.sh
             tests/run_x86_vnni.sh
+            tests/run_x86_masked.sh
             tests/run_x86_avx_ne_convert.sh
             tests/run_x86_avx512_bf16.sh
             tests/run_x86_sse2_packed.sh

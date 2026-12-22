@@ -604,6 +604,11 @@ pub(crate) fn ro_slice_elem_bytes<'tcx>(tcx: TyCtxt<'tcx>, arg_ty: Ty<'tcx>) -> 
                 ty::UintTy::U128 => 16,
                 ty::UintTy::Usize => ptr_bytes,
             }),
+            ty::Float(f) => match f {
+                ty::FloatTy::F32 => Some(4),
+                ty::FloatTy::F64 => Some(8),
+                _ => None,
+            },
             _ => None,
         },
         _ => None,

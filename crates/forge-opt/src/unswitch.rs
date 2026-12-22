@@ -2644,4 +2644,87 @@ block0(n: i64):
                 .unwrap_or_else(|e| panic!("n={n}: {e}"));
         }
     }
+
+    #[test]
+    fn kway_switch_partitions_3_and_4_arms_and_rejects_more() {
+        let make_kway = |k: usize| -> String {
+            // `k` distinct arms: cases 0..(k-1) plus default arm (arm k-1).
+            let mut cases = Vec::new();
+            for c in 0..(k - 1) {
+                cases.push(format!("{c}: block{}", 10 + c));
+            }
+            let def_blk = format!("block{}", 10 + (k - 1));
+            let mut arms = String::new();
+            for c in 0..k {
+                let k_mul = c + 1;
+                arms.push_str(&format!(
+                    "block{}:\n  kc{c} = iconst.i64 {k_mul}\n  v{c} = imul i, kc{c}\n  jump block3(v{c})\n",
+                    10 + c
+                ));
+            }
+            format!(
+                r#"
+func @kernel(i64, i64) -> i64 export {{
+block0(n: i64, mode: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  switch mode, {def_blk} [{}]
+{arms}block3(delta: i64):
+  acc2 = iadd acc, delta
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block4:
+  return acc
+}}
+"#,
+                cases.join(", ")
+            )
+        };
+
+        // 3-way and 4-way invariant switches unswitch into k switch-free specialized loops.
+        for k in [3usize, 4] {
+            // The partition is an O3 transform.
+            let orig = parse_module(&make_kway(k)).unwrap();
+            verify_module(&orig).unwrap();
+            let mut opt = orig.clone();
+            let kid = opt.decls.func_by_name("kernel").unwrap();
+            for (level, expected) in [(OptLevel::O2, false), (OptLevel::O3, true)] {
+                let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+                assert_eq!(run(opt.bodies[kid.index()].as_mut().unwrap(), &cx), expected, "k={k} {level:?}");
+            }
+            verify_module(&opt).unwrap();
+            let f = kernel(&opt);
+            let ana = analyses_loops(f);
+            assert_eq!(ana.li().loops.len(), k, "k={k}: expected {k} specialized loops:\n{f}");
+            // No loop block retains a Switch!
+            for l in &ana.li().loops {
+                for &b in &l.blocks {
+                    assert!(
+                        !f.terminator(b).is_some_and(|t| matches!(*f.inst(t), InstData::Switch { .. })),
+                        "k={k}: switch must be hoisted out of loop:\n{f}"
+                    );
+                }
+            }
+            for mode in -1..=(k as i64 + 1) {
+                for n in [0i64, 1, 5, 13] {
+                    let args = [Val::i64(n), Val::i64(mode)];
+                    check_refines(&run_outcome(&orig, kid, &args, 50_000), &run_outcome(&opt, kid, &args, 50_000))
+                        .unwrap_or_else(|e| panic!("k={k} mode={mode} n={n}: {e}"));
+                }
+            }
+        }
+
+        // More than four destinations stay behind the original switch.
+        for k in 5..=7usize {
+            let mut m = parse_module(&make_kway(k)).unwrap();
+            let kid = m.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(!run(m.bodies[kid.index()].as_mut().unwrap(), &cx), "{k}-way switch must not unswitch");
+        }
+    }
 }

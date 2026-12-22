@@ -723,7 +723,28 @@ fn check(
             break;
         }
     }
-    let allow_eq_triangle = matches!(base, Base::Slot(_));
+    let can_reload_loc = match base {
+        Base::Slot(s) => off >= 0 && off + size as i64 <= i64::from(f.slots[s.index()].size),
+        Base::Val(v) => {
+            let params = f.entry_block().map(|e| f.block_params(e)).unwrap_or(&[]);
+            f.deref_args.iter().chain(&f.ro_args).any(|&(k, n)| params.get(k as usize) == Some(&v) && off >= 0 && off + size as i64 <= i64::from(n))
+        }
+        _ => false,
+    };
+    // Wave 32 (Lean T3.1–T3.2): the `if len == cap { grow(v) }` triangle of
+    // a `&mut Vec` header is rare like that of a stack-slot header when the
+    // header is a `noalias` parameter dereferenceable over the promoted
+    // field: no other pointer of this function reaches it, and the field can
+    // be reloaded after the grow call. (A grow call whose unwind edge leaves
+    // the loop is still rejected below.)
+    let noalias_val = match base {
+        Base::Val(v) => {
+            let params = f.entry_block().map(|e| f.block_params(e)).unwrap_or(&[]);
+            params.iter().position(|&p| p == v).is_some_and(|k| f.noalias_args.contains(&(k as u32)))
+        }
+        _ => false,
+    };
+    let allow_eq_triangle = matches!(base, Base::Slot(_)) || (noalias_val && can_reload_loc);
     if keep_stores
         && cx.decls.x86_64
         && !allow_eq_triangle
@@ -739,14 +760,6 @@ fn check(
     let mut writebacks: SmallVec<[Inst; 2]> = SmallVec::new();
     let mut reloads: SmallVec<[Inst; 2]> = SmallVec::new();
     let mut unreloadable: SmallVec<[Inst; 4]> = SmallVec::new();
-    let can_reload_loc = match base {
-        Base::Slot(s) => off >= 0 && off + size as i64 <= i64::from(f.slots[s.index()].size),
-        Base::Val(v) => {
-            let params = f.entry_block().map(|e| f.block_params(e)).unwrap_or(&[]);
-            f.deref_args.iter().chain(&f.ro_args).any(|&(k, n)| params.get(k as usize) == Some(&v) && off >= 0 && off + size as i64 <= i64::from(n))
-        }
-        _ => false,
-    };
     if !keep_stores {
         if !any_store {
             return None;
@@ -1752,6 +1765,41 @@ block0(v0: i64):
         }
         let (t, changed) = promote_for(PUSH, &[0, 1, 2, 3, 9], true);
         assert!(!changed, "x86-64\n{t}");
+    }
+
+    /// Wave 32 (Lean T3.1–T3.2): on x86-64 the `if len == cap { grow(v) }`
+    /// triangle of a `&mut Vec` header is rare like a stack-slot header's
+    /// once the header is `noalias` and dereferenceable over `len`; either
+    /// marker alone keeps `len` in memory. (`@main(0)` passes null, which a
+    /// `deref_args` header may not be: it is left out.)
+    #[test]
+    fn wave32_x86_64_noalias_vec_grow_triangle_promotes_len() {
+        let mark = |deref: bool, noalias: bool| {
+            let mut attrs = String::new();
+            if deref {
+                attrs.push_str("  deref_args 0 24\n");
+            }
+            if noalias {
+                attrs.push_str("  noalias_args 0\n");
+            }
+            PUSH.replace("func @f(i64, i64) -> i64 local {\nblock0", &format!("func @f(i64, i64) -> i64 local {{\n{attrs}block0"))
+        };
+        let runs = [1, 2, 3, 9, 40];
+        let (t, changed) = promote_for(&mark(true, true), &runs, true);
+        assert!(changed, "noalias + deref `&mut Vec` grow triangle must promote on x86-64:\n{t}");
+        // One load of `len`, in front of the loop (grow's write to `len` is
+        // overwritten by the loop's store before `len` is read again).
+        assert_eq!(t.matches("load.i64 notrap v0+16").count() + t.matches("load.i64 v0+16").count(), 1, "{t}");
+        let pre = &t[..t.find("block1(").unwrap()];
+        assert!(pre.contains("v0+16"), "the load of `len` must sit before the loop:\n{t}");
+        for (deref, noalias) in [(false, true), (true, false)] {
+            let (t, changed) = promote_for(&mark(deref, noalias), &runs, true);
+            assert!(!changed, "deref={deref} noalias={noalias}\n{t}");
+        }
+        // A grow call that is not a rejoining equality triangle stays a blocker.
+        let ne_join = mark(true, true).replace("  brif v7, block4, block5\n", "  brif v7, block5, block4\n");
+        let (t, changed) = promote_for(&ne_join, &runs, true);
+        assert!(!changed, "a grow on the `len != cap` arm is no rare triangle:\n{t}");
     }
 
     /// A `while` loop tests before its body: the store does not run on

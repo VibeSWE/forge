@@ -841,6 +841,114 @@ fn cgu_body_cache_path(module: &ForgeModule, name: &str) -> Option<PathBuf> {
     Some(root.join("cgu").join(format!("{key}.fcache")))
 }
 
+/// Where the whole-program step keeps its per-function snapshots
+/// (`FunctionCache`: `<key>.early`, `.bodies`, `.codegen`): under
+/// `<cache_root>/bodies/`. Each function's own key covers its body and the
+/// declarations of the symbols it names, so this key holds only what those
+/// do not: the compiler and whole-program mode, the target, the crate and
+/// the options. Not the dependencies' modules (`deps_key`) nor this
+/// module's digest: after an edit anywhere in the program, the functions
+/// the edit does not reach still hit.
+fn whole_program_body_cache_path(module: &ForgeModule, name: &str) -> Option<PathBuf> {
+    let root = crate::lto::cache_root()?;
+    let cache_id = std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+    let lto = std::env::var_os("FORGE_LTO").unwrap_or_default();
+    let key = whole_program_body_cache_key(module, name, cache_id.as_encoded_bytes(), lto.as_encoded_bytes());
+    let dir = root.join("bodies");
+    prune_body_cache_dir(&dir, &key);
+    Some(dir.join(format!("{key}.bodies")))
+}
+
+fn whole_program_body_cache_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u8]) -> String {
+    let mut k = crate::lto::Key::new();
+    k.field(b"forge-whole-program-bodies 1");
+    k.field(cache_id);
+    k.field(lto);
+    k.field(module.opts.triple.as_bytes());
+    k.field(name.as_bytes());
+    k.field(&module.stable_crate_id.to_le_bytes());
+    let o = &module.opts;
+    k.field(&[o.relocatable_jump_tables as u8, o.unwind_info as u8]);
+    k.field(
+        format!(
+            "{:?}",
+            (
+                (level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.private_statics, &o.system_alloc),
+                (o.inline_policy, o.tls, o.frame_pointers, o.disable_redzone, o.static_reloc, o.no_unique_section_names),
+                (o.fold_identical, o.fast_o0),
+            )
+        )
+        .as_bytes(),
+    );
+    crate::lto::key_pgo_into(&o.pgo, &mut k);
+    k.hex()
+}
+
+/// Snapshot generations kept in `<cache_root>/bodies/` (newest first, by
+/// modification time: a hit touches its snapshot).
+const BODY_CACHE_KEEP: usize = 64;
+/// Bytes kept in `<cache_root>/bodies/`.
+const BODY_CACHE_MAX_BYTES: u64 = 8 << 30;
+/// Age past which a leftover temporary snapshot (`<key>.tmp<pid>-<n>`) is
+/// another process's crash, not its write in progress.
+const BODY_CACHE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Once per process: bounds `dir` (see [`BODY_CACHE_KEEP`]) without
+/// touching the snapshots of `keep`, the key this compile uses.
+fn prune_body_cache_dir(dir: &Path, keep: &str) {
+    static PRUNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    PRUNED.get_or_init(|| {
+        prune_body_cache_dir_now(dir, keep, BODY_CACHE_KEEP, BODY_CACHE_MAX_BYTES, std::time::SystemTime::now());
+    });
+}
+
+fn prune_body_cache_dir_now(dir: &Path, keep: &str, max_stems: usize, max_bytes: u64, now: std::time::SystemTime) {
+    use std::time::SystemTime;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // Key: (newest modification time, bytes, files).
+    let mut stems: std::collections::HashMap<String, (SystemTime, u64, Vec<PathBuf>)> = Default::default();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(md) = entry.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        let Some((stem, ext)) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('.')) else {
+            continue;
+        };
+        let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if ext.starts_with("tmp") {
+            if now.duration_since(mtime).is_ok_and(|age| age > BODY_CACHE_TMP_AGE) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !matches!(ext, "early" | "bodies" | "codegen") {
+            continue;
+        }
+        let slot = stems.entry(stem.to_string()).or_insert((SystemTime::UNIX_EPOCH, 0, Vec::new()));
+        slot.0 = slot.0.max(mtime);
+        slot.1 += md.len();
+        slot.2.push(path);
+    }
+    // The generation in use counts first.
+    let (mut kept, mut bytes) = stems.remove(keep).map_or((0, 0), |(_, size, _)| (1usize, size));
+    let mut stems: Vec<_> = stems.into_iter().collect();
+    stems.sort_by(|(a, (ta, ..)), (b, (tb, ..))| tb.cmp(ta).then_with(|| a.cmp(b)));
+    let mut full = false;
+    for (_, (_, size, paths)) in stems {
+        full |= kept >= max_stems || bytes.saturating_add(size) > max_bytes;
+        if full {
+            for path in paths {
+                let _ = std::fs::remove_file(path);
+            }
+            continue;
+        }
+        kept += 1;
+        bytes = bytes.saturating_add(size);
+    }
+}
+
 fn level_number(l: crate::backend::OptLevel) -> u8 {
     match l {
         crate::backend::OptLevel::O0 => 0,
@@ -1745,6 +1853,86 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         let key = cgu_body_cache_key(b"cache-id-1", &fm, "cgu.0");
         assert_ne!(base, key, "mutating {label} must change per-CGU cache scope key");
     }
+}
+
+/// The whole-program snapshots are keyed by compiler, mode, target, crate
+/// and options, not by the program's modules: an edit to the module (or to
+/// a dependency) keeps the snapshot file, whose per-function keys decide.
+#[test]
+fn whole_program_body_cache_key_ignores_module_contents_and_covers_options() {
+    use crate::backend::{CompileOptions, FramePointers, InlinePolicy, OptLevel, TlsModel};
+    let make_base = || {
+        let opts = CompileOptions { triple: "x86_64-unknown-linux-gnu".into(), opt_level: OptLevel::O3, ..Default::default() };
+        let mut fm = ForgeModule::new(crate::backend::ir::Module::new(), opts);
+        fm.stable_crate_id = 0x0123_4567_89ab_cdef;
+        fm
+    };
+    let key = |fm: &ForgeModule| whole_program_body_cache_key(fm, "main.0", b"cache-id-1", b"1");
+    let base = key(&make_base());
+    let mut edited = make_base();
+    let f = edited.module.declare_func("new_fn", Default::default(), crate::backend::ir::Linkage::Export);
+    edited.module.define_func(f, crate::backend::ir::Function::new("new_fn".to_string(), Default::default()));
+    edited.module.decls.whole_program = true;
+    assert_eq!(base, key(&edited), "module contents must not enter the snapshot key");
+    assert_ne!(base, whole_program_body_cache_key(&make_base(), "main.0", b"cache-id-2", b"1"));
+    assert_ne!(base, whole_program_body_cache_key(&make_base(), "main.0", b"cache-id-1", b"0"));
+    assert_ne!(base, whole_program_body_cache_key(&make_base(), "other.0", b"cache-id-1", b"1"));
+    type Mutation = (&'static str, fn(&mut ForgeModule));
+    let mutations: &[Mutation] = &[
+        ("triple", |m| m.opts.triple = "aarch64-apple-darwin".into()),
+        ("stable_crate_id", |m| m.stable_crate_id ^= 1),
+        ("opt_level", |m| m.opts.opt_level = OptLevel::O2),
+        ("inline_policy", |m| m.opts.inline_policy = InlinePolicy::Size),
+        ("tls.model", |m| m.opts.tls.model = TlsModel::InitialExec),
+        ("frame_pointers", |m| m.opts.frame_pointers = FramePointers::Always),
+        ("disable_redzone", |m| m.opts.disable_redzone = true),
+        ("static_reloc", |m| m.opts.static_reloc = true),
+        ("relocatable_jump_tables", |m| m.opts.relocatable_jump_tables = !m.opts.relocatable_jump_tables),
+        ("unwind_info", |m| m.opts.unwind_info = !m.opts.unwind_info),
+        ("function_sections", |m| m.opts.function_sections = !m.opts.function_sections),
+        ("verify", |m| m.opts.verify = !m.opts.verify),
+        ("private_statics", |m| m.opts.private_statics.push("S".into())),
+    ];
+    for (label, mutate) in mutations {
+        let mut fm = make_base();
+        mutate(&mut fm);
+        assert_ne!(base, key(&fm), "mutating {label} must change the whole-program snapshot key");
+    }
+}
+
+#[test]
+fn prune_body_cache_dir_keeps_newest_generations_and_the_current_one() {
+    use std::time::{Duration, SystemTime};
+    let dir = std::env::temp_dir().join(format!("forge-prune-bodies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = SystemTime::now();
+    let put = |name: &str, len: usize, age_secs: u64| {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![0u8; len]).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(age_secs)).unwrap();
+    };
+    // Generations a (newest) .. d (oldest); `cur` is old but in use.
+    for (stem, age) in [("a", 10), ("b", 20), ("c", 30), ("d", 40), ("cur", 1000)] {
+        for ext in ["early", "bodies", "codegen"] {
+            put(&format!("{stem}.{ext}"), 100, age);
+        }
+    }
+    put("a.tmp1-0", 10, 10);
+    put("b.tmp2-0", 10, 2 * 60 * 60);
+    put("unrelated.txt", 10, 5000);
+    let exists = |name: &str| dir.join(name).exists();
+    prune_body_cache_dir_now(&dir, "cur", 3, u64::MAX, now);
+    assert!(exists("a.bodies") && exists("b.codegen") && exists("cur.early"));
+    assert!(!exists("c.bodies") && !exists("c.early") && !exists("d.codegen"), "older generations past the count go");
+    assert!(exists("a.tmp1-0"), "a fresh temporary file may be a write in progress");
+    assert!(!exists("b.tmp2-0"), "a stale temporary file goes");
+    assert!(exists("unrelated.txt"));
+    // The byte cap: 600 bytes hold `cur` and one other generation.
+    prune_body_cache_dir_now(&dir, "cur", 64, 600, now);
+    assert!(exists("a.bodies") && exists("cur.bodies"));
+    assert!(!exists("b.bodies"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -3122,13 +3310,7 @@ fn emit_module(
         let whole_program_body_cache = cache
             .as_ref()
             .filter(|_| is_whole_program && matches!(module.opts.pgo, crate::backend::PgoMode::Off))
-            .and_then(|(object, _)| {
-            let mut key = crate::lto::Key::new();
-            key.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
-            key.field(module.opts.triple.as_bytes());
-            key.field(name.as_bytes());
-            Some(object.with_file_name(format!("{}.bodies", key.hex())))
-        });
+            .and_then(|_| whole_program_body_cache_path(&module, &name));
         let cgu_mode = cgu_cache_mode();
         let cgu_body_cache = (cgu_mode != CguCacheMode::Off
             && !is_whole_program
@@ -3139,8 +3321,12 @@ fn emit_module(
             .then(|| cgu_body_cache_path(&module, &name))
             .flatten();
         let cgu_cache_active = cgu_body_cache.is_some();
+        let body_cache_active = cgu_cache_active || whole_program_body_cache.is_some();
+        let cache_label = if cgu_cache_active { "cgu-cache" } else { "body-cache" };
+        // `FORGE_CGU_CACHE=verify` checks the per-CGU and the whole-program
+        // snapshots alike: a cached compile must give the fresh bytes.
         let verify_cache_path = (cgu_mode == CguCacheMode::Verify)
-            .then(|| cgu_body_cache.clone())
+            .then(|| cgu_body_cache.clone().or_else(|| whole_program_body_cache.clone()))
             .flatten();
         let verify_module = verify_cache_path.as_ref().map(|_| module.module.clone());
         let (body_cache, body_cache_opts) = if let Some(path) = whole_program_body_cache {
@@ -3181,9 +3367,9 @@ fn emit_module(
                 .finish(drop_payload.as_deref())
                 .map_err(|e| format!("error writing object file: {e}"))?;
             obj_written = true;
-            if cgu_cache_active && forge_ir::time::enabled() {
+            if body_cache_active && forge_ir::time::enabled() {
                 forge_ir::time::print(format_args!(
-                    "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
+                    "cgu {name}: {cache_label} early {}/{} bodies {}/{} codegen {}/{}",
                     cache_stats.early.hits,
                     cache_stats.early.total(),
                     cache_stats.bodies.hits,
@@ -3197,19 +3383,26 @@ fn emit_module(
         } else {
             let mut write_err: Option<std::io::Error> = None;
             let overlap_write = verify_module.is_none();
+            let put_object = |bytes: &[u8]| {
+                if let (Some((object, hint)), true) = (&cache, is_whole_program) {
+                    if let Some(payload) = drop_payload.as_deref() {
+                        let cache_drop = crate::lto::cache_linked_drop_path(object);
+                        if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
+                            crate::lto::cache_put(object, hint, bytes);
+                        }
+                    } else {
+                        crate::lto::cache_put(object, hint, bytes);
+                    }
+                }
+            };
             let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
                 .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
                     let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
                     if let Ok((bytes, _)) = &res {
-                        if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-                            if let Some(payload) = drop_payload.as_deref() {
-                                let cache_drop = crate::lto::cache_linked_drop_path(object);
-                                if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
-                                    crate::lto::cache_put(object, hint, bytes);
-                                }
-                            } else {
-                                crate::lto::cache_put(object, hint, bytes);
-                            }
+                        // Under `verify`, the object is stored once it
+                        // matches the fresh compile.
+                        if overlap_write {
+                            put_object(bytes);
                         }
                         // Overlap writing the object file to disk with any
                         // background FunctionCache publish threads.
@@ -3244,10 +3437,11 @@ fn emit_module(
                         cache_files.join(", "),
                     ));
                 }
+                put_object(&bytes);
             }
-            if cgu_cache_active && forge_ir::time::enabled() {
+            if body_cache_active && forge_ir::time::enabled() {
                 forge_ir::time::print(format_args!(
-                    "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
+                    "cgu {name}: {cache_label} early {}/{} bodies {}/{} codegen {}/{}",
                     cache_stats.early.hits,
                     cache_stats.early.total(),
                     cache_stats.bodies.hits,

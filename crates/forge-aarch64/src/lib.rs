@@ -34,6 +34,91 @@ pub mod regs;
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
 use forge_ir::{Function, ModuleDecls};
 
+/// Per-function AArch64 ISA feature set resolved from the target baseline,
+/// declaration `target_features`, and explicit environment overrides.
+///
+/// The list on a declaration is not assumed to be closed under implication:
+/// architecture tiers (`v8.1a`..`v9.5a`) and implying extensions (`lse128`,
+/// `fhm`, `sve`, `sve2`) enable the features they imply. Explicit negative
+/// entries (`-lse`, `-crc`, `-dotprod`, `-fp16`) always override both the
+/// target default and positive entries for fail-safe codegen.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aarch64Features {
+    /// ARMv8.1 Large System Extensions (`ldadd*`, `cas*`, `swp*`).
+    pub lse: bool,
+    /// Hardware CRC32 instructions (`crc32*`, `crc32c*`).
+    pub crc: bool,
+    /// ARMv8.2 DotProd instructions (`udot`, `sdot`).
+    pub dotprod: bool,
+    /// ARMv8.2 half-precision floating-point (`fp16` / `FEAT_FP16`).
+    pub fp16: bool,
+}
+
+impl Aarch64Features {
+    /// Baseline features for a target: Apple Silicon guarantees ARMv8.4+
+    /// (`lse`, `crc`, `dotprod`, `fp16`); Linux, Windows, and iOS/tvOS/watchOS
+    /// device targets default to the ARMv8.0 baseline (`false`).
+    #[inline]
+    pub const fn baseline(apple_silicon: bool) -> Self {
+        Self {
+            lse: apple_silicon,
+            crc: apple_silicon,
+            dotprod: apple_silicon,
+            fp16: apple_silicon,
+        }
+    }
+
+    /// Resolves effective features starting from `base` with `names` from a
+    /// function's `target_features` declaration.
+    ///
+    /// Order-independent: `TargetFeatures` is stored as a sorted set, so
+    /// explicit negative tokens (`-lse`, `-crc`, `-dotprod`, `-fp16`) always
+    /// take precedence over `base` and positive tokens to keep codegen
+    /// fail-safe.
+    pub fn from_names<'a>(base: Self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut enabled = Self::default();
+        let mut disabled = Self::default();
+        for raw in names {
+            if let Some(neg) = raw.strip_prefix('-') {
+                match neg {
+                    "lse" => disabled.lse = true,
+                    "crc" => disabled.crc = true,
+                    "dotprod" => disabled.dotprod = true,
+                    "fp16" => disabled.fp16 = true,
+                    _ => {}
+                }
+            } else {
+                let pos = raw.strip_prefix('+').unwrap_or(raw);
+                match pos {
+                    "lse" | "lse128" => enabled.lse = true,
+                    "crc" => enabled.crc = true,
+                    "dotprod" => enabled.dotprod = true,
+                    "fp16" | "fhm" | "sve" | "sve2" => enabled.fp16 = true,
+                    // ARMv8.1-A .. ARMv8.3-A mandate FEAT_LSE and FEAT_CRC32.
+                    "v8.1a" | "v8.2a" | "v8.3a" => {
+                        enabled.lse = true;
+                        enabled.crc = true;
+                    }
+                    // ARMv8.4-A+ and ARMv9-A+ mandate FEAT_LSE, FEAT_CRC32, and FEAT_DotProd.
+                    "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v8.8a" | "v8.9a" | "v9a" | "v9.1a"
+                    | "v9.2a" | "v9.3a" | "v9.4a" | "v9.5a" => {
+                        enabled.lse = true;
+                        enabled.crc = true;
+                        enabled.dotprod = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            lse: (base.lse || enabled.lse) && !disabled.lse,
+            crc: (base.crc || enabled.crc) && !disabled.crc,
+            dotprod: (base.dotprod || enabled.dotprod) && !disabled.dotprod,
+            fp16: (base.fp16 || enabled.fp16) && !disabled.fp16,
+        }
+    }
+}
+
 /// The AArch64 ISA.
 pub struct Aarch64Isa {
     triple: Triple,
@@ -46,11 +131,16 @@ pub struct Aarch64Isa {
     /// LSE atomics (ARMv8.1): enabled by default on Apple Silicon targets;
     /// other targets default to ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
+    lse_override: Option<bool>,
+    /// Hardware CRC32: enabled by default on Apple Silicon targets;
+    /// other targets default to ARMv8.0. `FORGE_AARCH64_CRC=0/1` overrides.
     crc: bool,
+    crc_override: Option<bool>,
     /// Dot product instructions (Armv8.2 DotProd, in every Apple Silicon
     /// core): on by default on Apple Silicon (Macs, simulators, visionOS).
     /// `FORGE_AARCH64_DOTPROD=0/1` overrides.
     dotprod: bool,
+    dotprod_override: Option<bool>,
     fp16: bool,
     fp16_override: Option<bool>,
     /// x18 is free for the program: Linux, but not Android (shadow call
@@ -64,6 +154,10 @@ struct Scratch {
     emit: emit::EmitCtx,
 }
 
+fn env_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|v| v != "0")
+}
+
 impl Aarch64Isa {
     pub fn new(triple: Triple) -> Self {
         use forge_codegen::ApplePlatform::*;
@@ -73,19 +167,81 @@ impl Aarch64Isa {
             _ => abi::Platform::Linux,
         };
         let apple_silicon = matches!(triple.apple_platform, Some(MacOS | MacCatalyst | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator));
-        let lse = match std::env::var("FORGE_AARCH64_LSE") {
-            Ok(v) => v != "0",
-            // iOS, tvOS and watchOS device targets have an Armv8.0 baseline.
-            // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
-            Err(_) => apple_silicon,
-        };
-        let dotprod = match std::env::var("FORGE_AARCH64_DOTPROD") {
-            Ok(v) => v != "0",
-            Err(_) => apple_silicon,
-        };
+        // iOS, tvOS and watchOS device targets have an Armv8.0 baseline.
+        // Apple Silicon Macs (including simulators) and Vision Pro have ARMv8.4+.
+        let lse_override = env_override("FORGE_AARCH64_LSE");
+        let crc_override = env_override("FORGE_AARCH64_CRC");
+        let dotprod_override = env_override("FORGE_AARCH64_DOTPROD");
+        let fp16_override = env_override("FORGE_AARCH64_FP16");
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
-        let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
+        Aarch64Isa {
+            triple,
+            env: regs::reg_env(x18),
+            platform,
+            apple_silicon,
+            lse: lse_override.unwrap_or(apple_silicon),
+            lse_override,
+            crc: crc_override.unwrap_or(apple_silicon),
+            crc_override,
+            dotprod: dotprod_override.unwrap_or(apple_silicon),
+            dotprod_override,
+            fp16: fp16_override.unwrap_or(apple_silicon),
+            fp16_override,
+            x18,
+        }
+    }
+
+    /// Overrides LSE atomics for all functions compiled by this ISA, taking
+    /// precedence over both target defaults and per-function `target_features`.
+    pub fn with_lse(mut self, enabled: bool) -> Self {
+        self.lse = enabled;
+        self.lse_override = Some(enabled);
+        self
+    }
+
+    /// Overrides hardware CRC32 selection for all functions compiled by this ISA.
+    pub fn with_crc(mut self, enabled: bool) -> Self {
+        self.crc = enabled;
+        self.crc_override = Some(enabled);
+        self
+    }
+
+    /// Overrides DotProd (`udot`/`sdot`) selection for all functions compiled by this ISA.
+    pub fn with_dotprod(mut self, enabled: bool) -> Self {
+        self.dotprod = enabled;
+        self.dotprod_override = Some(enabled);
+        self
+    }
+
+    /// Overrides FP16 selection for all functions compiled by this ISA.
+    pub fn with_fp16(mut self, enabled: bool) -> Self {
+        self.fp16 = enabled;
+        self.fp16_override = Some(enabled);
+        self
+    }
+
+    /// Resolves effective AArch64 ISA features for `func` in `decls`.
+    ///
+    /// Precedence: explicit env/builder override (`Some(b)`) > explicit negative
+    /// per-function feature (`-feat`) > per-function positive feature (`+feat`
+    /// or `feat`, or `func.aarch64_fp16` for FP16) > target baseline.
+    pub fn features_of(&self, decls: &ModuleDecls, func: &Function) -> Aarch64Features {
+        let base = Aarch64Features::baseline(self.apple_silicon);
+        let names = decls
+            .func_by_name(&func.name)
+            .map(|id| decls.func(id).target_features())
+            .unwrap_or(&[]);
+        let resolved = Aarch64Features::from_names(base, names.iter().map(String::as_str));
+        let fp16_decl = match func.aarch64_fp16 {
+            Some(b) => b && !names.iter().any(|n| n == "-fp16"),
+            None => resolved.fp16,
+        };
+        Aarch64Features {
+            lse: self.lse_override.unwrap_or(resolved.lse),
+            crc: self.crc_override.unwrap_or(resolved.crc),
+            dotprod: self.dotprod_override.unwrap_or(resolved.dotprod),
+            fp16: self.fp16_override.unwrap_or(fp16_decl),
+        }
     }
 }
 
@@ -97,7 +253,24 @@ impl TargetIsa for Aarch64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
+        // Per-function `decl.target_features` and `func.aarch64_fp16` are hashed
+        // directly by `forge_ir::body_cache::FunctionCache`. Encode both the
+        // baseline flags and whether each env/builder override is active so
+        // `(override = None, base = false)` never collides with
+        // `(override = Some(false))` on functions carrying `+lse`/`+crc`/`+dotprod`.
+        Some(
+            u64::from(self.lse)
+                | (u64::from(self.crc) << 1)
+                | (u64::from(self.x18) << 2)
+                | (u64::from(self.fp16) << 3)
+                | (u64::from(self.dotprod) << 4)
+                | (u64::from(self.lse_override.is_some()) << 5)
+                | (u64::from(self.crc_override.is_some()) << 6)
+                | (u64::from(self.fp16_override.is_some()) << 7)
+                | (u64::from(self.dotprod_override.is_some()) << 8)
+                | (u64::from(self.apple_silicon) << 9)
+                | (1u64 << 10),
+        )
     }
     fn compile_function(
         &self,
@@ -117,6 +290,7 @@ impl TargetIsa for Aarch64Isa {
                 func.name
             )));
         }
+        let features = self.features_of(decls, func);
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -143,7 +317,18 @@ impl TargetIsa for Aarch64Isa {
             s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
             s.lower.fast = ctx.fast;
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, dotprod: self.dotprod, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
+            let mut l = lower::Lower {
+                f: func,
+                decls,
+                c: &mut s.lower,
+                platform: self.platform,
+                lse: features.lse,
+                crc: features.crc,
+                dotprod: features.dotprod,
+                fp16: features.fp16,
+                x18: self.x18,
+                cur_block: 0,
+            };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)
         })();

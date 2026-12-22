@@ -18,8 +18,8 @@ fn main() {
     let mut fields = std::str::from_utf8(header).expect("invalid sidecar header").split_ascii_whitespace();
     assert_eq!(fields.next(), Some("forge-lto"), "invalid sidecar header");
     let (body_len, parse): (usize, Box<dyn Fn() -> forge_ir::Module>) = match fields.next() {
-        // `forge-lto 4` was the first wire codec; 7 is the current one.
-        Some("4" | "7") => {
+        // `forge-lto 4` was the first wire codec; 9 is the current one.
+        Some("4" | "7" | "8" | "9") => {
             let payload = &bytes[body_start..];
             (payload.len(), Box::new(move || forge_ir::sidecar::decode_wire_module(payload).expect("invalid wire module")))
         }

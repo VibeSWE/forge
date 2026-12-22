@@ -505,6 +505,131 @@ fn match_usub_sat(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Valu
     None
 }
 
+/// Matches unsigned saturating addition `lhs.saturating_add(rhs)` in its
+/// lowered IR forms (`MAX` = all ones of the lane type):
+/// * `(val, of) = overflow.uadd lhs, rhs; select of, MAX, val`
+/// * `s = iadd lhs, rhs; select (s <u lhs / s <u rhs / lhs >u s / rhs >u s), MAX, s`
+/// * `s = iadd lhs, rhs; select (s >=u lhs / ...), s, MAX` (the inverted test)
+///
+/// The sum wraps exactly when it is below either operand, so only the strict
+/// compares match (`s <=u lhs` also holds for `rhs == 0`). The vector form is
+/// `lhs + umin(rhs, !lhs)` (Lean Wave 31 `uadd_sat_via_umin_not`: `!lhs`
+/// is the headroom `MAX - lhs`), which x86-64 fuses to `paddus*`.
+fn match_uadd_sat(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Value, Value)> {
+    let cond = f.resolve(cond);
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let ty = f.value_type(a);
+    if !ty.is_int() || VecShape::from_lane(ty).is_none() || f.value_type(b) != ty {
+        return None;
+    }
+    let max = mask(ty, u128::MAX);
+    let is_max = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == max);
+    // Form 1: `(val, of) = overflow.uadd lhs, rhs; select of, MAX, val`
+    if let ValueDef::Result(ov, 1) = f.value_def(cond)
+        && let InstData::Overflow { op: OverflowOp::Uadd, args: [lhs, rhs] } = *f.inst(ov)
+        && is_max(a)
+        && b == f.resolve(f.result(ov, 0))
+    {
+        return Some((f.resolve(lhs), f.resolve(rhs)));
+    }
+    // Form 2: an unsigned compare of the wrapped sum against an operand.
+    let InstData::Icmp { cc, args: [cx, cy] } = *f.value_inst_data(cond)? else { return None };
+    let (cx, cy) = (f.resolve(cx), f.resolve(cy));
+    if f.value_type(cx) != ty {
+        return None;
+    }
+    // `eff_cc` is the overflow test: it picks `MAX` when it holds.
+    for (sum_arm, max_arm, eff_cc) in [(b, a, cc), (a, b, cc.inverse())] {
+        let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [lhs, rhs] }) = f.value_inst_data(sum_arm) else {
+            continue;
+        };
+        let (lhs, rhs) = (f.resolve(lhs), f.resolve(rhs));
+        if !is_max(max_arm) {
+            continue;
+        }
+        let operand = |v: Value| v == lhs || v == rhs;
+        if (cx == sum_arm && operand(cy) && eff_cc == IntCC::Ult) || (cy == sum_arm && operand(cx) && eff_cc == IntCC::Ugt) {
+            return Some((lhs, rhs));
+        }
+    }
+    None
+}
+
+/// Matches the unsigned byte distance `x.abs_diff(y)` (`x`, `y`: `i8`) in
+/// the forms rustc lowers it to, and returns `(x, y)`:
+/// * `trunc.i8(abs(uext x - uext y))` (core's `u8::abs_diff`), with `abs(s)`
+///   a select between `s` and `ineg s` (or `uext y - uext x`) on the sign of `s`,
+/// * `select (x >=u y / x >u y / y <=u x / y <u x), x - y, y - x` on `i8`.
+///
+/// Both are `umax(x, y) - umin(x, y)` lane-wise, which x86-64 folds into
+/// `psadbw(x, y)` under a byte widening sum (Lean Wave 31 `psadbw_exact`).
+fn match_absdiff_u8(f: &Function, v: Value) -> Option<(Value, Value)> {
+    let v = f.resolve(v);
+    if f.value_type(v) != Type::I8 {
+        return None;
+    }
+    match_absdiff_u8_data(f, f.value_inst_data(v)?)
+}
+
+/// [`match_absdiff_u8`] of an instruction whose result is an `i8`.
+fn match_absdiff_u8_data(f: &Function, d: &InstData) -> Option<(Value, Value)> {
+    let sub_of = |v: Value| match *f.value_inst_data(f.resolve(v))? {
+        InstData::Binary { op: BinaryOp::Isub, args: [p, q] } => Some((f.resolve(p), f.resolve(q))),
+        _ => None,
+    };
+    match *d {
+        InstData::Unary { op: UnaryOp::Trunc, arg, .. } => {
+            let &InstData::Select { cond, args: [t_arm, e_arm] } = f.value_inst_data(f.resolve(arg))? else { return None };
+            let (t_arm, e_arm) = (f.resolve(t_arm), f.resolve(e_arm));
+            let &InstData::Icmp { cc, args: [cx, cy] } = f.value_inst_data(f.resolve(cond))? else { return None };
+            let (cx, cy) = (f.resolve(cx), f.resolve(cy));
+            let zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+            // `s cc 0`, with `s` the difference.
+            let (s, cc) = if zero(cy) {
+                (cx, cc)
+            } else if zero(cx) {
+                (cy, cc.swap())
+            } else {
+                return None;
+            };
+            let wt = f.value_type(s);
+            if !matches!(wt, Type::I16 | Type::I32 | Type::I64) {
+                return None;
+            }
+            let (neg_arm, pos_arm) = match cc {
+                IntCC::Slt | IntCC::Sle => (t_arm, e_arm),
+                IntCC::Sgt | IntCC::Sge => (e_arm, t_arm),
+                _ => return None,
+            };
+            let (ux, uy) = sub_of(s)?;
+            let narrow = |w: Value| match *f.value_inst_data(w)? {
+                InstData::Unary { op: UnaryOp::Uext, arg, .. } if f.value_type(arg) == Type::I8 => Some(f.resolve(arg)),
+                _ => None,
+            };
+            let (x, y) = (narrow(ux)?, narrow(uy)?);
+            let negated = match *f.value_inst_data(neg_arm)? {
+                InstData::Unary { op: UnaryOp::Ineg, arg, .. } => f.resolve(arg) == s,
+                InstData::Binary { op: BinaryOp::Isub, args: [p, q] } => f.resolve(p) == uy && f.resolve(q) == ux,
+                _ => false,
+            };
+            (pos_arm == s && negated).then_some((x, y))
+        }
+        InstData::Select { cond, args: [t_arm, e_arm] } => {
+            let &InstData::Icmp { cc, args: [cx, cy] } = f.value_inst_data(f.resolve(cond))? else { return None };
+            let (cx, cy) = (f.resolve(cx), f.resolve(cy));
+            let (p, q) = sub_of(t_arm)?;
+            if sub_of(e_arm)? != (q, p) {
+                return None;
+            }
+            // `p - q` is picked exactly when it does not wrap.
+            let ok = (cx == p && cy == q && matches!(cc, IntCC::Uge | IntCC::Ugt))
+                || (cx == q && cy == p && matches!(cc, IntCC::Ule | IntCC::Ult));
+            ok.then_some((p, q))
+        }
+        _ => None,
+    }
+}
+
 /// Matches a boolean all-zero / any-nonzero reduction update on header param `p`:
 /// * `band(p, icmp eq val, 0)` -> `AllZeroAnd`
 /// * `select(icmp eq val, 0, p, 0)` / `select(icmp ne val, 0, 0, p)` / `select(val, 0, p)` -> `AllZeroSelect`
@@ -1107,6 +1232,21 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Classifies a byte distance `x.abs_diff(y)` ([`match_absdiff_u8`]) by
+    /// its `i8` operands alone: its vector form is `umax - umin` on bytes,
+    /// and the wider intermediate values never become vectors.
+    fn cls_absdiff(&mut self, x: Value, y: Value, depth: u32) -> Option<Kind> {
+        let kx = self.cls(x, depth + 1)?;
+        let ky = self.cls(y, depth + 1)?;
+        if let (Kind::Uni { stride: 0, hoist: hx, .. }, Kind::Uni { stride: 0, hoist: hy, .. }) = (kx, ky) {
+            return Some(Kind::Uni { stride: 0, hoist: hx && hy, from_trunc: false });
+        }
+        self.record_width(Type::I8)?;
+        self.vec_operand(x, depth)?;
+        self.vec_operand(y, depth)?;
+        Some(Kind::Vec)
+    }
+
     fn cls_inst(&mut self, i: Inst, v: Value, depth: u32) -> Option<Kind> {
         let f = self.f;
         let ty = f.value_type(v);
@@ -1185,6 +1325,16 @@ impl Analyzer<'_> {
                 }
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
+                // A rotation by a constant is two constant shifts and an or
+                // (see `emit_vec_inst`); the amount is never a vector operand.
+                if matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
+                    if !ty.is_int() || iconst_of(f, f.resolve(b)).is_none() {
+                        return None;
+                    }
+                    self.record_width(ty)?;
+                    self.vec_operand(a, depth)?;
+                    return Some(Kind::Vec);
+                }
                 if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b))
                     && !(op == BinaryOp::Imul && ty == Type::I64 && x86_mul64_ok(f, self.target, a, b))
                 {
@@ -1223,6 +1373,7 @@ impl Analyzer<'_> {
                 self.vec_operand(b, depth)?;
                 Some(Kind::Vec)
             }
+            InstData::Unary { op: UnaryOp::Trunc, .. } if let Some((x, y)) = match_absdiff_u8(f, v) => self.cls_absdiff(x, y, depth),
             InstData::Unary { op, ty: rt, arg } => {
                 let ka = self.cls(arg, depth + 1)?;
                 if op == UnaryOp::Uext && rt == Type::I64 && self.target.widen_loads && self.max_w == Some(64)
@@ -1264,6 +1415,8 @@ impl Analyzer<'_> {
                     UnaryOp::FToSSat | UnaryOp::FToUSat if from.is_float() && rt.is_int() && rt.bits() <= from.bits() && from.bits() <= 64 => {
                         self.record_width(from)?;
                     }
+                    // A byte shuffle within each lane (not a `VUnary`: see `emit_vec_inst`).
+                    UnaryOp::Bswap if from == rt && matches!(rt, Type::I16 | Type::I32 | Type::I64) => {}
                     _ => {
                         vunary_shape(op, from, rt)?;
                     }
@@ -1298,6 +1451,22 @@ impl Analyzer<'_> {
                     self.vec_operand(lhs, depth)?;
                     self.vec_operand(rhs, depth)?;
                     return Some(Kind::Vec);
+                }
+                if let Some((lhs, rhs)) = match_uadd_sat(f, cond, a, b) {
+                    let kl = self.cls(lhs, depth + 1)?;
+                    let kr = self.cls(rhs, depth + 1)?;
+                    if let (Kind::Uni { stride: 0, hoist: hl, .. }, Kind::Uni { stride: 0, hoist: hr, .. }) = (kl, kr) {
+                        return Some(Kind::Uni { stride: 0, hoist: hl && hr, from_trunc: false });
+                    }
+                    let shape = Self::shape(ty)?;
+                    vbinary_ok(BinaryOp::Umin, shape, self.target)?;
+                    self.record_width(ty)?;
+                    self.vec_operand(lhs, depth)?;
+                    self.vec_operand(rhs, depth)?;
+                    return Some(Kind::Vec);
+                }
+                if let Some((x, y)) = match_absdiff_u8(f, v) {
+                    return self.cls_absdiff(x, y, depth);
                 }
                 let kc = self.cls(cond, depth + 1)?;
                 let ka = self.cls(a, depth + 1)?;
@@ -1514,7 +1683,7 @@ fn costly_mul64(f: &Function, kinds: &FxHashMap<Value, Kind>) -> bool {
     })
 }
 
-fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
+fn vbinary_ok(op: BinaryOp, shape: VecShape, _target: Target) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
         matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
@@ -1522,9 +1691,10 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
         match op {
             // No 64-bit lane multiply on NEON.
             Imul => shape != VecShape::I64x2,
-            // x86-64 lowers 64-bit lane min/max scalarized through the stack;
-            // AArch64 NEON lowers them in registers with cmgt/cmhi + bsl.
-            Smin | Smax | Umin | Umax => !(target.x86_64 && shape.lane_bits() == 64),
+            // 64-bit lanes: x86-64 `pcmpgtq` (sign-flipped for the unsigned
+            // ops) and a blend (Lean Wave 31 `smax_via_sgt`, `umax_via_flip`),
+            // AArch64 NEON cmgt/cmhi + bsl. wasm32 is gated by `wasm_simd_ok`.
+            Smin | Smax | Umin | Umax => true,
             Iadd | Isub | Band | Bor | Bxor | Ishl | Ushr | Sshr => true,
             _ => false,
         }
@@ -1588,8 +1758,16 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
     let z = Value::INVALID;
     let shape_of = |t: Type| VecShape::from_lane(t);
     Some(match *d {
+        // A rotation is `bor(ishl, ushr)`: lane shifts, which wasm32 refuses.
+        InstData::Binary { op: BinaryOp::Rotl | BinaryOp::Rotr, .. } => InstData::VBinary { op: BinaryOp::Ishl, shape: shape_of(ty)?, args: [z, z] },
         InstData::Binary { op, .. } => InstData::VBinary { op, shape: shape_of(ty)?, args: [z, z] },
+        // A byte distance is `umax - umin` on bytes (see `match_absdiff_u8`).
+        InstData::Unary { op: UnaryOp::Trunc, .. } | InstData::Select { .. } if ty == Type::I8 && match_absdiff_u8_data(f, d).is_some() => {
+            InstData::VBinary { op: BinaryOp::Umax, shape: VecShape::I8x16, args: [z, z] }
+        }
         InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast | UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. } => return None,
+        // A byte shuffle (`Shuffle`), which every backend lowers.
+        InstData::Unary { op: UnaryOp::Bswap, .. } => return None,
         InstData::Unary { op: op @ (UnaryOp::FToSSat | UnaryOp::FToUSat), arg, .. } => {
             let from_int = Type::int(f.value_type(arg).bits())?;
             InstData::VUnary { op, shape: shape_of(from_int)?, arg: z }
@@ -1599,6 +1777,9 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
         InstData::Fcmp { cc, args: [a, _] } => InstData::VFcmp { cc, shape: shape_of(f.value_type(a))?, args: [z, z] },
         InstData::Select { cond, args: [a, b] } if match_usub_sat(f, cond, a, b).is_some() => {
             InstData::VBinary { op: BinaryOp::Umax, shape: shape_of(ty)?, args: [z, z] }
+        }
+        InstData::Select { cond, args: [a, b] } if match_uadd_sat(f, cond, a, b).is_some() => {
+            InstData::VBinary { op: BinaryOp::Umin, shape: shape_of(ty)?, args: [z, z] }
         }
         _ => return None,
     })
@@ -1634,6 +1815,7 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
         }
         if let InstData::Select { cond, args: [a, b] } = *f.inst(i)
             && match_usub_sat(f, cond, a, b).is_none()
+            && match_uadd_sat(f, cond, a, b).is_none()
             && plan.kinds.get(&f.resolve(cond)) == Some(&Kind::Vec)
         {
             let Some(shape) = VecShape::from_lane(f.value_type(cond)) else { return false };
@@ -1705,7 +1887,10 @@ fn avx2_v256_ok(
                         // `forge-x86_64` multiplies 64-bit lanes with `vpmuludq` (`lower_mul64`);
                         // products of bytes or halfwords keep their earlier route (`x86_mul64_ok`).
                         BinaryOp::Imul => ty.bits() <= 32 || (ty == Type::I64 && !sub_dword_product(f, a, b)),
-                        BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => ty.bits() <= 32,
+                        // 64-bit lanes: `vpcmpgtq` and `vpblendvb` (`minmax64`).
+                        BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
+                        // `vpsll*` / `vpsrl*` by constants and `vpor`.
+                        BinaryOp::Rotl | BinaryOp::Rotr => iconst_of(f, b).is_some(),
                         BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr => {
                             if iconst_of(f, b).is_some() {
                                 match ty {
@@ -1733,13 +1918,19 @@ fn avx2_v256_ok(
                     UnaryOp::Bnot | UnaryOp::Ineg => true,
                     UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::Sqrt | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => true,
                     UnaryOp::SToF | UnaryOp::UToF => rt == Type::F32,
-                    UnaryOp::FToSSat | UnaryOp::FToUSat | UnaryOp::Round | UnaryOp::Popcnt => from.bits() < max_w && rt.bits() < max_w,
+                    UnaryOp::FToSSat | UnaryOp::FToUSat | UnaryOp::Round => from.bits() < max_w && rt.bits() < max_w,
+                    // `vpshufb` nibble lookups (`i8x32`).
+                    UnaryOp::Popcnt => rt == Type::I8,
+                    // `vpshufb` within each 128-bit half.
+                    UnaryOp::Bswap => true,
                     _ => false,
                 }
             }
             InstData::Select { cond, args: [a, b] } if match_usub_sat(f, cond, a, b).is_some() => {
                 ty.bits() < max_w || ty.bits() <= 32
             }
+            // `a + umin(b, !a)`: `vpminu*` exists for every width (`minmax64` for 64-bit lanes).
+            InstData::Select { cond, args: [a, b] } if match_uadd_sat(f, cond, a, b).is_some() => true,
             InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Load { .. } => true,
             _ => true,
         }
@@ -1752,7 +1943,9 @@ fn avx2_v256_ok(
             let t = f.value_type(upd);
             match op {
                 BinaryOp::Iadd | BinaryOp::Isub => true,
-                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32,
+                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
+                BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => true,
+                BinaryOp::Imul => t.bits() <= 32,
                 BinaryOp::Fmin | BinaryOp::Fmax => matches!(t, Type::F32 | Type::F64),
                 _ => false,
             }
@@ -1773,7 +1966,8 @@ fn avx2_v256_grouped_ok(exprs: &[GroupExpr], w: u32) -> bool {
             } else {
                 match op {
                     BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => true,
-                    BinaryOp::Imul | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => w <= 32,
+                    BinaryOp::Imul => w <= 32,
+                    BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
                     _ => false,
                 }
             }
@@ -2468,16 +2662,23 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             }
             _ => op,
         };
+        // Bitwise and product reductions: x86-64 folds their `vreduce` in
+        // halves (Lean Wave 31 `band_reduce_*` .. `imul_reduce_*`); there is
+        // no 64-bit lane multiply before AVX-512DQ. AArch64 and wasm32 have
+        // no such `vreduce`.
+        let bit_or_mul = match op {
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => target.x86_64,
+            BinaryOp::Imul => target.x86_64 && ty.bits() <= 32,
+            _ => false,
+        };
         let other = match op {
             BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax if x == p => y,
             BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax if y == p => x,
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul if bit_or_mul && x == p && y != p => y,
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul if bit_or_mul && y == p && x != p => x,
             BinaryOp::Isub if x == p && y != p => y,
             _ => return None,
         };
-        // x86-64 lowers 64-bit min/max lanes one by one through the stack.
-        if target.x86_64 && ty == Type::I64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax) {
-            return None;
-        }
         // `r` feeds only its update, the update only the latch.
         let upd = a;
         if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
@@ -4688,8 +4889,19 @@ impl Emitter<'_> {
         let mut parts = if range.start == 0 { [Value::INVALID; MAX_UF] } else { self.vecs[&r] };
         let d = *f.inst(i);
         let vf = self.plan.vf();
+        let absdiff = match_absdiff_u8(f, r);
         for u in range {
             let nv = match d {
+                // `x.abs_diff(y)` on bytes: `umax(x, y) - umin(x, y)`, which
+                // x86-64 folds into `psadbw(x, y)` under a widening sum.
+                InstData::Unary { .. } | InstData::Select { .. } if let Some((x, y)) = absdiff => {
+                    let shape = self.plan.shape_for(Type::I8);
+                    let vty = shape.vec_type();
+                    let (vx, vy) = (self.vec(f, x, u), self.vec(f, y, u));
+                    let mx = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umax, shape, args: [vx, vy] }, vty);
+                    let mn = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umin, shape, args: [vx, vy] }, vty);
+                    push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Isub, shape, args: [mx, mn] }, vty)
+                }
                 InstData::Load { ty: lt, flags, addr, offset } => {
                     let a = self.uni(f, addr, Ctx::Body);
                     let flags = flags.widened();
@@ -4765,6 +4977,24 @@ impl Emitter<'_> {
                         let raw = self.vecs[&rmask][u as usize];
                         let cvec = self.vsplat_const(f, shape, band_c);
                         push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Band, shape, args: [raw, cvec] }, shape.vec_type())
+                    } else if matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
+                        // `rotl(x, k) = (x << k) | (x >> (w - k))` for `0 < k < w`;
+                        // `k == 0` is `x` itself (the shift by `w` is not a no-op:
+                        // Lean Wave 31 `rotl_k_zero_counterexample`).
+                        let shape = self.plan.shape_for(ty);
+                        let vty = shape.vec_type();
+                        let w = u128::from(ty.bits());
+                        let (_, k) = iconst_of(f, f.resolve(b)).expect("rotation by a constant");
+                        let k = if op == BinaryOp::Rotl { k % w } else { (w - k % w) % w };
+                        let va = self.vec(f, a, u);
+                        if k == 0 {
+                            va
+                        } else {
+                            let (kl, kr) = (self.vsplat_const(f, shape, k), self.vsplat_const(f, shape, w - k));
+                            let hi = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Ishl, shape, args: [va, kl] }, vty);
+                            let lo = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Ushr, shape, args: [va, kr] }, vty);
+                            push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [hi, lo] }, vty)
+                        }
                     } else {
                         let shape = self.plan.shape_for(ty);
                         let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
@@ -4797,6 +5027,26 @@ impl Emitter<'_> {
                         UnaryOp::Trunc => {
                             let va = self.vec(f, arg, u);
                             self.emit_trunc_int(f, va, from, rt)
+                        }
+                        UnaryOp::Bswap => {
+                            // Reverse the bytes of each `w`-byte lane: byte `i` takes
+                            // byte `i / w * w + (w - 1 - i % w)`. A `v256` swaps its
+                            // halves separately (lanes never cross 128 bits).
+                            let va = self.vec(f, arg, u);
+                            let w = rt.bytes() as usize;
+                            let mut idx = [0u8; 16];
+                            for (i, b) in idx.iter_mut().enumerate() {
+                                *b = (i / w * w + (w - 1 - i % w)) as u8;
+                            }
+                            if self.plan.vec_ty_for(rt) == Type::V256 {
+                                let lo = push(f, &mut self.vb_insts, InstData::VHalf { hi: false, arg: va }, Type::V128);
+                                let hi = push(f, &mut self.vb_insts, InstData::VHalf { hi: true, arg: va }, Type::V128);
+                                let slo = push(f, &mut self.vb_insts, InstData::Shuffle { args: [lo, lo], idx }, Type::V128);
+                                let shi = push(f, &mut self.vb_insts, InstData::Shuffle { args: [hi, hi], idx }, Type::V128);
+                                push(f, &mut self.vb_insts, InstData::VConcat { args: [slo, shi] }, Type::V256)
+                            } else {
+                                push(f, &mut self.vb_insts, InstData::Shuffle { args: [va, va], idx }, Type::V128)
+                            }
                         }
                         UnaryOp::SToF | UnaryOp::UToF => {
                             let mut va = self.vec(f, arg, u);
@@ -4893,6 +5143,15 @@ impl Emitter<'_> {
                         let (vl, vr) = (self.vec(f, lhs, u), self.vec(f, rhs, u));
                         let mx = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umax, shape, args: [vl, vr] }, vty);
                         push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Isub, shape, args: [mx, vr] }, vty)
+                    } else if let Some((lhs, rhs)) = match_uadd_sat(f, cond, a, b) {
+                        // `lhs + umin(rhs, !lhs)`: `!lhs = MAX - lhs` is the headroom
+                        // (Lean Wave 31 `uadd_sat_via_umin_not`); `paddus*` on x86-64.
+                        let shape = self.plan.shape_for(ty);
+                        let vty = shape.vec_type();
+                        let (vl, vr) = (self.vec(f, lhs, u), self.vec(f, rhs, u));
+                        let n = push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: vl }, vty);
+                        let m = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umin, shape, args: [vr, n] }, vty);
+                        push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [vl, m] }, vty)
                     } else if let Some(masked) = self.masked_integer(f, cond, a, b, u) {
                         masked
                     } else {
@@ -5527,10 +5786,13 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 } else {
                     (op, x, false, false)
                 };
-                // Initial accumulators: zero for sums (r0 added at the end),
-                // splat(r0) for min/max.
+                // Initial accumulators: the identity for sums, xors and
+                // products (r0 folded in once at the end: `r0` in every lane
+                // would count it once per lane), splat(r0) for the idempotent
+                // min/max/and/or.
                 let init = match op {
-                    BinaryOp::Iadd | BinaryOp::Isub => em.vconst_of(f, vty, 0, 0),
+                    BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bxor => em.vconst_of(f, vty, 0, 0),
+                    BinaryOp::Imul => em.vsplat_const(f, shape, 1),
                     _ => push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[k] }, vty),
                 };
                 let active_bits = vf * t.bits();
@@ -5976,6 +6238,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                     BinaryOp::Iadd | BinaryOp::Isub => {
                         push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], r] }, t)
                     }
+                    BinaryOp::Bxor | BinaryOp::Imul => push(f, &mut mid_insts, InstData::Binary { op, args: [em.gparams[k], r] }, t),
                     _ => r,
                 };
                 final_args.push(fin);
@@ -9916,7 +10179,7 @@ block3:
     }
 
     #[test]
-    fn u64_usub_sat_declined_on_x86_64_but_vectorized_on_aarch64() {
+    fn u64_usub_sat_vectorized_on_x86_64_and_aarch64() {
         let src = r#"
 func @usub_sat_u64(ptr, ptr, ptr, i64) export {
   noalias_args 0 1 2
@@ -9945,10 +10208,12 @@ block3:
   return
 }
 "#;
+        // x86-64: 64-bit `umax` is `pcmpgtq` on sign-flipped lanes and a blend.
         let mut mx = parse_module(src).unwrap();
         mx.decls.x86_64 = true;
         let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(!run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should decline u64 saturating_sub");
+        assert!(run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should vectorize u64 saturating_sub");
+        verify_module(&mx).unwrap();
 
         let mut ma = parse_module(src).unwrap();
         ma.decls.x86_64 = false;
@@ -9958,13 +10223,36 @@ block3:
     }
 
     #[test]
-    fn i64_minmax_declined_on_x86_64_but_vectorized_on_aarch64() {
+    fn i64_minmax_vectorized_on_x86_64_and_aarch64() {
         for op in ["umax", "umin", "smax", "smin"] {
             let red_src = fold_kernel(Type::I64, op, 0);
+            // x86-64: `pcmpgtq` (sign-flipped for the unsigned ops) and a blend,
+            // and the reduction folds its halves the same way.
             let mut mx = parse_module(&red_src).unwrap();
             mx.decls.x86_64 = true;
             let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
-            assert!(!run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should decline i64 {op} reduction");
+            assert!(run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should vectorize i64 {op} reduction");
+            verify_module(&mx).unwrap();
+            let original = parse_module(&red_src).unwrap();
+            let driver = original.decls.func_by_name("drive").unwrap();
+            let values = fold_values(80);
+            for init in [0u64, u64::MAX, 1 << 63, (1 << 63) - 1, 0x1234_5678_9abc_def1] {
+                let src = fold_kernel(Type::I64, op, init);
+                let (original, mut optimized) = (parse_module(&src).unwrap(), parse_module(&src).unwrap());
+                optimized.decls.x86_64 = true;
+                let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O3, attrs: None };
+                assert!(run(optimized.bodies[0].as_mut().unwrap(), &cx));
+                for skip in [0i64, 1, 3] {
+                    for n in FOLD_LENS {
+                        let args = [Val::i64(skip * 8), Val::i64(n)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        let want = values[skip as usize..][..n as usize].iter().fold(init, |acc, &x| fold_step(Type::I64, op, acc, x));
+                        assert_eq!(before.result.as_ref().unwrap()[0].as_u64(), want, "{op} init={init:#x} {args:?}");
+                        check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
+                            .unwrap_or_else(|e| panic!("{op} init={init:#x} {args:?}: {e}"));
+                    }
+                }
+            }
 
             let mut ma = parse_module(&red_src).unwrap();
             ma.decls.x86_64 = false;
@@ -10004,7 +10292,8 @@ block3:
             let mut mxe = parse_module(&map_src).unwrap();
             mxe.decls.x86_64 = true;
             let cx_xe = PassCtx { decls: &mxe.decls, level: crate::OptLevel::O3, attrs: None };
-            assert!(!run(mxe.bodies[0].as_mut().unwrap(), &cx_xe), "x86-64 should decline elementwise i64 {op}");
+            assert!(run(mxe.bodies[0].as_mut().unwrap(), &cx_xe), "x86-64 should vectorize elementwise i64 {op}");
+            verify_module(&mxe).unwrap();
 
             let mut mae = parse_module(&map_src).unwrap();
             mae.decls.x86_64 = false;

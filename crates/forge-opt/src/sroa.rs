@@ -121,7 +121,7 @@ const MAX_PRIVATE_STORE_BACKS: usize = 32;
 /// Slots that exceed these limits fall back to ordinary escaped-region handling.
 const MAX_RO_SYNC_FIELDS: usize = 4;
 const MAX_RO_SYNC_OPS: usize = 16;
-const MAX_RW_SYNC_FIELDS: usize = 2;
+const MAX_RW_SYNC_FIELDS: usize = 4;
 const MAX_RW_SYNC_OPS: usize = 8;
 
 #[derive(Copy, Clone, Debug)]
@@ -7221,13 +7221,69 @@ block0(src: i64, dst: i64):
         let _ = run(f, &cx);
         forge_ir::verify::verify_module(&m).unwrap();
         let f = m.body(caller_id).unwrap();
-        // A 160B slot exceeds MAX_RW_SYNC_FIELDS (2) and must demote before
+        // A 160B slot exceeds MAX_RW_SYNC_FIELDS (4) and must demote before
         // `expand_memops` so its post-call bulk memcpy stays a MemOp instead
         // of being scalarized into 20 i64 loads and stores.
         let memops = count_insts(f, |d| matches!(d, InstData::MemOp { kind: MemOpKind::Copy, .. }));
         let scalar_loads = count_insts(f, |d| matches!(d, InstData::Load { ty: Type::I64, .. }));
         assert!(memops >= 1, "expected post-call 160B memcpy to stay MemOp:\n{f}");
         assert_eq!(scalar_loads, 0, "large RW synced slot must not be scalarized:\n{f}");
+    }
+
+    const RW_SYNC_QUAD: &str = r#"
+func @bump(i64) local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  one = iconst.i64 1
+  v1 = iadd v, one
+  store notrap v1, p
+  return
+}
+func @f(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(a: i64, b: i64, c: i64, d: i64):
+  p = stack_addr ss0
+  store notrap a, p
+  store notrap b, p+8
+  store notrap c, p+16
+  store notrap d, p+24
+  x1 = load.i64 notrap p+8
+  x3 = load.i64 notrap p+24
+  call @bump(p)
+  y0 = load.i64 notrap p
+  y1 = load.i64 notrap p+8
+  y2 = load.i64 notrap p+16
+  y3 = load.i64 notrap p+24
+  s0 = iadd y0, y1
+  s1 = iadd y2, y3
+  s2 = iadd s0, s1
+  s3 = iadd x1, x3
+  s = iadd s2, s3
+  return s
+}
+"#;
+
+    /// Wave 32: a 4-field (32 B) slot synced around one writing `nocapture`
+    /// call now fits `MAX_RW_SYNC_FIELDS` (4 fields x 2 ops = 8 ops), a 5-field
+    /// one does not.
+    #[test]
+    fn wave32_rw_sync_promotes_four_fields_not_five() {
+        let (before, after, id) = run_sroa_with_attrs(RW_SYNC_QUAD);
+        let args = [Val::i64(1), Val::i64(2), Val::i64(3), Val::i64(4)];
+        assert_eq!(run_outcome(&before, id, &args, 10_000), run_outcome(&after, id, &args, 10_000));
+        let f = after.body(id).unwrap();
+        let loads = count_insts(f, |d| matches!(d, InstData::Load { .. }));
+        assert_eq!(loads, 4, "4-field RW sync must promote: only the 4 post-call reloads stay:\n{f}");
+        let five = RW_SYNC_QUAD
+            .replace("slot 32 align 8", "slot 40 align 8")
+            .replace("  store notrap d, p+24\n", "  store notrap d, p+24\n  store notrap d, p+32\n")
+            .replace("  y3 = load.i64 notrap p+24\n", "  y3 = load.i64 notrap p+24\n  y4 = load.i64 notrap p+32\n")
+            .replace("  s1 = iadd y2, y3\n", "  s1a = iadd y2, y3\n  s1 = iadd s1a, y4\n");
+        let (before5, after5, id5) = run_sroa_with_attrs(&five);
+        assert_eq!(run_outcome(&before5, id5, &args, 10_000), run_outcome(&after5, id5, &args, 10_000));
+        let f5 = after5.body(id5).unwrap();
+        let loads5 = count_insts(f5, |d| matches!(d, InstData::Load { .. }));
+        assert_eq!(loads5, 7, "5 fields exceed MAX_RW_SYNC_FIELDS: pre-call loads stay:\n{f5}");
     }
 
     #[test]

@@ -220,14 +220,53 @@ const MAX_SIDE_INSTS: usize = 3;
 const MAX_PURE_SIDE_INSTS: usize = 4;
 /// Inside a loop, pure float diamonds/triangles that flatten into `select`
 /// chains (e.g. piecewise `lerp` / `smoothstep` / multi-arm clamps) unblock
-/// the loop vectorizer, which requires a single block chain. Integer diamonds
-/// keep the standard `MAX_PURE_SIDE_INSTS` budget so predictable scalar
-/// decoder/scanner loops do not turn cheap branches into heavy select chains.
+/// the loop vectorizer, which requires a single block chain. Cheap integer
+/// loop arms without heavy multiply/divide/overflow ops may use up to
+/// `MAX_LOOP_INT_PURE_SIDE_INSTS`, while heavier integer arms keep the
+/// standard `MAX_PURE_SIDE_INSTS` budget.
 const MAX_LOOP_PURE_SIDE_INSTS: usize = 10;
+const MAX_LOOP_INT_PURE_SIDE_INSTS: usize = 6;
 const MAX_LOOP_SHARED_PURE_INSTS: usize = 5;
 const MAX_LOOP_DIAMOND_COST: usize = 14;
 const MAX_SELECTS: usize = 3;
 const MAX_LOOP_SELECTS: usize = 4;
+/// Instructions and blocks that one round may walk to answer the questions
+/// [`try_cond_store_ifconv`] asks about the function; all [`MAX_ROUNDS`]
+/// together take some 0.2 s. A round converts thousands of conditional stores
+/// in a function of 1000 instructions, and some twenty in one of 100000.
+const MAX_COND_STORE_WORK: usize = 1 << 22;
+
+/// The budget a side block needed. `FloatLoop` is for float diamonds, and for
+/// the integer arm of [`trial_reduction`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SideBudget {
+    Standard,
+    IntLoop,
+    FloatLoop,
+}
+
+impl SideBudget {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FloatLoop, _) | (_, Self::FloatLoop) => Self::FloatLoop,
+            (Self::IntLoop, _) | (_, Self::IntLoop) => Self::IntLoop,
+            (Self::Standard, Self::Standard) => Self::Standard,
+        }
+    }
+}
+
+/// Heavy integer ops that must not use the widened integer loop side budget.
+fn has_heavy_int_op(f: &Function, body: &[Inst]) -> bool {
+    body.iter().any(|&i| {
+        matches!(
+            f.inst(i),
+            InstData::Binary {
+                op: BinaryOp::Imul | BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem,
+                ..
+            } | InstData::Overflow { .. }
+        )
+    })
+}
 
 /// Whether a branch is a float diamond/triangle: its condition is a floating-point
 /// compare (`fcmp`) or at least one differing selected result is `f32`/`f64`.
@@ -293,7 +332,7 @@ fn side_block(
     uses_cache: &mut Option<Vec<u32>>,
     loop_blocks: &mut Option<Option<BitSet>>,
     mode: Mode,
-) -> Option<(BlockCall, bool, usize, bool)> {
+) -> Option<(BlockCall, bool, usize, SideBudget)> {
     let np = npreds[b.index()];
     if np == 0 || f.blocks[b.index()].cold || b == h || b == entry {
         return None;
@@ -315,14 +354,14 @@ fn side_block(
         // that none of `b`'s parameters or defined values escape `b` (e.g.
         // when `b` is a loop header dominating `h` and `dest.block`): bypassing
         // `b` on one edge would leave those dominating values stale.
-        let widened = if non_const <= MAX_SIDE_INSTS && body.len() <= MAX_SIDE_INSTS + 3 {
-            false
+        let budget = if non_const <= MAX_SIDE_INSTS && body.len() <= MAX_SIDE_INSTS + 3 {
+            SideBudget::Standard
         } else if all_pure
             && weight <= MAX_LOOP_SHARED_PURE_INSTS
             && body.len() <= MAX_LOOP_SHARED_PURE_INSTS + 3
             && is_in_loop(f, h, loop_blocks)
         {
-            true
+            SideBudget::FloatLoop
         } else {
             return None;
         };
@@ -359,25 +398,29 @@ fn side_block(
                 return None;
             }
         }
-        return Some((dest, true, weight, widened));
+        return Some((dest, true, weight, budget));
     }
     let limit = if all_pure { MAX_PURE_SIDE_INSTS } else { MAX_SIDE_INSTS };
     let loop_limit = if mode == Mode::ReductionTrial { MAX_LOOP_DIAMOND_COST } else { MAX_LOOP_PURE_SIDE_INSTS };
-    let widened = if non_const <= limit {
-        false
+    let budget = if non_const <= limit {
+        SideBudget::Standard
     } else if all_pure && weight <= loop_limit && is_in_loop(f, h, loop_blocks) {
-        true
+        if weight <= MAX_LOOP_INT_PURE_SIDE_INSTS && !has_heavy_int_op(f, body) {
+            SideBudget::IntLoop
+        } else {
+            SideBudget::FloatLoop
+        }
     } else {
         return None;
     };
     if !all_pure
         && !body
             .iter()
-            .all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an))
+            .all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i) || covered_load(f, i, dest.block, &mut 0) || loaded_before_cached(f, i, h, an))
     {
         return None;
     }
-    Some((dest, false, weight, widened))
+    Some((dest, false, weight, budget))
 }
 
 /// Reference argument guarantees hold throughout this function, including
@@ -407,22 +450,31 @@ fn within(off: i64, size: i64, base: i64, len: i64) -> bool {
 /// A load that may run early: the join block loads a range covering it
 /// before any side effect, so if it could fault the program faults anyway
 /// (e.g. `(a.0, a.1) < (b.0, b.1)` on slice elements that are then copied
-/// as a whole). The jumps may lead back to a loop header: once a block defines
-/// the address again, its load is the next trip's and proves nothing here.
-fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
+/// as a whole). `work`: as in [`covered_access_at_join`].
+fn covered_load(f: &Function, i: Inst, join: Block, work: &mut usize) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
     if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
         return false;
     }
-    let (b1, o1) = decompose(f, addr, offset as i64);
-    if matches!(b1, Base::Unknown) {
-        return false;
-    }
-    let s1 = ty.bytes() as i64;
+    let (base, off) = decompose(f, addr, offset as i64);
+    let size = ty.bytes() as i64;
     // In-bounds loads from this function's stack slots cannot fault.
-    if let Base::Slot(s) = b1 {
-        return within(o1, s1, 0, f.slots[s.index()].size as i64);
+    if let Base::Slot(s) = base {
+        return within(off, size, 0, f.slots[s.index()].size as i64);
+    }
+    covered_access_at_join(f, base, off, size, join, work)
+}
+
+/// Whether the code from `join` on reads `size` bytes at `base + off` before
+/// any side effect. The jumps may lead back to a loop header: once a block
+/// defines the base again, its load is the next trip's and proves nothing here
+/// (Lean `Wave29CoveredLoad.covered_sound`, `old_check_counterexample`).
+/// Gives up once `work` is past [`MAX_COND_STORE_WORK`] ([`walk_within`]).
+fn covered_access_at_join(f: &Function, base: crate::alias::Base, off: i64, size: i64, join: Block, work: &mut usize) -> bool {
+    use crate::alias::{Base, decompose};
+    if matches!(base, Base::Unknown) {
+        return false;
     }
     // Follow unconditional jumps from the join (inlined comparators end in
     // a block that jumps on to the code using the result).
@@ -430,7 +482,10 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     for _ in 0..4 {
         let insts = f.block_insts(blk);
         let Some((&last, body)) = insts.split_last() else { return false };
-        if let Base::Val(b) = b1
+        if !walk_within(work, insts.len()) {
+            return false;
+        }
+        if let Base::Val(b) = base
             && (f.block_params(blk).contains(&b) || insts.iter().any(|&j| f.inst_results(j).any(|r| r == b)))
         {
             return false;
@@ -439,7 +494,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
             match *f.inst(j) {
                 InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
                     let (b2, o2) = decompose(f, a2, off2 as i64);
-                    if b2 == b1 && within(o1, s1, o2, t2.bytes() as i64) {
+                    if b2 == base && within(off, size, o2, t2.bytes() as i64) {
                         return true;
                     }
                 }
@@ -449,7 +504,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
                     let (b2, o2) = decompose(f, src, 0);
                     return crate::util::iconst_of(f, n)
                         .and_then(|(_, len)| i64::try_from(len).ok())
-                        .is_some_and(|len| b2 == b1 && within(o1, s1, o2, len));
+                        .is_some_and(|len| b2 == base && within(off, size, o2, len));
                 }
                 ref d if d.is_pure() => {}
                 _ => return false,
@@ -685,6 +740,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
     }
     let mut changed = false;
     let mut an: Option<Analyses> = None;
+    let mut facts = CondStoreFacts::default();
     let mut uses_cache: Option<Vec<u32>> = None;
     let mut loop_blocks: Option<Option<BitSet>> = None;
     let mut sw_defaults: Option<FxHashMap<Block, SmallVec<[Value; 2]>>> = None;
@@ -708,7 +764,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                 continue;
             }
             let nsel = ta.iter().zip(&ea).filter(|(a, b)| a != b).count();
-            let max_sel = if nsel > MAX_SELECTS && is_float && is_in_loop(f, h, &mut loop_blocks) {
+            let max_sel = if nsel > MAX_SELECTS && is_in_loop(f, h, &mut loop_blocks) {
                 MAX_LOOP_SELECTS
             } else {
                 MAX_SELECTS
@@ -737,6 +793,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             npreds[tb.index()] -= 1;
             changed = true;
             an = None;
+            facts.alias = None;
             uses_cache = None;
             loop_blocks = None;
             sw_defaults = None;
@@ -798,6 +855,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             f.append_inst(h, r);
             changed = true;
             an = None;
+            facts.alias = None;
             uses_cache = None;
             loop_blocks = None;
             sw_defaults = None;
@@ -805,15 +863,40 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
         }
         let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks, mode);
         let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks, mode);
-        // (join, then-side info, else-side info, combined weight, any_widened)
+        // (join, then-side info, else-side info, combined weight, merged budget)
         // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
-        let (join, t_side, e_side, total_weight, any_widened) = match (ts, es) {
-            (Some((tj, tsh, tw, twid)), Some((ej, esh, ew, ewid))) if tj.block == ej.block => {
-                (tj.block, Some((tb, tj, tsh)), Some((eb, ej, esh)), tw + ew, twid || ewid)
+        let (join, t_side, e_side, total_weight, budget) = match (ts, es) {
+            (Some((tj, tsh, tw, tb_bud)), Some((ej, esh, ew, eb_bud))) if tj.block == ej.block => {
+                (tj.block, Some((tb, tj, tsh)), Some((eb, ej, esh)), tw + ew, tb_bud.merge(eb_bud))
             }
-            (Some((tj, tsh, tw, twid)), _) if tj.block == eb => (eb, Some((tb, tj, tsh)), None, tw, twid),
-            (_, Some((ej, esh, ew, ewid))) if ej.block == tb => (tb, None, Some((eb, ej, esh)), ew, ewid),
-            _ => continue,
+            (Some((tj, tsh, tw, tb_bud)), _) if tj.block == eb => (eb, Some((tb, tj, tsh)), None, tw, tb_bud),
+            (_, Some((ej, esh, ew, eb_bud))) if ej.block == tb => (tb, None, Some((eb, ej, esh)), ew, eb_bud),
+            _ => {
+                // The vectorizer's trial speculates one pure integer arm and
+                // nothing else (Wave29Sort.trial_loop): no memory rewrite there.
+                if mode == Mode::Normal
+                    && try_cond_store_ifconv(
+                        f,
+                        h,
+                        cond,
+                        then_dest,
+                        else_dest,
+                        entry,
+                        &mut npreds,
+                        &mut an,
+                        &mut facts,
+                        &mut loop_blocks,
+                    )
+                {
+                    changed = true;
+                    an = None;
+                    facts.alias = None;
+                    uses_cache = None;
+                    loop_blocks = None;
+                    sw_defaults = None;
+                }
+                continue;
+            }
         };
         if join == h || join == entry {
             continue;
@@ -857,15 +940,25 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
         if float_loop_only && !is_float {
             continue;
         }
-        if any_widened && ((!is_float && mode != Mode::ReductionTrial) || total_weight > MAX_LOOP_DIAMOND_COST) {
-            continue;
+        match budget {
+            SideBudget::Standard => {}
+            SideBudget::IntLoop => {
+                if total_weight > MAX_LOOP_DIAMOND_COST {
+                    continue;
+                }
+            }
+            SideBudget::FloatLoop => {
+                if (!is_float && mode != Mode::ReductionTrial) || total_weight > MAX_LOOP_DIAMOND_COST {
+                    continue;
+                }
+            }
         }
         // Note: cloning a shared side only replaces values defined inside that
         // side (so two operands equal in preview stay distinct after cloning,
         // while differing types/vectors remain identical). Check the upper bound
         // on selects and vector selects conservatively.
         let nsel = targs_preview.iter().zip(&eargs_preview).filter(|(a, b)| a != b).count();
-        let max_sel = if nsel > MAX_SELECTS && is_float && is_in_loop(f, h, &mut loop_blocks) {
+        let max_sel = if nsel > MAX_SELECTS && is_in_loop(f, h, &mut loop_blocks) {
             MAX_LOOP_SELECTS
         } else {
             MAX_SELECTS
@@ -952,6 +1045,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
         npreds[join.index()] = (npreds[join.index()] as i32 + join_delta).max(0) as u32;
         changed = true;
         an = None;
+        facts.alias = None;
         uses_cache = None;
         loop_blocks = None;
         sw_defaults = None;
@@ -961,6 +1055,667 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
         crate::util::resolve_aliases(f);
     }
     changed
+}
+
+/// Returns true if instruction `j` may write memory aliasing `(base, off, size)`.
+fn write_may_alias(
+    f: &Function,
+    j: Inst,
+    target_base: crate::alias::Base,
+    target_off: i64,
+    target_size: i64,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    let d = *f.inst(j);
+    if !d.writes_memory() {
+        return false;
+    }
+    let InstData::Store { value, flags, addr, offset } = d else {
+        return true;
+    };
+    if flags.contains(MemFlags::VOLATILE) {
+        return true;
+    }
+    let (wb, wo) = decompose(f, addr, offset as i64);
+    let ws = f.value_type(f.resolve(value)).bytes() as i64;
+    if wb == target_base && !matches!(wb, Base::Unknown) {
+        let disjoint = wo.checked_add(ws).is_some_and(|we| we <= target_off)
+            || target_off.checked_add(target_size).is_some_and(|te| te <= wo);
+        if disjoint {
+            return false;
+        }
+    }
+    if let (Base::Slot(s1), Base::Slot(s2)) = (wb, target_base)
+        && s1 != s2
+    {
+        return false;
+    }
+    true
+}
+
+/// Path A: look for a dominating non-volatile `Load` of exact `(target_base, target_off, ty)`
+/// in `h` (or a dominator of `h`) with zero intervening calls, sync barriers, or
+/// may-aliasing memory writes along any path from that load to the end of `h`.
+#[allow(clippy::too_many_arguments)]
+fn find_dominating_reusable_load(
+    f: &Function,
+    h: Block,
+    ty: Type,
+    target_base: crate::alias::Base,
+    target_off: i64,
+    an: &mut Option<Analyses>,
+    work_done: &mut usize,
+) -> Option<(Value, MemFlags)> {
+    use crate::alias::{Base, decompose};
+    if matches!(target_base, Base::Unknown) {
+        return None;
+    }
+    let target_size = ty.bytes() as i64;
+    let blocks_reuse = |j: Inst| {
+        let d = f.inst(j);
+        d.is_call()
+            || d.is_sync_barrier()
+            || write_may_alias(f, j, target_base, target_off, target_size)
+    };
+    // Fast path: scan backward in `h` before its terminator.
+    let h_insts = f.block_insts(h);
+    if !walk_within(work_done, h_insts.len()) {
+        return None;
+    }
+    let h_body = &h_insts[..h_insts.len().saturating_sub(1)];
+    for &j in h_body.iter().rev() {
+        if let InstData::Load { ty: lty, flags, addr, offset } = *f.inst(j)
+            && !flags.contains(MemFlags::VOLATILE)
+            && lty == ty
+            && decompose(f, addr, offset as i64) == (target_base, target_off)
+        {
+            return Some((f.first_result(j), flags));
+        }
+        if blocks_reuse(j) {
+            return None;
+        }
+    }
+    // Slow path: walk up immediate dominators, ensuring no path from `db` to `h`
+    // has any call, sync barrier, or may-aliasing write.
+    let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut d = dt.idom(h);
+    for _ in 0..16 {
+        let db = d?;
+        let ins = f.block_insts(db);
+        if !walk_within(work_done, ins.len()) {
+            return None;
+        }
+        let body = &ins[..ins.len().saturating_sub(1)];
+        let mut found = None;
+        for (idx, &j) in body.iter().enumerate().rev() {
+            if let InstData::Load { ty: lty, flags, addr, offset } = *f.inst(j)
+                && !flags.contains(MemFlags::VOLATILE)
+                && lty == ty
+                && decompose(f, addr, offset as i64) == (target_base, target_off)
+            {
+                found = Some((idx, j, flags));
+                break;
+            }
+            if blocks_reuse(j) {
+                return None;
+            }
+        }
+        if let Some((_, load_inst, flags)) = found {
+            // Check every block strictly between `db` and `h` (inclusive of `h`, already checked).
+            if !walk_within(work_done, f.blocks.len() / 64) {
+                return None;
+            }
+            let mut seen = BitSet::new(f.blocks.len());
+            seen.insert(h.index());
+            seen.insert(db.index());
+            let mut work: SmallVec<[Block; 8]> = cfg.preds(h).iter().copied().filter(|p| seen.insert(p.index())).collect();
+            while let Some(b) = work.pop() {
+                if !walk_within(work_done, f.block_insts(b).len()) || f.block_insts(b).iter().any(|&j| blocks_reuse(j)) {
+                    return None;
+                }
+                work.extend(cfg.preds(b).iter().copied().filter(|p| seen.insert(p.index())));
+            }
+            return Some((f.first_result(load_inst), flags));
+        }
+        d = dt.idom(db);
+    }
+    None
+}
+
+/// Checks if a dominating `icmp ult idx, limit_const` proves `idx < limit_const`
+/// at `h`, returning the tightest constant upper bound found.
+fn dominating_ult_const_bound(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    idx: Value,
+    h: Block,
+) -> Option<u128> {
+    let idx = f.resolve(idx);
+    let idx_ty = f.value_type(idx);
+    if !idx_ty.is_int() || idx_ty.bits() > 64 {
+        return None;
+    }
+    let mut cur = h;
+    let mut best: Option<u128> = None;
+    for _ in 0..32 {
+        let Some(dom) = dt.idom(cur) else { break };
+        if let Some(t) = f.terminator(dom)
+            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && then_dest.block != else_dest.block
+            && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+        {
+            let took_then = dt.dominates(then_dest.block, h) && cfg.preds(then_dest.block).len() == 1;
+            let took_else = dt.dominates(else_dest.block, h) && cfg.preds(else_dest.block).len() == 1;
+            let eff_cc = if took_then && !took_else {
+                Some(cc)
+            } else if took_else && !took_then {
+                Some(cc.inverse())
+            } else {
+                None
+            };
+            if let Some(eff_cc) = eff_cc {
+                let (x, y) = (f.resolve(x), f.resolve(y));
+                let bound = if x == idx {
+                    iconst_of(f, y).and_then(|(_, c)| match eff_cc {
+                        IntCC::Ult => Some(mask(idx_ty, c)),
+                        IntCC::Ule => mask(idx_ty, c).checked_add(1),
+                        _ => None,
+                    })
+                } else if y == idx {
+                    iconst_of(f, x).and_then(|(_, c)| match eff_cc.swap() {
+                        IntCC::Ult => Some(mask(idx_ty, c)),
+                        IntCC::Ule => mask(idx_ty, c).checked_add(1),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                if let Some(b) = bound {
+                    best = Some(best.map_or(b, |prev| prev.min(b)));
+                }
+            }
+        }
+        cur = dom;
+    }
+    best
+}
+
+/// Checks if `addr + offset` (of `size` bytes) is proven in bounds of a stack
+/// slot by a dominating `idx <u const_bound`.
+fn indexed_deref_proven(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    addr: Value,
+    offset: i64,
+    size: i64,
+    h: Block,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    if offset < 0 || size <= 0 {
+        return false;
+    }
+    let addr = f.resolve(addr);
+    let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = f.value_inst_data(addr) else {
+        return false;
+    };
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    let limit_of = |base_val: Value| match decompose(f, base_val, 0) {
+        (Base::Slot(s), o) => Some((o, f.slots[s.index()].size as i64)),
+        _ => None,
+    };
+    let extract_scaled = |v: Value| -> Option<(Value, u128)> {
+        let v = f.resolve(v);
+        match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Ishl, args: [a, sh] }) => {
+                let (_, k) = iconst_of(f, sh)?;
+                (k < 60).then_some((f.resolve(a), 1u128 << k))
+            }
+            Some(&InstData::Binary { op: BinaryOp::Imul, args: [a, b] }) => {
+                if let Some((_, c)) = iconst_of(f, b) {
+                    Some((f.resolve(a), mask(f.value_type(v), c)))
+                } else if let Some((_, c)) = iconst_of(f, a) {
+                    Some((f.resolve(b), mask(f.value_type(v), c)))
+                } else {
+                    None
+                }
+            }
+            _ => Some((v, 1)),
+        }
+    };
+    for (base_v, idx_v) in [(x, y), (y, x)] {
+        let Some((base_off, limit)) = limit_of(base_v) else { continue };
+        let Some(total_off) = base_off.checked_add(offset) else { continue };
+        if total_off < 0 {
+            continue;
+        }
+        let Some((idx, stride)) = extract_scaled(idx_v) else { continue };
+        let Some(bound) = dominating_ult_const_bound(f, cfg, dt, idx, h) else { continue };
+        if bound == 0 {
+            // Never reached; nothing to speculate for.
+            continue;
+        }
+        let Some(max_end) = (bound - 1)
+            .checked_mul(stride)
+            .and_then(|m| m.checked_add(total_off as u128))
+            .and_then(|m| m.checked_add(size as u128))
+        else {
+            continue;
+        };
+        if max_end <= limit as u128 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks if `(base, off, size)` was already loaded or stored on every path to `h`
+/// with no intervening call or sync barrier (proving dereferenceability at `h`).
+fn accessed_before_in(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    b1: crate::alias::Base,
+    o1: i64,
+    s1: i64,
+    h: Block,
+) -> bool {
+    use crate::alias::{Base, decompose};
+    if matches!(b1, Base::Unknown) {
+        return false;
+    }
+    let is_call = |j: &Inst| f.inst(*j).is_call() || f.inst(*j).is_sync_barrier();
+    let mut d = Some(h);
+    for _ in 0..64 {
+        let Some(db) = d else { return false };
+        let ins = f.block_insts(db);
+        let cover = ins.iter().rposition(|&j| match *f.inst(j) {
+            InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                let (b2, o2) = decompose(f, a2, off2 as i64);
+                b2 == b1 && within(o1, s1, o2, t2.bytes() as i64)
+            }
+            InstData::Store { value, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                let (b2, o2) = decompose(f, a2, off2 as i64);
+                let s2 = f.value_type(f.resolve(value)).bytes() as i64;
+                b2 == b1 && within(o1, s1, o2, s2)
+            }
+            _ => false,
+        });
+        if let Some(k) = cover {
+            if ins[k + 1..].iter().any(is_call) {
+                return false;
+            }
+            if db == h {
+                return true;
+            }
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![h];
+            seen[h.index()] = true;
+            while let Some(b) = work.pop() {
+                if f.block_insts(b).iter().any(is_call) {
+                    return false;
+                }
+                for &p in cfg.preds(b) {
+                    if p != db && !seen[p.index()] {
+                        seen[p.index()] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            return true;
+        }
+        d = dt.idom(db);
+    }
+    false
+}
+
+/// Whether slot `s` is live at the end of `h`, on every path. A slot without
+/// lifetime markers is live as long as the frame. One with markers is dead when
+/// the function starts, so every path back from `h` has to meet a
+/// `lifetime_start` of it, and no `lifetime_end` first. Slots with disjoint
+/// lifetimes share their storage: a store to a dead one can land in another.
+fn slot_live_at(
+    f: &Function,
+    s: StackSlot,
+    h: Block,
+    scoped: &mut Option<BitSet>,
+    an: &mut Option<Analyses>,
+    work_done: &mut usize,
+) -> bool {
+    if scoped.is_none() && !walk_within(work_done, f.insts.len()) {
+        return false;
+    }
+    let scoped = scoped.get_or_insert_with(|| {
+        let mut set = BitSet::new(f.slots.len());
+        for (_, i) in f.layout_insts() {
+            if let Some(s) = f.inst(i).lifetime_slot() {
+                set.insert(s.index());
+            }
+        }
+        set
+    });
+    if !scoped.contains(s.index()) {
+        return true;
+    }
+    let cfg = &an.get_or_insert_with(|| crate::util::analyses_dom(f)).cfg;
+    let entry = f.entry_block();
+    if !walk_within(work_done, f.blocks.len() / 64) {
+        return false;
+    }
+    let mut seen = BitSet::new(f.blocks.len());
+    seen.insert(h.index());
+    let mut work = vec![h];
+    while let Some(b) = work.pop() {
+        if !walk_within(work_done, f.block_insts(b).len()) {
+            return false;
+        }
+        let last = f.block_insts(b).iter().rev().find_map(|&i| match *f.inst(i) {
+            InstData::Lifetime { kind, slot } if slot == s => Some(kind),
+            _ => None,
+        });
+        match last {
+            Some(LifetimeKind::Start) => {}
+            Some(LifetimeKind::End) => return false,
+            None if Some(b) == entry => return false,
+            None => work.extend(cfg.preds(b).iter().copied().filter(|p| seen.insert(p.index()))),
+        }
+    }
+    true
+}
+
+/// What [`try_cond_store_ifconv`] asks about the whole function. Every rewrite
+/// of the pass throws `alias` away, so computing it again and again would be
+/// quadratic in a function with thousands of conditional stores.
+#[derive(Default)]
+struct CondStoreFacts {
+    alias: Option<crate::alias::AliasInfo>,
+    /// The slots that have lifetime markers. No rewrite moves a marker.
+    scoped: Option<BitSet>,
+    /// Instructions and blocks walked so far.
+    work: usize,
+}
+
+/// Whether another walk over `n` instructions or blocks is within
+/// [`MAX_COND_STORE_WORK`], added to the `work` done.
+fn walk_within(work: &mut usize, n: usize) -> bool {
+    *work = work.saturating_add(n);
+    *work <= MAX_COND_STORE_WORK
+}
+
+impl CondStoreFacts {
+    /// Whether one more walk over `f` is within [`MAX_COND_STORE_WORK`].
+    fn may_walk(&mut self, f: &Function) -> bool {
+        walk_within(&mut self.work, f.insts.len())
+    }
+}
+
+/// Conditional-store triangle if-conversion (Wave 31 Pillar 31B, Lean-proved in
+/// `wave31_ifconv_cond_store.lean`):
+///
+/// ```text
+/// h:    brif cond, side, join(jargs)     =>  h: ...pure side insts...
+/// side: ...pure...                              [old = load addr]  (or reused dominating load)
+///       store new_val, addr+off                 sel = select cond, new_val, old
+///       jump join(sargs)                        store sel, addr+off
+///                                               jump join(select...)
+/// ```
+///
+/// The store then runs on paths that never made it, so it has to be one that
+/// nobody can notice. Enforced:
+/// 1. The target is a stack slot that no other thread or callee can see, live
+///    at `h` ([`slot_live_at`]; `live_slot_specStore_eq`, `slot_live_at_sound`,
+///    `dead_slot_counterexample`). A parameter never qualifies: `noalias` says who
+///    may access the memory, not that it is writable, and a store of the old
+///    value to a read-only page faults (`noalias_is_not_writable_counterexample`).
+/// 2. The access is in bounds at `h` (dominating load, constant offset in the
+///    slot, bounded index, prior access, or join coverage).
+/// 3. Zero intervening calls, sync barriers, lifetime markers or may-aliasing
+///    writes when reusing a dominating load.
+/// 4. Non-atomic, non-volatile scalar `InstData::Store` only.
+#[allow(clippy::too_many_arguments)]
+fn try_cond_store_ifconv(
+    f: &mut Function,
+    h: Block,
+    cond: Value,
+    then_dest: BlockCall,
+    else_dest: BlockCall,
+    entry: Block,
+    npreds: &mut [u32],
+    an: &mut Option<Analyses>,
+    facts: &mut CondStoreFacts,
+    loop_blocks: &mut Option<Option<BitSet>>,
+) -> bool {
+    use crate::alias::{Base, decompose};
+
+    if f.slots.is_empty() {
+        return false;
+    }
+    for (side_is_then, side_bc, join_bc) in [(true, then_dest, else_dest), (false, else_dest, then_dest)] {
+        let side = side_bc.block;
+        let join = join_bc.block;
+        if side == h || side == entry || join == h || join == entry || side == join {
+            continue;
+        }
+        if npreds[side.index()] != 1 || f.blocks[side.index()].cold || !f.block_params(side).is_empty() {
+            continue;
+        }
+        let side_insts = f.block_insts(side);
+        let Some((&last, body)) = side_insts.split_last() else { continue };
+        let InstData::Jump { dest: side_jump } = *f.inst(last) else { continue };
+        if side_jump.block != join {
+            continue;
+        }
+        // Must have exact single scalar non-volatile non-atomic Store.
+        let mut store_pos = None;
+        let mut bad_body = false;
+        let mut non_const_other = 0usize;
+        for (pos, &i) in body.iter().enumerate() {
+            match *f.inst(i) {
+                InstData::Store { flags, value, .. } => {
+                    if store_pos.is_some()
+                        || flags.contains(MemFlags::VOLATILE)
+                        || f.value_type(f.resolve(value)).is_vector()
+                    {
+                        bad_body = true;
+                        break;
+                    }
+                    store_pos = Some(pos);
+                }
+                InstData::Load { flags, ty, .. } => {
+                    // Reject volatile, vector, or loads occurring AFTER the store.
+                    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() || store_pos.is_some() {
+                        bad_body = true;
+                        break;
+                    }
+                    non_const_other += 1;
+                }
+                ref d if speculatable_pure(d) => {
+                    if !matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                        non_const_other += 1;
+                    }
+                }
+                _ => {
+                    bad_body = true;
+                    break;
+                }
+            }
+        }
+        let Some(store_idx) = store_pos else { continue };
+        if bad_body || non_const_other > MAX_PURE_SIDE_INSTS {
+            continue;
+        }
+        let store_inst = body[store_idx];
+        let InstData::Store { flags: store_flags, value: new_val, addr, offset } = *f.inst(store_inst) else {
+            unreachable!()
+        };
+        let addr = f.resolve(addr);
+        let new_val = f.resolve(new_val);
+        let ty = f.value_type(new_val);
+        let size = ty.bytes() as i64;
+        let (base, off) = decompose(f, addr, offset as i64);
+
+        // Check join args select limits before doing alias/dom work.
+        let sargs: SmallVec<[Value; 4]> = f.list(side_jump.args).iter().map(|&v| f.resolve(v)).collect();
+        let jargs: SmallVec<[Value; 4]> = f.list(join_bc.args).iter().map(|&v| f.resolve(v)).collect();
+        let nsel = sargs.iter().zip(&jargs).filter(|(a, b)| a != b).count();
+        if loop_blocks.is_none() && !facts.may_walk(f) {
+            return false;
+        }
+        let in_loop = is_in_loop(f, h, loop_blocks);
+        let max_sel = if in_loop { MAX_LOOP_SELECTS } else { MAX_SELECTS };
+        if nsel > max_sel || needs_vector_select(f, &sargs, &jargs) || is_tag_switched_join(f, join, npreds, &sargs, &jargs) {
+            continue;
+        }
+
+        // Guard 1: a private slot (`neg1`, `neg2a`), with a constant offset or,
+        // in a loop, any address into it.
+        let is_in_bounds_slot = matches!(base, Base::Slot(s) if within(off, size, 0, f.slots[s.index()].size as i64));
+        if !is_in_bounds_slot && !in_loop {
+            continue;
+        }
+        if facts.alias.is_none() && !facts.may_walk(f) {
+            return false;
+        }
+        let alias = facts.alias.get_or_insert_with(|| crate::alias::AliasInfo::compute(f));
+        let slot = match base {
+            Base::Slot(s) => Some(s),
+            Base::Val(_) => alias.private_slot_of(f, addr).ok().flatten(),
+            _ => None,
+        };
+        let Some(slot) = slot else { continue };
+        if !alias.slot_unseen_in(slot, &[h, side]) || !slot_live_at(f, slot, h, &mut facts.scoped, an, &mut facts.work) {
+            continue;
+        }
+
+        // Guard 2: Dereferenceability at `h` + obtaining `old` (`neg2b`, `neg3`).
+        // Path A: reuse a dominating non-volatile Load of exact `(base, off, ty)`.
+        let dom_load = find_dominating_reusable_load(f, h, ty, base, off, an, &mut facts.work);
+
+        // Determine if dereferenceability is independently proven for Path B.
+        let mut deref_proven = dom_load.is_some() || is_in_bounds_slot;
+        let mut proven_notrap = is_in_bounds_slot || dom_load.is_some_and(|(_, fl)| fl.contains(MemFlags::NOTRAP));
+        if !deref_proven {
+            let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+            let (cfg, dt) = (&ana.cfg, ana.dt());
+            if indexed_deref_proven(f, cfg, dt, addr, offset as i64, size, h) {
+                deref_proven = true;
+                proven_notrap = true;
+            } else if (facts.may_walk(f) && accessed_before_in(f, cfg, dt, base, off, size, h))
+                || covered_access_at_join(f, base, off, size, join, &mut facts.work)
+            {
+                deref_proven = true;
+            }
+        }
+        if !deref_proven {
+            continue;
+        }
+
+        // Verify every Load in `side` is safe to speculate into `h`, and check if `side`
+        // already loads `(base, off, ty)` before the store (e.g. `conditional_add_i32`).
+        let mut side_old_load: Option<Value> = None;
+        let mut loads_ok = true;
+        for &i in &body[..store_idx] {
+            let InstData::Load { ty: lty, addr: laddr, offset: loff, .. } = *f.inst(i) else { continue };
+            let (lb, lo) = decompose(f, laddr, loff as i64);
+            if lb == base && lo == off && lty == ty {
+                // Exact same address already proven dereferenceable at `h`!
+                side_old_load = Some(f.first_result(i));
+            } else if !(dereferenceable_load(f, i)
+                || covered_load(f, i, join, &mut facts.work)
+                || (facts.may_walk(f) && loaded_before_cached(f, i, h, an)))
+            {
+                loads_ok = false;
+                break;
+            }
+        }
+        if !loads_ok {
+            continue;
+        }
+
+        // All guards passed! Perform the rewrite:
+        // Move `side`'s body (excluding the original conditional Store) into `h`.
+        let side_owned = std::mem::take(&mut f.blocks[side.index()].insts);
+        let (&side_term, side_body) = side_owned.split_last().unwrap();
+        let mut moved: Vec<Inst> = Vec::with_capacity(side_body.len() + nsel + 3);
+        for (pos, &ins) in side_body.iter().enumerate() {
+            if pos != store_idx {
+                moved.push(ins);
+            }
+        }
+        // Keep unreachable `side` well-formed until `remove_unreachable_blocks`.
+        f.blocks[side.index()].insts = vec![side_term];
+        npreds[side.index()] = 0;
+
+        // Drop speculation-unsafe flags (`BOOL`, `ALIGN16`) on moved loads.
+        crate::util::drop_speculation_unsafe_flags(f, &moved);
+        // Also drop `NOTRAP` on moved loads whose address was not statically proven notrap.
+        if !proven_notrap {
+            for &ins in &moved {
+                if let InstData::Load { flags, .. } = &mut f.insts[ins.index()] {
+                    *flags = flags.without(MemFlags::NOTRAP);
+                }
+            }
+        }
+
+        // Obtain `old` value: reuse Path A dominating load, or `side`'s matching load,
+        // or emit a speculated Load in `h`.
+        let old_val = if let Some((dom_v, _)) = dom_load {
+            dom_v
+        } else if let Some(side_v) = side_old_load {
+            side_v
+        } else {
+            let mut lflags = store_flags
+                .without(MemFlags::BOOL)
+                .without(MemFlags::ALIGN16)
+                .without(MemFlags::READONLY);
+            if !proven_notrap {
+                lflags = lflags.without(MemFlags::NOTRAP);
+            }
+            let (li, lv) = make1(f, InstData::Load { ty, flags: lflags, addr, offset }, ty);
+            moved.push(li);
+            lv
+        };
+
+        let cond = f.resolve(cond);
+        let sel_args = if side_is_then { [new_val, old_val] } else { [old_val, new_val] };
+        let (si, sel_val) = make1(f, InstData::Select { cond, args: sel_args }, ty);
+        moved.push(si);
+
+        let mut clean_store_flags = store_flags.without(MemFlags::BOOL).without(MemFlags::ALIGN16);
+        if !proven_notrap {
+            clean_store_flags = clean_store_flags.without(MemFlags::NOTRAP);
+        }
+        let st = f.make_inst(
+            InstData::Store { flags: clean_store_flags, value: sel_val, addr, offset },
+            &[],
+        );
+        moved.push(st);
+
+        // Select any differing join arguments.
+        let (targs, eargs) = if side_is_then { (&sargs, &jargs) } else { (&jargs, &sargs) };
+        let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+        for (&a, &b) in targs.iter().zip(eargs) {
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            if a == b {
+                vals.push(a);
+            } else {
+                let (jsi, jsv) = make1(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
+                moved.push(jsi);
+                vals.push(jsv);
+            }
+        }
+        let dest = f.block_call(join, &vals);
+        let h_insts = &mut f.blocks[h.index()].insts;
+        h_insts.pop();
+        h_insts.extend(moved);
+        let j = f.make_inst(InstData::Jump { dest }, &[]);
+        f.append_inst(h, j);
+        npreds[join.index()] = npreds[join.index()].saturating_sub(1);
+        return true;
+    }
+    false
 }
 
 /// At least one return must be private: it moves into the head. A shared
@@ -1979,6 +2734,819 @@ block6(out: i64):
             !ifconv(m2.bodies[0].as_mut().unwrap()),
             "in-loop switch-default range check must not speculate its saturating_add arm"
         );
+    }
+
+    const RELU: &str = r#"
+func @relu_f32(ptr, i64) export {
+  noalias_args 0
+block0(a: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  fz = fconst.f32 0x0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  addr = iadd a, off
+  x = load.f32 addr
+  neg = fcmp lt x, fz
+  brif neg, block3, block4
+block3:
+  store fz, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+    const ASCII_LOWER: &str = r#"
+func @ascii_lower(ptr, i64) export {
+  noalias_args 0
+block0(s: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  kA = iconst.i8 65
+  kZ = iconst.i8 90
+  k32 = iconst.i8 32
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  addr = iadd s, i
+  b = load.i8 addr
+  ge = icmp uge b, kA
+  brif ge, block3, block5
+block3:
+  le = icmp ule b, kZ
+  brif le, block4, block5
+block4:
+  lo = bor b, k32
+  store lo, addr
+  jump block5
+block5:
+  ni = iadd i, one
+  jump block1(ni)
+block6:
+  return
+}
+"#;
+    const CONDITIONAL_ADD: &str = r#"
+func @conditional_add_i32(ptr, ptr) export {
+  noalias_args 0 1
+  deref_args 0 32 1 32
+  ro_args 1 32
+block0(a: ptr, b: ptr):
+  z = iconst.i64 0
+  n = iconst.i64 8
+  one = iconst.i64 1
+  two = iconst.i64 2
+  iz = iconst.i32 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  pb = iadd b, off
+  y = load.i32 pb
+  pos = icmp sgt y, iz
+  brif pos, block3, block4
+block3:
+  pa = iadd a, off
+  x = load.i32 pa
+  nx = iadd x, y
+  store nx, pa
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+
+    /// `src` with its first parameter's memory (`bytes` of it) copied to a
+    /// slot, worked on there and copied back: what `extra` adds goes before
+    /// the first copy.
+    fn on_a_private_slot(src: &str, param: &str, bytes: u32, extra: &str) -> String {
+        let entry = src.lines().find(|l| l.starts_with("block0(")).unwrap();
+        let ret = "  return\n";
+        assert_eq!(src.matches(ret).count(), 1);
+        src.replace(
+            entry,
+            &format!(
+                "  ss0 = slot {bytes} align 4\n{}\n{extra}  nb = iconst.i64 {bytes}\n  {param} = stack_addr ss0\n  memcpy {param}, orig, nb",
+                entry.replace(&format!("{param}: ptr"), "orig: ptr")
+            ),
+        )
+        .replace(ret, &format!("  memcpy orig, {param}, nb\n  return\n"))
+    }
+
+    fn converts(src: &str) -> Option<(Module, Module)> {
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        if !ifconv(opt.bodies.iter_mut().flatten().next().unwrap()) {
+            return None;
+        }
+        forge_ir::verify::verify_module(&opt).unwrap_or_else(|e| panic!("{e}\n{opt}"));
+        Some((orig, opt))
+    }
+
+    fn count(m: &Module, what: fn(&InstData) -> bool) -> usize {
+        let f = m.bodies.iter().flatten().next().unwrap();
+        f.layout_insts().filter(|&(_, i)| what(f.inst(i))).count()
+    }
+
+    /// The memory of each argument after `m` ran on copies of `mem`.
+    fn run_on(m: &Module, name: &str, mem: &[&[u8]], extra: &[forge_interp::Val]) -> Vec<Vec<u8>> {
+        let mut vm = forge_interp::Interpreter::new(m);
+        let ptrs: Vec<u64> = mem
+            .iter()
+            .map(|b| {
+                let p = vm.mem.malloc(b.len() as u64).unwrap();
+                vm.mem.slice_mut(p, b.len() as u64).unwrap().copy_from_slice(b);
+                p
+            })
+            .collect();
+        let args: Vec<forge_interp::Val> = ptrs.iter().map(|&p| forge_interp::Val::ptr(p)).chain(extra.iter().cloned()).collect();
+        vm.call(name, &args).unwrap();
+        ptrs.iter().zip(mem).map(|(&p, b)| vm.mem.slice(p, b.len() as u64).unwrap().to_vec()).collect()
+    }
+
+    /// The vectorizer's trial converts pure arms only: a conditional store
+    /// that the ordinary pass turns into a select stays a branch there.
+    #[test]
+    fn reduction_trial_leaves_conditional_stores_alone() {
+        let m = forge_ir::parse::parse_module(&on_a_private_slot(RELU, "a", 32, "")).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let head = f.layout[2];
+        let mut trial = f.clone();
+        assert!(!trial_reduction(&mut trial, head), "{trial}");
+        assert_eq!(trial.to_string(), f.to_string());
+        assert!(ifconv(&mut f.clone()));
+    }
+
+    /// `noalias` and `dereferenceable` say nothing about writing: the memory
+    /// behind a `&mut` or an `Option<&T>` parameter can be a read-only page
+    /// as long as the condition never holds.
+    #[test]
+    fn cond_store_through_a_parameter_stays_conditional() {
+        assert!(CONDITIONAL_ADD.contains("  deref_args 0 32"));
+        let deref = |src: &str| src.replace("  noalias_args", "  deref_args 0 32\n  noalias_args");
+        for src in [RELU, ASCII_LOWER, CONDITIONAL_ADD, &deref(RELU), &deref(ASCII_LOWER)] {
+            assert!(converts(src).is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn cond_store_relu_f32_and_ascii_lower_reuse_dominating_load_bit_exact() {
+        let is_load = |d: &InstData| matches!(d, InstData::Load { .. });
+        let is_select = |d: &InstData| matches!(d, InstData::Select { .. });
+        // Every bit pattern the condition leaves alone has to survive.
+        let cases: [u32; 7] = [
+            0x8000_0000, // -0.0f32 (must stay -0.0!)
+            0x7fc1_2345, // quiet NaN payload (must stay identical!)
+            0x7f80_0001, // signaling NaN payload (must stay identical!)
+            (-3.5f32).to_bits(),
+            0x0000_0000, // +0.0f32
+            4.25f32.to_bits(),
+            (-0.0001f32).to_bits(),
+        ];
+        let mem: Vec<u8> = cases.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let (orig, opt) = converts(&on_a_private_slot(RELU, "a", 28, "")).expect("relu_f32 on a slot must if-convert");
+        assert_eq!((count(&opt, is_select), count(&opt, is_load)), (1, 1), "must reuse the dominating load:\n{opt}");
+        let n = [forge_interp::Val::u64(7)];
+        let got = run_on(&opt, "relu_f32", &[&mem], &n);
+        assert_eq!(got, run_on(&orig, "relu_f32", &[&mem], &n));
+        assert_eq!(got[0][..12], mem[..12], "-0.0 and NaN payloads");
+
+        // `b >= 'A' && b <= 'Z'`: the load is in a dominator of the last test.
+        let text = b"Hello, WORLD! 0123 @AZ[az`";
+        let (orig, opt) = converts(&on_a_private_slot(ASCII_LOWER, "s", 26, "")).expect("ascii_lower on a slot must if-convert");
+        assert_eq!((count(&opt, is_select), count(&opt, is_load)), (1, 1), "{opt}");
+        let n = [forge_interp::Val::u64(26)];
+        let got = run_on(&opt, "ascii_lower", &[text], &n);
+        assert_eq!(got, run_on(&orig, "ascii_lower", &[text], &n));
+        assert_eq!(got[0], b"hello, world! 0123 @az[az`");
+    }
+
+    #[test]
+    fn cond_store_conditional_add_i32_and_private_slot_path_b() {
+        // Path B: the slot is only loaded inside `side`, with the index bounded by 8.
+        let (orig, opt) = converts(&on_a_private_slot(CONDITIONAL_ADD, "a", 32, "")).expect("must if-convert via Path B");
+        assert_eq!(count(&opt, |d| matches!(d, InstData::Select { .. })), 1, "{opt}");
+        // It uses the side's own load: `pb` and `pa`, not three.
+        assert_eq!(count(&opt, |d| matches!(d, InstData::Load { .. })), 2, "must not duplicate side load:\n{opt}");
+        let bytes = |v: [i32; 8]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let a = bytes([10, 20, -5, 100, i32::MAX, 0, -1, 42]);
+        let b = bytes([3, -2, 0, 7, 1, -99, 5, 0]);
+        assert_eq!(run_on(&opt, "conditional_add_i32", &[&a, &b], &[]), run_on(&orig, "conditional_add_i32", &[&a, &b], &[]));
+
+        // Outside a loop, at a constant offset.
+        let slot_store = r#"
+func @slot_cond(i32, i32) -> i32 export {
+  ss0 = slot 4 align 4
+block0(c: i32, v: i32):
+  p = stack_addr ss0
+  init = iconst.i32 7
+  store init, p
+  z = iconst.i32 0
+  ok = icmp ne c, z
+  brif ok, block1, block2
+block1:
+  store v, p
+  jump block2
+block2:
+  out = load.i32 p
+  return out
+}
+"#;
+        let (orig, opt) = converts(slot_store).expect("private stack slot cond store must if-convert");
+        for (c, v) in [(0, 99), (1, 99), (-1, 123)] {
+            let call = |m| forge_interp::Interpreter::new(m).call("slot_cond", &[forge_interp::Val::i32(c), forge_interp::Val::i32(v)]).unwrap();
+            assert_eq!(call(&orig), call(&opt));
+        }
+    }
+
+    /// A slot with lifetime markers is dead at entry and after its
+    /// `lifetime_end`; writing it there is undefined, and another slot may
+    /// have its storage.
+    #[test]
+    fn cond_store_needs_a_live_slot() {
+        // block1 or block2 (which the calls keep), then the triangle
+        // block3/block4/block5.
+        let src = |entry: &str, left: &str, right: &str, head: &str| {
+            format!(
+                "decl @sink() import
+func @f(i32, i32, i32) -> i32 export {{
+  ss0 = slot 8 align 4
+block0(c: i32, d: i32, v: i32):
+{entry}  p = stack_addr ss0
+  z = iconst.i32 0
+  a = icmp ne d, z
+  brif a, block1, block2
+block1:
+  call @sink()
+{left}  jump block3
+block2:
+  call @sink()
+{right}  jump block3
+block3:
+{head}  t = icmp ne c, z
+  brif t, block4, block5
+block4:
+  store v, p+4
+  jump block5
+block5:
+  r = select t, v, z
+  return r
+}}
+"
+            )
+        };
+        const START: &str = "  lifetime_start ss0\n";
+        const END: &str = "  lifetime_end ss0\n";
+        for (live, entry, left, right, head) in [
+            (true, "", "", "", ""),
+            (true, START, "", "", ""),
+            (true, "", START, START, ""),
+            (true, "", "", "", START),
+            (true, START, END, END, START),
+            (true, START, "  lifetime_end ss0\n  lifetime_start ss0\n", "", ""),
+            (false, "", START, "", ""),
+            (false, "", "", START, ""),
+            (false, START, END, "", ""),
+            (false, START, "", "", END),
+            // Only its end is marked: dead at entry all the same.
+            (false, "", END, "", ""),
+        ] {
+            let src = src(entry, left, right, head);
+            assert_eq!(converts(&src).is_some(), live, "{src}");
+        }
+
+        // In a loop: the marker before it covers every trip, unless a trip
+        // ends the lifetime.
+        let marked = on_a_private_slot(RELU, "a", 28, START);
+        assert!(converts(&marked).is_some());
+        assert!(converts(&marked.replace("  ni = iadd i, one\n", "  ni = iadd i, one\n  lifetime_end ss0\n")).is_none());
+        assert!(converts(&marked.replace(START, "").replace("  ni = iadd i, one\n", "  ni = iadd i, one\n  lifetime_start ss0\n")).is_none());
+        // The review's program: block3 is reached with the slot live only.
+        let dead = r#"
+decl @sink(i64) import
+func @f(i32, i32, i32) -> i32 export {
+  ss0 = slot 64 align 4
+  ss1 = slot 64 align 4
+block0(c: i32, v: i32, w: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  five = iconst.i32 5
+  k15 = iconst.i32 15
+  two = iconst.i64 2
+  ix32 = band v, k15
+  ix = uext.i64 ix32
+  off = ishl ix, two
+  g1 = icmp ugt c, five
+  brif g1, block1, block2
+block1:
+  lifetime_start ss0
+  call @sink(ix)
+  store w, p+0
+  store w, p+4
+  store w, p+8
+  store w, p+12
+  store w, p+16
+  store w, p+20
+  store w, p+24
+  store w, p+28
+  store w, p+32
+  store w, p+36
+  store w, p+40
+  store w, p+44
+  store w, p+48
+  store w, p+52
+  store w, p+56
+  store w, p+60
+  jump block2
+block2:
+  x = imul v, w
+  call @sink(ix)
+  k = iconst.i32 7
+  h = band c, k
+  h1 = icmp eq h, k
+  brif h1, block3, block4(x)
+block3:
+  store v, p+8
+  jump block4(v)
+block4(y: i32):
+  call @sink(off)
+  brif g1, block5, block6
+block5:
+  call @sink(ix)
+  pp = iadd p, off
+  r = load.i32 pp
+  lifetime_end ss0
+  s = iadd r, y
+  return s
+block6:
+  lifetime_start ss1
+  store y, q+0
+  store y, q+4
+  store y, q+8
+  store y, q+12
+  store y, q+16
+  store y, q+20
+  store y, q+24
+  store y, q+28
+  store y, q+32
+  store y, q+36
+  store y, q+40
+  store y, q+44
+  store y, q+48
+  store y, q+52
+  store y, q+56
+  store y, q+60
+  qq = iadd q, off
+  t = load.i32 qq
+  lifetime_end ss1
+  return t
+}
+"#;
+        assert!(converts(dead).is_none(), "{dead}");
+    }
+
+    /// Each conversion makes the next one look at the whole function again: a
+    /// huge function converts some of its conditional stores and stops.
+    #[test]
+    fn cond_store_work_is_bounded() {
+        let src = |n: usize| {
+            let mut s = "func @f(ptr, i32, i32) export {
+  ss0 = slot 256 align 4
+block0(p: ptr, v: i32, k: i32):
+  a = stack_addr ss0
+  nb = iconst.i64 256
+  memcpy a, p, nb
+  jump block1
+"
+            .to_string();
+            for i in 0..n {
+                let (h, off) = (1 + 2 * i, 4 * (i % 64));
+                s += &format!(
+                    "block{h}:\n  x{i} = load.i32 a+{off}\n  c{i} = icmp ult x{i}, k\n  brif c{i}, block{}, block{}\n",
+                    h + 1,
+                    h + 2
+                );
+                s += &format!("block{}:\n  store v, a+{off}\n  jump block{}\n", h + 1, h + 2);
+            }
+            s + &format!("block{}:\n  memcpy p, a, nb\n  return\n}}\n", 1 + 2 * n)
+        };
+        let branches = |m: &Module| count(m, |d| matches!(d, InstData::Brif { .. }));
+        let (_, small) = converts(&src(200)).unwrap();
+        assert_eq!(branches(&small), 0);
+        let (orig, large) = converts(&src(3000)).unwrap();
+        assert!((1..3000).contains(&branches(&large)), "{}", branches(&large));
+        let mem: Vec<u8> = (0..=255).collect();
+        let args = [forge_interp::Val::i32(5), forge_interp::Val::i32(0x4000_0000)];
+        assert_eq!(run_on(&large, "f", &[&mem], &args), run_on(&orig, "f", &[&mem], &args));
+    }
+
+    /// Triangles that fail after a long walk count too: the one at the end,
+    /// which takes a short walk, converts in a small function and not in a huge
+    /// one. In `slots`, each walk looks for the marker of a dead slot, back to
+    /// the entry. In `loads`, each goes from an arm of a switch round the loop
+    /// to the load before it.
+    #[test]
+    fn cond_store_walks_that_find_nothing_are_bounded() {
+        const HEAD: &str = "func @f(ptr, i32, i32) export {
+  ss0 = slot 65536 align 4
+  ss1 = slot 4 align 4
+  ss2 = slot 4 align 4
+block0(p: ptr, v: i32, k: i32):
+  a = stack_addr ss0
+  d = stack_addr ss1
+  e = stack_addr ss2
+  nb = iconst.i64 65536
+  memcpy a, p, nb
+";
+        let last = |b: usize, end: &str| {
+            let (side, join) = (b + 1, b + 2);
+            format!(
+                "block{b}:
+  lifetime_start ss2
+  store k, e
+  x = load.i32 p
+  c = icmp ult x, k
+  brif c, block{side}, block{join}
+block{side}:
+  store v, e
+  jump block{join}
+block{join}:
+  r = load.i32 e
+  store r, p
+{end}  return
+}}
+"
+            )
+        };
+        let slots = |n: usize| {
+            let mut s = format!("{HEAD}  jump block1\n");
+            for h in (1..2 * n).step_by(2) {
+                let (side, join) = (h + 1, h + 2);
+                s += &format!(
+                    "block{h}:
+  x{h} = load.i32 p
+  c{h} = icmp ult x{h}, k
+  brif c{h}, block{side}, block{join}
+block{side}:
+  store v, d
+  jump block{join}
+"
+                );
+            }
+            s + &last(1 + 2 * n, "  lifetime_start ss1\n  lifetime_end ss1\n")
+        };
+        let loads = |n: usize| {
+            let (latch, exit) = (2 + 2 * n, 3 + 2 * n);
+            let mut s = HEAD.to_string();
+            for i in 0..n {
+                s += &format!("  o{i} = load.i32 a+{}\n", 4 * i);
+            }
+            let cases: Vec<_> = (0..n).map(|i| format!("{i}: block{}", 2 + 2 * i)).collect();
+            s += &format!(
+                "  jump block1
+block1:
+  q = load.i64 p
+  sel = load.i32 p
+  switch sel, block{latch} [{}]
+",
+                cases.join(", ")
+            );
+            for i in 0..n {
+                let h = 2 + 2 * i;
+                let side = h + 1;
+                s += &format!(
+                    "block{h}:
+  c{i} = icmp ult o{i}, k
+  brif c{i}, block{side}, block{latch}
+block{side}:
+  y{i} = load.i32 q
+  store y{i}, a+{}
+  jump block{latch}
+",
+                    4 * i
+                );
+            }
+            s += &format!("block{latch}:\n  more = load.i8 p\n  brif more, block1, block{exit}\n");
+            s + &last(exit, "")
+        };
+        let branches = |m: &Module| count(m, |d| matches!(d, InstData::Brif { .. }));
+        for (name, src, left) in [("slots", slots(20), 20), ("loads", loads(20), 21)] {
+            let (_, m) = converts(&src).unwrap_or_else(|| panic!("{name}: the last triangle converts\n{src}"));
+            assert_eq!(branches(&m), left, "{name}: and only that one\n{m}");
+        }
+        assert!(converts(&slots(4000)).is_none());
+        assert!(converts(&loads(4000)).is_none());
+    }
+
+    /// What [`covered_access_at_join`] walks counts against the budget too:
+    /// the blocks up to the load, and nothing is covered once it is spent.
+    #[test]
+    fn the_walk_from_the_join_counts_against_the_budget() {
+        let src = "func @f(ptr, i32) -> i32 export {
+block0(p: ptr, k: i32):
+  a = iadd k, k
+  b = iadd a, k
+  jump block1
+block1:
+  c = iadd b, k
+  x = load.i32 p+8
+  jump block2
+block2:
+  d = iadd c, x
+  return d
+}
+";
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let (entry, base) = (Block::new(0), crate::alias::Base::Val(f.block_params(Block::new(0))[0]));
+        for (from, to, off, covered, walked) in
+            [(1, 0, 8, true, 3), (1, 0, 8, true, 3), (1, MAX_COND_STORE_WORK - 3, 8, true, 3), (1, MAX_COND_STORE_WORK - 2, 8, false, 3), (1, 0, 4, false, 5)]
+        {
+            let mut work = to;
+            assert_eq!(covered_access_at_join(f, base, off, 4, Block::new(from), &mut work), covered, "{to} {off}");
+            assert_eq!(work - to, walked, "{to} {off}");
+        }
+        // `p` is defined in the entry block, so from there nothing is covered.
+        assert!(!covered_access_at_join(f, base, 8, 4, entry, &mut 0));
+    }
+
+    /// A conditional store next to a tag the join switches on: as a select,
+    /// the tag would be tested twice (`is_tag_switched_join`).
+    #[test]
+    fn a_conditional_store_next_to_a_switched_tag_stays_a_branch() {
+        let src = |tag: &str| {
+            format!(
+                "func @f(ptr, i32, i32) -> i32 export {{
+  ss0 = slot 32 align 4
+block0(p: ptr, v: i32, k: i32):
+  a = stack_addr ss0
+  size = iconst.i64 32
+  memcpy a, p, size
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  c = icmp ult v, k
+  brif c, block1, block2({tag}, v)
+block1:
+  store v, a+8
+  jump block2(zero, k)
+block2(t: i64, u: i32):
+  r = load.i32 a+8
+  s = iadd r, u
+  switch t, block5 [0: block3, 1: block4]
+block3:
+  return s
+block4:
+  return r
+block5: cold
+  trap 1
+}}
+"
+            )
+        };
+        assert!(converts(&src("one")).is_none());
+        assert!(converts(&src("zero")).is_some(), "control: the tag is the same either way");
+    }
+
+    /// As `the_next_trips_load_does_not_cover_a_side_load`, for a side block
+    /// that also stores to a private slot.
+    #[test]
+    fn the_next_trips_load_does_not_cover_the_load_next_to_a_conditional_store() {
+        let src = |addr: &str, entry: &str, next: &str| {
+            format!(
+                "decl @step(i64) -> i8 import
+func @f(i64) -> i64 export {{
+  ss0 = slot 32 align 8
+block0(base: i64):
+  a = stack_addr ss0
+  size = iconst.i64 32
+  zero = iconst.i64 0
+  zb = iconst.i8 0
+  memset a, zb, size
+  jump block1({entry}, zero)
+block1(n: i64, acc: i64):
+{addr}  x = load.i64 p
+  t = iadd acc, x
+  w = load.i64 a+8
+  u = iadd t, w
+  c = call @step(p)
+  brif c, block2, block3
+block2:
+  y = load.i64 p
+  store y, a+8
+  jump block3
+block3:
+  k = iconst.i64 {next}
+  m = iadd n, k
+  jump block1(m, u)
+}}
+"
+            )
+        };
+        const COPY: &str = "  p = iadd n, zero\n";
+        const INDEX: &str = "  twelve = iconst.i64 12\n  o = ishl n, twelve\n  p = iadd base, o\n";
+        const SAME: &str = "  p = iadd base, zero\n";
+        for (src, converted) in [(src(COPY, "base", "4096"), false), (src(INDEX, "zero", "1"), false), (src(SAME, "zero", "1"), true)] {
+            assert_eq!(converts(&src).is_some(), converted, "{src}");
+        }
+    }
+
+    #[test]
+    fn cond_store_rejects_all_four_lean_negative_counterexamples() {
+        // Neg1: a parameter another thread may read, with and without what
+        // says that it is immutable (Neg2a).
+        let neg1 = RELU.replace("  noalias_args 0\n", "");
+        for facts in ["", "  noalias_args 0\n  ro_args 0 0\n", "  noalias_args 0\n  ro_slices 0 1 4\n"] {
+            let src = neg1.replace("block0(", &format!("{facts}block0("));
+            assert!(converts(&src).is_none(), "neg1/neg2a: {src}");
+        }
+        // The same for a slot whose address has got out.
+        let escaped = on_a_private_slot(RELU, "a", 28, "").replace("func @", "decl @sink(ptr) import\nfunc @").replace(
+            "  memcpy a, orig, nb\n",
+            "  memcpy a, orig, nb\n  call @sink(a)\n",
+        );
+        assert!(converts(&escaped).is_none(), "neg1: {escaped}");
+        assert!(converts(&escaped.replace("  call @sink(a)\n", "")).is_some(), "neg1 control");
+
+        // Neg2b: an index nothing bounds outside the side block, even with `store notrap` in it.
+        let neg2b = r#"
+func @neg2b(ptr, i64, i64) export {
+  noalias_args 0
+block0(a: ptr, n: i64, lim: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  val = iconst.i32 42
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  inb = icmp ult i, lim
+  brif inb, block3, block4
+block3:
+  off = ishl i, two
+  addr = iadd a, off
+  store notrap val, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        assert!(converts(&on_a_private_slot(neg2b, "a", 32, "")).is_none(), "neg2b: must reject an unguarded index even with store notrap");
+        assert!(converts(&on_a_private_slot(&neg2b.replace("icmp ult i, n", "icmp ult i, two"), "a", 32, "")).is_some(), "neg2b control");
+
+        // Neg3: with a store between the dominating load and the branch the
+        // old value has to be loaded again.
+        let neg3 = r#"
+func @neg3(ptr, ptr, i64) export {
+  noalias_args 0
+block0(a: ptr, other: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  k99 = iconst.i32 99
+  k7 = iconst.i32 7
+  k10 = iconst.i32 10
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  off = ishl i, two
+  addr = iadd a, off
+  old = load.i32 addr
+  store k99, addr
+  c = icmp eq old, k10
+  brif c, block3, block4
+block3:
+  store k7, addr
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        let (orig, opt) = converts(&on_a_private_slot(neg3, "a", 4, "")).expect("neg3 converts by loading again");
+        for first in [5i32, 10] {
+            let got = run_on(&opt, "neg3", &[&first.to_le_bytes(), &[0; 4]], &[forge_interp::Val::u64(1)]);
+            assert_eq!(got, run_on(&orig, "neg3", &[&first.to_le_bytes(), &[0; 4]], &[forge_interp::Val::u64(1)]));
+            assert_eq!(got[0], if first == 10 { 7i32 } else { 99 }.to_le_bytes(), "neg3: must not store the stale value");
+        }
+
+        // Neg4: atomic store must NEVER be if-converted.
+        let neg4 = r#"
+func @neg4(ptr, i64) export {
+  noalias_args 0
+block0(a: ptr, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  k42 = iconst.i32 42
+  k0 = iconst.i32 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  x = load.i32 a
+  c = icmp eq x, k0
+  brif c, block3, block4
+block3:
+  atomic_store release k42, a
+  jump block4
+block4:
+  ni = iadd i, one
+  jump block1(ni)
+block5:
+  return
+}
+"#;
+        assert!(converts(&on_a_private_slot(neg4, "a", 64, "")).is_none(), "neg4: must reject atomic_store");
+        assert!(converts(&on_a_private_slot(&neg4.replace("atomic_store release", "store"), "a", 64, "")).is_some(), "neg4 control");
+    }
+
+    #[test]
+    fn widened_integer_loop_diamonds_handle_argmax_and_4_selects_without_heavy_ops() {
+        use forge_interp::{Interpreter, Val};
+
+        // 4-select integer loop diamond with 5 cheap pure ops (no imul/div/overflow).
+        let quad = r#"
+func @quad_argmax(i64, i32) -> i32 export {
+block0(n: i64, seed: i32):
+  z = iconst.i64 0
+  iz = iconst.i32 0
+  jump block1(z, iz, iz, iz, iz)
+block1(i: i64, a: i32, b: i32, c: i32, d: i32):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  ti = trunc.i32 i
+  v = bxor ti, seed
+  gt = icmp ugt v, a
+  brif gt, block3, block4
+block3:
+  k1 = iconst.i32 1
+  k3 = iconst.i32 3
+  nb = iadd b, k1
+  nc = ishl v, k1
+  nd1 = bxor d, nc
+  nd2 = iadd nd1, k3
+  nd = bor nd2, k1
+  jump block5(v, nb, nc, nd)
+block4:
+  jump block5(a, b, c, d)
+block5(na: i32, nb2: i32, nc2: i32, nd3: i32):
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, na, nb2, nc2, nd3)
+block6:
+  s1 = iadd a, b
+  s2 = iadd c, d
+  res = iadd s1, s2
+  return res
+}
+"#;
+        let orig = forge_ir::parse::parse_module(quad).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        assert!(ifconv(opt.bodies[0].as_mut().unwrap()), "4-select cheap integer loop diamond must flatten");
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let f_opt = opt.bodies[0].as_ref().unwrap();
+        let sel_cnt = f_opt
+            .layout_insts()
+            .filter(|&(_, i)| matches!(f_opt.inst(i), InstData::Select { .. }))
+            .count();
+        assert_eq!(sel_cnt, 4, "expected 4 selects:\n{f_opt}");
+
+        let mut vm0 = Interpreter::new(&orig);
+        let mut vm1 = Interpreter::new(&opt);
+        for (n, seed) in [(0u64, 0u32), (1, 7), (25, 0x5a5a_1234), (100, 0xffff_0001)] {
+            assert_eq!(
+                vm0.call("quad_argmax", &[Val::u64(n), Val::i32(seed as i32)]).unwrap(),
+                vm1.call("quad_argmax", &[Val::u64(n), Val::i32(seed as i32)]).unwrap(),
+                "n={n}, seed={seed}"
+            );
+        }
     }
 
     #[test]

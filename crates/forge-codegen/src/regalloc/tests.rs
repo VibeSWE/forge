@@ -3277,6 +3277,472 @@ fn cheap_remat_value_read_by_a_call_keeps_a_register_through_it() {
     }
 }
 
+// =========================================================================
+// Wave 32 Pillar B-regalloc tests:
+//   - T4.1 `capped_iteration_safe` & N4.1 `cex_unconverged_drops_live_store`
+//   - T4.2 `converged_unique` (bitset vs BFS `build_intervals` parity)
+//   - T4.3 `batch_put_identical` / `batch_take_identical`
+//   - Large-function compile-time smoke test (2000 blocks / 4000 vregs)
+// =========================================================================
+
+fn assert_build_intervals_parity(f: &RaFunc, e: &RegEnv, label: &str) {
+    let mut ra_bfs = RegAllocator::new();
+    let mut ra_bit = RegAllocator::new();
+    let prep_bfs = ra_bfs.prepare(f, e);
+    let prep_bit = ra_bit.prepare(f, e);
+    assert_eq!(prep_bfs, prep_bit, "{label}: prepare mismatch");
+    if prep_bfs.is_err() {
+        return;
+    }
+    let res_bfs = ra_bfs.build_intervals_with_threshold(f, e, usize::MAX);
+    let res_bit = ra_bit.build_intervals_with_threshold(f, e, 0);
+    assert_eq!(res_bfs, res_bit, "{label}: build_intervals Result mismatch");
+    if res_bfs.is_err() {
+        return;
+    }
+    assert_eq!(ra_bfs.livein_start, ra_bit.livein_start, "{label}: livein_start mismatch");
+    assert_eq!(ra_bfs.livein, ra_bit.livein, "{label}: livein CSR mismatch");
+    assert_eq!(ra_bfs.vreg_interval, ra_bit.vreg_interval, "{label}: vreg_interval mismatch");
+    assert_eq!(ra_bfs.bank_count, ra_bit.bank_count, "{label}: bank_count mismatch");
+    assert_eq!(ra_bfs.has_vectors, ra_bit.has_vectors, "{label}: has_vectors mismatch");
+    assert_eq!(ra_bfs.intervals.len(), ra_bit.intervals.len(), "{label}: intervals len mismatch");
+    for (i, (a, b)) in ra_bfs.intervals.iter().zip(ra_bit.intervals.iter()).enumerate() {
+        assert_eq!(a.vreg, b.vreg, "{label}: interval {i} vreg");
+        assert_eq!(a.class, b.class, "{label}: interval {i} class");
+        assert_eq!(a.ranges, b.ranges, "{label}: interval {i} (vreg %{}) ranges", a.vreg);
+        assert_eq!(a.use_range, b.use_range, "{label}: interval {i} use_range");
+    }
+}
+
+#[test]
+fn build_intervals_bitset_matches_bfs_on_random_and_structured_cfgs() {
+    let e = env(6);
+    // 1. Randomized multi-block programs with loops, split critical edges,
+    //    block params/args, calls, and globals.
+    for seed in 1..=40u64 {
+        let prog = gen_prog(seed, 6);
+        assert_build_intervals_parity(&prog.f, &e, &format!("gen_prog seed={seed}"));
+    }
+
+    // 2. Structured CFG: nested loops + diamond + self-loop + dead block param
+    //    + unused vreg + Vector/Float/Int classes.
+    let mut f = RaFunc::default();
+    let v_int = f.new_vreg(RegClass::Int);
+    let v_flt = f.new_vreg(RegClass::Float);
+    let v_vec = f.new_vreg(RegClass::Vector);
+    let _v_unused = f.new_vreg(RegClass::Int);
+    let v_dead_param = f.new_vreg(RegClass::Int);
+    let v_loop_param = f.new_vreg(RegClass::Int);
+    let v_local = f.new_vreg(RegClass::Int);
+    let v_self = f.new_vreg(RegClass::Int);
+
+    // B0 (entry): define v_int, v_flt, v_vec, v_local; jump to B1(v_int, v_int)
+    f.begin_block();
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_int), OperandKind::Def));
+    f.add_inst(s, 0, NO_CLOBBER);
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_flt), OperandKind::Def));
+    f.add_inst(s, 0, NO_CLOBBER);
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_vec), OperandKind::Def));
+    f.add_inst(s, 0, NO_CLOBBER);
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_local), OperandKind::Def));
+    f.add_inst(s, 0, NO_CLOBBER);
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_local), OperandKind::Use));
+    f.add_inst(s, 0, NO_CLOBBER);
+    f.add_succ(1);
+    f.add_arg(v_int);
+    f.add_arg(v_int);
+
+    // B1 (loop header): params (v_dead_param, v_loop_param), branches to B2, B3
+    f.begin_block();
+    f.add_param(v_dead_param);
+    f.add_param(v_loop_param);
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_loop_param), OperandKind::Use));
+    f.add_inst(s, 0, NO_CLOBBER);
+    f.add_succ(2);
+    f.add_succ(3);
+
+    // B2 (loop body edge -> back to B1): uses v_flt, v_vec; passes v_int back
+    f.begin_block();
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_flt), OperandKind::Use));
+    f.operands.push(Operand::new(Reg::vreg(v_vec), OperandKind::Use));
+    f.add_inst(s, 0, NO_CLOBBER);
+    f.add_succ(1);
+    f.add_arg(v_int);
+    f.add_arg(v_loop_param);
+
+    // B3 (exit edge -> B4): self-loop test block
+    f.begin_block();
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_self), OperandKind::Def));
+    f.add_inst(s, 0, NO_CLOBBER);
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_self), OperandKind::Use));
+    f.add_inst(s, 0, NO_CLOBBER);
+    f.add_succ(3);
+    f.add_succ(4);
+
+    // B4 (exit): uses v_int, v_self
+    f.begin_block();
+    let s = f.operands.len() as u32;
+    f.operands.push(Operand::new(Reg::vreg(v_int), OperandKind::Use));
+    f.operands.push(Operand::new(Reg::vreg(v_self), OperandKind::Use));
+    f.add_inst(s, 0, NO_CLOBBER);
+
+    assert_build_intervals_parity(&f, &e, "structured nested+selfloop");
+
+    // 3. Multi-chunk parity (> 4096 non-local vregs across a loop).
+    let mut mc = RaFunc::default();
+    let n_vregs = 4300usize;
+    let vs: Vec<VReg> = (0..n_vregs).map(|_| mc.new_vreg(RegClass::Int)).collect();
+    // B0 defines all vregs -> B1 -> B2 (back to B1, exit B3)
+    mc.begin_block();
+    for &v in &vs {
+        let s = mc.operands.len() as u32;
+        mc.operands.push(Operand::new(Reg::vreg(v), OperandKind::Def));
+        mc.add_inst(s, 0, NO_CLOBBER);
+    }
+    mc.add_succ(1);
+    // B1 (header)
+    mc.begin_block();
+    let s = mc.operands.len() as u32;
+    mc.operands.push(Operand::new(Reg::vreg(vs[0]), OperandKind::Use));
+    mc.add_inst(s, 0, NO_CLOBBER);
+    mc.add_succ(2);
+    mc.add_succ(3);
+    // B2 (latch) uses even vregs
+    mc.begin_block();
+    for &v in vs.iter().step_by(2) {
+        let s = mc.operands.len() as u32;
+        mc.operands.push(Operand::new(Reg::vreg(v), OperandKind::Use));
+        mc.add_inst(s, 0, NO_CLOBBER);
+    }
+    mc.add_succ(1);
+    // B3 (exit) uses odd vregs
+    mc.begin_block();
+    for &v in vs.iter().skip(1).step_by(2) {
+        let s = mc.operands.len() as u32;
+        mc.operands.push(Operand::new(Reg::vreg(v), OperandKind::Use));
+        mc.add_inst(s, 0, NO_CLOBBER);
+    }
+    assert_build_intervals_parity(&mc, &e, "multi-chunk 4300 vregs");
+}
+
+#[test]
+fn build_intervals_bitset_preserves_error_checks_in_vreg_order() {
+    let e = env(4);
+
+    // Case A: v0 live into entry block AND v1 used but never defined -> v0 error wins.
+    {
+        let mut f = RaFunc::default();
+        let v0 = f.new_vreg(RegClass::Int);
+        let v1 = f.new_vreg(RegClass::Int);
+        f.begin_block(); // B0: uses v0 (not dominated) and v1 (undefined)
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v0), OperandKind::Use));
+        f.operands.push(Operand::new(Reg::vreg(v1), OperandKind::Use));
+        f.add_inst(s, 0, NO_CLOBBER);
+        f.add_succ(1);
+        f.begin_block(); // B1: defines v0
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v0), OperandKind::Def));
+        f.add_inst(s, 0, NO_CLOBBER);
+        assert_build_intervals_parity(&f, &e, "err: v0 live-into-entry before v1 undef");
+        let mut ra = RegAllocator::new();
+        ra.prepare(&f, &e).unwrap();
+        let err = ra.build_intervals_with_threshold(&f, &e, 0).unwrap_err();
+        assert!(err.contains("vreg %0") && err.contains("entry block"), "got {err}");
+    }
+
+    // Case B: v0 undefined AND v1 live into entry -> v0 error wins.
+    {
+        let mut f = RaFunc::default();
+        let v0 = f.new_vreg(RegClass::Int);
+        let v1 = f.new_vreg(RegClass::Int);
+        f.begin_block(); // B0
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v0), OperandKind::Use));
+        f.operands.push(Operand::new(Reg::vreg(v1), OperandKind::Use));
+        f.add_inst(s, 0, NO_CLOBBER);
+        f.add_succ(1);
+        f.begin_block(); // B1
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v1), OperandKind::Def));
+        f.add_inst(s, 0, NO_CLOBBER);
+        assert_build_intervals_parity(&f, &e, "err: v0 undef before v1 live-into-entry");
+        let mut ra = RegAllocator::new();
+        ra.prepare(&f, &e).unwrap();
+        let err = ra.build_intervals_with_threshold(&f, &e, 0).unwrap_err();
+        assert!(err.contains("vreg %0") && err.contains("never defined"), "got {err}");
+    }
+
+    // Case C: v0 has BOTH use-before-def in its own def block AND live-into-entry ->
+    // use-before-def wins (same order as BFS).
+    {
+        let mut f = RaFunc::default();
+        let v0 = f.new_vreg(RegClass::Int);
+        f.begin_block(); // B0: uses v0
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v0), OperandKind::Use));
+        f.add_inst(s, 0, NO_CLOBBER);
+        f.add_succ(1);
+        f.begin_block(); // B1: uses v0 before defining v0
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v0), OperandKind::Use));
+        f.add_inst(s, 0, NO_CLOBBER);
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v0), OperandKind::Def));
+        f.add_inst(s, 0, NO_CLOBBER);
+        assert_build_intervals_parity(&f, &e, "err: v0 use-before-def vs live-into-entry");
+        let mut ra = RegAllocator::new();
+        ra.prepare(&f, &e).unwrap();
+        let err = ra.build_intervals_with_threshold(&f, &e, 0).unwrap_err();
+        assert!(err.contains("vreg %0") && err.contains("before its definition"), "got {err}");
+    }
+}
+
+#[test]
+fn occ_batch_put_and_take_match_sequential_including_equal_from_ties() {
+    fn put_seq(occ: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
+        for rg in ranges {
+            let k = occ.partition_point(|x| x.0.from < rg.from);
+            occ.insert(k, (*rg, id));
+        }
+    }
+    fn take_seq(occ: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
+        for rg in ranges {
+            let k = occ.partition_point(|x| x.0.from < rg.from);
+            assert_eq!(occ[k], (*rg, id));
+            occ.remove(k);
+        }
+    }
+
+    let mut scratch = Vec::new();
+
+    // 1. Equal-`from` tie breaking: new entries must land BEFORE existing entries
+    //    for both fast path (<= 2) and linear merge (> 2).
+    for n in [0usize, 1, 2, 3, 4, 7, 16] {
+        let base: Vec<(Range, u32)> = (0..8)
+            .map(|i| (Range { from: i * 10 + 10, to: i * 10 + 15 }, 100))
+            .collect();
+        let ranges: Vec<Range> = (0..n)
+            .map(|i| {
+                // Mix exact ties (10, 30, 50, ...) with interleaved starts (5, 25, ...).
+                let from = if i % 2 == 0 { (i as u32) * 10 + 10 } else { (i as u32) * 10 + 5 };
+                Range { from, to: from + 2 }
+            })
+            .collect();
+        // Ensure `ranges` is strictly sorted by `from`.
+        let mut ranges = ranges;
+        ranges.sort_by_key(|r| r.from);
+        ranges.dedup_by_key(|r| r.from);
+
+        let mut occ_batch = base.clone();
+        let mut occ_ref = base.clone();
+        put(&mut occ_batch, &ranges, 200, &mut scratch);
+        put_seq(&mut occ_ref, &ranges, 200);
+        assert_eq!(occ_batch, occ_ref, "put tie parity failed for n={n}");
+        assert!(occ_batch.windows(2).all(|w| w[0].0.from <= w[1].0.from));
+
+        // Taking id=200 back out restores `base` identically.
+        take(&mut occ_batch, &ranges, 200);
+        take_seq(&mut occ_ref, &ranges, 200);
+        assert_eq!(occ_batch, base, "take parity failed for n={n}");
+        assert_eq!(occ_batch, occ_ref);
+    }
+
+    // 2. Randomized disjoint pieces of varying lengths (1..=12 ranges) interleaved
+    //    with puts and takes, reusing `scratch`.
+    let mut rng = Rng(0x5eed_cafe_1234_5678);
+    let mut pieces: Vec<(u32, Vec<Range>)> = Vec::new();
+    let mut pos = 2u32;
+    for id in 0..40u32 {
+        let len = 1 + rng.below(12) as usize;
+        let mut rs = Vec::with_capacity(len);
+        for _ in 0..len {
+            let gap = 1 + rng.below(4) as u32;
+            let width = 1 + rng.below(5) as u32;
+            rs.push(Range { from: pos, to: pos + width });
+            pos += width + gap;
+        }
+        pieces.push((id, rs));
+    }
+    let mut active = vec![false; pieces.len()];
+    let mut occ_batch = Vec::new();
+    let mut occ_ref = Vec::new();
+    for _step in 0..250 {
+        let idx = rng.below(pieces.len() as u64) as usize;
+        let (id, ref rs) = pieces[idx];
+        if active[idx] {
+            take(&mut occ_batch, rs, id);
+            take_seq(&mut occ_ref, rs, id);
+            active[idx] = false;
+        } else {
+            put(&mut occ_batch, rs, id, &mut scratch);
+            put_seq(&mut occ_ref, rs, id);
+            active[idx] = true;
+        }
+        assert_eq!(occ_batch, occ_ref);
+        assert!(occ_batch.windows(2).all(|w| w[0].0.from < w[1].0.from));
+    }
+}
+
+#[test]
+fn sink_spill_stores_worklist_converges_and_visit_cap_never_drops_live_store() {
+    // Exact N4.1 (`cex_unconverged_drops_live_store`) CFG:
+    //   0 -> 3 -> 2 -> 1
+    // B0 stores live slot s0 (reloaded in B1) and dead slot s1 (never reloaded).
+    // With reverse-layout initial seeding (popping 3, 2, 1, 0), convergence takes
+    // 5 visits (3 -> 2 -> 3 -> 1 -> 0). Any cap < 5 MUST abort before editing so
+    // the live store to s0 is NEVER dropped (T4.1 `capped_iteration_safe`).
+    let e = env(4);
+    let mut f = RaFunc::default();
+    let _v0 = f.new_vreg(RegClass::Int);
+    let nop = |f: &mut RaFunc| {
+        let s = f.operands.len() as u32;
+        f.add_inst(s, 0, NO_CLOBBER);
+    };
+    // B0: insts 0..2 -> succ B3
+    f.begin_block();
+    nop(&mut f);
+    nop(&mut f);
+    f.add_succ(3);
+    // B1: insts 2..4 (exit, reloads s0)
+    f.begin_block();
+    nop(&mut f);
+    nop(&mut f);
+    // B2: insts 4..6 -> succ B1
+    f.begin_block();
+    nop(&mut f);
+    nop(&mut f);
+    f.add_succ(1);
+    // B3: insts 6..8 -> succ B2
+    f.begin_block();
+    nop(&mut f);
+    nop(&mut f);
+    f.add_succ(2);
+
+    let orig_edits = vec![
+        Edit { gap: 1, from: Loc::Reg(PReg(0)), to: Loc::Stack(0), class: RegClass::Int },
+        Edit { gap: 1, from: Loc::Reg(PReg(1)), to: Loc::Stack(1), class: RegClass::Int },
+        Edit { gap: 3, from: Loc::Stack(0), to: Loc::Reg(PReg(0)), class: RegClass::Int },
+    ];
+
+    // 1. Capped before convergence (limits 0..=4): must preserve original edits
+    //    and never drop the live store to s0.
+    for limit in 0..=4usize {
+        let mut out = RaOutput {
+            edits: orig_edits.clone(),
+            num_spill_slots: 2,
+            ..Default::default()
+        };
+        sink_spill_stores_with_limit(&f, &e, &[1, 1, 1, 1], true, limit, &mut out);
+        assert_eq!(
+            out.edits, orig_edits,
+            "visit cap {limit} hit before convergence must preserve un-sunk edits safely"
+        );
+    }
+
+    // 2. Converged (default limit = 32 * 4 = 128, and exact minimum 5):
+    //    dead store to s1 is dropped; live store to s0 is preserved (kept or sunk).
+    for limit in [5usize, 32 * 4] {
+        let mut out = RaOutput {
+            edits: orig_edits.clone(),
+            num_spill_slots: 2,
+            ..Default::default()
+        };
+        sink_spill_stores_with_limit(&f, &e, &[1, 1, 1, 1], true, limit, &mut out);
+        assert!(
+            out.edits.iter().any(|ed| ed.to == Loc::Stack(0)),
+            "converged worklist (limit={limit}) must keep live store to s0: {:?}",
+            out.edits
+        );
+        assert!(
+            !out.edits.iter().any(|ed| ed.to == Loc::Stack(1)),
+            "converged worklist (limit={limit}) should drop dead store to s1: {:?}",
+            out.edits
+        );
+    }
+}
+
+#[test]
+fn large_function_2000_blocks_4000_vregs_completes_fast() {
+    // 2000 blocks, 4000 vregs, with ~2500 non-local vregs live across blocks
+    // so `non_local * nb = 5_000_000 > DENSE_LIVENESS_THRESHOLD (4_194_304)`,
+    // exercising the production word-parallel bitset path end-to-end.
+    let e = env(8);
+    let nb = 2000usize;
+    let n_global = 2500usize;
+    let n_local = 1500usize;
+    let mut f = RaFunc::default();
+    let globals: Vec<VReg> = (0..n_global).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let locals: Vec<VReg> = (0..n_local).map(|_| f.new_vreg(RegClass::Int)).collect();
+
+    // B0: define all `globals`
+    f.begin_block();
+    for &v in &globals {
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v), OperandKind::Def));
+        f.add_inst(s, 0, NO_CLOBBER);
+    }
+    f.add_succ(1);
+
+    // B1..B(nb-2): chain with periodic local defs/uses and non-critical loop
+    // back-edges (`B(k) -> {B(k+1), B(k+2)}` with latch `B(k+1) -> B(k-1)`).
+    for b in 1..nb - 1 {
+        f.begin_block();
+        if b - 1 < n_local {
+            let lv = locals[b - 1];
+            let s = f.operands.len() as u32;
+            f.operands.push(Operand::new(Reg::vreg(lv), OperandKind::Def));
+            f.add_inst(s, 0, NO_CLOBBER);
+            let s = f.operands.len() as u32;
+            f.operands.push(Operand::new(Reg::vreg(lv), OperandKind::Use));
+            f.add_inst(s, 0, NO_CLOBBER);
+        } else {
+            let gv = globals[b % n_global];
+            let s = f.operands.len() as u32;
+            f.operands.push(Operand::new(Reg::vreg(gv), OperandKind::Use));
+            f.add_inst(s, 0, NO_CLOBBER);
+        }
+        if b >= 200 && b + 2 < nb && b % 200 == 0 {
+            // Branch to latch (b + 1) or fallthrough (b + 2).
+            f.add_succ((b + 1) as u32);
+            f.add_succ((b + 2) as u32);
+        } else if b >= 201 && b + 1 < nb && b % 200 == 1 {
+            // Latch block (single pred b-1, single succ header b-2): no critical edge.
+            f.add_succ((b - 2) as u32);
+        } else {
+            f.add_succ((b + 1) as u32);
+        }
+    }
+
+    // Final block B(nb-1): use all `globals` so every one is live across all 2000 blocks.
+    f.begin_block();
+    for &v in &globals {
+        let s = f.operands.len() as u32;
+        f.operands.push(Operand::new(Reg::vreg(v), OperandKind::Use));
+        f.add_inst(s, 0, NO_CLOBBER);
+    }
+
+    let t0 = std::time::Instant::now();
+    let mut ra = RegAllocator::new();
+    let mut out = RaOutput::default();
+    ra.run(&f, &e, &mut out).expect("2000-block/4000-vreg allocation must succeed");
+    let elapsed = t0.elapsed();
+    assert!(ra.intervals.iter().filter(|it| it.vreg < n_global as u32).count() >= n_global);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "2000-block/4000-vreg regalloc took too long: {elapsed:?}"
+    );
+}
+
 /// The loop of [`loop_values_a_call_evicts_are_reloaded_after_it`].
 fn rare_call_loop() -> (Prog, u32, u32) {
     // a, b, d and i live around the loop; the call in B2 takes the three

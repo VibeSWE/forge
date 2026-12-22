@@ -70,14 +70,17 @@
 
 use forge_ir::analysis::Cfg;
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    // Every idiom here ends in a `memset`, `memcpy` or `memmove` call, which
-    // a `no_builtins` crate may define with such a loop or call into it.
+    // The idioms here end in a `memset`, `memcpy` or `memmove` call, which a
+    // `no_builtins` crate may define with such a loop or call into it. The bit
+    // counts of `bit_loops` stay out too: `compiler_builtins` defines the
+    // routines a target without the instruction would call (`__clzsi2`).
     if cx.decls.no_builtins {
         return false;
     }
@@ -91,7 +94,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // `try_memset_countdown` aliases the value used after the loop.
         resolve_aliases(f);
     }
-    changed | copy_loops(f, cx)
+    let bit = bit_loops(f);
+    changed | bit | copy_loops(f, cx)
 }
 
 /// Most instructions in the body of a copy loop.
@@ -1249,6 +1253,749 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block, x86_64: bool) -> b
     // H is unreachable now; what follows the loop reads `i'` from G.
     f.replace_uses(next, end);
     true
+}
+
+/// Supported integer widths for bit-counting loop idioms (`I8`, `I16`, `I32`, `I64`).
+fn is_bit_int_ty(ty: Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BitLoopKind {
+    /// `while x != 0 { x &= x - 1; acc += step }`
+    Popcnt { bottom_tested: bool, entry_nonzero: bool },
+    /// `while x != 0 { x >>=u 1; acc += step }`
+    ClzBitLen { bottom_tested: bool, entry_nonzero: bool },
+    /// `while x >u 1 { x >>=u 1; acc += step }`
+    ClzLog2 { bottom_tested: bool },
+    /// `while (x & 1) == 0 { x >>=u 1; acc += step }` (requires `x0 != 0` proven on entry!)
+    CtzGuarded,
+    /// `while x != 0 && (x & 1) == 0 { x >>=u 1; acc += step }` (safe on `x0 == 0` -> `0`)
+    CtzZeroSafe,
+}
+
+#[derive(Copy, Clone)]
+enum AccStep {
+    Inv(Value),
+    Const(u128),
+}
+
+/// True if a branch on `cond` with polarity `stay_is_then` tests `v != 0` (or `v >u 0`).
+/// `v` itself counts, because a branch asks whether its condition is nonzero.
+/// Under `band` that is not enough: see [`icmp_is_ne_zero`].
+fn cond_is_ne_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    if f.resolve(cond) == f.resolve(v) {
+        return stay_is_then;
+    }
+    icmp_is_ne_zero(f, cond, stay_is_then, v)
+}
+
+/// True if `cond` is a comparison, so 0 or 1, that is `v != 0` for `stay_is_then`
+/// and `v == 0` otherwise.
+fn icmp_is_ne_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    let cond = f.resolve(cond);
+    let v = f.resolve(v);
+    let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else {
+        return false;
+    };
+    let eff = if stay_is_then { cc } else { cc.inverse() };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let ty = f.value_type(v);
+    let check = |cc: IntCC, other: Value| {
+        iconst_of(f, other).is_some_and(|(_, c)| {
+            let c = mask(ty, c);
+            matches!((cc, c), (IntCC::Ne, 0) | (IntCC::Ugt, 0) | (IntCC::Uge, 1))
+        })
+    };
+    (a == v && check(eff, b)) || (b == v && check(eff.swap(), a))
+}
+
+/// True if `cond` with branch polarity `stay_is_then` proves `v != 0` (possibly stricter,
+/// e.g. `v >u k`, `v >=u 1`, `v >s 0`, `v != 0`).
+fn cond_proves_nonzero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    if cond_is_ne_zero(f, cond, stay_is_then, v) {
+        return true;
+    }
+    let cond = f.resolve(cond);
+    let v = f.resolve(v);
+    let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else {
+        return false;
+    };
+    let eff = if stay_is_then { cc } else { cc.inverse() };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let ty = f.value_type(v);
+    let check = |cc: IntCC, other: Value| {
+        iconst_of(f, other).is_some_and(|(_, c)| {
+            let u = mask(ty, c);
+            let s = sext(ty, c);
+            match cc {
+                IntCC::Ne => u == 0,
+                IntCC::Ugt => true, // `v >u anything` implies `v >= 1`!
+                IntCC::Uge => u >= 1,
+                IntCC::Sgt => s >= 0,
+                IntCC::Sge => s >= 1,
+                IntCC::Slt => s <= 0,
+                IntCC::Sle => s < 0,
+                IntCC::Eq => u != 0,
+                _ => false,
+            }
+        })
+    };
+    (a == v && check(eff, b)) || (b == v && check(eff.swap(), a))
+}
+
+/// True if `cond` with branch polarity `stay_is_then` tests `v >u 1` (or `v >=u 2`).
+fn cond_is_ugt_one(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    let cond = f.resolve(cond);
+    let v = f.resolve(v);
+    let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else {
+        return false;
+    };
+    let eff = if stay_is_then { cc } else { cc.inverse() };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let ty = f.value_type(v);
+    let check = |cc: IntCC, other: Value| {
+        iconst_of(f, other).is_some_and(|(_, c)| {
+            let c = mask(ty, c);
+            matches!((cc, c), (IntCC::Ugt, 1) | (IntCC::Uge, 2))
+        })
+    };
+    (a == v && check(eff, b)) || (b == v && check(eff.swap(), a))
+}
+
+/// True if `val` is `v & 1` (or `1 & v`), possibly with `trunc` to a narrower type.
+fn is_low_bit_of(f: &Function, mut val: Value, v: Value) -> bool {
+    val = f.resolve(val);
+    let v = f.resolve(v);
+    if let Some(&InstData::Unary { op: UnaryOp::Trunc, arg, .. }) = f.value_inst_data(val) {
+        val = f.resolve(arg);
+    }
+    let Some(&InstData::Binary { op: BinaryOp::Band, args: [a, b] }) = f.value_inst_data(val) else {
+        return false;
+    };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let ty = f.value_type(v);
+    (a == v && iconst_of(f, b).is_some_and(|(_, c)| mask(ty, c) == 1))
+        || (b == v && iconst_of(f, a).is_some_and(|(_, c)| mask(ty, c) == 1))
+}
+
+/// True if `cond` with branch polarity `stay_is_then` tests `(v & 1) == 0`.
+fn cond_is_low_bit_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    let cond = f.resolve(cond);
+    if is_low_bit_of(f, cond, v) {
+        return !stay_is_then;
+    }
+    let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else {
+        return false;
+    };
+    let eff = if stay_is_then { cc } else { cc.inverse() };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let check = |cc: IntCC, lhs: Value, rhs: Value| {
+        if !is_low_bit_of(f, lhs, v) {
+            return false;
+        }
+        let lty = f.value_type(lhs);
+        iconst_of(f, rhs).is_some_and(|(_, c)| {
+            let c = mask(lty, c);
+            matches!((cc, c), (IntCC::Eq, 0) | (IntCC::Ne, 1) | (IntCC::Ult, 1) | (IntCC::Ule, 0))
+        })
+    };
+    check(eff, a, b) || check(eff.swap(), b, a)
+}
+
+/// True if `cond` with branch polarity `stay_is_then` tests `v != 0 && (v & 1) == 0`.
+///
+/// `a & b` is nonzero exactly when both are only if both are 0 or 1, so the
+/// `band` operands have to be comparisons (`ctzLoop_zero_safe_eq`): `v & (v & 1 == 0)`
+/// is 0 for every even `v` (`ctz_band_bare_word_counterexample`). `a | b` is zero
+/// exactly when both are, whatever their values (`bor_zero_iff`).
+fn cond_is_ne_zero_and_low_bit_zero(f: &Function, cond: Value, stay_is_then: bool, v: Value) -> bool {
+    let cond = f.resolve(cond);
+    let Some(&InstData::Binary { op, args: [a, b] }) = f.value_inst_data(cond) else {
+        return false;
+    };
+    if stay_is_then && op == BinaryOp::Band {
+        (icmp_is_ne_zero(f, a, true, v) && cond_is_low_bit_zero(f, b, true, v))
+            || (icmp_is_ne_zero(f, b, true, v) && cond_is_low_bit_zero(f, a, true, v))
+    } else if !stay_is_then && op == BinaryOp::Bor {
+        (icmp_is_ne_zero(f, a, false, v) && cond_is_low_bit_zero(f, b, false, v))
+            || (icmp_is_ne_zero(f, b, false, v) && cond_is_low_bit_zero(f, a, false, v))
+    } else {
+        false
+    }
+}
+
+/// True if `x0` is statically proven nonzero on the incoming edge `pred -> h`.
+fn is_proven_nonzero_on_edge(
+    f: &Function,
+    cfg: &Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    pred: Block,
+    h: Block,
+    x0: Value,
+) -> bool {
+    let x0 = f.resolve(x0);
+    let ty = f.value_type(x0);
+    if !is_bit_int_ty(ty) {
+        return false;
+    }
+    if iconst_of(f, x0).is_some_and(|(_, c)| mask(ty, c) != 0) {
+        return true;
+    }
+    match f.value_inst_data(x0) {
+        Some(&InstData::Unary { op: UnaryOp::NonNull, .. }) => return true,
+        Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] })
+            if iconst_of(f, a).is_some_and(|(_, c)| mask(ty, c) != 0)
+                || iconst_of(f, b).is_some_and(|(_, c)| mask(ty, c) != 0) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    // Check `pred`'s own branch into `h`.
+    if let Some(t) = f.terminator(pred)
+        && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+        && then_dest.block != else_dest.block
+    {
+        if then_dest.block == h && cond_proves_nonzero(f, cond, true, x0) {
+            return true;
+        }
+        if else_dest.block == h && cond_proves_nonzero(f, cond, false, x0) {
+            return true;
+        }
+    }
+    // Check dominating guards above `pred`.
+    let mut cur = pred;
+    for _ in 0..16 {
+        let Some(dom) = dt.idom(cur) else { break };
+        if let Some(t) = f.terminator(dom)
+            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && then_dest.block != else_dest.block
+        {
+            if dt.dominates(then_dest.block, pred)
+                && cfg.preds(then_dest.block).len() == 1
+                && cond_proves_nonzero(f, cond, true, x0)
+            {
+                return true;
+            }
+            if dt.dominates(else_dest.block, pred)
+                && cfg.preds(else_dest.block).len() == 1
+                && cond_proves_nonzero(f, cond, false, x0)
+            {
+                return true;
+            }
+        }
+        cur = dom;
+    }
+    false
+}
+
+/// True if `v` is `x & (x - 1)` (accepting both `isub(x, 1)` and `iadd(x, -1)`).
+fn is_kernighan_step(f: &Function, v: Value, x: Value) -> bool {
+    let v = f.resolve(v);
+    let x = f.resolve(x);
+    let ty = f.value_type(x);
+    let Some(&InstData::Binary { op: BinaryOp::Band, args: [a, b] }) = f.value_inst_data(v) else {
+        return false;
+    };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let is_x_minus_1 = |w: Value| match f.value_inst_data(w) {
+        Some(&InstData::Binary { op: BinaryOp::Isub, args: [l, r] }) => {
+            f.resolve(l) == x && iconst_of(f, r).is_some_and(|(_, c)| mask(ty, c) == 1)
+        }
+        Some(&InstData::Binary { op: BinaryOp::Iadd, args: [l, r] }) => {
+            let neg1 = mask(ty, u128::MAX);
+            (f.resolve(l) == x && iconst_of(f, r).is_some_and(|(_, c)| mask(ty, c) == neg1))
+                || (f.resolve(r) == x && iconst_of(f, l).is_some_and(|(_, c)| mask(ty, c) == neg1))
+        }
+        _ => false,
+    };
+    (a == x && is_x_minus_1(b)) || (b == x && is_x_minus_1(a))
+}
+
+/// True if `v` is `x >>u 1`.
+fn is_ushr_one(f: &Function, v: Value, x: Value) -> bool {
+    let v = f.resolve(v);
+    let x = f.resolve(x);
+    matches!(
+        f.value_inst_data(v),
+        Some(&InstData::Binary { op: BinaryOp::Ushr, args: [a, b] })
+            if f.resolve(a) == x && iconst_of(f, b).is_some_and(|(_, c)| c == 1)
+    )
+}
+
+/// Bit-counting loop idiom recognition (Wave 31 Pillar 31D.1, Lean-proved in
+/// `wave31_scev_and_bit_idioms.lean`):
+/// - Kernighan `popcnt`: `while x != 0 { x &= x - 1; acc += step }`
+/// - Bit-length `clz`: `while x != 0 { x >>=u 1; acc += step }`
+/// - Floor-log2 `clz`: `while x >u 1 { x >>=u 1; acc += step }`
+/// - Guarded `ctz`: `while (x & 1) == 0 { x >>=u 1; acc += step }` (requires `x0 != 0` proven)
+///   and zero-safe `while x != 0 && (x & 1) == 0 { x >>=u 1; acc += step }`.
+fn bit_loops(f: &mut Function) -> bool {
+    if !may_have_loops(f) {
+        return false;
+    }
+    let mut changed = false;
+    for _ in 0..8 {
+        if !try_bit_loop_one(f) {
+            break;
+        }
+        changed = true;
+        remove_unreachable_blocks(f);
+        resolve_aliases(f);
+    }
+    changed
+}
+
+fn try_bit_loop_one(f: &mut Function) -> bool {
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+
+    'loops: for (li_idx, l) in li.loops.iter().enumerate().rev() {
+        // Innermost loops only, up to 3 blocks (`[h]`, `[h, b]`, or `[h, h2, b]`).
+        if l.blocks.len() > 3 || li.loops.iter().any(|o| o.parent == Some(li_idx as u32)) {
+            continue;
+        }
+        let h = l.header;
+        if f.block_params(h).len() != 2 {
+            continue;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &blk in &l.blocks {
+            in_loop.insert(blk.index());
+        }
+        // Every non-terminator instruction in the loop must be strictly pure.
+        let mut def = BitSet::new(f.values.len());
+        for &blk in &l.blocks {
+            for &p in f.block_params(blk) {
+                def.insert(p.index());
+            }
+            for &i in f.block_insts(blk) {
+                let d = f.inst(i);
+                if !d.is_terminator()
+                    && (!d.is_pure()
+                        || matches!(d, InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::TlsAddr { .. }))
+                {
+                    continue 'loops;
+                }
+                for r in f.inst_results(i) {
+                    def.insert(r.index());
+                }
+            }
+        }
+
+        // Identify loop shape: 1-block bottom-tested, 2-block top-tested, or 3-block short-circuit ctz.
+        enum Shape {
+            Bottom1 { cond: Value, stay_is_then: bool, back: BlockCall, exit: BlockCall },
+            Top2 { cond: Value, stay_is_then: bool, back: BlockCall, exit: BlockCall },
+            Top3Ctz { c1: Value, c1_stay_then: bool, c2: Value, c2_stay_then: bool, back: BlockCall, exit: BlockCall },
+        }
+        let Some(ht) = f.terminator(h) else { continue };
+        let InstData::Brif { cond: h_cond, then_dest: h_then, else_dest: h_else } = *f.inst(ht) else {
+            continue;
+        };
+        let shape = match l.blocks.len() {
+            1 => {
+                if h_then.block == h && h_else.block != h {
+                    Shape::Bottom1 { cond: h_cond, stay_is_then: true, back: h_then, exit: h_else }
+                } else if h_else.block == h && h_then.block != h {
+                    Shape::Bottom1 { cond: h_cond, stay_is_then: false, back: h_else, exit: h_then }
+                } else {
+                    continue;
+                }
+            }
+            2 => {
+                let b = l.blocks.iter().copied().find(|&blk| blk != h).unwrap();
+                if cfg.preds(b).len() != 1 || !f.block_params(b).is_empty() {
+                    continue;
+                }
+                let Some(bt) = f.terminator(b) else { continue };
+                let InstData::Jump { dest: back } = *f.inst(bt) else { continue };
+                if back.block != h {
+                    continue;
+                }
+                if h_then.block == b && !in_loop.contains(h_else.block.index()) {
+                    Shape::Top2 { cond: h_cond, stay_is_then: true, back, exit: h_else }
+                } else if h_else.block == b && !in_loop.contains(h_then.block.index()) {
+                    Shape::Top2 { cond: h_cond, stay_is_then: false, back, exit: h_then }
+                } else {
+                    continue;
+                }
+            }
+            3 => {
+                let (h2, c1_stay_then, exit1) = if in_loop.contains(h_then.block.index())
+                    && h_then.block != h
+                    && !in_loop.contains(h_else.block.index())
+                {
+                    (h_then.block, true, h_else)
+                } else if in_loop.contains(h_else.block.index())
+                    && h_else.block != h
+                    && !in_loop.contains(h_then.block.index())
+                {
+                    (h_else.block, false, h_then)
+                } else {
+                    continue;
+                };
+                let b = l.blocks.iter().copied().find(|&blk| blk != h && blk != h2).unwrap();
+                if cfg.preds(h2).len() != 1
+                    || cfg.preds(b).len() != 1
+                    || !f.block_params(h2).is_empty()
+                    || !f.block_params(b).is_empty()
+                {
+                    continue;
+                }
+                let Some(h2t) = f.terminator(h2) else { continue };
+                let InstData::Brif { cond: c2, then_dest: t2, else_dest: e2 } = *f.inst(h2t) else {
+                    continue;
+                };
+                let (c2_stay_then, exit2) = if t2.block == b && e2.block == exit1.block {
+                    (true, e2)
+                } else if e2.block == b && t2.block == exit1.block {
+                    (false, t2)
+                } else {
+                    continue;
+                };
+                let a1: SmallVec<[Value; 4]> = f.list(exit1.args).iter().map(|&v| f.resolve(v)).collect();
+                let a2: SmallVec<[Value; 4]> = f.list(exit2.args).iter().map(|&v| f.resolve(v)).collect();
+                if a1 != a2 {
+                    continue;
+                }
+                let Some(bt) = f.terminator(b) else { continue };
+                let InstData::Jump { dest: back } = *f.inst(bt) else { continue };
+                if back.block != h {
+                    continue;
+                }
+                Shape::Top3Ctz { c1: h_cond, c1_stay_then, c2, c2_stay_then, back, exit: exit1 }
+            }
+            _ => continue,
+        };
+
+        let (back_dest, exit_dest, is_bottom) = match shape {
+            Shape::Bottom1 { back, exit, .. } => (back, exit, true),
+            Shape::Top2 { back, exit, .. } | Shape::Top3Ctz { back, exit, .. } => (back, exit, false),
+        };
+        let params: [Value; 2] = [f.block_params(h)[0], f.block_params(h)[1]];
+        let back_args: [Value; 2] = [f.resolve(f.list(back_dest.args)[0]), f.resolve(f.list(back_dest.args)[1])];
+        if !is_bit_int_ty(f.value_type(params[0])) || !is_bit_int_ty(f.value_type(params[1])) {
+            continue;
+        }
+
+        // Collect all outside entry edges to `h` to verify entry nonzero proofs.
+        let mut outside_entries: SmallVec<[(Block, [Value; 2]); 4]> = SmallVec::new();
+        for &pred in cfg.preds(h) {
+            if in_loop.contains(pred.index()) {
+                continue;
+            }
+            let Some(pt) = f.terminator(pred) else { continue 'loops };
+            for e in 0..num_edges(f, pt) {
+                let bc = edge(f, pt, e);
+                if bc.block == h {
+                    let args = f.list(bc.args);
+                    outside_entries.push((pred, [f.resolve(args[0]), f.resolve(args[1])]));
+                }
+            }
+        }
+        if outside_entries.is_empty() {
+            continue;
+        }
+
+        // Match which param is `x` and which is `acc`.
+        let mut matched = None;
+        for (xi, ai) in [(0usize, 1usize), (1usize, 0usize)] {
+            let (x_p, acc_p) = (params[xi], params[ai]);
+            let (x_next, acc_next) = (back_args[xi], back_args[ai]);
+            let ty_acc = f.value_type(acc_p);
+
+            // Match `acc_next = acc + step` or `acc - step` (loop-invariant `step`).
+            let acc_upd = match f.value_inst_data(acc_next) {
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
+                    let (a, b) = (f.resolve(a), f.resolve(b));
+                    if a == acc_p {
+                        Some((false, b))
+                    } else if b == acc_p {
+                        Some((false, a))
+                    } else {
+                        None
+                    }
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [a, b] }) => {
+                    let (a, b) = (f.resolve(a), f.resolve(b));
+                    (a == acc_p).then_some((true, b))
+                }
+                _ => None,
+            };
+            let Some((acc_is_sub, step_val)) = acc_upd else { continue };
+            let step = if let Some((_, c)) = iconst_of(f, step_val) {
+                AccStep::Const(mask(ty_acc, c))
+            } else if !def.contains(step_val.index()) {
+                AccStep::Inv(step_val)
+            } else {
+                continue;
+            };
+
+            let entry_nonzero = outside_entries
+                .iter()
+                .all(|&(pred, args)| is_proven_nonzero_on_edge(f, cfg, dt, pred, h, args[xi]));
+
+            let kind = if is_kernighan_step(f, x_next, x_p) {
+                match shape {
+                    Shape::Top2 { cond, stay_is_then, .. } if cond_is_ne_zero(f, cond, stay_is_then, x_p) => {
+                        Some(BitLoopKind::Popcnt { bottom_tested: false, entry_nonzero })
+                    }
+                    Shape::Bottom1 { cond, stay_is_then, .. } if cond_is_ne_zero(f, cond, stay_is_then, x_next) => {
+                        Some(BitLoopKind::Popcnt { bottom_tested: true, entry_nonzero })
+                    }
+                    _ => None,
+                }
+            } else if is_ushr_one(f, x_next, x_p) {
+                match shape {
+                    Shape::Top2 { cond, stay_is_then, .. } => {
+                        if cond_is_ne_zero(f, cond, stay_is_then, x_p) {
+                            Some(BitLoopKind::ClzBitLen { bottom_tested: false, entry_nonzero })
+                        } else if cond_is_ugt_one(f, cond, stay_is_then, x_p) {
+                            Some(BitLoopKind::ClzLog2 { bottom_tested: false })
+                        } else if cond_is_low_bit_zero(f, cond, stay_is_then, x_p) && entry_nonzero {
+                            Some(BitLoopKind::CtzGuarded)
+                        } else if cond_is_ne_zero_and_low_bit_zero(f, cond, stay_is_then, x_p) {
+                            Some(BitLoopKind::CtzZeroSafe)
+                        } else {
+                            None
+                        }
+                    }
+                    Shape::Top3Ctz { c1, c1_stay_then, c2, c2_stay_then, .. } => {
+                        if (cond_is_ne_zero(f, c1, c1_stay_then, x_p)
+                            && cond_is_low_bit_zero(f, c2, c2_stay_then, x_p))
+                            || (cond_is_low_bit_zero(f, c1, c1_stay_then, x_p)
+                                && cond_is_ne_zero(f, c2, c2_stay_then, x_p))
+                        {
+                            Some(BitLoopKind::CtzZeroSafe)
+                        } else {
+                            None
+                        }
+                    }
+                    Shape::Bottom1 { cond, stay_is_then, .. } => {
+                        if cond_is_ne_zero(f, cond, stay_is_then, x_next) {
+                            Some(BitLoopKind::ClzBitLen { bottom_tested: true, entry_nonzero })
+                        } else if cond_is_ugt_one(f, cond, stay_is_then, x_next) {
+                            Some(BitLoopKind::ClzLog2 { bottom_tested: true })
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(kind) = kind {
+                matched = Some((xi, ai, x_p, acc_p, x_next, acc_next, acc_is_sub, step, kind));
+                break;
+            }
+        }
+        let Some((xi, ai, x_p, acc_p, x_next, acc_next, acc_is_sub, step, kind)) = matched else {
+            continue;
+        };
+
+        // Check escaping loop values (both in `exit_dest.args` and direct uses outside `in_loop`).
+        let allowed_acc = if is_bottom { acc_next } else { acc_p };
+        let allowed_x = if is_bottom { x_next } else { x_p };
+        let exit_args: SmallVec<[Value; 4]> = f.list(exit_dest.args).iter().map(|&v| f.resolve(v)).collect();
+        let mut x_escapes = false;
+        for &a in &exit_args {
+            if def.contains(a.index()) {
+                if a == allowed_acc {
+                    // ok
+                } else if a == allowed_x {
+                    x_escapes = true;
+                } else {
+                    continue 'loops;
+                }
+            }
+        }
+        for &blk in &f.layout {
+            if in_loop.contains(blk.index()) {
+                continue;
+            }
+            for &i in f.block_insts(blk) {
+                let mut ok = true;
+                f.for_each_arg(i, |v| {
+                    let r = f.resolve(v);
+                    if def.contains(r.index()) {
+                        if r == allowed_acc {
+                            // ok
+                        } else if r == allowed_x {
+                            x_escapes = true;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                });
+                if !ok {
+                    continue 'loops;
+                }
+            }
+        }
+
+        // Everything verified! Drop analyses borrow and emit closed-form evaluation block `g`.
+        let ty_x = f.value_type(x_p);
+        let ty_acc = f.value_type(acc_p);
+        let exit_block = exit_dest.block;
+        let loop_blocks: SmallVec<[Block; 3]> = l.blocks.iter().copied().collect();
+        drop(ana);
+
+        let g = f.create_block();
+        let g_p0 = f.append_block_param(g, f.value_type(params[0]));
+        let g_p1 = f.append_block_param(g, f.value_type(params[1]));
+        let g_x = if xi == 0 { g_p0 } else { g_p1 };
+        let g_acc = if ai == 0 { g_p0 } else { g_p1 };
+
+        let mut gi: Vec<Inst> = Vec::new();
+        let emit = |f: &mut Function, gi: &mut Vec<Inst>, data: InstData, ty: Type| -> Value {
+            let (ins, val) = make1(f, data, ty);
+            gi.push(ins);
+            val
+        };
+        let emit_c = |f: &mut Function, gi: &mut Vec<Inst>, ty: Type, c: u128| -> Value {
+            emit(f, gi, const_data(ty, c).unwrap(), ty)
+        };
+
+        let w = ty_x.bits() as u128;
+        let (count_x, final_x) = match kind {
+            BitLoopKind::Popcnt { bottom_tested, entry_nonzero } => {
+                let pop = emit(f, &mut gi, InstData::Unary { op: UnaryOp::Popcnt, ty: ty_x, arg: g_x }, ty_x);
+                let cnt = if bottom_tested && !entry_nonzero {
+                    let z = emit_c(f, &mut gi, ty_x, 0);
+                    let one = emit_c(f, &mut gi, ty_x, 1);
+                    let is_z = emit(f, &mut gi, InstData::Icmp { cc: IntCC::Eq, args: [g_x, z] }, Type::I8);
+                    emit(f, &mut gi, InstData::Select { cond: is_z, args: [one, pop] }, ty_x)
+                } else {
+                    pop
+                };
+                let fx = if x_escapes { Some(emit_c(f, &mut gi, ty_x, 0)) } else { None };
+                (cnt, fx)
+            }
+            BitLoopKind::ClzBitLen { bottom_tested, entry_nonzero } => {
+                let clz = emit(f, &mut gi, InstData::Unary { op: UnaryOp::Clz, ty: ty_x, arg: g_x }, ty_x);
+                let wc = emit_c(f, &mut gi, ty_x, w);
+                let bl = emit(f, &mut gi, InstData::Binary { op: BinaryOp::Isub, args: [wc, clz] }, ty_x);
+                let cnt = if bottom_tested && !entry_nonzero {
+                    let z = emit_c(f, &mut gi, ty_x, 0);
+                    let one = emit_c(f, &mut gi, ty_x, 1);
+                    let is_z = emit(f, &mut gi, InstData::Icmp { cc: IntCC::Eq, args: [g_x, z] }, Type::I8);
+                    emit(f, &mut gi, InstData::Select { cond: is_z, args: [one, bl] }, ty_x)
+                } else {
+                    bl
+                };
+                let fx = if x_escapes { Some(emit_c(f, &mut gi, ty_x, 0)) } else { None };
+                (cnt, fx)
+            }
+            BitLoopKind::ClzLog2 { bottom_tested } => {
+                let clz = emit(f, &mut gi, InstData::Unary { op: UnaryOp::Clz, ty: ty_x, arg: g_x }, ty_x);
+                let wm1 = emit_c(f, &mut gi, ty_x, w - 1);
+                let lg = emit(f, &mut gi, InstData::Binary { op: BinaryOp::Isub, args: [wm1, clz] }, ty_x);
+                let one = emit_c(f, &mut gi, ty_x, 1);
+                let le1 = emit(f, &mut gi, InstData::Icmp { cc: IntCC::Ule, args: [g_x, one] }, Type::I8);
+                let small_cnt = emit_c(f, &mut gi, ty_x, if bottom_tested { 1 } else { 0 });
+                let cnt = emit(f, &mut gi, InstData::Select { cond: le1, args: [small_cnt, lg] }, ty_x);
+                let fx = if x_escapes {
+                    let z = emit_c(f, &mut gi, ty_x, 0);
+                    let cond = if bottom_tested {
+                        le1
+                    } else {
+                        emit(f, &mut gi, InstData::Icmp { cc: IntCC::Eq, args: [g_x, z] }, Type::I8)
+                    };
+                    Some(emit(f, &mut gi, InstData::Select { cond, args: [z, one] }, ty_x))
+                } else {
+                    None
+                };
+                (cnt, fx)
+            }
+            BitLoopKind::CtzGuarded => {
+                let ctz = emit(f, &mut gi, InstData::Unary { op: UnaryOp::Ctz, ty: ty_x, arg: g_x }, ty_x);
+                let fx = if x_escapes {
+                    Some(emit(f, &mut gi, InstData::Binary { op: BinaryOp::Ushr, args: [g_x, ctz] }, ty_x))
+                } else {
+                    None
+                };
+                (ctz, fx)
+            }
+            BitLoopKind::CtzZeroSafe => {
+                let ctz = emit(f, &mut gi, InstData::Unary { op: UnaryOp::Ctz, ty: ty_x, arg: g_x }, ty_x);
+                let z = emit_c(f, &mut gi, ty_x, 0);
+                let is_z = emit(f, &mut gi, InstData::Icmp { cc: IntCC::Eq, args: [g_x, z] }, Type::I8);
+                let cnt = emit(f, &mut gi, InstData::Select { cond: is_z, args: [z, ctz] }, ty_x);
+                let fx = if x_escapes {
+                    // `cnt` is `0` when `g_x == 0` and `ctz(g_x) < w` otherwise, so shift amount is always `< w`.
+                    Some(emit(f, &mut gi, InstData::Binary { op: BinaryOp::Ushr, args: [g_x, cnt] }, ty_x))
+                } else {
+                    None
+                };
+                (cnt, fx)
+            }
+        };
+
+        // Cast count to `ty_acc` if widths differ.
+        let count_acc = if ty_acc.bits() > ty_x.bits() {
+            emit(f, &mut gi, InstData::Unary { op: UnaryOp::Uext, ty: ty_acc, arg: count_x }, ty_acc)
+        } else if ty_acc.bits() < ty_x.bits() {
+            emit(f, &mut gi, InstData::Unary { op: UnaryOp::Trunc, ty: ty_acc, arg: count_x }, ty_acc)
+        } else {
+            count_x
+        };
+
+        // Compute `final_acc = acc0 (+/-) count_acc * step`.
+        let delta = match step {
+            AccStep::Const(0) => emit_c(f, &mut gi, ty_acc, 0),
+            AccStep::Const(1) => count_acc,
+            AccStep::Const(c) => {
+                let sc = emit_c(f, &mut gi, ty_acc, c);
+                emit(f, &mut gi, InstData::Binary { op: BinaryOp::Imul, args: [count_acc, sc] }, ty_acc)
+            }
+            AccStep::Inv(sv) => emit(f, &mut gi, InstData::Binary { op: BinaryOp::Imul, args: [count_acc, sv] }, ty_acc),
+        };
+        let acc_op = if acc_is_sub { BinaryOp::Isub } else { BinaryOp::Iadd };
+        let final_acc = emit(f, &mut gi, InstData::Binary { op: acc_op, args: [g_acc, delta] }, ty_acc);
+
+        // Build exit arguments and append Jump to `exit_block`.
+        let new_exit_args: SmallVec<[Value; 4]> = exit_args
+            .iter()
+            .map(|&a| {
+                if a == allowed_acc {
+                    final_acc
+                } else if a == allowed_x {
+                    final_x.unwrap()
+                } else {
+                    a
+                }
+            })
+            .collect();
+        let ec = f.block_call(exit_block, &new_exit_args);
+        gi.push(f.make_inst(InstData::Jump { dest: ec }, &[]));
+        for ins in gi {
+            f.append_inst(g, ins);
+        }
+
+        // Insert `g` into layout right before `h`, redirect outside edges `-> h` to `-> g`.
+        let at = f.layout.iter().position(|&x| x == h).unwrap();
+        f.layout.insert(at, g);
+        for blk in f.layout.clone() {
+            if blk == g || loop_blocks.contains(&blk) {
+                continue;
+            }
+            let Some(t) = f.terminator(blk) else { continue };
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block == h {
+                    edge_mut(f, t, e).block = g;
+                }
+            }
+        }
+        f.replace_uses(allowed_acc, final_acc);
+        if let Some(fx) = final_x {
+            f.replace_uses(allowed_x, fx);
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3609,6 +4356,241 @@ block4:
         for b in 0..=255u64 {
             let got = vm32.call("class32", &[Val::new(Type::I8, b.into())]).unwrap();
             assert_eq!(got[0].as_u64(), u64::from(keys32.contains(&b)), "word32 byte {b}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bit_loop_tests {
+    use super::*;
+    use forge_interp::{Interpreter, Val};
+
+    fn run_bit_idiom(src: &str) -> (Module, Module, bool) {
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = run(opt.bodies[0].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&opt).unwrap();
+        (orig, opt, changed)
+    }
+
+    #[test]
+    fn kernighan_popcnt_top_and_bottom_tested_match_interpreter() {
+        // Top-tested Kernighan with non-unit step and mixed widths (i64 -> i32).
+        let top = r#"
+func @kpop(i64, i32, i32) -> i32 export {
+block0(x0: i64, acc0: i32, step: i32):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(x0, acc0)
+block1(x: i64, acc: i32):
+  c = icmp ne x, z
+  brif c, block2, block3(acc)
+block2:
+  xm1 = isub x, one
+  nx = band x, xm1
+  nacc = iadd acc, step
+  jump block1(nx, nacc)
+block3(res: i32):
+  return res
+}
+"#;
+        let (orig, opt, changed) = run_bit_idiom(top);
+        assert!(changed, "Kernighan popcnt loop must fold");
+        let f = opt.bodies[0].as_ref().unwrap();
+        assert!(!may_have_loops(f), "loop must be eliminated:\n{f}");
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Popcnt, .. })));
+        let mut vm0 = Interpreter::new(&orig);
+        let mut vm1 = Interpreter::new(&opt);
+        for x in [0u64, 1, 2, 3, 7, 0x8000_0000_0000_0000, 0xaaaa_5555_1234_5678, u64::MAX] {
+            for (acc0, step) in [(0u32, 1u32), (10, 3), (u32::MAX - 5, 7)] {
+                let args = [Val::u64(x), Val::i32(acc0 as i32), Val::i32(step as i32)];
+                assert_eq!(vm0.call("kpop", &args).unwrap(), vm1.call("kpop", &args).unwrap(), "x={x:#x}");
+            }
+        }
+
+        // Bottom-tested unguarded Kernighan: `x == 0` runs ONCE (`acc0 + step`), NOT 0!
+        let bottom_unguarded = r#"
+func @kpop_do(i32, i32) -> i32 export {
+block0(x0: i32, acc0: i32):
+  z = iconst.i32 0
+  neg1 = iconst.i32 -1
+  step = iconst.i32 5
+  jump block1(x0, acc0)
+block1(x: i32, acc: i32):
+  xm1 = iadd x, neg1
+  nx = band x, xm1
+  nacc = iadd acc, step
+  c = icmp ne nx, z
+  brif c, block1(nx, nacc), block2(nacc)
+block2(res: i32):
+  return res
+}
+"#;
+        let (orig_b, opt_b, changed_b) = run_bit_idiom(bottom_unguarded);
+        assert!(changed_b, "bottom-tested Kernighan must fold safely");
+        assert!(!may_have_loops(opt_b.bodies[0].as_ref().unwrap()));
+        let mut vmb0 = Interpreter::new(&orig_b);
+        let mut vmb1 = Interpreter::new(&opt_b);
+        for x in [0u32, 1, 2, 3, 0x8000_0000, 0x5555_aaaa, u32::MAX] {
+            let args = [Val::i32(x as i32), Val::i32(10)];
+            assert_eq!(vmb0.call("kpop_do", &args).unwrap(), vmb1.call("kpop_do", &args).unwrap(), "x={x:#x}");
+        }
+        // Verify x == 0 specifically produces 10 + 5 = 15 (NOT 10)!
+        assert_eq!(vmb1.call("kpop_do", &[Val::i32(0), Val::i32(10)]).unwrap()[0].as_u64(), 15);
+    }
+
+    #[test]
+    fn clz_bit_length_and_floor_log2_match_interpreter_across_edge_cases() {
+        let bitlen = r#"
+func @bitlen(i32) -> i32 export {
+block0(x0: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  jump block1(x0, z)
+block1(x: i32, acc: i32):
+  c = icmp ne x, z
+  brif c, block2, block3(acc)
+block2:
+  nx = ushr x, one
+  nacc = iadd acc, one
+  jump block1(nx, nacc)
+block3(res: i32):
+  return res
+}
+"#;
+        let (orig, opt, changed) = run_bit_idiom(bitlen);
+        assert!(changed);
+        let f = opt.bodies[0].as_ref().unwrap();
+        assert!(!may_have_loops(f));
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Clz, .. })));
+        let mut vm0 = Interpreter::new(&orig);
+        let mut vm1 = Interpreter::new(&opt);
+        for x in [0u32, 1, 2, 3, 4, 7, 8, 255, 0x8000_0000, u32::MAX] {
+            let a = [Val::i32(x as i32)];
+            assert_eq!(vm0.call("bitlen", &a).unwrap(), vm1.call("bitlen", &a).unwrap(), "x={x:#x}");
+        }
+
+        // Floor log2 (`while x >u 1 { x >>= 1; acc += 1 }`) with escaping `x` too!
+        let flog2 = r#"
+func @flog2(i32) -> i32 export {
+block0(x0: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  jump block1(x0, z)
+block1(x: i32, acc: i32):
+  c = icmp ugt x, one
+  brif c, block2, block3(acc, x)
+block2:
+  nx = ushr x, one
+  nacc = iadd acc, one
+  jump block1(nx, nacc)
+block3(res: i32, rem: i32):
+  k100 = iconst.i32 100
+  t = imul res, k100
+  out = iadd t, rem
+  return out
+}
+"#;
+        let (orig2, opt2, changed2) = run_bit_idiom(flog2);
+        assert!(changed2);
+        assert!(!may_have_loops(opt2.bodies[0].as_ref().unwrap()));
+        let mut vm20 = Interpreter::new(&orig2);
+        let mut vm21 = Interpreter::new(&opt2);
+        for x in [0u32, 1, 2, 3, 4, 7, 8, 15, 16, 0x8000_0000, u32::MAX] {
+            let a = [Val::i32(x as i32)];
+            assert_eq!(vm20.call("flog2", &a).unwrap(), vm21.call("flog2", &a).unwrap(), "x={x:#x}");
+        }
+    }
+
+    #[test]
+    fn ctz_requires_nonzero_guard_and_handles_zero_safe_conjunction() {
+        // Negative test: unguarded `while (x & 1) == 0` diverges on `x == 0`, MUST NOT fold!
+        let unguarded = r#"
+func @ctz_bad(i32) -> i32 export {
+block0(x0: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  jump block1(x0, z)
+block1(x: i32, acc: i32):
+  lo = band x, one
+  c = icmp eq lo, z
+  brif c, block2, block3(acc)
+block2:
+  nx = ushr x, one
+  nacc = iadd acc, one
+  jump block1(nx, nacc)
+block3(res: i32):
+  return res
+}
+"#;
+        let (_, opt_bad, changed_bad) = run_bit_idiom(unguarded);
+        assert!(!changed_bad, "unguarded ctz loop must NOT fold (diverges on 0)");
+        assert!(may_have_loops(opt_bad.bodies[0].as_ref().unwrap()));
+
+        // Positive test: guarded by dominating `x0 != 0` branch.
+        let guarded = r#"
+func @ctz_ok(i32) -> i32 export {
+block0(x0: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  nz = icmp ne x0, z
+  brif nz, block1(x0, z), block3(z)
+block1(x: i32, acc: i32):
+  lo = band x, one
+  c = icmp eq lo, z
+  brif c, block2, block3(acc)
+block2:
+  nx = ushr x, one
+  nacc = iadd acc, one
+  jump block1(nx, nacc)
+block3(res: i32):
+  return res
+}
+"#;
+        let (orig_g, opt_g, changed_g) = run_bit_idiom(guarded);
+        assert!(changed_g, "guarded ctz loop must fold");
+        let fg = opt_g.bodies[0].as_ref().unwrap();
+        assert!(!may_have_loops(fg));
+        assert!(fg.layout_insts().any(|(_, i)| matches!(fg.inst(i), InstData::Unary { op: UnaryOp::Ctz, .. })));
+        let mut vmg0 = Interpreter::new(&orig_g);
+        let mut vmg1 = Interpreter::new(&opt_g);
+        for x in [0u32, 1, 2, 4, 6, 8, 12, 16, 0x8000_0000, u32::MAX] {
+            let a = [Val::i32(x as i32)];
+            assert_eq!(vmg0.call("ctz_ok", &a).unwrap(), vmg1.call("ctz_ok", &a).unwrap(), "x={x:#x}");
+        }
+
+        // Positive test: zero-safe `while x != 0 && (x & 1) == 0` (3-block short-circuit).
+        let zero_safe = r#"
+func @ctz_safe(i32) -> i32 export {
+block0(x0: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  jump block1(x0, z)
+block1(x: i32, acc: i32):
+  nz = icmp ne x, z
+  brif nz, block2, block4(acc)
+block2:
+  lo = band x, one
+  even = icmp eq lo, z
+  brif even, block3, block4(acc)
+block3:
+  nx = ushr x, one
+  nacc = iadd acc, one
+  jump block1(nx, nacc)
+block4(res: i32):
+  return res
+}
+"#;
+        let (orig_s, opt_s, changed_s) = run_bit_idiom(zero_safe);
+        assert!(changed_s, "zero-safe 3-block ctz loop must fold");
+        assert!(!may_have_loops(opt_s.bodies[0].as_ref().unwrap()));
+        let mut vms0 = Interpreter::new(&orig_s);
+        let mut vms1 = Interpreter::new(&opt_s);
+        for x in [0u32, 1, 2, 4, 6, 8, 12, 16, 0x8000_0000, u32::MAX] {
+            let a = [Val::i32(x as i32)];
+            assert_eq!(vms0.call("ctz_safe", &a).unwrap(), vms1.call("ctz_safe", &a).unwrap(), "x={x:#x}");
         }
     }
 }

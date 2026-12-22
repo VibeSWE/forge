@@ -236,7 +236,9 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         // or call-clobber overhead.
         let mut has_intrinsic = false;
         let mut loads = 0usize;
+        let mut stores = 0usize;
         let mut pure_scalar_ok = true;
+        let mut has_heavy_op = false;
         for &x in [h, b].iter() {
             for &i in f.block_insts(x) {
                 let d = f.inst(i);
@@ -247,16 +249,19 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
                     || matches!(d, InstData::Binary { op: BinaryOp::Fdiv, .. } | InstData::Unary { op: UnaryOp::Sqrt, .. })
                 {
                     continue 'l;
+                } else if matches!(d, InstData::Store { .. }) {
+                    pure_scalar_ok = false;
+                    stores += 1;
                 } else if matches!(
                     d,
-                    InstData::Store { .. }
-                        | InstData::MemOp { .. }
+                    InstData::MemOp { .. }
                         | InstData::AtomicRmw { .. }
                         | InstData::AtomicCas { .. }
                         | InstData::Fence { .. }
                         | InstData::Binary { op: BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem, .. }
                 ) {
                     pure_scalar_ok = false;
+                    has_heavy_op = true;
                 } else if matches!(d, InstData::Load { .. }) {
                     loads += 1;
                 }
@@ -309,10 +314,11 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         let exit = match cc {
             IntCC::Ne => Exit::NotEqual,
             IntCC::Ult if !down => {
-                // Range loops: allow x86-64 pure-intrinsic loops and tiny
-                // zero-start unit-step pure-compute loops (`0..n`, `size <= 12`,
-                // zero stores/div/rem, `<= 1` load) without broadly growing
-                // scalar code (`wave16_upstream_licm_guard_polyiv_runroll.lean` T17-T21).
+                // Range loops (`iv <u end`, ascending): enabled on 64-bit native
+                // targets (x86-64 and AArch64, `!decls.ptr_32`) for pure x86
+                // intrinsics, tiny zero-start compute loops, loops with a
+                // multi-accumulator integer reduction, or compact simple loops
+                // (`size <= 20`, no div/rem/atomics, `<= 2` mem ops).
                 let tiny_zero_start = step == 1
                     && pure_scalar_ok
                     && size <= 12
@@ -342,7 +348,25 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
                         }
                         has_entry && all_zero
                     };
-                if !decls.x86_64 || (!has_intrinsic && !tiny_zero_start) {
+                let simple_loop = !has_heavy_op && loads + stores <= 2;
+                let has_candidate_reduction = !has_intrinsic
+                    && !tiny_zero_start
+                    && !(size <= 20 && simple_loop)
+                    && {
+                        let probe_plan = Plan { h, b, iv, step, end, exit: Exit::Less };
+                        let body_insts: SmallVec<[Inst; 24]> = f
+                            .block_insts(h)
+                            .iter()
+                            .chain(f.block_insts(b))
+                            .copied()
+                            .filter(|&i| !f.inst(i).is_terminator())
+                            .collect();
+                        let back_vals: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
+                        !reductions(f, &probe_plan, &body_insts, &back_vals, &[]).is_empty()
+                    };
+                if decls.ptr_32
+                    || (!has_intrinsic && !tiny_zero_start && !has_candidate_reduction && !(size <= 20 && simple_loop))
+                {
                     continue;
                 }
                 Exit::Less
@@ -425,10 +449,51 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     Some(Plan { h, b: h, iv, step, end, exit: Exit::NotEqual })
 }
 
-/// Params that are integer add reductions (`acc' = acc + x`, `acc` used
-/// only by that add, `acc'` only on the back edge and, for a bottom-tested
-/// loop, as an exit argument): they get one partial sum per copy.
-fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: &[Value]) -> Vec<(usize, Value)> {
+/// Associative + commutative integer reduction op certified for 4-way
+/// multi-accumulator splitting (`runroll_all9_int_ops_exact`).
+/// Floating-point ops (`Fadd`, `Fmul`, ...) are NEVER included because IEEE-754
+/// arithmetic is non-associative (`fadd_multi_acc_unsound_counterexample`).
+fn is_int_reduction_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Iadd
+            | BinaryOp::Imul
+            | BinaryOp::Band
+            | BinaryOp::Bor
+            | BinaryOp::Bxor
+            | BinaryOp::Umin
+            | BinaryOp::Umax
+            | BinaryOp::Smin
+            | BinaryOp::Smax
+    )
+}
+
+/// Exact two-sided monoid identity constant for each of the 9 integer reduction ops.
+fn red_identity(op: BinaryOp, ty: Type) -> u128 {
+    let bits = ty.bits();
+    debug_assert!((8..=64).contains(&bits));
+    match op {
+        BinaryOp::Iadd | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Umax => 0,
+        BinaryOp::Imul => 1,
+        BinaryOp::Band | BinaryOp::Umin => mask(ty, u128::MAX),
+        BinaryOp::Smin => (1u128 << (bits - 1)) - 1,
+        BinaryOp::Smax => 1u128 << (bits - 1),
+        _ => unreachable!("non-reduction op {op:?}"),
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Reduction {
+    param: usize,
+    next: Value,
+    op: BinaryOp,
+}
+
+/// Params that are associative+commutative integer reductions
+/// (`acc' = op(acc, x)` for any of the 9 certified integer ops, `acc` used
+/// only by that op, `acc'` only on the back edge and, for a bottom-tested
+/// loop, as an exit argument): they get one partial accumulator per copy.
+fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: &[Value]) -> Vec<Reduction> {
     let hparams = f.block_params(p.h);
     let mut uses: FxHashMap<Value, usize> = FxHashMap::default();
     let count = |v: Value, uses: &mut FxHashMap<Value, usize>| *uses.entry(f.resolve(v)).or_default() += 1;
@@ -448,16 +513,19 @@ fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: 
             continue;
         }
         let nv = f.resolve(back[r]);
-        let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(nv) else { continue };
+        let Some(&InstData::Binary { op, args: [a, b] }) = f.value_inst_data(nv) else { continue };
+        if !is_int_reduction_op(op) {
+            continue;
+        }
         let (a, b) = (f.resolve(a), f.resolve(b));
         if !(a == pr) ^ (b == pr) {
             continue;
         }
-        // acc used once (the add); acc' not used in the loop body.
+        // acc used once (the reduction op); acc' not used in the loop body.
         if uses.get(&pr).copied().unwrap_or(0) != 1 || uses.get(&nv).copied().unwrap_or(0) != 0 {
             continue;
         }
-        // Another IV carrying either value needs the full sum for that
+        // Another IV carrying either value needs the full value for that
         // iteration. A single lane's partial would be observable there.
         if back.iter().enumerate().any(|(k, &v)| k != r && [pr, nv].contains(&f.resolve(v))) {
             continue;
@@ -465,7 +533,7 @@ fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: 
         if exit_args.iter().any(|&v| f.resolve(v) == pr) {
             continue;
         }
-        out.push((r, nv));
+        out.push(Reduction { param: r, next: nv, op });
     }
     out
 }
@@ -546,8 +614,8 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     let dparams: SmallVec<[Value; 8]> = hparams.iter().map(|&v| f.append_block_param(d, f.value_type(v))).collect();
     let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..FACTOR
     if split {
-        for &(r, _) in &red {
-            let t = f.value_type(hparams[r]);
+        for r in &red {
+            let t = f.value_type(hparams[r.param]);
             extra.push((1..FACTOR).map(|_| f.append_block_param(d, t)).collect());
         }
     }
@@ -586,18 +654,28 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         f.append_inst(d, ci);
         cv
     };
-    // Combines partial sums `parts[k]` of reduction k into one value each,
-    // appended to block `blk`.
-    let combine = |f: &mut Function, blk: Block, parts: &[SmallVec<[Value; 4]>]| -> Vec<Value> {
-        let mut out = Vec::new();
-        for ps in parts {
-            let mut acc = ps[0];
-            for &q in &ps[1..] {
-                let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [acc, q] }, f.value_type(acc));
-                f.append_inst(blk, ai);
-                acc = av;
+    // Combines partial accumulators `parts[k]` of reduction k via a balanced
+    // 2-cycle tree `op(op(p0, p1), op(p2, p3))` (`unroll4Tree_eq_scalarFold`).
+    let combine = |f: &mut Function, blk: Block, red: &[Reduction], parts: &[SmallVec<[Value; 4]>]| -> Vec<Value> {
+        let mut out = Vec::with_capacity(parts.len());
+        for (r, ps) in red.iter().zip(parts) {
+            let t = f.value_type(ps[0]);
+            let mut cur: SmallVec<[Value; 4]> = ps.clone();
+            while cur.len() > 1 {
+                let mut next: SmallVec<[Value; 4]> = SmallVec::with_capacity(cur.len().div_ceil(2));
+                let mut idx = 0;
+                while idx + 1 < cur.len() {
+                    let (ai, av) = make1(f, InstData::Binary { op: r.op, args: [cur[idx], cur[idx + 1]] }, t);
+                    f.append_inst(blk, ai);
+                    next.push(av);
+                    idx += 2;
+                }
+                if idx < cur.len() {
+                    next.push(cur[idx]);
+                }
+                cur = next;
             }
-            out.push(acc);
+            out.push(cur[0]);
         }
         out
     };
@@ -610,12 +688,12 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         let parts: Vec<SmallVec<[Value; 4]>> = red
             .iter()
             .zip(&extra)
-            .map(|(&(r, _), ex)| std::iter::once(dparams[r]).chain(ex.iter().copied()).collect())
+            .map(|(r, ex)| std::iter::once(dparams[r.param]).chain(ex.iter().copied()).collect())
             .collect();
-        let sums = combine(f, d2, &parts);
+        let sums = combine(f, d2, &red, &parts);
         let mut args: SmallVec<[Value; 8]> = dparams.clone();
-        for (k, &(r, _)) in red.iter().enumerate() {
-            args[r] = sums[k];
+        for (k, r) in red.iter().enumerate() {
+            args[r.param] = sums[k];
         }
         let jc = f.block_call(h, &args);
         let j = f.make_inst(InstData::Jump { dest: jc }, &[]);
@@ -628,31 +706,32 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     let to_u = f.block_call(u, &[]);
     let br = f.make_inst(InstData::Brif { cond: cv, then_dest: to_u, else_dest: to_h }, &[]);
     f.append_inst(d, br);
-    // U: FACTOR copies; reduction k of copy j adds to partial j, or to zero
-    // when the trip's sum joins the accumulator after the copies.
+    // U: FACTOR copies; reduction k of copy j accumulates into partial j, or
+    // starts from its monoid identity when joining one accumulator after the copies.
     let mut cur: SmallVec<[Value; 8]> = dparams.clone();
     let mut partial: Vec<SmallVec<[Value; 4]>> = if split {
-        red.iter().zip(&extra).map(|(&(r, _), ex)| std::iter::once(dparams[r]).chain(ex.iter().copied()).collect()).collect()
+        red.iter().zip(&extra).map(|(r, ex)| std::iter::once(dparams[r.param]).chain(ex.iter().copied()).collect()).collect()
     } else {
         red.iter()
-            .map(|&(r, _)| {
-                let (zi, zv) = make_const(f, f.value_type(hparams[r]), 0).unwrap();
+            .map(|r| {
+                let t = f.value_type(hparams[r.param]);
+                let (zi, zv) = make_const(f, t, red_identity(r.op, t)).unwrap();
                 f.append_inst(u, zi);
                 SmallVec::from_elem(zv, FACTOR)
             })
             .collect()
     };
     let mut last_map: FxHashMap<Value, Value> = FxHashMap::default();
-    // Unsplit: per reduction, the sums of the addends so far (a binary
-    // counter: value and how many levels of pairs it adds up).
+    // Unsplit: per reduction, the combined values so far (a binary
+    // counter: value and how many levels of pairs it combines).
     let mut pending: Vec<SmallVec<[(Value, u32); 4]>> = vec![SmallVec::new(); nr];
     for j in 0..FACTOR {
         let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
         for (&hp, &c) in hparams.iter().zip(&cur) {
             vmap.insert(hp, c);
         }
-        for (k, &(r, _)) in red.iter().enumerate() {
-            vmap.insert(hparams[r], partial[k][j]);
+        for (k, r) in red.iter().enumerate() {
+            vmap.insert(hparams[r.param], partial[k][j]);
         }
         for &i in &body {
             let dd = *f.inst(i);
@@ -668,17 +747,17 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             f.append_inst(u, ni);
         }
         cur = back.iter().map(|&v| crate::unroll::map_v(f, &vmap, v)).collect();
-        for (k, &(_, nv)) in red.iter().enumerate() {
-            partial[k][j] = crate::unroll::map_v(f, &vmap, nv);
+        for (k, r) in red.iter().enumerate() {
+            partial[k][j] = crate::unroll::map_v(f, &vmap, r.next);
             if !split {
-                // Each pair of addends (and pair of pairs) is added as soon
-                // as both exist: no copy's addend waits for the end of the
+                // Each pair of operands (and pair of pairs) is combined as soon
+                // as both exist: no copy's operand waits for the end of the
                 // trip in a register.
                 pending[k].push((partial[k][j], 0));
                 while let [.., (x, lx), (y, ly)] = pending[k][..]
                     && lx == ly
                 {
-                    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }, f.value_type(x));
+                    let (ai, av) = make1(f, InstData::Binary { op: r.op, args: [x, y] }, f.value_type(x));
                     f.append_inst(u, ai);
                     let ps = &mut pending[k];
                     ps.truncate(ps.len() - 2);
@@ -689,23 +768,23 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         last_map = vmap;
     }
     // Back-edge args to D: H's params (reductions: partial 0) + partials,
-    // or each accumulator plus the sum of its trip's addends.
+    // or each accumulator combined with its trip's reduced value.
     let mut dargs: SmallVec<[Value; 8]> = cur.clone();
     let mut totals: Vec<Value> = Vec::new();
-    for (k, &(r, _)) in red.iter().enumerate() {
+    for (k, r) in red.iter().enumerate() {
         if split {
-            dargs[r] = partial[k][0];
+            dargs[r.param] = partial[k][0];
             continue;
         }
         let mut sum = pending[k].pop().unwrap().0;
         while let Some((x, _)) = pending[k].pop() {
-            let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [x, sum] }, f.value_type(x));
+            let (ai, av) = make1(f, InstData::Binary { op: r.op, args: [x, sum] }, f.value_type(x));
             f.append_inst(u, ai);
             sum = av;
         }
-        let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [dparams[r], sum] }, f.value_type(sum));
+        let (ai, av) = make1(f, InstData::Binary { op: r.op, args: [dparams[r.param], sum] }, f.value_type(sum));
         f.append_inst(u, ai);
-        dargs[r] = av;
+        dargs[r.param] = av;
         totals.push(av);
     }
     if split {
@@ -723,8 +802,8 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         let mut eargs: SmallVec<[Value; 8]> = f.list(exit_bc.args).iter().map(|&v| crate::unroll::map_v(f, &last_map, v)).collect();
         let exit_call = if !split {
             for a in eargs.iter_mut() {
-                for (k, &(_, nv)) in red.iter().enumerate() {
-                    if *a == crate::unroll::map_v(f, &last_map, nv) {
+                for (k, r) in red.iter().enumerate() {
+                    if *a == crate::unroll::map_v(f, &last_map, r.next) {
                         *a = totals[k];
                     }
                 }
@@ -732,10 +811,10 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             f.block_call(exit_bc.block, &eargs)
         } else {
             let x = f.create_block();
-            let sums = combine(f, x, &partial);
+            let sums = combine(f, x, &red, &partial);
             for a in eargs.iter_mut() {
-                for (k, &(_, nv)) in red.iter().enumerate() {
-                    if *a == crate::unroll::map_v(f, &last_map, nv) || *a == partial[k][FACTOR - 1] {
+                for (k, r) in red.iter().enumerate() {
+                    if *a == crate::unroll::map_v(f, &last_map, r.next) || *a == partial[k][FACTOR - 1] {
                         *a = sums[k];
                     }
                 }
@@ -754,15 +833,15 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         let j = f.make_inst(InstData::Jump { dest: to_d }, &[]);
         f.append_inst(u, j);
     }
-    // Entry edges of H (from outside the loop) now enter D (partials 0).
-    let zeros: Vec<Value> = if !split {
+    // Entry edges of H (from outside the loop) now enter D (partials = identity).
+    let id_consts: Vec<Value> = if !split {
         Vec::new()
     } else {
         let entry = f.entry_block().unwrap();
         red.iter()
-            .map(|&(r, _)| {
-                let t = f.value_type(hparams[r]);
-                let (zi, zv) = make_const(f, t, 0).unwrap();
+            .map(|r| {
+                let t = f.value_type(hparams[r.param]);
+                let (zi, zv) = make_const(f, t, red_identity(r.op, t)).unwrap();
                 f.blocks[entry.index()].insts.insert(0, zi);
                 zv
             })
@@ -777,7 +856,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             let bc = edge(f, t, e);
             if bc.block == h {
                 let mut args: SmallVec<[Value; 8]> = f.list(bc.args).iter().copied().collect();
-                for &z in &zeros {
+                for &z in &id_consts {
                     for _ in 1..FACTOR {
                         args.push(z);
                     }
@@ -1116,11 +1195,21 @@ block3:
     #[test]
     fn ult_range_loop_gates_and_rejects_invalid_shapes() {
         let orig = forge_ir::parse::parse_module(RANGE_INTRINSIC).unwrap();
-        assert!(!unroll_named(&orig, "range", false).1, "non-x86 must not take the new range path");
-        // Without the pure intrinsic the new range path is intentionally off.
+        assert!(!unroll_named(&orig, "range", false).1, "non-x86 must not accept x86 intrinsic call");
+        // Wave 32C: plain scalar `Ult` loop with a candidate reduction / compact simple body
+        // now unrolls on x86-64 and AArch64 (`!ptr_32`), but stays gated off on wasm32 (`ptr_32`).
         let plain = RANGE_INTRINSIC.replace("  r = call @__forge_x86_vpmovzxbd_256(vx)\n", "");
         let plain = forge_ir::parse::parse_module(&plain).unwrap();
-        assert!(!unroll_named(&plain, "range", true).1, "scalar range loops stay unrolled only by existing paths");
+        assert!(unroll_named(&plain, "range", true).1, "scalar range reduction loop unrolls on x86-64");
+        assert!(unroll_named(&plain, "range", false).1, "scalar range reduction loop unrolls on AArch64");
+        {
+            let mut wasm_plain = plain.clone();
+            wasm_plain.decls.x86_64 = false;
+            wasm_plain.decls.ptr_32 = true;
+            let id = wasm_plain.decls.func_by_name("range").unwrap();
+            let cx = PassCtx { decls: &wasm_plain.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(!run(wasm_plain.bodies[id.index()].as_mut().unwrap(), &cx), "ptr_32 must not take Ult range path");
+        }
         // Reverse inequality is not the `iv < end` stay test.
         let reverse = RANGE_INTRINSIC.replace("icmp ult i, end", "icmp ugt i, end");
         let reverse = forge_ir::parse::parse_module(&reverse).unwrap();
@@ -1267,7 +1356,7 @@ block3:
         let orig = forge_ir::parse::parse_module(src).unwrap();
         let (m, changed) = unroll_named(&orig, "tiny", true);
         assert!(changed, "tiny zero-start unit-step scalar ult loop should unroll on x86-64");
-        assert!(!unroll_named(&orig, "tiny", false).1, "non-x86-64 must not take x86-64 scalar ult path");
+        assert!(unroll_named(&orig, "tiny", false).1, "Wave 32C: AArch64 also takes Ult range path");
         let oid = orig.decls.func_by_name("tiny").unwrap();
         let id = m.decls.func_by_name("tiny").unwrap();
         for end in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
@@ -1275,13 +1364,148 @@ block3:
             check_refines(&run_outcome(&orig, oid, &args, 20_000), &run_outcome(&m, id, &args, 20_000))
                 .unwrap_or_else(|e| panic!("end={end}: {e}"));
         }
-        // Negative gate: a store in the body disables the scalar ult path.
-        let with_store = src
-            .replace("@tiny(i64, i64)", "@tiny(i64, i64, i64)")
-            .replace("block0(k: i64, end: i64):", "block0(k: i64, end: i64, p: i64):")
-            .replace("  x = bxor i, k\n", "  x = bxor i, k\n  store x, p\n");
-        let m_store = forge_ir::parse::parse_module(&with_store).unwrap();
-        assert!(!unroll_named(&m_store, "tiny", true).1, "loop with store must not take scalar ult path");
+        // Negative gate: a division without reduction disables the simple scalar ult path.
+        let with_div = r#"
+func @divloop(i64, i64, i64) -> i64 export {
+block0(k: i64, end: i64, p: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, end
+  brif more, block2, block3
+block2:
+  q = udiv i, k
+  store q, p
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  return end
+}
+"#;
+        let m_div = forge_ir::parse::parse_module(with_div).unwrap();
+        assert!(!unroll_named(&m_div, "divloop", true).1, "loop with udiv and no reduction must not take Ult path");
+    }
+
+    #[test]
+    fn wave32_all9_int_reductions_and_fadd_rejection() {
+        use forge_interp::{check_refines, run_outcome};
+        let ops = [
+            ("iadd", "0"),
+            ("imul", "1"),
+            ("bxor", "0"),
+            ("band", "-1"),
+            ("bor", "0"),
+            ("umin", "-1"),
+            ("umax", "0"),
+            ("smin", "9223372036854775807"),
+            ("smax", "-9223372036854775808"),
+        ];
+        for (op_name, init_val) in ops {
+            let src = format!(
+                r#"
+func @red_{op_name}(i64, i64, i64) -> i64 export {{
+block0(start: i64, end: i64, seed: i64):
+  init = iconst.i64 {init_val}
+  one = iconst.i64 1
+  c3 = iconst.i64 3
+  c7 = iconst.i64 7
+  jump block1(start, init)
+block1(i: i64, acc: i64):
+  more = icmp ult i, end
+  brif more, block2, block3
+block2:
+  t = imul i, c3
+  v = bxor t, seed
+  v2 = iadd v, c7
+  acc2 = {op_name} acc, v2
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+"#
+            );
+            let orig = forge_ir::parse::parse_module(&src).unwrap();
+            let fname = format!("red_{op_name}");
+            let (opt, changed) = unroll_named(&orig, &fname, true);
+            assert!(changed, "{op_name} Ult reduction must unroll");
+            let f_opt = opt.body(opt.decls.func_by_name(&fname).unwrap()).unwrap();
+            // Split multi-accumulator header `D` has 2 (i, acc0) + 3 (acc1, acc2, acc3) = 5 params!
+            assert!(
+                f_opt.layout.iter().any(|&b| f_opt.block_params(b).len() == 5),
+                "{op_name} must split into 4 partial accumulators:\n{}",
+                forge_ir::print::function_to_string(f_opt, Some(&opt.decls))
+            );
+            let oid = orig.decls.func_by_name(&fname).unwrap();
+            let id = opt.decls.func_by_name(&fname).unwrap();
+            for &(start, end, seed) in &[
+                (0u64, 0u64, 0x55aa_1234_5678_9abcu64),
+                (0, 1, 0xdead_beef_cafe_babe),
+                (0, 2, 0x8000_0000_0000_0001),
+                (0, 3, 0x7fff_ffff_ffff_ffff),
+                (0, 4, 0x1234_5678_9abc_def0),
+                (0, 5, 0xffff_ffff_ffff_fff0),
+                (0, 7, 0x0123_4567_89ab_cdef),
+                (0, 8, 0x8000_0000_0000_0000),
+                (0, 9, 0xfeed_face_dead_beef),
+                (3, 16, 0x00ff_00ff_00ff_00ff),
+                (5, 2, 0x1111_2222_3333_4444),
+            ] {
+                let args = [Val::u64(start), Val::u64(end), Val::u64(seed)];
+                check_refines(&run_outcome(&orig, oid, &args, 50_000), &run_outcome(&opt, id, &args, 50_000))
+                    .unwrap_or_else(|e| panic!("{op_name} start={start} end={end}: {e}"));
+            }
+        }
+
+        // Negative test (`fadd_multi_acc_unsound_counterexample`):
+        // `fadd` MUST NOT be split into 4 partial accumulators, preserving exact
+        // IEEE-754 left-fold order at the 2^24 ULP boundary!
+        let fadd_src = r#"
+data @fvals local rodata align 4 = "\00\00\80\4b\00\00\80\cb\00\00\80\3f\00\00\00\00"
+func @fadd_sum(i64, i64) -> f32 export {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 2
+  fz = fconst.f32 0x0
+  jump block1(z, fz)
+block1(i: i64, acc: f32):
+  more = icmp ne i, n
+  brif more, block2, block3
+block2:
+  off = ishl i, sh
+  addr = iadd p, off
+  x = load.f32 notrap addr
+  acc2 = fadd acc, x
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @drive() -> f32 export {
+block0:
+  p = symbol_addr @fvals
+  n = iconst.i64 4
+  r = call @fadd_sum(p, n)
+  return r
+}
+"#;
+        let orig = forge_ir::parse::parse_module(fadd_src).unwrap();
+        let (opt, changed) = unroll_named(&orig, "fadd_sum", true);
+        assert!(changed, "fadd ne loop still unrolls sequentially");
+        let f_opt = opt.body(opt.decls.func_by_name("fadd_sum").unwrap()).unwrap();
+        // `fadd` MUST NOT get 4 partial accumulators (header D keeps 2 params: i, acc).
+        assert!(
+            f_opt.layout.iter().all(|&b| f_opt.block_params(b).len() <= 2),
+            "fadd must NEVER be split into multi-accumulators:\n{}",
+            forge_ir::print::function_to_string(f_opt, Some(&opt.decls))
+        );
+        let did = orig.decls.func_by_name("drive").unwrap();
+        let before = run_outcome(&orig, did, &[], 50_000);
+        let after = run_outcome(&opt, did, &[], 50_000);
+        check_refines(&before, &after).unwrap();
+        assert_eq!(after.result, Ok(vec![Val::f32(1.0)]));
     }
 
 }

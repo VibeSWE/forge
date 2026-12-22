@@ -251,7 +251,6 @@ const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs", "carry_lane
 enum Requirement {
     None,
     StackSlot,
-    StackSlotLoop,
     SlotMerge,
     MultipleBlocks,
     ThreeBlocks,
@@ -370,7 +369,6 @@ impl Requirement {
     fn for_pass(name: &str) -> Self {
         match name {
             "sroa" => Self::StackSlot,
-            "append_copy" => Self::StackSlotLoop,
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
@@ -383,7 +381,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "late_peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "incl_range" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "scale_iv" => Self::Loop,
+            | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "incl_range" | "countdown" | "promote" | "append_copy" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "scale_iv" => Self::Loop,
             "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -403,7 +401,6 @@ impl Requirement {
     #[inline]
     fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
         match self {
-            Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
             Self::Loop | Self::HasLoopAndStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
@@ -415,8 +412,7 @@ impl Requirement {
     fn needs_flags(self) -> bool {
         matches!(
             self,
-            Self::StackSlotLoop
-                | Self::Loop
+            Self::Loop
                 | Self::HasAllocDealloc
                 | Self::HasAllocMemOp
                 | Self::HasMemOp
@@ -435,7 +431,6 @@ impl Requirement {
         match self {
             Self::None => true,
             Self::StackSlot => !f.slots.is_empty(),
-            Self::StackSlotLoop => !f.slots.is_empty() && flags.unwrap().has(FuncFlags::LOOP),
             Self::SlotMerge => f.layout.len() >= 3 && !f.slots.is_empty(),
             Self::MultipleBlocks => f.layout.len() >= 2,
             Self::ThreeBlocks => f.layout.len() >= 3,
@@ -595,7 +590,13 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            // On a clean CFG, and before versioning: a peeled dispatch is gone
+            // from both copies of the loop, a versioned one from only one.
             "late_peel",
+            "deadloop",
+            "loop_loads",
+            "range_version",
+            "cfg_simplify",
             "loop_idiom",
             "loop_vectorize",
             "slp",
@@ -677,6 +678,13 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // or whose bounds became constant after jump_thread/loop_unswitch.
             "unroll",
             "cfg_simplify",
+            "deadloop",
+            // Hoist invariant loads and version affine bounds checks BEFORE
+            // idiom recognition, SIMD vectorization, and runtime unrolling so
+            // the check-free clone can vectorize / turn into memcpy / unroll.
+            "loop_loads",
+            "range_version",
+            "cfg_simplify",
             // Fills and SIMD get the loops they recognize as they are; scalar
             // unrolling takes those they decline.
             "loop_idiom",
@@ -691,9 +699,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "licm",
             // After the loop passes, which look for the test in the header.
             "loop_loads",
-            // A copy of the loop without the bounds checks a guard before it
-            // decides, for both copies of which `carry_store` runs.
-            "range_version",
             // A value a trip stores for the next to load goes round in a
             // register (after the loop passes, which see the loads).
             "carry_store",
@@ -845,7 +850,7 @@ pub(crate) fn options() -> &'static Options {
                 is_dce: name == "dce",
                 is_cse: name == "cse",
                 is_compact: name == "compact",
-                is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
+                is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll" | "range_version"),
                 is_ifconv: name == "ifconv",
                 is_runroll: name == "runroll",
                 is_slp: name == "slp",
@@ -969,6 +974,8 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
     let changed = run_pass_at(idx, func, cx, opts, true, cx.decls.unwind, cx.decls.unwind);
     util::pipe_fast_after_pass(func, PASSES[idx].name, changed, step.cfg_preserving, step.is_compact);
+    // And the outer pass may change it again before it asks for the analyses.
+    util::pipe_fast_mark_cfg_dirty();
     changed
 }
 
@@ -1922,6 +1929,9 @@ mod tests;
 
 #[cfg(test)]
 mod tests_ir;
+
+#[cfg(test)]
+mod tests_loops;
 
 #[cfg(test)]
 mod tests_vec;

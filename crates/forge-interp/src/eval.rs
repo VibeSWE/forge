@@ -692,6 +692,9 @@ pub fn vunary_wide(op: UnaryOp, shape: VecShape, x: [u128; 4]) -> [u128; 4] {
     wordwise(shape, |h, w| vunary(op, h, x[w]))
 }
 
+/// Word-wise vector binary op. For `BinaryOp::Swizzle` on `VecShape::I8x32`,
+/// each 128-bit word performs an independent 16-byte in-lane lookup (`k < 16 ? a[w][k] : 0`),
+/// matching AVX2 `vpshufb` in-lane semantics (with `k >= 16` zero-clamping).
 pub fn vbinary_wide(op: BinaryOp, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
     wordwise(shape, |h, w| vbinary(op, h, a[w], b[w]))
 }
@@ -821,5 +824,18 @@ mod nan_tests {
         // Anything else is left alone.
         assert_eq!(x86_nan64(1.0 + 2.0, 1.0, Some(2.0)), 3.0);
         assert_eq!(x86_nan32(1.0 / 0.0, 1.0, Some(0.0)), f32::INFINITY);
+    }
+
+    #[test]
+    fn swizzle_i8x32_in_lane_semantics() {
+        let lo_tbl = u128::from_le_bytes(std::array::from_fn(|i| 0x20u8 + i as u8));
+        let hi_tbl = u128::from_le_bytes(std::array::from_fn(|i| 0x80u8 + i as u8));
+        let lo_idx = u128::from_le_bytes([0, 15, 16, 127, 128, 255, 2, 9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let hi_idx = u128::from_le_bytes([15, 0, 16, 127, 128, 255, 4, 11, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let out = vbinary_wide(BinaryOp::Swizzle, VecShape::I8x32, [lo_tbl, hi_tbl, 0, 0], [lo_idx, hi_idx, 0, 0]);
+        let lo = out[0].to_le_bytes();
+        let hi = out[1].to_le_bytes();
+        assert_eq!(&lo[0..8], &[0x20, 0x2F, 0, 0, 0, 0, 0x22, 0x29]);
+        assert_eq!(&hi[0..8], &[0x8F, 0x80, 0, 0, 0, 0, 0x84, 0x8B]);
     }
 }

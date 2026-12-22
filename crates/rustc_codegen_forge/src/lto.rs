@@ -68,8 +68,12 @@ use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
-const MAGIC_WIRE_V7: &str = "forge-lto 7";
-const MAGIC_WIRE: &str = "forge-lto 8";
+/// Older wire formats that still decode: 7, and 8 (`ro_slice_loads`,
+/// `no_builtins`). 9 has what 8 has and bodies only this forge or a newer one
+/// compiles (`Popcnt.i8x32`, a `vreduce` by `imul`, ...), which a reader of 8
+/// must not take.
+const MAGIC_WIRE_OLD: [&str; 2] = ["forge-lto 7", "forge-lto 8"];
+const MAGIC_WIRE: &str = "forge-lto 9";
 pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
 
 #[derive(Clone, Debug)]
@@ -1356,7 +1360,7 @@ fn format_opt_level(level: u8, opt_size: ir::OptSize) -> &'static str {
 }
 
 fn parse_header(line: &str) -> Option<Header<'_>> {
-    let (format, rest) = if let Some(r) = line.strip_prefix(MAGIC_WIRE).or_else(|| line.strip_prefix(MAGIC_WIRE_V7)) {
+    let (format, rest) = if let Some(r) = std::iter::once(MAGIC_WIRE).chain(MAGIC_WIRE_OLD).find_map(|magic| line.strip_prefix(magic)) {
         (Format::Wire, r)
     } else if let Some(r) = line.strip_prefix(MAGIC_BIN) {
         (Format::Bin, r)

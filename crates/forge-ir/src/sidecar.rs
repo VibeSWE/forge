@@ -140,7 +140,8 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
     let binary = data.starts_with(b"forge-lto 3 ")
         || data.starts_with(b"forge-lto 7 ")
-        || data.starts_with(b"forge-lto 8 ");
+        || data.starts_with(b"forge-lto 8 ")
+        || data.starts_with(b"forge-lto 9 ");
     // 0xff cannot occur in the UTF-8 header or symbol names.
     let Some(i) = data.iter().position(|&b| b == 0xff) else {
         return if binary { Err(invalid()) } else { Ok((data, 0)) };
@@ -539,7 +540,7 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     Ok(Module { decls: index.decls, bodies: module_bodies })
 }
 
-// ---- compact fixed-width binary codec (`forge-lto 8`, reading v7 too) ----
+// ---- compact fixed-width binary codec (`forge-lto 9`, reading v7 and v8 too) ----
 
 fn write_wire_index(out: &mut Vec<u8>, decls: &ModuleDecls, entries: &[BinFuncEntry]) {
     write_wire_index_to(
@@ -658,7 +659,7 @@ fn validate_wire_index(index: &BinIndex, bodies_len: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Encode `module` into the compact `forge-lto 8` payload (`[index_len][wire BinIndex][bodies]`).
+/// Encode `module` into the compact `forge-lto 9` payload (`[index_len][wire BinIndex][bodies]`).
 pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
@@ -759,7 +760,7 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode and validate a `forge-lto 8` (or `forge-lto 7`) index before any bodies are deserialized.
+/// Decode and validate a `forge-lto 9` (or 7, 8) index before any bodies are deserialized.
 pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
     let index_len = u32::from_le_bytes(*len_bytes) as usize;
@@ -833,7 +834,7 @@ fn decode_wire_func(
     Ok(body)
 }
 
-/// Build a pruned `forge-lto 8` payload containing only entries where `keep[i]` is true.
+/// Build a pruned `forge-lto 9` payload containing only entries where `keep[i]` is true.
 pub fn encode_pruned_wire(
     decls: &ModuleDecls,
     funcs: &[BinFuncEntry],
@@ -876,13 +877,13 @@ pub fn encode_pruned_wire(
     Ok(out)
 }
 
-/// Reconstruct a full [`Module`] from a `forge-lto 8` (or `forge-lto 7`) payload.
+/// Reconstruct a full [`Module`] from a `forge-lto 9` (or 7, 8) payload.
 pub fn decode_wire_module(payload: &[u8]) -> io::Result<Module> {
     let (index, bodies) = decode_wire_index(payload)?;
     decode_wire_indexed_module(index, bodies, None, true)
 }
 
-/// Reconstruct a module from its validated `forge-lto 8` (or `forge-lto 7`) index, optionally
+/// Reconstruct a module from its validated `forge-lto 9` (or 7, 8) index, optionally
 /// skipping dead bodies and optionally skipping symbol-name index rebuilds
 /// (e.g. when the module is passed straight into [`crate::merge_modules`]).
 pub fn decode_wire_indexed_module(
@@ -1509,12 +1510,14 @@ block0(v0: i64):
         );
         assert!(encode_binary_module(&m).is_err());
 
-        // Framing decode supports both forge-lto 7 and bumped forge-lto 8.
-        let mut framed8 = b"forge-lto 8 0 0 3\n".to_vec();
-        write_binary_body(&mut framed8, &payload).unwrap();
-        let (decoded8, start8) = decode_split(framed8).unwrap();
-        assert_eq!(&decoded8[..start8], b"forge-lto 8 0 0 3\n");
-        assert_eq!(&decoded8[start8..], payload.as_slice());
+        // Framing decode supports forge-lto 7, 8 and the current 9.
+        for header in [b"forge-lto 7 0 0 3\n", b"forge-lto 8 0 0 3\n", b"forge-lto 9 0 0 3\n"] {
+            let mut framed = header.to_vec();
+            write_binary_body(&mut framed, &payload).unwrap();
+            let (decoded, start) = decode_split(framed).unwrap();
+            assert_eq!(&decoded[..start], header);
+            assert_eq!(&decoded[start..], payload.as_slice());
+        }
 
         // Reserved opt_byte bits (0x40, 0x80) surface an explicit newer-forge message.
         let mut bad_fn = Vec::new();

@@ -979,10 +979,17 @@ block6:
     assert!(changed_fb);
     assert!(!has_v256(&opt_fb, "kernel"), "i64 sshr must fall back to v128 on AVX2");
     assert!(has_v128(&opt_fb, "kernel"));
-    // 64-bit lane min/max is declined on x86-64 (lowered scalarized through the stack).
-    let i64_smin_src = make(" target_features \"avx2\"", "i64", 3, "c = iconst.i64 100\n  y = smin x, c", "iadd n, zero");
-    let (_, _, changed_smin) = run_loop_vec_for_target(&i64_smin_src, true, OptLevel::O3);
-    assert!(!changed_smin, "i64 smin must be declined on x86-64");
+    // 64-bit lane min/max: `vpcmpgtq` + `vpblendvb` at v256 on AVX2 (Wave 31 `minmax64`).
+    for op in ["smin", "smax", "umin", "umax"] {
+        let i64_src = make(" target_features \"avx2\"", "i64", 3, &format!("c = iconst.i64 100\n  y = {op} x, c"), "iadd n, zero");
+        let (orig, opt, changed) = run_loop_vec_for_target(&i64_src, true, OptLevel::O3);
+        assert!(changed, "i64 {op} must vectorize on x86-64");
+        assert!(has_v256(&opt, "kernel"), "i64 {op} should emit v256 on AVX2");
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for &n in EDGE_COUNTS {
+            check_refines(&run_outcome(&orig, drv, &[Val::i64(n)], 50_000), &run_outcome(&opt, drv, &[Val::i64(n)], 50_000)).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -4804,3 +4811,472 @@ block0(n: i64, a: i64, d: i64):
 
 
 
+// ---- Wave 31C: saturating add, byte swap, constant rotations, bitwise and
+// product reductions, 64-bit min/max, byte SAD and 256-bit byte popcount ----
+
+/// Pseudo-random bytes with runs of the extremes (`0x00`, `0xff`, `0x80`, `0x7f`).
+fn w31_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match i % 23 {
+                3 | 4 => 0xff,
+                9 => 0x00,
+                14 => 0x80,
+                19 => 0x7f,
+                _ => x as u8,
+            }
+        })
+        .collect()
+}
+
+fn w31_data(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+}
+
+fn w31_kernel_insts(m: &Module) -> Vec<InstData> {
+    let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+    f.layout_insts().map(|(_, i)| *f.inst(i)).collect()
+}
+
+fn w31_has_vbinary(insts: &[InstData], op: BinaryOp, shape: Option<VecShape>) -> bool {
+    insts.iter().any(|d| matches!(*d, InstData::VBinary { op: o, shape: s, .. } if o == op && shape.is_none_or(|w| w == s)))
+}
+
+/// Trip counts whose elements of `bytes` each fit the 512-byte buffers.
+fn w31_counts(bytes: u32) -> Vec<i64> {
+    [0i64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512]
+        .into_iter()
+        .filter(|&n| n * bytes as i64 <= 512)
+        .collect()
+}
+
+/// `kernel(dst, a, b, n)`: `dst[i] = body(x = a[i], y = b[i])` on lanes of `ty`
+/// (`body` defines `r`), and `drive(n)` hashing the whole destination.
+fn w31_map_src(feat: &str, ty: Type, body: &str) -> String {
+    let lg = ty.bytes().trailing_zeros();
+    let data = w31_data(&w31_bytes(1024, 0x5eed_0031 ^ u64::from(ty.bits())));
+    format!(
+        r#"
+data @src local rodata align 32 = "{data}"
+data @dst local data align 32 zero 512
+func @kernel(i64, i64, i64, i64) local{feat} {{
+  noalias_args 0 1 2
+block0(d: i64, a: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 {lg}
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  off = ishl i, sh
+  pa = iadd a, off
+  pb = iadd b, off
+  pd = iadd d, off
+  x = load.{ty} notrap pa
+  y = load.{ty} notrap pb
+  {body}
+  store notrap r, pd
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}}
+func @drive(i64) -> i64 export {{
+block0(n: i64):
+  s = symbol_addr @src
+  c512 = iconst.i64 512
+  b = iadd s, c512
+  d = symbol_addr @dst
+  call @kernel(d, s, b, n)
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z)
+block1(j: i64, h: i64):
+  go = icmp ult j, c512
+  brif go, block2, block3
+block2:
+  q = iadd d, j
+  v = load.i8 q
+  ve = uext.i64 v
+  m = iconst.i64 31
+  h1 = imul h, m
+  h2 = iadd h1, ve
+  nj = iadd j, one
+  jump block1(nj, h2)
+block3:
+  return h
+}}
+"#
+    )
+}
+
+/// Vectorizes `src` for x86-64 (`x86`) or AArch64 and checks that `drive(n)`
+/// refines the scalar loop for every count; returns the optimized module.
+fn w31_check_map(src: &str, x86: bool, ty: Type, what: &str) -> Module {
+    let (orig, opt, changed) = run_loop_vec_for_target(src, x86, OptLevel::O3);
+    assert!(changed, "{what} (x86 {x86}) should vectorize:\n{src}");
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for n in w31_counts(ty.bytes()) {
+        let before = run_outcome(&orig, drv, &[Val::i64(n)], 400_000);
+        assert!(before.result.is_ok(), "{what} n={n}: {:?}", before.result);
+        check_refines(&before, &run_outcome(&opt, drv, &[Val::i64(n)], 400_000)).unwrap_or_else(|e| panic!("{what} (x86 {x86}) n={n}: {e}"));
+    }
+    opt
+}
+
+const W31_INT_TYS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
+
+#[test]
+fn wave31_saturating_add_is_add_of_umin_with_the_headroom() {
+    for ty in W31_INT_TYS {
+        let max = crate::util::mask(ty, u128::MAX);
+        let forms = [
+            format!("s, o = uadd_overflow x, y\n  mx = iconst.{ty} {max}\n  r = select o, mx, s"),
+            format!("s = iadd x, y\n  c = icmp ult s, x\n  mx = iconst.{ty} {max}\n  r = select c, mx, s"),
+            format!("s = iadd x, y\n  c = icmp ult s, y\n  mx = iconst.{ty} {max}\n  r = select c, mx, s"),
+            format!("s = iadd x, y\n  c = icmp ugt y, s\n  mx = iconst.{ty} {max}\n  r = select c, mx, s"),
+            format!("s = iadd x, y\n  c = icmp uge s, x\n  mx = iconst.{ty} {max}\n  r = select c, s, mx"),
+            format!("s = iadd x, y\n  c = icmp ule x, s\n  mx = iconst.{ty} {max}\n  r = select c, s, mx"),
+        ];
+        for (k, body) in forms.iter().enumerate() {
+            for (feat, x86) in [("", true), (" target_features \"avx2\"", true), ("", false)] {
+                let what = format!("uadd_sat.{ty} form {k}{feat}");
+                let opt = w31_check_map(&w31_map_src(feat, ty, body), x86, ty, &what);
+                let insts = w31_kernel_insts(&opt);
+                assert!(
+                    insts.iter().any(|d| matches!(d, InstData::VUnary { op: UnaryOp::Bnot, .. })) && w31_has_vbinary(&insts, BinaryOp::Umin, None),
+                    "{what}: expected `a + umin(b, !a)`: {insts:?}"
+                );
+                // AVX2 runs every width at 256 bits (`vpaddus*` for bytes and words).
+                if !feat.is_empty() {
+                    assert!(has_v256(&opt, "kernel"), "{what} should use v256");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wave31_saturating_add_lookalikes_are_not_saturating_adds() {
+    for ty in [Type::I8, Type::I32] {
+        let max = crate::util::mask(ty, u128::MAX);
+        let bodies = [
+            // `s <=u x` also holds for `y == 0` (no overflow).
+            format!("s = iadd x, y\n  c = icmp ule s, x\n  mx = iconst.{ty} {max}\n  r = select c, mx, s"),
+            // Wrong polarity: picks the wrapped sum on overflow.
+            format!("s, o = uadd_overflow x, y\n  mx = iconst.{ty} {max}\n  r = select o, s, mx"),
+            // Not `MAX`.
+            format!("s = iadd x, y\n  c = icmp ult s, x\n  mx = iconst.{ty} 7\n  r = select c, mx, s"),
+            // Compared against an unrelated value.
+            format!("s = iadd x, y\n  t = iadd x, x\n  c = icmp ult s, t\n  mx = iconst.{ty} {max}\n  r = select c, mx, s"),
+        ];
+        for (k, body) in bodies.iter().enumerate() {
+            let src = w31_map_src("", ty, body);
+            let (orig, opt, _) = run_loop_vec_for_target(&src, true, OptLevel::O3);
+            let insts = w31_kernel_insts(&opt);
+            assert!(!w31_has_vbinary(&insts, BinaryOp::Umin, None), "lookalike {k} on {ty} became a saturating add: {insts:?}");
+            let drv = orig.decls.func_by_name("drive").unwrap();
+            for n in w31_counts(ty.bytes()) {
+                check_refines(&run_outcome(&orig, drv, &[Val::i64(n)], 400_000), &run_outcome(&opt, drv, &[Val::i64(n)], 400_000))
+                    .unwrap_or_else(|e| panic!("lookalike {k} on {ty} n={n}: {e}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn wave31_byte_swaps_are_lane_shuffles() {
+    for ty in [Type::I16, Type::I32, Type::I64] {
+        let body = format!("r = bswap.{ty} x");
+        for (feat, x86) in [("", true), (" target_features \"avx2\"", true), ("", false)] {
+            let what = format!("bswap.{ty}{feat}");
+            let opt = w31_check_map(&w31_map_src(feat, ty, &body), x86, ty, &what);
+            let insts = w31_kernel_insts(&opt);
+            let w = ty.bytes() as usize;
+            let want: [u8; 16] = std::array::from_fn(|i| (i / w * w + (w - 1 - i % w)) as u8);
+            assert!(insts.iter().any(|d| matches!(*d, InstData::Shuffle { idx, .. } if idx == want)), "{what}: {insts:?}");
+            assert!(!insts.iter().any(|d| matches!(d, InstData::VUnary { op: UnaryOp::Bswap, .. })), "{what}");
+            if !feat.is_empty() {
+                assert!(has_v256(&opt, "kernel"), "{what} should use v256 (two 128-bit shuffles)");
+            }
+        }
+    }
+    // A byte has nothing to swap: `bswap.i8` is not vectorized as a shuffle.
+    let (_, opt, _) = run_loop_vec_for_target(&w31_map_src("", Type::I8, "r = bswap.i8 x"), true, OptLevel::O3);
+    assert!(!w31_kernel_insts(&opt).iter().any(|d| matches!(d, InstData::Shuffle { .. })));
+}
+
+#[test]
+fn wave31_constant_rotations_are_two_shifts_and_an_or() {
+    for ty in W31_INT_TYS {
+        let w = u64::from(ty.bits());
+        for (op, k) in [("rotl", 0), ("rotl", 1), ("rotl", 7), ("rotl", w - 1), ("rotl", w), ("rotl", w + 3), ("rotr", 0), ("rotr", 3), ("rotr", w), ("rotr", 2 * w - 1)] {
+            let body = format!("k = iconst.{ty} {k}\n  r = {op} x, k");
+            for (feat, x86) in [("", true), (" target_features \"avx2\"", true), ("", false)] {
+                let what = format!("{op}.{ty} by {k}{feat}");
+                let opt = w31_check_map(&w31_map_src(feat, ty, &body), x86, ty, &what);
+                let insts = w31_kernel_insts(&opt);
+                let shifts = w31_has_vbinary(&insts, BinaryOp::Ishl, None) && w31_has_vbinary(&insts, BinaryOp::Ushr, None);
+                // A rotation by a multiple of the width is the value itself (no shift by `w`).
+                assert_eq!(shifts, k % w != 0, "{what}: {insts:?}");
+                assert!(!w31_has_vbinary(&insts, BinaryOp::Rotl, None) && !w31_has_vbinary(&insts, BinaryOp::Rotr, None), "{what}");
+                if !feat.is_empty() {
+                    assert!(has_v256(&opt, "kernel"), "{what} should use v256");
+                }
+            }
+        }
+    }
+    // A rotation by a variable amount is still declined.
+    let (_, _, changed) = run_loop_vec_for_target(&w31_map_src("", Type::I32, "r = rotl x, y"), true, OptLevel::O3);
+    assert!(!changed, "a variable rotation must not vectorize");
+}
+
+#[test]
+fn wave31_256_bit_byte_popcount() {
+    let what = "popcnt.i8 avx2";
+    let opt = w31_check_map(&w31_map_src(" target_features \"avx2\"", Type::I8, "r = popcnt.i8 x"), true, Type::I8, what);
+    let insts = w31_kernel_insts(&opt);
+    assert!(insts.iter().any(|d| matches!(d, InstData::VUnary { op: UnaryOp::Popcnt, shape: VecShape::I8x32, .. })), "{what}: {insts:?}");
+    let opt = w31_check_map(&w31_map_src("", Type::I8, "r = popcnt.i8 x"), true, Type::I8, "popcnt.i8 sse");
+    assert!(!has_v256(&opt, "kernel"));
+}
+
+/// `kernel(p, n) -> ty`: `acc = op(acc, p[i])` (`acc_rhs`: `op(p[i], acc)`)
+/// from `init`, top-tested, over `values`; `drive(skip, n)` starts `skip` elements in.
+fn w31_fold_src(feat: &str, ty: Type, op: &str, init: u64, acc_rhs: bool, values: &[u64]) -> String {
+    let lg = ty.bytes().trailing_zeros();
+    let data: String = values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(ty.bytes() as usize)).map(|b| format!("\\{b:02x}")).collect();
+    let upd = if acc_rhs { format!("{op} x, acc") } else { format!("{op} acc, x") };
+    let init = crate::util::mask(ty, u128::from(init));
+    format!(
+        r#"
+data @mem local rodata align 32 = "{data}"
+func @kernel(i64, i64) -> {ty} export{feat} {{
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 {lg}
+  init = iconst.{ty} {init}
+  jump block1(z, init)
+block1(i: i64, acc: {ty}):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  off = ishl i, sh
+  q = iadd p, off
+  x = load.{ty} notrap q
+  nacc = {upd}
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  return acc
+}}
+func @drive(i64, i64) -> {ty} export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  sh = iconst.i64 {lg}
+  off = ishl skip, sh
+  p = iadd base, off
+  r = call @kernel(p, n)
+  return r
+}}
+"#
+    )
+}
+
+fn w31_values(n: usize, seed: u64, f: impl Fn(u64) -> u64) -> Vec<u64> {
+    let b = w31_bytes(8 * n, seed);
+    b.as_chunks().0.iter().map(|&c| f(u64::from_le_bytes(c))).collect()
+}
+
+const W31_FOLD_LENS: [i64; 22] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 70, 99, 100];
+
+#[test]
+fn wave31_bitwise_and_product_reductions() {
+    for ty in W31_INT_TYS {
+        let m = crate::util::mask(ty, u128::MAX) as u64;
+        let bits = u64::from(ty.bits());
+        // Values that keep each fold informative over 100+ elements.
+        let sets: [(&str, BinaryOp, Vec<u64>); 4] = [
+            ("band", BinaryOp::Band, w31_values(110, 1, |x| !1u64.wrapping_shl((x % (2 * bits)) as u32) | (x & 1).wrapping_neg())),
+            ("bor", BinaryOp::Bor, w31_values(110, 2, |x| if x % 3 == 0 { 1u64.wrapping_shl((x % (2 * bits)) as u32) } else { 0 })),
+            ("bxor", BinaryOp::Bxor, w31_values(110, 3, |x| x)),
+            ("imul", BinaryOp::Imul, w31_values(110, 4, |x| x | 1)),
+        ];
+        for (op, bop, values) in &sets {
+            if *bop == BinaryOp::Imul && ty == Type::I64 {
+                // No 64-bit lane multiply: declined, and still correct.
+                let src = w31_fold_src("", ty, op, 3, false, values);
+                let (_, _, changed) = run_loop_vec_for_target(&src, true, OptLevel::O3);
+                assert!(!changed, "imul.i64 reduction must be declined");
+                continue;
+            }
+            for init in [0u64, 1, 3, m, 0x8000_0000_8000_8080 & m, 0x1234_5678_9abc_def1 & m] {
+                for acc_rhs in [false, true] {
+                    for (feat, x86) in [("", true), (" target_features \"avx2\"", true), ("", false)] {
+                        let what = format!("{op}.{ty} init={init:#x} acc_rhs={acc_rhs}{feat} x86={x86}");
+                        let src = w31_fold_src(feat, ty, op, init, acc_rhs, values);
+                        let (orig, opt, changed) = run_loop_vec_for_target(&src, x86, OptLevel::O3);
+                        // AArch64 has no bitwise or product `vreduce`.
+                        assert_eq!(changed, x86, "{what}");
+                        if !x86 {
+                            continue;
+                        }
+                        let insts = w31_kernel_insts(&opt);
+                        assert!(insts.iter().any(|d| matches!(*d, InstData::VReduce { op: o, .. } if o == *bop)), "{what}: {insts:?}");
+                        if !feat.is_empty() {
+                            assert!(has_v256(&opt, "kernel"), "{what} should use v256");
+                        }
+                        let drv = orig.decls.func_by_name("drive").unwrap();
+                        for skip in [0i64, 1, 3] {
+                            for n in W31_FOLD_LENS {
+                                let args = [Val::i64(skip), Val::i64(n)];
+                                let before = run_outcome(&orig, drv, &args, 200_000);
+                                let want = values[skip as usize..][..n as usize].iter().fold(init, |acc, &x| {
+                                    (match *bop {
+                                        BinaryOp::Band => acc & x,
+                                        BinaryOp::Bor => acc | x,
+                                        BinaryOp::Bxor => acc ^ x,
+                                        _ => acc.wrapping_mul(x),
+                                    }) & m
+                                });
+                                assert_eq!(before.result.as_ref().unwrap()[0].as_u64() & m, want, "{what} {args:?}");
+                                check_refines(&before, &run_outcome(&opt, drv, &args, 200_000)).unwrap_or_else(|e| panic!("{what} {args:?}: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wave31_64_bit_minmax_reductions_refine_on_avx2() {
+    let values = w31_values(110, 5, |x| x);
+    for op in ["smin", "smax", "umin", "umax"] {
+        for init in [0u64, u64::MAX, 1 << 63, (1 << 63) - 1, 0x1234_5678_9abc_def1] {
+            for (feat, wide) in [("", false), (" target_features \"avx2\"", true)] {
+                let what = format!("{op}.i64 init={init:#x}{feat}");
+                let src = w31_fold_src(feat, Type::I64, op, init, false, &values);
+                let (orig, opt, changed) = run_loop_vec_for_target(&src, true, OptLevel::O3);
+                assert!(changed, "{what}");
+                assert_eq!(has_v256(&opt, "kernel"), wide, "{what}");
+                let drv = orig.decls.func_by_name("drive").unwrap();
+                for skip in [0i64, 1, 3] {
+                    for n in W31_FOLD_LENS {
+                        let args = [Val::i64(skip), Val::i64(n)];
+                        check_refines(&run_outcome(&orig, drv, &args, 200_000), &run_outcome(&opt, drv, &args, 200_000))
+                            .unwrap_or_else(|e| panic!("{what} {args:?}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `kernel(a, b, n) -> i32`: `sum += dist(a[i], b[i])` on bytes (`dist` defines `d8: i8`).
+fn w31_sad_src(feat: &str, dist: &str) -> String {
+    let data = w31_data(&w31_bytes(1024, 0x5ad));
+    format!(
+        r#"
+data @mem local rodata align 32 = "{data}"
+func @kernel(i64, i64, i64) -> i32 export{feat} {{
+block0(a: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  z32 = iconst.i32 0
+  jump block1(z, z32)
+block1(i: i64, acc: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  pa = iadd a, i
+  pb = iadd b, i
+  x = load.i8 notrap pa
+  y = load.i8 notrap pb
+  {dist}
+  w = uext.i32 d8
+  nacc = iadd acc, w
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  return acc
+}}
+func @drive(i64, i64) -> i32 export {{
+block0(skip: i64, n: i64):
+  s = symbol_addr @mem
+  a = iadd s, skip
+  c512 = iconst.i64 512
+  b = iadd s, c512
+  r = call @kernel(a, b, n)
+  return r
+}}
+"#
+    )
+}
+
+#[test]
+fn wave31_byte_sad_is_umax_minus_umin() {
+    let bytes = w31_bytes(1024, 0x5ad);
+    let forms = [
+        // core's `u8::abs_diff`: `(x as i32 - y as i32).unsigned_abs() as u8`.
+        "ux = uext.i32 x\n  uy = uext.i32 y\n  s = isub ux, uy\n  zc = iconst.i32 0\n  c = icmp slt s, zc\n  ns = ineg.i32 s\n  t = select c, ns, s\n  d8 = trunc.i8 t",
+        "ux = uext.i32 x\n  uy = uext.i32 y\n  s = isub ux, uy\n  zc = iconst.i32 0\n  c = icmp sge s, zc\n  ns = ineg.i32 s\n  t = select c, s, ns\n  d8 = trunc.i8 t",
+        "ux = uext.i32 x\n  uy = uext.i32 y\n  s = isub ux, uy\n  zc = iconst.i32 0\n  c = icmp sgt zc, s\n  ns = isub uy, ux\n  t = select c, ns, s\n  d8 = trunc.i8 t",
+        "ux = uext.i16 x\n  uy = uext.i16 y\n  s = isub ux, uy\n  zc = iconst.i16 0\n  c = icmp sle s, zc\n  ns = ineg.i16 s\n  t = select c, ns, s\n  d8 = trunc.i8 t",
+        // `if x < y { y - x } else { x - y }` on bytes.
+        "c = icmp ult x, y\n  p = isub y, x\n  q = isub x, y\n  d8 = select c, p, q",
+        "c = icmp uge x, y\n  p = isub x, y\n  q = isub y, x\n  d8 = select c, p, q",
+    ];
+    for (k, dist) in forms.iter().enumerate() {
+        for (feat, x86) in [("", true), (" target_features \"avx2\"", true), ("", false)] {
+            let what = format!("sad form {k}{feat} x86={x86}");
+            let src = w31_sad_src(feat, dist);
+            let (orig, opt, changed) = run_loop_vec_for_target(&src, x86, OptLevel::O3);
+            assert!(changed, "{what}");
+            let insts = w31_kernel_insts(&opt);
+            let s8 = if feat.is_empty() { VecShape::I8x16 } else { VecShape::I8x32 };
+            for op in [BinaryOp::Umax, BinaryOp::Umin, BinaryOp::Isub] {
+                assert!(w31_has_vbinary(&insts, op, Some(s8)), "{what}: no {op:?}.{s8}: {insts:?}");
+            }
+            assert!(!insts.iter().any(|d| matches!(d, InstData::VSelect { .. })), "{what}: {insts:?}");
+            let drv = orig.decls.func_by_name("drive").unwrap();
+            for skip in [0i64, 1, 5] {
+                for n in [0i64, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 256, 300, 500] {
+                    let args = [Val::i64(skip), Val::i64(n)];
+                    let before = run_outcome(&orig, drv, &args, 400_000);
+                    let want: u32 = (0..n as usize).map(|i| u32::from(bytes[skip as usize + i].abs_diff(bytes[512 + i]))).sum();
+                    assert_eq!(before.result.as_ref().unwrap()[0].as_u64() as u32, want, "{what} {args:?}");
+                    check_refines(&before, &run_outcome(&opt, drv, &args, 400_000)).unwrap_or_else(|e| panic!("{what} {args:?}: {e}"));
+                }
+            }
+        }
+    }
+    // Lookalikes that are not distances: `-|d|`, a signed byte compare, and
+    // a non-strict difference test with swapped arms. Never `umax - umin`.
+    let lookalikes = [
+        "ux = uext.i32 x\n  uy = uext.i32 y\n  s = isub ux, uy\n  zc = iconst.i32 0\n  c = icmp slt s, zc\n  ns = ineg.i32 s\n  t = select c, s, ns\n  d8 = trunc.i8 t",
+        "ux = sext.i32 x\n  uy = sext.i32 y\n  s = isub ux, uy\n  zc = iconst.i32 0\n  c = icmp slt s, zc\n  ns = ineg.i32 s\n  t = select c, ns, s\n  d8 = trunc.i8 t",
+        "c = icmp slt x, y\n  p = isub y, x\n  q = isub x, y\n  d8 = select c, p, q",
+        "c = icmp ult x, y\n  p = isub x, y\n  q = isub y, x\n  d8 = select c, p, q",
+    ];
+    for (k, dist) in lookalikes.iter().enumerate() {
+        let src = w31_sad_src("", dist);
+        let (orig, opt, _) = run_loop_vec_for_target(&src, true, OptLevel::O3);
+        let insts = w31_kernel_insts(&opt);
+        assert!(!w31_has_vbinary(&insts, BinaryOp::Umin, Some(VecShape::I8x16)), "lookalike {k}: {insts:?}");
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 16, 17, 33, 100, 300] {
+            let args = [Val::i64(1), Val::i64(n)];
+            check_refines(&run_outcome(&orig, drv, &args, 400_000), &run_outcome(&opt, drv, &args, 400_000))
+                .unwrap_or_else(|e| panic!("sad lookalike {k} {args:?}: {e}"));
+        }
+    }
+}

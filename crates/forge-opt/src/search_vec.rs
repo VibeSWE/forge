@@ -71,10 +71,14 @@ impl SearchTarget {
             (16, Type::I16) => Some(VecShape::I16x8),
             (16, Type::I32) => Some(VecShape::I32x4),
             (16, Type::I64) => Some(VecShape::I64x2),
+            (16, Type::F32) => Some(VecShape::F32x4),
+            (16, Type::F64) => Some(VecShape::F64x2),
             (32, Type::I8) => Some(VecShape::I8x32),
             (32, Type::I16) => Some(VecShape::I16x16),
             (32, Type::I32) => Some(VecShape::I32x8),
             (32, Type::I64) => Some(VecShape::I64x4),
+            (32, Type::F32) => Some(VecShape::F32x8),
+            (32, Type::F64) => Some(VecShape::F64x4),
             _ => None,
         }
     }
@@ -101,6 +105,7 @@ fn val_expr_uses_load(e: &ValExpr) -> bool {
 #[derive(Clone, Debug)]
 enum PredExpr {
     Cmp { cc: IntCC, lhs: ValExpr, rhs: ValExpr },
+    FCmp { cc: FloatCC, lhs: ValExpr, rhs: ValExpr },
     And(Box<PredExpr>, Box<PredExpr>),
     Or(Box<PredExpr>, Box<PredExpr>),
     Xor(Box<PredExpr>, Box<PredExpr>),
@@ -208,6 +213,8 @@ struct SearchPlan {
     /// True when every external entry satisfies `init <=u end` (`Forward`) or
     /// `end <=u init` (`Reverse`), eliminating the preheader ordering guard.
     known_start_le_end: bool,
+    /// What the certificates of both loads assume, for `vec_pre` to test.
+    subslice_checks: SmallVec<[SubsliceCheck; 2]>,
     /// Proof provenance for the primary slice/rodata load (controls emitted `MemFlags`).
     cert_kind: CertKind,
     comp: Option<CompanionIv>,
@@ -241,6 +248,13 @@ fn strip_nonnull(f: &Function, mut v: Value) -> Value {
 
 fn is_const_zero(f: &Function, v: Value) -> bool {
     iconst_of(f, v).is_some_and(|(_, k)| k == 0)
+}
+
+fn fconst_of(f: &Function, v: Value) -> Option<(Type, u64)> {
+    match *f.value_inst_data(f.resolve(v))? {
+        InstData::Fconst { ty, bits } => Some((ty, bits)),
+        _ => None,
+    }
 }
 
 fn invert_cc(cc: IntCC) -> IntCC {
@@ -287,9 +301,9 @@ fn is_loop_invariant(f: &Function, iblock: &[Block], loop_blocks: &[Block], v: V
 }
 
 /// Checks whether value `v` is defined strictly outside `loop_blocks`, or is
-/// a pure integer constant that can be cloned into the vector preheader.
+/// a pure scalar constant that can be cloned into the vector preheader.
 fn is_invariant_or_const(f: &Function, iblock: &[Block], loop_blocks: &[Block], v: Value) -> bool {
-    is_loop_invariant(f, iblock, loop_blocks, v) || iconst_of(f, v).is_some()
+    is_loop_invariant(f, iblock, loop_blocks, v) || iconst_of(f, v).is_some() || fconst_of(f, v).is_some()
 }
 
 /// Matches a pure arithmetic/bitwise expression over one or two loaded elements
@@ -324,12 +338,16 @@ fn match_val_expr(
         return None;
     };
     let (a, b) = (f.resolve(a), f.resolve(b));
-    let op_ok = match op {
-        BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub => true,
-        // Constant logical shifts are native on x86-64 SSE/AVX2 and AArch64 NEON,
-        // but rejected on Wasm32 SIMD128 (`wasm_simd_ok` rejects `Ishl`/`Ushr`/`Sshr`).
-        BinaryOp::Ishl | BinaryOp::Ushr => !target.wasm_simd && iconst_of(f, b).is_some(),
-        _ => false,
+    let op_ok = if elem_ty.is_float() {
+        matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul)
+    } else {
+        match op {
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub => true,
+            // Constant logical shifts are native on x86-64 SSE/AVX2 and AArch64 NEON,
+            // but rejected on Wasm32 SIMD128 (`wasm_simd_ok` rejects `Ishl`/`Ushr`/`Sshr`).
+            BinaryOp::Ishl | BinaryOp::Ushr => !target.wasm_simd && iconst_of(f, b).is_some(),
+            _ => false,
+        }
     };
     if !op_ok {
         return None;
@@ -378,7 +396,7 @@ fn match_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<PredExpr
                 let keep = (cc == IntCC::Ne && k == 0) || (cc == IntCC::Eq && k == 1);
                 return Some(if keep { inner } else { PredExpr::Not(Box::new(inner)) });
             }
-            if f.value_type(a) != elem_ty || f.value_type(b) != elem_ty {
+            if elem_ty.is_float() || f.value_type(a) != elem_ty || f.value_type(b) != elem_ty {
                 return None;
             }
             let lhs = match_val_expr(mc, a, 0)?;
@@ -394,6 +412,25 @@ fn match_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<PredExpr
                 return None;
             }
             Some(PredExpr::Cmp { cc, lhs, rhs })
+        }
+        InstData::Fcmp { cc, args: [a, b] } => {
+            if !elem_ty.is_float() {
+                return None;
+            }
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            if f.value_type(a) != elem_ty || f.value_type(b) != elem_ty {
+                return None;
+            }
+            let lhs = match_val_expr(mc, a, 0)?;
+            let rhs = match_val_expr(mc, b, 0)?;
+            if !val_expr_uses_load(&lhs) && !val_expr_uses_load(&rhs) {
+                return None;
+            }
+            // Wasm32 SIMD128 rejects `Ord` and `Uno` float comparisons (`wasm_simd_ok`).
+            if target.wasm_simd && matches!(cc, FloatCC::Ord | FloatCC::Uno) {
+                return None;
+            }
+            Some(PredExpr::FCmp { cc, lhs, rhs })
         }
         InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor), args: [a, b] }
             if f.value_type(v) == Type::I8 =>
@@ -438,7 +475,7 @@ fn match_top_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<Pred
         return Some(p);
     }
     let v = mc.f.resolve(v);
-    if mc.f.value_type(v) != mc.elem_ty {
+    if mc.elem_ty.is_float() || mc.f.value_type(v) != mc.elem_ty {
         return None;
     }
     let expr = match_val_expr(mc, v, 0)?;
@@ -451,7 +488,11 @@ fn match_top_pred_expr(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<Pred
 fn is_bool_pred_val(f: &Function, v: Value) -> bool {
     matches!(
         f.value_inst_data(v),
-        Some(InstData::Icmp { .. } | InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, .. })
+        Some(
+            InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, .. }
+        )
     ) && f.value_type(v) == Type::I8
 }
 
@@ -526,6 +567,83 @@ enum PtrElemCount {
     Const(u128),
 }
 
+/// `k <=u m` for a subslice `[k, m)` of a slice parameter.
+type SubsliceCheck = (PtrElemCount, Value);
+
+/// What [`certify_footprint`] says about the elements a loop reads.
+struct Footprint {
+    /// Every external entry satisfies `init <=u end` (`Forward`) or
+    /// `end <=u init` (`Reverse`).
+    ordered: bool,
+    /// Whose promise it is.
+    cert_kind: CertKind,
+    /// What the certificate takes for granted and the vector preheader has to
+    /// test. The loop does not say that `k <=u m`: when it is false the count
+    /// `m - k` wraps, or `ptr + k * E` lies before the slice, and the scalar
+    /// loop is still fine if it leaves on a match inside the slice.
+    checks: SmallVec<[SubsliceCheck; 2]>,
+}
+
+impl Footprint {
+    fn whole(ordered: bool, cert_kind: CertKind) -> Option<Self> {
+        Some(Self { ordered, cert_kind, checks: SmallVec::new() })
+    }
+    fn subslice(checks: SmallVec<[SubsliceCheck; 2]>) -> Option<Self> {
+        Some(Self { ordered: false, cert_kind: CertKind::CallRoSlice, checks })
+    }
+}
+
+fn add_check(checks: &mut SmallVec<[SubsliceCheck; 2]>, check: SubsliceCheck) {
+    if !checks.contains(&check) {
+        checks.push(check);
+    }
+}
+
+/// Whether the preheader of `header` can compute `checks`. An operand of one
+/// of several external initial values need not reach it.
+fn checks_available(f: &Function, iblock: &[Block], dt: &forge_ir::analysis::DomTree, header: Block, checks: &[SubsliceCheck]) -> bool {
+    let ptr_ty = f.ptr_ty();
+    let available = |v: Value| {
+        let def = match f.value_def(v) {
+            ValueDef::Param(b, _) => b,
+            ValueDef::Result(i, _) => iblock[i.index()],
+            ValueDef::Alias(_) => return false,
+        };
+        f.value_type(v) == ptr_ty && def != Block::INVALID && def != header && dt.dominates(def, header)
+    };
+    checks.iter().all(|&(k, m)| available(f.resolve(m)) && !matches!(k, PtrElemCount::Dyn(k) if !available(f.resolve(k))))
+}
+
+/// Computes the conjunction of `guard` and `checks` in `blk`.
+fn emit_subslice_checks(f: &mut Function, blk: Block, checks: &[SubsliceCheck], mut guard: Option<Value>, loc_from: Inst) -> Option<Value> {
+    let ptr_ty = f.ptr_ty();
+    for &(k, m) in checks {
+        let k = match k {
+            PtrElemCount::Dyn(k) => f.resolve(k),
+            PtrElemCount::Const(k) => {
+                let (ci, cv) = make_const(f, ptr_ty, k).unwrap();
+                f.copy_loc(loc_from, ci);
+                f.append_inst(blk, ci);
+                cv
+            }
+        };
+        let m = f.resolve(m);
+        let (ci, ok) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [k, m] }, Type::I8);
+        f.copy_loc(loc_from, ci);
+        f.append_inst(blk, ci);
+        guard = Some(match guard {
+            None => ok,
+            Some(prev) => {
+                let (bi, both) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [prev, ok] }, Type::I8);
+                f.copy_loc(loc_from, bi);
+                f.append_inst(blk, bi);
+                both
+            }
+        });
+    }
+    guard
+}
+
 /// Extracts `count` from `end_val == ptr_base + count * elem_bytes` (unwrapping `NonNull`).
 fn extract_ptr_elem_count(f: &Function, ptr_base: Value, elem_bytes: u32, end_val: Value) -> Option<PtrElemCount> {
     let ptr_base = strip_nonnull(f, ptr_base);
@@ -569,11 +687,56 @@ fn extract_ptr_elem_count(f: &Function, ptr_base: Value, elem_bytes: u32, end_va
     }
 }
 
-/// Checks if `end_val == ptr_base + c * elem_bytes` where `c <=u len_val` (Lean Wave 28 T1–T2).
-fn match_ptr_end(f: &Function, ptr_base: Value, len_val: Value, elem_bytes: u32, end_val: Value) -> bool {
+/// `c` when `end_val == ptr_base + c * elem_bytes` and `c <=u len_val` (Lean Wave 28 T1–T2).
+fn match_ptr_end(f: &Function, ptr_base: Value, len_val: Value, elem_bytes: u32, end_val: Value) -> Option<Value> {
     match extract_ptr_elem_count(f, ptr_base, elem_bytes, end_val) {
-        Some(PtrElemCount::Dyn(c)) => proved_ule_val(f, c, len_val, 0),
-        _ => false,
+        Some(PtrElemCount::Dyn(c)) if proved_ule_val(f, c, len_val, 0) => Some(c),
+        _ => None,
+    }
+}
+
+/// For a subslice `&s[k..m]` of a slice with `len_v` elements: matches `m - k`
+/// (or `m + (-k)` for constant `k`) with `m <=u len_v`, or `Umin`/`Select`-umin
+/// over such a value, and returns `m`. Then `k <=u m` implies
+/// `val <=u m - k <=u len_v - k` without wrapping; if `k >u m`, `val` can be
+/// almost the whole address space. The caller has to test `k <=u m`
+/// (`subslice_simd_reads_in_backing`, `subslice_wrapped_count_counterexample`).
+fn match_subslice_count(f: &Function, val: Value, len_v: Value, k: PtrElemCount, depth: u8) -> Option<Value> {
+    if depth >= 4 {
+        return None;
+    }
+    let val = strip_nonnull(f, val);
+    let either = |a: Value, b: Value| {
+        match_subslice_count(f, a, len_v, k, depth + 1).or_else(|| match_subslice_count(f, b, len_v, k, depth + 1))
+    };
+    match *f.inst(f.value_inst(val)?) {
+        InstData::Binary { op: BinaryOp::Isub, args: [m, sub_k] } => {
+            let sub_k = f.resolve(sub_k);
+            let k_matches = match k {
+                PtrElemCount::Dyn(kv) => strip_nonnull(f, sub_k) == strip_nonnull(f, kv),
+                PtrElemCount::Const(kc) => iconst_of(f, sub_k).is_some_and(|(_, c)| c == kc),
+            };
+            (k_matches && proved_ule_val(f, m, len_v, 0)).then(|| f.resolve(m))
+        }
+        InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
+            let PtrElemCount::Const(kc) = k else { return None };
+            let neg_k = util::mask(f.value_type(val), kc.wrapping_neg());
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            [(a, b), (b, a)]
+                .into_iter()
+                .find(|&(m, c)| iconst_of(f, c).is_some_and(|(_, c)| c == neg_k) && proved_ule_val(f, m, len_v, 0))
+                .map(|(m, _)| m)
+        }
+        InstData::Binary { op: BinaryOp::Umin, args: [a, b] } => either(a, b),
+        InstData::Select { cond, args: [t_val, f_val] } => {
+            let InstData::Icmp { cc, args: [ca, cb] } = *f.inst(f.value_inst(f.resolve(cond))?) else { return None };
+            let (ca, cb) = (strip_nonnull(f, ca), strip_nonnull(f, cb));
+            let (tv, fv) = (strip_nonnull(f, t_val), strip_nonnull(f, f_val));
+            let is_umin = (matches!(cc, IntCC::Ult | IntCC::Ule) && tv == ca && fv == cb)
+                || (matches!(cc, IntCC::Ugt | IntCC::Uge) && tv == cb && fv == ca);
+            if is_umin { either(ca, cb) } else { None }
+        }
+        _ => None,
     }
 }
 
@@ -878,7 +1041,8 @@ fn match_any_ptr_stride_congruent(f: &Function, ptr_base: Value, elem_bytes: u32
 /// or `[0 .. start)` / `[lo .. ptr_init)` (`Reverse`) stay strictly within an immutable,
 /// initialized, non-trapping object (Lean Wave 26 T1–T4, Wave 27 T1–T2).
 ///
-/// Returns `Some((known_ordered, cert_kind))` on certification.
+/// A subslice certificate holds only where the returned
+/// [`Footprint::checks`] do.
 fn certify_footprint(
     f: &Function,
     cctx: CertCtx<'_>,
@@ -887,7 +1051,7 @@ fn certify_footprint(
     ext_inits: &[Value],
     end_val: Option<Value>,
     elem_bytes: u32,
-) -> Option<(bool, CertKind)> {
+) -> Option<Footprint> {
     let decls = cctx.decls;
     let entry = f.entry_block()?;
     let entry_params = f.block_params(entry);
@@ -897,7 +1061,9 @@ fn certify_footprint(
     match (dir, iv_kind) {
         (Direction::Forward, IvKind::Index { base }) => {
             let end_val = end_val_resolved?;
-            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with `end_val <=u len_v` (Lean W28 T1–T2).
+            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with `end_val <=u len_v`
+            // (Lean W28 T1–T2) or subslice `base == ptr_v + k * elem_bytes` with `end_val <=u m - k` and
+            // `m <=u len_v` (`subslice_simd_reads_in_backing`; `vec_pre` tests `k <=u m` and the order).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
@@ -906,7 +1072,12 @@ fn certify_footprint(
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if base == ptr_v && proved_ule_val(f, end_val, len_v, 0) {
                     let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                    return Some((all_zero, CertKind::CallRoSlice));
+                    return Footprint::whole(all_zero, CertKind::CallRoSlice);
+                }
+                if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
+                    && let Some(m) = match_subslice_count(f, end_val, len_v, k, 0)
+                {
+                    return Footprint::subslice(smallvec::smallvec![(k, m)]);
                 }
             }
             // Certificate C: `Function::ro_slice_loads` `(sp, sl, slice_elem)` with `end_val <=u sl`
@@ -922,7 +1093,7 @@ fn certify_footprint(
                     && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
                 {
                     let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                    return Some((all_zero, CertKind::LoadRoSlice));
+                    return Footprint::whole(all_zero, CertKind::LoadRoSlice);
                 }
             }
             // Certificate B: local non-interposable `ReadOnly` `DataDecl` (zero relocs) + constant bound.
@@ -938,7 +1109,7 @@ fn certify_footprint(
                     let end_off = (offset as u128).checked_add(total)?;
                     if end_off <= d.bytes.len() as u128 && total <= max_bytes {
                         let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                        return Some((all_zero, CertKind::StaticRodata));
+                        return Footprint::whole(all_zero, CertKind::StaticRodata);
                     }
                 }
             }
@@ -947,17 +1118,37 @@ fn certify_footprint(
         (Direction::Forward, IvKind::Pointer) => {
             let end_val = end_val_resolved?;
             // Certificate A: `Function::ro_slices` with every external init == `ptr_v`
-            // and `end_val == ptr_v + len_v * elem_bytes`.
+            // (or subslice `ptr_v + k * elem_bytes`, for which `vec_pre` tests `k <=u m` and
+            // `pre_iv <=u end_val`) and `end_val` within `[ptr_v .. ptr_v + len_v * E]`.
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
                 }
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
-                if ext_inits.iter().all(|&v| strip_nonnull(f, v) == ptr_v)
-                    && match_ptr_end(f, ptr_v, len_v, elem_bytes, end_val)
-                {
-                    return Some((true, CertKind::CallRoSlice));
+                if let Some(m) = match_ptr_end(f, ptr_v, len_v, elem_bytes, end_val) {
+                    if ext_inits.iter().all(|&v| strip_nonnull(f, v) == ptr_v) {
+                        return Footprint::whole(true, CertKind::CallRoSlice);
+                    }
+                    let mut checks = SmallVec::new();
+                    if ext_inits.iter().all(|&v| {
+                        strip_nonnull(f, v) == ptr_v
+                            || extract_ptr_elem_count(f, ptr_v, elem_bytes, v)
+                                .map(|k| add_check(&mut checks, (k, m)))
+                                .is_some()
+                    }) {
+                        return Footprint::subslice(checks);
+                    }
+                }
+                if let Some(&first_init) = ext_inits.first() {
+                    let p0 = strip_nonnull(f, first_init);
+                    if ext_inits.iter().all(|&v| strip_nonnull(f, v) == p0)
+                        && let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, p0)
+                        && let Some(PtrElemCount::Dyn(sub_len)) = extract_ptr_elem_count(f, p0, elem_bytes, end_val)
+                        && let Some(m) = match_subslice_count(f, sub_len, len_v, k, 0)
+                    {
+                        return Footprint::subslice(smallvec::smallvec![(k, m)]);
+                    }
                 }
             }
             // Certificate C: `Function::ro_slice_loads` (Lean Wave 29 `ro_slice_loads_pure_path_sound`).
@@ -965,10 +1156,10 @@ fn certify_footprint(
                 let (sp, sl) = (f.resolve(raw_sp), f.resolve(raw_sl));
                 if slice_elem == elem_bytes
                     && ext_inits.iter().all(|&v| strip_nonnull(f, v) == sp)
-                    && match_ptr_end(f, sp, sl, elem_bytes, end_val)
+                    && match_ptr_end(f, sp, sl, elem_bytes, end_val).is_some()
                     && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
                 {
-                    return Some((true, CertKind::LoadRoSlice));
+                    return Footprint::whole(true, CertKind::LoadRoSlice);
                 }
             }
             // Certificate B: local `ReadOnly` `DataDecl` with `ptr_init == sym` and `end == sym + N * elem`.
@@ -995,7 +1186,7 @@ fn certify_footprint(
                                 && end_off <= d.bytes.len() as u128
                                 && total <= max_bytes
                             {
-                                return Some((true, CertKind::StaticRodata));
+                                return Footprint::whole(true, CertKind::StaticRodata);
                             }
                         }
                     }
@@ -1005,13 +1196,10 @@ fn certify_footprint(
         }
         (Direction::Reverse, IvKind::Index { base }) => {
             // Reverse index loop `i` starts at `len` (every external init certified `<= len`)
-            // and descends down to `end_val == 0` (Lean Wave 27 T1).
-            if let Some(ev) = end_val_resolved
-                && !is_const_zero(f, ev)
-            {
-                return None;
-            }
-            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with all inits `<=u len_v` (Lean W28 T1–T2).
+            // and descends down to `end_val` (`0` or non-zero subslice lower bound `lo`).
+            let end_is_zero = end_val_resolved.is_none_or(|ev| is_const_zero(f, ev));
+            // Certificate A: `Function::ro_slices` `(ptr_p, len_p, slice_elem)` with all inits `<=u len_v`
+            // (or subslice `base == ptr_v + k * elem_bytes` with all inits `<=u m - k`, `m <=u len_v`).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
@@ -1019,8 +1207,19 @@ fn certify_footprint(
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if base == ptr_v && ext_inits.iter().all(|&v| proved_ule_val(f, v, len_v, 0)) {
-                    return Some((true, CertKind::CallRoSlice));
+                    return Footprint::whole(end_is_zero, CertKind::CallRoSlice);
                 }
+                let mut checks = SmallVec::new();
+                if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
+                    && ext_inits.iter().all(|&v| {
+                        match_subslice_count(f, v, len_v, k, 0).map(|m| add_check(&mut checks, (k, m))).is_some()
+                    })
+                {
+                    return Footprint::subslice(checks);
+                }
+            }
+            if !end_is_zero {
+                return None;
             }
             // Certificate B: local `ReadOnly` `DataDecl` + constant initial upper index `n`.
             if let Some(&InstData::SymbolAddr { sym: Symbol::Data(did), offset }) = f.value_inst_data(base) {
@@ -1035,7 +1234,7 @@ fn certify_footprint(
                         })
                     });
                     if all_ok {
-                        return Some((true, CertKind::StaticRodata));
+                        return Footprint::whole(true, CertKind::StaticRodata);
                     }
                 }
             }
@@ -1046,7 +1245,7 @@ fn certify_footprint(
             // Reverse pointer loop: `end_val` is the inclusive lower bound (`base`), and every
             // external init is the exclusive end `base + len * elem_bytes` (Lean Wave 27 T2).
             let lo_clean = strip_nonnull(f, end_val);
-            // Certificate A: `Function::ro_slices`.
+            // Certificate A: `Function::ro_slices` (full slice or subslice `&s[k..]` / `&s[k..m]`).
             for &(ptr_p, len_p, slice_elem) in &f.ro_slices {
                 if slice_elem != elem_bytes {
                     continue;
@@ -1054,9 +1253,25 @@ fn certify_footprint(
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if lo_clean == ptr_v
-                    && ext_inits.iter().all(|&v| match_ptr_end(f, ptr_v, len_v, elem_bytes, v))
+                    && ext_inits.iter().all(|&v| match_ptr_end(f, ptr_v, len_v, elem_bytes, v).is_some())
                 {
-                    return Some((true, CertKind::CallRoSlice));
+                    return Footprint::whole(true, CertKind::CallRoSlice);
+                }
+                // Here `k` alone decides where the reads stop, whatever proves
+                // the init: a wrapped `k * E` puts `lo` before the slice.
+                let mut checks = SmallVec::new();
+                if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, lo_clean)
+                    && ext_inits.iter().all(|&init| {
+                        match_ptr_end(f, ptr_v, len_v, elem_bytes, init)
+                            .or_else(|| match extract_ptr_elem_count(f, lo_clean, elem_bytes, init) {
+                                Some(PtrElemCount::Dyn(sub_len)) => match_subslice_count(f, sub_len, len_v, k, 0),
+                                _ => None,
+                            })
+                            .map(|m| add_check(&mut checks, (k, m)))
+                            .is_some()
+                    })
+                {
+                    return Footprint::subslice(checks);
                 }
             }
             // Certificate B: local `ReadOnly` `DataDecl` with `lo == sym` and every init `== sym + N * elem`.
@@ -1083,7 +1298,7 @@ fn certify_footprint(
                         })
                     });
                     if all_ok {
-                        return Some((true, CertKind::StaticRodata));
+                        return Footprint::whole(true, CertKind::StaticRodata);
                     }
                 }
             }
@@ -1747,7 +1962,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             dt,
             iblock: &iblock,
         };
-        let Some((known_start_le_end, cert_kind)) =
+        let Some(Footprint { ordered: known_start_le_end, cert_kind, checks: mut subslice_checks }) =
             certify_footprint(f, cctx, dir, iv_kind, &ext_inits, end_val, elem_bytes)
         else {
             continue;
@@ -1767,17 +1982,18 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                     let Some(base2) = match_index_addr(f, &iblock, &lp.blocks, addr_iv, elem_bytes, addr2) else {
                         continue;
                     };
-                    let Some((_known2, cert2)) =
+                    let Some(cert2) =
                         certify_footprint(f, cctx, dir, IvKind::Index { base: base2 }, &ext_inits, end_val, elem_bytes)
                     else {
                         continue;
                     };
+                    cert2.checks.iter().for_each(|&c| add_check(&mut subslice_checks, c));
                     Some(SecondLoad {
                         inst: i2,
                         val: val2,
                         flags: flags2,
                         index_base: Some(base2),
-                        cert_kind: Some(cert2),
+                        cert_kind: Some(cert2.cert_kind),
                     })
                 }
                 IvKind::Pointer => {
@@ -1848,6 +2064,9 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
         } else {
             None
         };
+        if !checks_available(f, &iblock, dt, header, &subslice_checks) {
+            continue;
+        }
 
         // Match pure vectorizable predicate tree (single block, OR-chain, or AND-chain).
         let mc = PredMatchCtx {
@@ -1895,6 +2114,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                 || second.is_some_and(|s| v == s.val)
                 || comp.as_ref().is_some_and(|c| v == c.param_val || v == c.next_val)
                 || iconst_of(f, v).is_some()
+                || fconst_of(f, v).is_some()
                 || is_loop_invariant(f, &iblock, &lp.blocks, v)
         };
         if !found_edge_args.iter().all(|&v| reconstructible(v)) {
@@ -1908,6 +2128,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                     || Some(v) == end_val
                     || comp.as_ref().is_some_and(|c| v == c.next_val)
                     || iconst_of(f, v).is_some()
+                    || fconst_of(f, v).is_some()
                     || is_loop_invariant(f, &iblock, &lp.blocks, v)
             });
             if !nf_ok {
@@ -2002,6 +2223,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             iv_step,
             end_val,
             known_start_le_end,
+            subslice_checks,
             cert_kind,
             comp,
             load_inst,
@@ -2025,6 +2247,11 @@ fn emit_splat_val(f: &mut Function, pre_blk: Block, shape: VecShape, scalar: Val
         f.copy_loc(loc_from, ci);
         f.append_inst(pre_blk, ci);
         cv
+    } else if let Some((ty, bits)) = fconst_of(f, scalar) {
+        let (ci, cv) = make1(f, InstData::Fconst { ty, bits }, ty);
+        f.copy_loc(loc_from, ci);
+        f.append_inst(pre_blk, ci);
+        cv
     } else {
         scalar
     };
@@ -2039,7 +2266,7 @@ fn emit_val_expr(
     ec: PredEmitCtx,
     expr: &ValExpr,
 ) -> Value {
-    let PredEmitCtx { pre_blk, body_blk, shape, vec_load, vec_load_b, loc_from } = ec;
+    let PredEmitCtx { pre_blk, body_blk, shape, vec_load, vec_load_b, loc_from, .. } = ec;
     match expr {
         ValExpr::LoadA => vec_load,
         ValExpr::LoadB => vec_load_b.expect("LoadB emitted without second vector load"),
@@ -2065,7 +2292,8 @@ fn emit_val_expr(
 }
 
 fn emit_all_ones(f: &mut Function, pre_blk: Block, shape: VecShape, loc_from: Inst) -> Value {
-    let lane_ty = shape.lane_ty();
+    let int_shape = shape.as_int();
+    let lane_ty = int_shape.lane_ty();
     let mask_bits: u128 = match lane_ty {
         Type::I8 => 0xFF,
         Type::I16 => 0xFFFF,
@@ -2076,7 +2304,7 @@ fn emit_all_ones(f: &mut Function, pre_blk: Block, shape: VecShape, loc_from: In
     let (ci, cv) = make_const(f, lane_ty, mask_bits).unwrap();
     f.copy_loc(loc_from, ci);
     f.append_inst(pre_blk, ci);
-    emit_splat_val(f, pre_blk, shape, cv, loc_from)
+    emit_splat_val(f, pre_blk, int_shape, cv, loc_from)
 }
 
 #[derive(Copy, Clone)]
@@ -2087,10 +2315,173 @@ struct PredEmitCtx {
     vec_load: Value,
     vec_load_b: Option<Value>,
     loc_from: Inst,
+    target: SearchTarget,
+}
+
+/// Evaluates a constant-only `LoadA` byte `ValExpr` for byte `b`.
+fn eval_const_byte_val(f: &Function, e: &ValExpr, b: u8) -> Option<u8> {
+    match e {
+        ValExpr::LoadA => Some(b),
+        ValExpr::LoadB => None,
+        ValExpr::Zero => Some(0),
+        ValExpr::Inv(v) => iconst_of(f, *v).map(|(_, k)| k as u8),
+        ValExpr::Bin { op, lhs, rhs } => {
+            let l = eval_const_byte_val(f, lhs, b)?;
+            let r = eval_const_byte_val(f, rhs, b)?;
+            Some(match op {
+                BinaryOp::Band => l & r,
+                BinaryOp::Bor => l | r,
+                BinaryOp::Bxor => l ^ r,
+                BinaryOp::Iadd => l.wrapping_add(r),
+                BinaryOp::Isub => l.wrapping_sub(r),
+                BinaryOp::Ishl => l.wrapping_shl((r & 7) as u32),
+                BinaryOp::Ushr => l.wrapping_shr((r & 7) as u32),
+                _ => return None,
+            })
+        }
+    }
+}
+
+/// Evaluates a constant-only `LoadA` byte `PredExpr` for byte `b` and counts
+/// its `Cmp` leaves (returning `None` if it uses `LoadB`, `FCmp`, or any runtime invariant).
+fn eval_const_byte_pred(f: &Function, pred: &PredExpr, b: u8, eq_leaves: &mut usize) -> Option<bool> {
+    match pred {
+        PredExpr::FCmp { .. } => None,
+        PredExpr::Cmp { cc, lhs, rhs } => {
+            if matches!(cc, IntCC::Eq | IntCC::Ne) {
+                *eq_leaves += 1;
+            }
+            let l = eval_const_byte_val(f, lhs, b)?;
+            let r = eval_const_byte_val(f, rhs, b)?;
+            Some(match cc {
+                IntCC::Eq => l == r,
+                IntCC::Ne => l != r,
+                IntCC::Ult => l < r,
+                IntCC::Ule => l <= r,
+                IntCC::Ugt => l > r,
+                IntCC::Uge => l >= r,
+                IntCC::Slt => (l as i8) < (r as i8),
+                IntCC::Sle => (l as i8) <= (r as i8),
+                IntCC::Sgt => (l as i8) > (r as i8),
+                IntCC::Sge => (l as i8) >= (r as i8),
+            })
+        }
+        PredExpr::And(a, c) => Some(eval_const_byte_pred(f, a, b, eq_leaves)? && eval_const_byte_pred(f, c, b, eq_leaves)?),
+        PredExpr::Or(a, c) => Some(eval_const_byte_pred(f, a, b, eq_leaves)? || eval_const_byte_pred(f, c, b, eq_leaves)?),
+        PredExpr::Xor(a, c) => Some(eval_const_byte_pred(f, a, b, eq_leaves)? ^ eval_const_byte_pred(f, c, b, eq_leaves)?),
+        PredExpr::Not(inner) => Some(!eval_const_byte_pred(f, inner, b, eq_leaves)?),
+    }
+}
+
+fn emit_lut_vec(f: &mut Function, pre_blk: Block, shape: VecShape, bytes: [u8; 16], loc_from: Inst) -> Value {
+    let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let (ci, cv) = make1(f, InstData::Vconst { bits: [w0, w1] }, Type::V128);
+    f.copy_loc(loc_from, ci);
+    f.append_inst(pre_blk, ci);
+    if shape == VecShape::I8x32 {
+        let (ki, kv) = make1(f, InstData::VConcat { args: [cv, cv] }, Type::V256);
+        f.copy_loc(loc_from, ki);
+        f.append_inst(pre_blk, ki);
+        kv
+    } else {
+        cv
+    }
+}
+
+/// Emits the 6-op `vpshufb`/`tbl` two-nibble `Swizzle` LUT when `pred` on `I8x16`/`I8x32`
+/// depends only on `LoadA` with `>= 3` byte equality leaves and `S` (or `!S`) touches `<= 8`
+/// distinct high nibbles (Lean Wave 32 `nibble_lut_exact_general`).
+/// Gated off on Wasm32 because `VBinary(Ushr, I8x16)` does not lower in `forge-wasm`.
+fn try_emit_nibble_lut(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bool) -> Option<Value> {
+    let PredEmitCtx { pre_blk, body_blk, shape, vec_load, loc_from, target, .. } = ec;
+    if target.wasm_simd || !matches!(shape, VecShape::I8x16 | VecShape::I8x32) {
+        return None;
+    }
+    let mut eq_leaves = 0usize;
+    let b0 = eval_const_byte_pred(f, pred, 0, &mut eq_leaves)? ^ invert;
+    if eq_leaves < 3 {
+        return None;
+    }
+    let mut table = [false; 256];
+    table[0] = b0;
+    let mut hi_mask_pos = if b0 { 1u16 } else { 0u16 };
+    let mut hi_mask_neg = if b0 { 0u16 } else { 1u16 };
+    for (b, slot_val) in table.iter_mut().enumerate().skip(1) {
+        let mut dummy = 0usize;
+        let hit = eval_const_byte_pred(f, pred, b as u8, &mut dummy)? ^ invert;
+        *slot_val = hit;
+        if hit {
+            hi_mask_pos |= 1u16 << (b >> 4);
+        } else {
+            hi_mask_neg |= 1u16 << (b >> 4);
+        }
+    }
+    let (target_val, hi_mask, negate_result) = if hi_mask_pos.count_ones() <= 8 {
+        (true, hi_mask_pos, false)
+    } else if hi_mask_neg.count_ones() <= 8 {
+        (false, hi_mask_neg, true)
+    } else {
+        return None;
+    };
+    let mut slot: [Option<u8>; 16] = [None; 16];
+    let mut next_bit = 0u8;
+    for (h, s) in slot.iter_mut().enumerate() {
+        if (hi_mask & (1u16 << h)) != 0 {
+            *s = Some(next_bit);
+            next_bit += 1;
+        }
+    }
+    let mut hi_lut = [0u8; 16];
+    let mut lo_lut = [0u8; 16];
+    for h in 0..16usize {
+        if let Some(j) = slot[h] {
+            hi_lut[h] = 1u8 << j;
+            for l in 0..16usize {
+                if table[(h << 4) | l] == target_val {
+                    lo_lut[l] |= 1u8 << j;
+                }
+            }
+        }
+    }
+    let vty = shape.vec_type();
+    let lo_lut_v = emit_lut_vec(f, pre_blk, shape, lo_lut, loc_from);
+    let hi_lut_v = emit_lut_vec(f, pre_blk, shape, hi_lut, loc_from);
+    let (c0f_i, c0f_v) = make_const(f, Type::I8, 0x0f).unwrap();
+    let (c4_i, c4_v) = make_const(f, Type::I8, 4).unwrap();
+    let (c0_i, c0_v) = make_const(f, Type::I8, 0).unwrap();
+    for ci in [c0f_i, c4_i, c0_i] {
+        f.copy_loc(loc_from, ci);
+        f.append_inst(pre_blk, ci);
+    }
+    let mask_0f = emit_splat_val(f, pre_blk, shape, c0f_v, loc_from);
+    let sh_4 = emit_splat_val(f, pre_blk, shape, c4_v, loc_from);
+    let zero_v = emit_splat_val(f, pre_blk, shape, c0_v, loc_from);
+
+    let (i1, lo_idx) = make1(f, InstData::VBinary { op: BinaryOp::Band, shape, args: [vec_load, mask_0f] }, vty);
+    let (i2, hi_idx) = make1(f, InstData::VBinary { op: BinaryOp::Ushr, shape, args: [vec_load, sh_4] }, vty);
+    let (i3, lo_hit) = make1(f, InstData::VBinary { op: BinaryOp::Swizzle, shape, args: [lo_lut_v, lo_idx] }, vty);
+    let (i4, hi_hit) = make1(f, InstData::VBinary { op: BinaryOp::Swizzle, shape, args: [hi_lut_v, hi_idx] }, vty);
+    let (i5, both) = make1(f, InstData::VBinary { op: BinaryOp::Band, shape, args: [lo_hit, hi_hit] }, vty);
+    let cmp_cc = if negate_result { IntCC::Eq } else { IntCC::Ne };
+    let (i6, mask) = make1(f, InstData::VIcmp { cc: cmp_cc, shape, args: [both, zero_v] }, vty);
+    for inst in [i1, i2, i3, i4, i5, i6] {
+        f.copy_loc(loc_from, inst);
+        f.append_inst(body_blk, inst);
+    }
+    Some(mask)
+}
+
+fn emit_pred_root(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bool) -> Value {
+    if let Some(mask) = try_emit_nibble_lut(f, ec, pred, invert) {
+        return mask;
+    }
+    emit_pred_expr(f, ec, pred, invert)
 }
 
 fn emit_pred_expr(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bool) -> Value {
     let PredEmitCtx { pre_blk, body_blk, shape, loc_from, .. } = ec;
+    let mask_shape = shape.as_int();
     match pred {
         PredExpr::Cmp { cc, lhs, rhs } => {
             let eff_cc = if invert { invert_cc(*cc) } else { *cc };
@@ -2101,16 +2492,50 @@ fn emit_pred_expr(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bo
             f.append_inst(body_blk, ci);
             cv
         }
+        PredExpr::FCmp { cc, lhs, rhs } => {
+            let lv = emit_val_expr(f, ec, lhs);
+            let rv = emit_val_expr(f, ec, rhs);
+            // Only `Eq <-> Ne` and `Ord <-> Uno` are exact IEEE-754 negations;
+            // `Lt|Le|Gt|Ge` MUST invert via XOR with all-ones to preserve NaN semantics
+            // (Lean Wave 32 `float_negation_nan_counterexample`, `float_xor_allones_invert_exact`).
+            let (eff_cc, need_xor) = if !invert {
+                (*cc, false)
+            } else {
+                match *cc {
+                    FloatCC::Eq => (FloatCC::Ne, false),
+                    FloatCC::Ne => (FloatCC::Eq, false),
+                    FloatCC::Ord => (FloatCC::Uno, false),
+                    FloatCC::Uno => (FloatCC::Ord, false),
+                    FloatCC::Lt | FloatCC::Le | FloatCC::Gt | FloatCC::Ge => (*cc, true),
+                }
+            };
+            let (ci, cv) = make1(f, InstData::VFcmp { cc: eff_cc, shape, args: [lv, rv] }, shape.vec_type());
+            f.copy_loc(loc_from, ci);
+            f.append_inst(body_blk, ci);
+            if need_xor {
+                let ones = emit_all_ones(f, pre_blk, mask_shape, loc_from);
+                let (ni, nv) = make1(
+                    f,
+                    InstData::VBinary { op: BinaryOp::Bxor, shape: mask_shape, args: [cv, ones] },
+                    shape.vec_type(),
+                );
+                f.copy_loc(loc_from, ni);
+                f.append_inst(body_blk, ni);
+                nv
+            } else {
+                cv
+            }
+        }
         PredExpr::Not(inner) => emit_pred_expr(f, ec, inner, !invert),
         PredExpr::And(a, b) => {
             let av = emit_pred_expr(f, ec, a, false);
             let bv = emit_pred_expr(f, ec, b, false);
-            let (mi, mv) = make1(f, InstData::VBinary { op: BinaryOp::Band, shape, args: [av, bv] }, shape.vec_type());
+            let (mi, mv) = make1(f, InstData::VBinary { op: BinaryOp::Band, shape: mask_shape, args: [av, bv] }, shape.vec_type());
             f.copy_loc(loc_from, mi);
             f.append_inst(body_blk, mi);
             if invert {
-                let ones = emit_all_ones(f, pre_blk, shape, loc_from);
-                let (ni, nv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape, args: [mv, ones] }, shape.vec_type());
+                let ones = emit_all_ones(f, pre_blk, mask_shape, loc_from);
+                let (ni, nv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape: mask_shape, args: [mv, ones] }, shape.vec_type());
                 f.copy_loc(loc_from, ni);
                 f.append_inst(body_blk, ni);
                 nv
@@ -2121,12 +2546,12 @@ fn emit_pred_expr(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bo
         PredExpr::Or(a, b) => {
             let av = emit_pred_expr(f, ec, a, false);
             let bv = emit_pred_expr(f, ec, b, false);
-            let (mi, mv) = make1(f, InstData::VBinary { op: BinaryOp::Bor, shape, args: [av, bv] }, shape.vec_type());
+            let (mi, mv) = make1(f, InstData::VBinary { op: BinaryOp::Bor, shape: mask_shape, args: [av, bv] }, shape.vec_type());
             f.copy_loc(loc_from, mi);
             f.append_inst(body_blk, mi);
             if invert {
-                let ones = emit_all_ones(f, pre_blk, shape, loc_from);
-                let (ni, nv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape, args: [mv, ones] }, shape.vec_type());
+                let ones = emit_all_ones(f, pre_blk, mask_shape, loc_from);
+                let (ni, nv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape: mask_shape, args: [mv, ones] }, shape.vec_type());
                 f.copy_loc(loc_from, ni);
                 f.append_inst(body_blk, ni);
                 nv
@@ -2137,12 +2562,12 @@ fn emit_pred_expr(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bo
         PredExpr::Xor(a, b) => {
             let av = emit_pred_expr(f, ec, a, false);
             let bv = emit_pred_expr(f, ec, b, false);
-            let (mi, mv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape, args: [av, bv] }, shape.vec_type());
+            let (mi, mv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape: mask_shape, args: [av, bv] }, shape.vec_type());
             f.copy_loc(loc_from, mi);
             f.append_inst(body_blk, mi);
             if invert {
-                let ones = emit_all_ones(f, pre_blk, shape, loc_from);
-                let (ni, nv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape, args: [mv, ones] }, shape.vec_type());
+                let ones = emit_all_ones(f, pre_blk, mask_shape, loc_from);
+                let (ni, nv) = make1(f, InstData::VBinary { op: BinaryOp::Bxor, shape: mask_shape, args: [mv, ones] }, shape.vec_type());
                 f.copy_loc(loc_from, ni);
                 f.append_inst(body_blk, ni);
                 nv
@@ -2372,9 +2797,11 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         vec_load: vload_v,
         vec_load_b: vload_b_v,
         loc_from,
+        target,
     };
     let complement_ne = !target.use_umax_i8x16 && is_top_level_ne(&plan.pred, invert_pred);
-    let mask_v = emit_pred_expr(f, ec, &plan.pred, if complement_ne { !invert_pred } else { invert_pred });
+    let mask_v = emit_pred_root(f, ec, &plan.pred, if complement_ne { !invert_pred } else { invert_pred });
+    let mask_shape = plan.vec_shape.as_int();
 
     let (bm_in_body, hit_cond, all_lanes_const) = if target.use_umax_i8x16 {
         // Apple Silicon / AArch64 NEON fast path (Lean T7): single `umaxv` + `fmov`
@@ -2398,9 +2825,9 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         // `TwoStreamMismatchVec.eq_mask_complement_exact` + `result_eq_scalar`):
         // emit `vpcmpeqb` + `vpmovmskb` + `cmp all_lanes` in the hot loop and
         // complement `eq_bm ^ all_lanes` only in the cold `vec_hit` exit.
-        let bm_ty = plan.vec_shape.bitmask_ty();
-        let all_lanes: u128 = (1u128 << plan.vec_shape.lanes()) - 1;
-        let (bi, bv) = make1(f, InstData::VBitmask { shape: plan.vec_shape, arg: mask_v }, bm_ty);
+        let bm_ty = mask_shape.bitmask_ty();
+        let all_lanes: u128 = (1u128 << mask_shape.lanes()) - 1;
+        let (bi, bv) = make1(f, InstData::VBitmask { shape: mask_shape, arg: mask_v }, bm_ty);
         let (ai, av) = make_const(f, bm_ty, all_lanes).unwrap();
         let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [bv, av] }, Type::I8);
         f.copy_loc(loc_from, bi);
@@ -2411,8 +2838,8 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         f.append_inst(vec_body, ci);
         (Some(bv), cv, Some(av))
     } else {
-        let bm_ty = plan.vec_shape.bitmask_ty();
-        let (bi, bv) = make1(f, InstData::VBitmask { shape: plan.vec_shape, arg: mask_v }, bm_ty);
+        let bm_ty = mask_shape.bitmask_ty();
+        let (bi, bv) = make1(f, InstData::VBitmask { shape: mask_shape, arg: mask_v }, bm_ty);
         let (zi, zv) = make_const(f, bm_ty, 0).unwrap();
         let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [bv, zv] }, Type::I8);
         f.copy_loc(loc_from, bi);
@@ -2485,6 +2912,11 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
                 f.copy_loc(loc_from, ci);
                 f.append_inst(tc, ci);
                 nf_rebuilt.push(cv);
+            } else if let Some((ty, bits)) = fconst_of(f, a) {
+                let (ci, cv) = make1(f, InstData::Fconst { ty, bits }, ty);
+                f.copy_loc(loc_from, ci);
+                f.append_inst(tc, ci);
+                nf_rebuilt.push(cv);
             } else {
                 nf_rebuilt.push(a);
             }
@@ -2550,13 +2982,13 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             || plan.comp.as_ref().is_some_and(|c| a == c.param_val || a == c.next_val)
     });
     let lane_ptr = if needs_lane {
-        let bm_ty = plan.vec_shape.bitmask_ty();
+        let bm_ty = mask_shape.bitmask_ty();
         let mut bm_val = match bm_in_body {
             Some(bv) => bv,
             None => {
                 let (bi, bv) = make1(
                     f,
-                    InstData::VBitmask { shape: plan.vec_shape, arg: mask_v },
+                    InstData::VBitmask { shape: mask_shape, arg: mask_v },
                     bm_ty,
                 );
                 f.copy_loc(loc_from, bi);
@@ -2790,6 +3222,11 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             f.copy_loc(loc_from, ci);
             f.append_inst(vec_hit, ci);
             rebuilt_found_args.push(cv);
+        } else if let Some((ty, bits)) = fconst_of(f, a) {
+            let (ci, cv) = make1(f, InstData::Fconst { ty, bits }, ty);
+            f.copy_loc(loc_from, ci);
+            f.append_inst(vec_hit, ci);
+            rebuilt_found_args.push(cv);
         } else {
             rebuilt_found_args.push(a);
         }
@@ -2800,13 +3237,11 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
     f.append_inst(vec_hit, jmp_hit);
 
     // Finish `vec_pre` terminator: if `known_start_le_end` is false (or `BodyLatch`
-    // where entry needs strict ordering), guard before entering `vec_hdr`.
+    // where entry needs strict ordering), guard before entering `vec_hdr`. A
+    // subslice certificate also needs its `k <=u m`.
     let pre_list = f.make_list(&pre_params);
-    if plan.known_start_le_end && plan.shape_kind != LoopShape::BodyLatch {
-        let jmp_pre = f.make_inst(InstData::Jump { dest: BlockCall { block: vec_hdr, args: pre_list } }, &[]);
-        f.copy_loc(loc_from, jmp_pre);
-        f.append_inst(vec_pre, jmp_pre);
-    } else {
+    let mut pre_guard: Option<Value> = None;
+    if !plan.known_start_le_end || plan.shape_kind == LoopShape::BodyLatch {
         let cc = match (plan.dir, plan.shape_kind == LoopShape::BodyLatch) {
             (Direction::Forward, true) => IntCC::Ult,
             (Direction::Forward, false) => IntCC::Ule,
@@ -2816,17 +3251,20 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         let (gi, gv) = make1(f, InstData::Icmp { cc, args: [pre_iv, end_val_pre] }, Type::I8);
         f.copy_loc(loc_from, gi);
         f.append_inst(vec_pre, gi);
-        let br_pre = f.make_inst(
-            InstData::Brif {
-                cond: gv,
-                then_dest: BlockCall { block: vec_hdr, args: pre_list },
-                else_dest: BlockCall { block: plan.header, args: pre_list },
-            },
-            &[],
-        );
-        f.copy_loc(loc_from, br_pre);
-        f.append_inst(vec_pre, br_pre);
+        pre_guard = Some(gv);
     }
+    pre_guard = emit_subslice_checks(f, vec_pre, &plan.subslice_checks, pre_guard, loc_from);
+    let pre_term = match pre_guard {
+        None => InstData::Jump { dest: BlockCall { block: vec_hdr, args: pre_list } },
+        Some(cond) => InstData::Brif {
+            cond,
+            then_dest: BlockCall { block: vec_hdr, args: pre_list },
+            else_dest: BlockCall { block: plan.header, args: pre_list },
+        },
+    };
+    let pre_term = f.make_inst(pre_term, &[]);
+    f.copy_loc(loc_from, pre_term);
+    f.append_inst(vec_pre, pre_term);
 
     // Splice new blocks into `f.layout` right before `plan.header` (keeping the
     // entry block at index 0 untouched).
@@ -2894,6 +3332,8 @@ struct CountPlan {
     /// Optional companion pointer IV `(param_idx, param_val, next_val)` for 2-input pointer count (Wave 28.1).
     comp_ptr: Option<(usize, Value, Value)>,
     known_start_le_end: bool,
+    /// What the certificates of both loads assume, for `vec_pre` to test.
+    subslice_checks: SmallVec<[SubsliceCheck; 2]>,
     /// Proof provenance (`None` = uncertified full-traversal, keep `load_flags.widened()`).
     cert_kind: Option<CertKind>,
     load_inst: Inst,
@@ -2929,7 +3369,7 @@ fn match_bool01_pred(mc: PredMatchCtx<'_>, v: Value, depth: u8) -> Option<(PredE
     let v = mc.f.resolve(v);
     let inst = mc.f.value_inst(v)?;
     match *mc.f.inst(inst) {
-        InstData::Icmp { .. } => Some((match_pred_expr(mc, v, depth)?, true)),
+        InstData::Icmp { .. } | InstData::Fcmp { .. } => Some((match_pred_expr(mc, v, depth)?, true)),
         InstData::Select { cond, args: [t, e] } => {
             let p = match_top_pred_expr(mc, cond, depth + 1)?;
             if is_const_one(mc.f, t) && is_const_zero(mc.f, e) {
@@ -3624,9 +4064,14 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             dt,
             iblock: &iblock,
         };
-        let cert = certify_footprint(f, cctx, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes);
+        let cert = certify_footprint(f, cctx, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes)
+            .filter(|c| checks_available(f, &iblock, dt, header, &c.checks));
+        let mut subslice_checks = SmallVec::new();
         let (known_start_le_end, cert_kind) = match cert {
-            Some((known, ck)) => (known, Some(ck)),
+            Some(c) => {
+                subslice_checks = c.checks;
+                (c.ordered, Some(c.cert_kind))
+            }
             None => {
                 if iv_kind == IvKind::Pointer
                     && !ext_inits
@@ -3659,7 +4104,11 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         Some(end_val),
                         elem_bytes,
                     )
-                    .map(|(_, ck)| ck);
+                    .filter(|c| checks_available(f, &iblock, dt, header, &c.checks))
+                    .map(|c| {
+                        c.checks.iter().for_each(|&c| add_check(&mut subslice_checks, c));
+                        c.cert_kind
+                    });
                     if !uncond_b && cert_b.is_none() {
                         continue;
                     }
@@ -3841,6 +4290,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             acc_ty,
             comp_ptr,
             known_start_le_end,
+            subslice_checks,
             cert_kind,
             load_inst,
             load_ty,
@@ -3962,26 +4412,28 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         vec_load: vload_v,
         vec_load_b: vload_b_v,
         loc_from,
+        target,
     };
-    let mask_v = emit_pred_expr(f, ec, &plan.pred, !plan.count_on_true);
+    let mask_v = emit_pred_root(f, ec, &plan.pred, !plan.count_on_true);
+    let mask_shape = plan.vec_shape.as_int();
 
     let (raw_cnt, raw_ty) = if target.use_umax_i8x16 {
         // Apple Silicon / AArch64 NEON (Lean T18–T19): `Band(mask, splat(1))` -> `VReduce::Iadd` (`addv`/`addp`).
-        let lane_ty = plan.vec_shape.lane_ty();
+        let lane_ty = mask_shape.lane_ty();
         let (ci, cv) = make_const(f, lane_ty, 1).unwrap();
-        let (si, one_splat) = make1(f, InstData::Splat { shape: plan.vec_shape, arg: cv }, plan.vec_shape.vec_type());
+        let (si, one_splat) = make1(f, InstData::Splat { shape: mask_shape, arg: cv }, mask_shape.vec_type());
         f.copy_loc(loc_from, ci);
         f.copy_loc(loc_from, si);
         f.append_inst(vec_pre, ci);
         f.append_inst(vec_pre, si);
         let (bi, bv) = make1(
             f,
-            InstData::VBinary { op: BinaryOp::Band, shape: plan.vec_shape, args: [mask_v, one_splat] },
-            plan.vec_shape.vec_type(),
+            InstData::VBinary { op: BinaryOp::Band, shape: mask_shape, args: [mask_v, one_splat] },
+            mask_shape.vec_type(),
         );
         let (ri, rv) = make1(
             f,
-            InstData::VReduce { op: BinaryOp::Iadd, shape: plan.vec_shape, arg: bv },
+            InstData::VReduce { op: BinaryOp::Iadd, shape: mask_shape, arg: bv },
             lane_ty,
         );
         f.copy_loc(loc_from, bi);
@@ -3991,8 +4443,8 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         (rv, lane_ty)
     } else {
         // x86-64 (SSE/AVX2) & Wasm32 SIMD128 (Lean T17): `VBitmask` -> `Popcnt`.
-        let bm_ty = plan.vec_shape.bitmask_ty();
-        let (bi, bv) = make1(f, InstData::VBitmask { shape: plan.vec_shape, arg: mask_v }, bm_ty);
+        let bm_ty = mask_shape.bitmask_ty();
+        let (bi, bv) = make1(f, InstData::VBitmask { shape: mask_shape, arg: mask_v }, bm_ty);
         let (pi, pv) = make1(f, InstData::Unary { op: UnaryOp::Popcnt, arg: bv, ty: bm_ty }, bm_ty);
         f.copy_loc(loc_from, bi);
         f.copy_loc(loc_from, pi);
@@ -4119,6 +4571,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         f.append_inst(vec_pre, gi);
         pre_guard = Some(gv);
     }
+    pre_guard = emit_subslice_checks(f, vec_pre, &plan.subslice_checks, pre_guard, loc_from);
     let emit_index_nonwrap = |f: &mut Function, base: Value, pre_guard: &mut Option<Value>| {
         let max_ptr: u128 = if f.ptr_32 { u32::MAX as u128 } else { u64::MAX as u128 };
         let (mi, mv) = make_const(f, ptr_ty, max_ptr).unwrap();
@@ -5992,6 +6445,408 @@ block3:
             !run_count_target(bad_uext_count, true, false, true, false).1,
             "count uext(load_i8) is NOT guaranteed 0/1 and must be rejected"
         );
+    }
+
+    #[test]
+    fn wave32_float_search_with_nan_neg_zero_and_inverted_predicates() {
+        let eval_typed_slice = |m: &Module, fid: FuncId, buf: &[u8], elem_bytes: usize| -> u64 {
+            let mut it = forge_interp::Interpreter::new(m);
+            let p = it.mem.malloc(buf.len().max(1) as u64).unwrap();
+            if !buf.is_empty() {
+                it.mem.slice_mut(p, buf.len() as u64).unwrap().copy_from_slice(buf);
+            }
+            let args = vec![forge_interp::Val::u64(p), forge_interp::Val::u64((buf.len() / elem_bytes) as u64)];
+            it.call(fid, &args).unwrap()[0].as_u64()
+        };
+        // 1. F32 inverted `!(x < 0.0)` search (`all(|&x| x < 0.0)` early-exits when `!(x < 0.0)`):
+        //    NaN MUST trigger early exit (`!(NaN < 0.0) == true`), whereas naive `fcmp ge` would miss NaN!
+        let f32_all_lt = r#"
+func @f(i64, i64) -> i64 export {
+  ro_slices 0 1 4
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 2
+  fzero = fconst.f32 0x0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, len
+  brif go, block2, block4
+block2:
+  off = ishl i, sh
+  p = iadd ptr, off
+  x = load.f32 notrap p
+  lt = fcmp lt x, fzero
+  i2 = iadd i, one
+  brif lt, block1(i2), block3
+block3:
+  return i
+block4:
+  return len
+}
+"#;
+        // Test across x86-64 SSE, x86-64 AVX2, AArch64 NEON, and Wasm32 SIMD128!
+        for (name, x86, a64, avx2, wasm) in [
+            ("sse", true, false, false, false),
+            ("avx2", true, false, true, false),
+            ("aarch64", false, true, false, false),
+            ("wasm", false, false, false, true),
+        ] {
+            let src = if wasm {
+                format!("ptr32\n{}", f32_all_lt.replace("i64", "i32"))
+            } else {
+                f32_all_lt.to_string()
+            };
+            let orig = parse_module(&src).unwrap();
+            let fid = orig.decls.func_by_name("f").unwrap();
+            let (opt, ch) = run_target(&src, x86, a64, avx2, wasm);
+            assert!(ch, "{name}: F32 inverted lt search must vectorize");
+            let ir = dump(&opt);
+            assert!(ir.contains("vfcmp.f32x"), "{name}: expected vfcmp.f32x:\n{ir}");
+            assert!(ir.contains("vbxor.i32x"), "{name}: inverted lt must use XOR all-ones for NaN safety:\n{ir}");
+            if !wasm {
+                // Build F32 slice: all negative, with NaN at pos 19, -0.0 at pos 5.
+                let mut vals: Vec<f32> = (0..40).map(|k| -1.0 - (k as f32)).collect();
+                let to_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
+                // All negative: not found (returns 40).
+                assert_eq!(eval_typed_slice(&opt, fid, &to_bytes(&vals), 4), 40);
+                // NaN at index 19: `!(NaN < 0.0)` is TRUE -> MUST return 19!
+                vals[19] = f32::NAN;
+                let got_nan = eval_typed_slice(&opt, fid, &to_bytes(&vals), 4);
+                let exp_nan = eval_typed_slice(&orig, fid, &to_bytes(&vals), 4);
+                assert_eq!(got_nan, 19, "{name}: NaN must match !(x < 0.0)");
+                assert_eq!(got_nan, exp_nan);
+                // `-0.0 < 0.0` is FALSE -> `!(-0.0 < 0.0)` is TRUE -> MUST return 5!
+                vals[5] = -0.0f32;
+                assert_eq!(eval_typed_slice(&opt, fid, &to_bytes(&vals), 4), 5);
+                assert_eq!(
+                    eval_typed_slice(&opt, fid, &to_bytes(&vals), 4),
+                    eval_typed_slice(&orig, fid, &to_bytes(&vals), 4)
+                );
+            }
+        }
+
+        // 2. F64 `eq 0.0` search (`-0.0 == 0.0` MUST match, `NaN == 0.0` MUST NOT match) + Wasm32 rejects `uno`.
+        let f64_eq = r#"
+func @f(i64, i64) -> i64 export {
+  ro_slices 0 1 8
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 3
+  fzero = fconst.f64 0x0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, len
+  brif go, block2, block4
+block2:
+  off = ishl i, sh
+  p = iadd ptr, off
+  x = load.f64 notrap p
+  eq = fcmp eq x, fzero
+  i2 = iadd i, one
+  brif eq, block3, block1(i2)
+block3:
+  return i
+block4:
+  return len
+}
+"#;
+        let orig64 = parse_module(f64_eq).unwrap();
+        let fid64 = orig64.decls.func_by_name("f").unwrap();
+        let (opt64, ch64) = run_target(f64_eq, true, false, true, false);
+        assert!(ch64, "F64 AVX2 search must vectorize");
+        assert!(dump(&opt64).contains("vfcmp.f64x4 eq"));
+        let mut vals64 = [1.5f64; 20];
+        vals64[7] = f64::NAN;
+        vals64[13] = -0.0f64;
+        let bytes64: Vec<u8> = vals64.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(eval_typed_slice(&opt64, fid64, &bytes64, 8), 13);
+        assert_eq!(eval_typed_slice(&opt64, fid64, &bytes64, 8), eval_typed_slice(&orig64, fid64, &bytes64, 8));
+
+        // Negative: Wasm32 MUST reject `fcmp uno` / `fcmp ord`, while x86-64 accepts it!
+        let f64_uno_wasm = format!(
+            "ptr32\n{}",
+            f64_eq.replace("i64", "i32").replace("fcmp eq", "fcmp uno")
+        );
+        assert!(!run_target(&f64_uno_wasm, false, false, false, true).1, "wasm32 must reject fcmp uno");
+        let f64_uno_x86 = f64_eq.replace("fcmp eq", "fcmp uno");
+        assert!(run_target(&f64_uno_x86, true, false, true, false).1, "x86-64 AVX2 accepts fcmp uno");
+    }
+
+    #[test]
+    fn wave32_subslice_forward_and_reverse_search() {
+        // 1. Forward pointer subslice `&s[k..]`: `p_init = ptr + k`, `end = ptr + len`.
+        let fwd_ptr_sub = r#"
+func @f(i64, i64, i64, i8) -> i64 export {
+  ro_slices 0 1 1
+block0(ptr: i64, len: i64, k: i64, needle: i8):
+  p0 = iadd ptr, k
+  end = iadd ptr, len
+  one = iconst.i64 1
+  jump block1(p0)
+block1(p: i64):
+  go = icmp ult p, end
+  brif go, block2, block4
+block2:
+  x = load.i8 notrap p
+  hit = icmp eq x, needle
+  p2 = iadd p, one
+  brif hit, block3, block1(p2)
+block3:
+  off = isub p, ptr
+  return off
+block4:
+  return len
+}
+"#;
+        let orig_fp = parse_module(fwd_ptr_sub).unwrap();
+        let fid_fp = orig_fp.decls.func_by_name("f").unwrap();
+        let (opt_fp, ch_fp) = run_target(fwd_ptr_sub, true, false, true, false);
+        assert!(ch_fp, "forward pointer subslice `&s[k..]` must vectorize");
+        let mut buf = vec![b'a'; 80];
+        buf[2] = b'Z';
+        buf[55] = b'Z';
+        // `k = 5` skips buf[2] and finds buf[55]!
+        for k in [0i64, 3, 5, 40, 55, 56, 79, 80, 90] {
+            let got = eval_slice_u64(&opt_fp, fid_fp, &buf, &[forge_interp::Val::i64(k), forge_interp::Val::i8(b'Z' as i8)]);
+            let exp = eval_slice_u64(&orig_fp, fid_fp, &buf, &[forge_interp::Val::i64(k), forge_interp::Val::i8(b'Z' as i8)]);
+            assert_eq!(got, exp, "fwd ptr subslice k={k}");
+        }
+
+        // 2. Forward index subslice `&s[k..]`: `base = ptr + k`, `sub_len = len - k`.
+        let fwd_idx_sub = r#"
+func @f(i64, i64, i64, i8) -> i64 export {
+  ro_slices 0 1 1
+block0(ptr: i64, len: i64, k: i64, needle: i8):
+  base = iadd ptr, k
+  sub_len = isub len, k
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, sub_len
+  brif go, block2, block4
+block2:
+  p = iadd base, i
+  x = load.i8 notrap p
+  hit = icmp eq x, needle
+  i2 = iadd i, one
+  brif hit, block3, block1(i2)
+block3:
+  return i
+block4:
+  return sub_len
+}
+"#;
+        let orig_fi = parse_module(fwd_idx_sub).unwrap();
+        let fid_fi = orig_fi.decls.func_by_name("f").unwrap();
+        let (opt_fi, ch_fi) = run_target(fwd_idx_sub, true, false, true, false);
+        assert!(ch_fi, "forward index subslice `&s[k..]` must vectorize");
+        for k in [0i64, 3, 10, 55, 56, 80] {
+            let got = eval_slice_u64(&opt_fi, fid_fi, &buf, &[forge_interp::Val::i64(k), forge_interp::Val::i8(b'Z' as i8)]);
+            let exp = eval_slice_u64(&orig_fi, fid_fi, &buf, &[forge_interp::Val::i64(k), forge_interp::Val::i8(b'Z' as i8)]);
+            assert_eq!(got, exp, "fwd idx subslice k={k}");
+        }
+
+        // 3. Reverse pointer subslice `&s[k..]` (`lo = ptr + k`, `init = ptr + len`).
+        let rev_ptr_sub = r#"
+func @f(i64, i64, i64, i8) -> i64 export {
+  ro_slices 0 1 1
+block0(ptr: i64, len: i64, k: i64, needle: i8):
+  lo = iadd ptr, k
+  hi = iadd ptr, len
+  one = iconst.i64 1
+  jump block1(hi)
+block1(p: i64):
+  go = icmp ugt p, lo
+  brif go, block2, block4
+block2:
+  p2 = isub p, one
+  x = load.i8 notrap p2
+  hit = icmp eq x, needle
+  brif hit, block3, block1(p2)
+block3:
+  off = isub p2, ptr
+  return off
+block4:
+  return len
+}
+"#;
+        let orig_rp = parse_module(rev_ptr_sub).unwrap();
+        let fid_rp = orig_rp.decls.func_by_name("f").unwrap();
+        let (opt_rp, ch_rp) = run_target(rev_ptr_sub, true, false, true, false);
+        assert!(ch_rp, "reverse pointer subslice `&s[k..]` must vectorize");
+        for k in [0i64, 3, 10, 55, 56, 80] {
+            let got = eval_slice_u64(&opt_rp, fid_rp, &buf, &[forge_interp::Val::i64(k), forge_interp::Val::i8(b'Z' as i8)]);
+            let exp = eval_slice_u64(&orig_rp, fid_rp, &buf, &[forge_interp::Val::i64(k), forge_interp::Val::i8(b'Z' as i8)]);
+            assert_eq!(got, exp, "rev ptr subslice k={k}");
+        }
+    }
+
+    #[test]
+    fn wave32_vpshufb_two_nibble_lut_whitespace_and_json_search_and_count() {
+        // 1. 4-delimiter ASCII whitespace count (`' ' | '\t' | '\n' | '\r'`).
+        let ws_count = r#"
+func @f(i64, i64) -> i64 export {
+  ro_slices 0 1 1
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  c_sp = iconst.i8 32
+  c_tb = iconst.i8 9
+  c_nl = iconst.i8 10
+  c_cr = iconst.i8 13
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, len
+  brif go, block2, block3
+block2:
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  m1 = icmp eq b, c_sp
+  m2 = icmp eq b, c_tb
+  m3 = icmp eq b, c_nl
+  m4 = icmp eq b, c_cr
+  o1 = bor m1, m2
+  o2 = bor m3, m4
+  hit = bor o1, o2
+  acc_inc = iadd acc, one
+  acc2 = select hit, acc_inc, acc
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        // 2. 6-delimiter JSON search (`' ' | '\t' | '\n' | '\r' | '"' | '\\'`), plus inverted `!is_ws` search.
+        let json_search = r#"
+func @f(i64, i64) -> i64 export {
+  ro_slices 0 1 1
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  c_sp = iconst.i8 32
+  c_tb = iconst.i8 9
+  c_nl = iconst.i8 10
+  c_cr = iconst.i8 13
+  c_qt = iconst.i8 34
+  c_bs = iconst.i8 92
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, len
+  brif go, block2, block4
+block2:
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  m1 = icmp eq b, c_sp
+  m2 = icmp eq b, c_tb
+  m3 = icmp eq b, c_nl
+  m4 = icmp eq b, c_cr
+  m5 = icmp eq b, c_qt
+  m6 = icmp eq b, c_bs
+  o1 = bor m1, m2
+  o2 = bor m3, m4
+  o3 = bor m5, m6
+  o12 = bor o1, o2
+  hit = bor o12, o3
+  i2 = iadd i, one
+  brif hit, block3, block1(i2)
+block3:
+  return i
+block4:
+  return len
+}
+"#;
+        let ws_skip_search = r#"
+func @f(i64, i64) -> i64 export {
+  ro_slices 0 1 1
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  c_sp = iconst.i8 32
+  c_tb = iconst.i8 9
+  c_nl = iconst.i8 10
+  c_cr = iconst.i8 13
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, len
+  brif go, block2, block4
+block2:
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  m1 = icmp eq b, c_sp
+  m2 = icmp eq b, c_tb
+  m3 = icmp eq b, c_nl
+  m4 = icmp eq b, c_cr
+  o1 = bor m1, m2
+  o2 = bor m3, m4
+  is_ws = bor o1, o2
+  i2 = iadd i, one
+  brif is_ws, block1(i2), block3
+block3:
+  return i
+block4:
+  return len
+}
+"#;
+
+        // Exhaustive 256-byte buffer (every possible byte 0x00..=0xFF) + non-aligned length 271!
+        let mut all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        all_bytes.extend_from_slice(b"hello\t\n\r \"world");
+
+        let orig_wc = parse_module(ws_count).unwrap();
+        let fid_wc = orig_wc.decls.func_by_name("f").unwrap();
+        let orig_js = parse_module(json_search).unwrap();
+        let fid_js = orig_js.decls.func_by_name("f").unwrap();
+        let orig_ws = parse_module(ws_skip_search).unwrap();
+        let fid_ws = orig_ws.decls.func_by_name("f").unwrap();
+
+        for (name, x86, a64, avx2, expect_swizzle) in [
+            ("sse_i8x16", true, false, false, "vswizzle.i8x16"),
+            ("avx2_i8x32", true, false, true, "vswizzle.i8x32"),
+            ("aarch64_i8x16", false, true, false, "vswizzle.i8x16"),
+        ] {
+            // Count whitespace via 2-nibble LUT.
+            let (opt_wc, ch_wc) = run_count_target(ws_count, x86, a64, avx2, false);
+            assert!(ch_wc, "{name}: ws_count must vectorize");
+            let ir_wc = dump(&opt_wc);
+            assert!(ir_wc.contains(expect_swizzle), "{name}: expected {expect_swizzle} in ws_count:\n{ir_wc}");
+            assert_eq!(eval_slice_u64(&opt_wc, fid_wc, &all_bytes, &[]), eval_slice_u64(&orig_wc, fid_wc, &all_bytes, &[]));
+            assert_eq!(eval_slice_u64(&opt_wc, fid_wc, &all_bytes, &[]), 8);
+
+            // JSON 6-delim search via 2-nibble LUT.
+            let (opt_js, ch_js) = run_target(json_search, x86, a64, avx2, false);
+            assert!(ch_js, "{name}: json_search must vectorize");
+            let ir_js = dump(&opt_js);
+            assert!(ir_js.contains(expect_swizzle), "{name}: expected {expect_swizzle} in json_search:\n{ir_js}");
+            // Test every single byte value `b in 0..=255` at offset 37 (past 1 AVX2 chunk!).
+            let mut probe = vec![b'x'; 70];
+            for b in 0u8..=255u8 {
+                probe[37] = b;
+                let got = eval_slice_u64(&opt_js, fid_js, &probe, &[]);
+                let exp = eval_slice_u64(&orig_js, fid_js, &probe, &[]);
+                assert_eq!(got, exp, "{name}: json_search mismatch at byte 0x{b:02x}");
+            }
+
+            // Inverted `!is_ws` skip search via 2-nibble LUT (`VIcmp Eq` on `both == 0`).
+            let (opt_ws, ch_ws) = run_target(ws_skip_search, x86, a64, avx2, false);
+            assert!(ch_ws, "{name}: ws_skip_search must vectorize");
+            let ir_ws = dump(&opt_ws);
+            assert!(ir_ws.contains(expect_swizzle), "{name}: expected {expect_swizzle} in ws_skip_search:\n{ir_ws}");
+            let mut ws_buf: Vec<u8> = b" \t\n\r".iter().copied().cycle().take(70).collect();
+            assert_eq!(eval_slice_u64(&opt_ws, fid_ws, &ws_buf, &[]), 70);
+            ws_buf[41] = b'Q';
+            assert_eq!(eval_slice_u64(&opt_ws, fid_ws, &ws_buf, &[]), 41);
+            assert_eq!(eval_slice_u64(&opt_ws, fid_ws, &ws_buf, &[]), eval_slice_u64(&orig_ws, fid_ws, &ws_buf, &[]));
+        }
+
+        // Wasm32 SIMD128: MUST vectorize WITHOUT `vushr.i8x16` / `vswizzle` (falls back to `vicmp`+`vbor`).
+        let ws_count_wasm = format!("ptr32\n{}", ws_count.replace("i64", "i32"));
+        let (opt_wasm, ch_wasm) = run_count_target(&ws_count_wasm, false, false, false, true);
+        assert!(ch_wasm, "wasm32 ws_count must vectorize via standard vicmp+vbor");
+        let ir_wasm = dump(&opt_wasm);
+        assert!(!ir_wasm.contains("vushr.i8x16"), "wasm32 must not emit vushr.i8x16:\n{ir_wasm}");
     }
 
     #[test]
