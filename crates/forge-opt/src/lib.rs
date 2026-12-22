@@ -965,9 +965,13 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     }
     let idx = pass_index(name);
     let step = opts.steps[idx];
+    // A pass that runs this one may have changed the control flow already.
+    util::pipe_fast_mark_cfg_dirty();
     util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
     let changed = run_pass_at(idx, func, cx, opts, true, cx.decls.unwind, cx.decls.unwind);
-    util::pipe_fast_after_pass(func, changed, step.cfg_preserving, step.is_compact);
+    util::pipe_fast_after_pass(func, name, changed, step.cfg_preserving, step.is_compact);
+    // And it may change it again before it asks for the analyses.
+    util::pipe_fast_mark_cfg_dirty();
     changed
 }
 
@@ -1480,7 +1484,7 @@ fn run_pipeline(
         check_incoming_invoke_tails = false;
         util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
         let pass_changed = run_pass_at(idx, func, cx, opts, run_body, force_invoke, may_have_invoke);
-        util::pipe_fast_after_pass(func, pass_changed, step.cfg_preserving, step.is_compact);
+        util::pipe_fast_after_pass(func, PASSES[idx].name, pass_changed, step.cfg_preserving, step.is_compact);
         if pass_changed {
             if step.is_compact {
                 // Compacting only renumbers live arenas and drops dead entries;

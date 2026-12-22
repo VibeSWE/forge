@@ -1081,7 +1081,7 @@ pub(crate) fn pipe_fast_before_pass(cfg_preserving: bool, cfg_read_first: bool) 
 }
 
 #[inline]
-pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: bool, is_compact: bool) {
+pub(crate) fn pipe_fast_after_pass(f: &Function, pass_name: &str, changed: bool, cfg_preserving: bool, is_compact: bool) {
     let _ = PIPE_FAST.try_with(|c| {
         let (ptr, cached, fast, _, res) = c.get();
         if ptr == f as *const Function as usize {
@@ -1096,6 +1096,17 @@ pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: 
             };
             let next_res = res || is_compact;
             c.set((ptr, next_cached, next_fast, false, next_res));
+            if next_cached && (cfg!(debug_assertions) || crate::options().verify_each) {
+                ANALYSES.with(|a| {
+                    if let Some(a) = &*a.borrow() {
+                        assert!(
+                            a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f),
+                            "forge-opt: pass `{pass_name}` (cfg_preserving={cfg_preserving}, changed={changed}) changed the control flow without marking it dirty in {}",
+                            f.name,
+                        );
+                    }
+                });
+            }
         }
     });
 }
@@ -1827,6 +1838,65 @@ mod tests {
     use crate::{OptLevel, PassCtx, Requirement};
     use forge_ir::parse::parse_module;
     use forge_ir::verify::{verify_function, verify_module};
+
+    const LOOP: &str = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2)
+block1(v3: i64):
+  v4 = iadd v3, v1
+  v5 = icmp ult v4, v0
+  brif v5, block1(v4), block2
+block2:
+  v6 = select v5, v4, v0
+  return v6
+}
+"#;
+
+    /// Makes `block1` leave its loop, as a pass that changes the control flow might.
+    fn leave_loop(f: &mut Function) {
+        let (b1, b2) = (f.layout[1], f.layout[2]);
+        let t = f.terminator(b1).unwrap();
+        *f.inst_mut(t) = InstData::Jump { dest: BlockCall { block: b2, args: ValueList::EMPTY } };
+    }
+
+    /// `ifconv` and others run passes themselves. Neither an edge they changed
+    /// before nor one they change after may be missing from the analyses.
+    #[test]
+    fn a_pass_run_by_a_pass_does_not_vouch_for_the_control_flow() {
+        for before in [true, false] {
+            let mut m = parse_module(LOOP).unwrap();
+            let decls = m.decls.clone();
+            let cx = PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+            let f = m.bodies[0].as_mut().unwrap();
+            let _guard = pipe_fast_enter(f, false);
+            assert_eq!(analyses_loops(f).li().loops.len(), 1);
+            pipe_fast_before_pass(false, false);
+            if before {
+                leave_loop(f);
+                assert!(!crate::run_pass("dce", f, &cx));
+            } else {
+                assert!(!crate::run_pass("licm", f, &cx));
+                leave_loop(f);
+            }
+            let ana = analyses_loops(f);
+            assert_eq!(ana.cfg.succs(f.layout[1]), [f.layout[2]], "changed before: {before}");
+            assert!(ana.li().loops.is_empty(), "changed before: {before}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "pass `quiet` (cfg_preserving=true, changed=true) changed the control flow without marking it dirty")]
+    fn a_pass_that_hides_a_changed_edge_is_reported() {
+        let mut m = parse_module(LOOP).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let _guard = pipe_fast_enter(f, false);
+        let _ = analyses(f);
+        pipe_fast_before_pass(true, false);
+        leave_loop(f);
+        pipe_fast_after_pass(f, "quiet", true, true, false);
+    }
 
     const SHAPES: &str = r#"
 func @single(i8, i64, i64) -> i64 export {
