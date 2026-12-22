@@ -35,6 +35,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // the result against zero. Kept apart from `sites`, so their number does
     // not move the cap of the ordering sites below.
     let mut eq_sites = Vec::new();
+    // Not in a `no_builtins` crate ([`ModuleDecls::no_builtins`]): it may be
+    // the one that defines `memcmp`, and its compares stay as it wrote them.
+    // (The ladder makes no call of its own; this only leaves such code alone.)
+    let allow_eq = allow_short && !cx.decls.no_builtins;
     for (b, i) in f.layout_insts() {
         let InstData::Call { callee, args } = *f.inst(i) else { continue };
         let d = &cx.decls.funcs[callee.index()];
@@ -49,7 +53,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         {
             if min_length(f, len) {
                 sites.push((b, i, [a, rhs, len]));
-            } else if allow_short {
+            } else if allow_eq {
                 eq_sites.push((b, i, [a, rhs, len]));
             }
         }
@@ -695,7 +699,7 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::parse::parse_module;
-    use forge_ir::print::function_to_string;
+    use forge_ir::print::{function_to_string, module_to_string};
     use forge_ir::verify::{verify_function, verify_module};
 
     fn parse(src: &str) -> Module {
@@ -1231,6 +1235,19 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
             }
             assert!(hits >= KEYS.len(), "{name}: some searches succeed");
         }
+    }
+
+    /// `no_builtins` ([`ModuleDecls::no_builtins`]): the same searches keep
+    /// their calls.
+    #[test]
+    fn eq_ladder_stays_out_of_no_builtins_crates() {
+        let src = search_module();
+        assert!(apply_at(&mut parse(&src), crate::OptLevel::O3));
+        let mut m = parse(&format!("no_builtins\n{src}"));
+        assert!(m.decls.no_builtins);
+        let before = module_to_string(&m);
+        assert!(!apply_at(&mut m, crate::OptLevel::O3));
+        assert_eq!(module_to_string(&m), before);
     }
 
     /// The side of [`SearchLoops::fixed_side`] that keeps the call: nothing
