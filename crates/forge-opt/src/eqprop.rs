@@ -367,6 +367,7 @@ fn nowrap_add_bound_once(f: &mut Function) -> bool {
         if iblock[c2_inst.index()] == chk {
             f.blocks[chk.index()].insts.retain(|&i| i != c2_inst);
         }
+        crate::util::pipe_fast_mark_cfg_dirty();
         return true;
     }
     false
@@ -929,6 +930,12 @@ fn ule_rel_run(f: &mut Function) -> bool {
                             }
                             let mut cand_us: SmallVec<[Value; 8]> = SmallVec::new();
                             let a0 = edge_list[0].1[pi];
+                            // Note: because `acyclic` guarantees every pred `p` has
+                            // `rpo[p] < rpo[b]`, any SSA value live at `p0` already has
+                            // `rpo[def] <= rpo[p0] < rpo[b]` (so `def != b` is implied);
+                            // `val_strictly_dominates_block` keeps the invariant explicit
+                            // while `dt.dominates(def, b)` rejects pred-local values that
+                            // do not dominate `b`.
                             if val_strictly_dominates_block(f, dt, &iblock, a0, b) {
                                 cand_us.push(a0);
                             }

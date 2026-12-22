@@ -1081,7 +1081,13 @@ pub(crate) fn pipe_fast_before_pass(cfg_preserving: bool, cfg_read_first: bool) 
 }
 
 #[inline]
-pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: bool, is_compact: bool) {
+pub(crate) fn pipe_fast_after_pass(
+    f: &Function,
+    pass_name: &str,
+    changed: bool,
+    cfg_preserving: bool,
+    is_compact: bool,
+) {
     let _ = PIPE_FAST.try_with(|c| {
         let (ptr, cached, fast, _, res) = c.get();
         if ptr == f as *const Function as usize {
@@ -1096,6 +1102,17 @@ pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: 
             };
             let next_res = res || is_compact;
             c.set((ptr, next_cached, next_fast, false, next_res));
+            if (cfg!(debug_assertions) || crate::options().verify_each) && next_cached {
+                ANALYSES.with(|a| {
+                    if let Some(a) = &*a.borrow() {
+                        assert!(
+                            a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f),
+                            "forge-opt: pass `{pass_name}` (cfg_preserving={cfg_preserving}, changed={changed}) mutated CFG without marking it dirty in {}",
+                            f.name,
+                        );
+                    }
+                });
+            }
         }
     });
 }
