@@ -300,6 +300,49 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
         };
         g.insts.push(d);
     }
+    if !f.ro_slice_loads.is_empty() {
+        let mut g_iblock = vec![Block::INVALID; g.insts.len()];
+        for (bi, blk) in blocks.iter().enumerate() {
+            let blk_id = Block::new(bi);
+            for &i in &blk.insts {
+                g_iblock[i.index()] = blk_id;
+            }
+        }
+        for &(p, l, elem) in &f.ro_slice_loads {
+            // At least one tagged load must remain unaliased so cross-block GVN
+            // cannot re-anchor both values to earlier untyped loads in another block
+            // (Lean `TwoStreamMismatchVec.cross_block_gvn_unsound_counterexample`).
+            let p_unaliased = !matches!(f.values[p.index()].def, ValueDef::Alias(_));
+            let l_unaliased = !matches!(f.values[l.index()].def, ValueDef::Alias(_));
+            if !p_unaliased && !l_unaliased {
+                continue;
+            }
+            let rp = f.resolve(p);
+            let rl = f.resolve(l);
+            if rp != rl
+                && let ValueDef::Result(ip, 0) = f.values[rp.index()].def
+                && let ValueDef::Result(il, 0) = f.values[rl.index()].def
+                && matches!(f.insts[ip.index()], InstData::Load { .. })
+                && matches!(f.insts[il.index()], InstData::Load { .. })
+            {
+                let np = sc.vmap[rp.index()];
+                let nl = sc.vmap[rl.index()];
+                if np.is_valid()
+                    && nl.is_valid()
+                    && np != nl
+                    && let ValueDef::Result(nip, 0) = g.values[np.index()].def
+                    && let ValueDef::Result(nil, 0) = g.values[nl.index()].def
+                    && {
+                        let bp = g_iblock[nip.index()];
+                        bp.is_valid() && bp == g_iblock[nil.index()]
+                    }
+                    && !g.ro_slice_loads.contains(&(np, nl, elem))
+                {
+                    g.ro_slice_loads.push((np, nl, elem));
+                }
+            }
+        }
+    }
     if sc.bmap.capacity() <= 1 << 16 && sc.vmap.capacity() <= 1 << 16 && sc.smap.capacity() <= 1 << 16 && sc.sigmap.capacity() <= 1 << 16 {
         let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }

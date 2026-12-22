@@ -632,6 +632,40 @@ fn is_switch_default_range_test(
     map.get(&h).is_some_and(|vals| vals.contains(&tested))
 }
 
+/// Whether flattening into `join` would turn a branch into `select(cond, c0, c1)`
+/// for a parameter that is immediately switched on in `join` (or a single-pred
+/// successor of `join`), duplicating the test without removing the branch.
+fn is_tag_switched_join(f: &Function, join: Block, npreds: &[u32], targs: &[Value], eargs: &[Value]) -> bool {
+    let jparams = f.block_params(join);
+    if jparams.is_empty() {
+        return false;
+    }
+    let Some(jterm) = f.terminator(join) else { return false };
+    let sw_arg = match *f.inst(jterm) {
+        InstData::Switch { arg, .. } => Some(f.resolve(arg)),
+        InstData::Brif { then_dest, else_dest, .. } => {
+            [then_dest.block, else_dest.block].into_iter().find_map(|sb| {
+                if sb != join && npreds[sb.index()] == 1 {
+                    f.terminator(sb).and_then(|st| match *f.inst(st) {
+                        InstData::Switch { arg, .. } => Some(f.resolve(arg)),
+                        _ => None,
+                    })
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    let Some(sw_arg) = sw_arg else { return false };
+    let Some(k) = jparams.iter().position(|&p| f.resolve(p) == sw_arg) else { return false };
+    let (Some(&ta), Some(&ea)) = (targs.get(k), eargs.get(k)) else { return false };
+    match (iconst_of(f, ta), iconst_of(f, ea)) {
+        (Some((_, ca)), Some((_, cb))) => ca != cb,
+        _ => false,
+    }
+}
+
 /// Only for the vectorizer's private copy. Spend the full diamond budget
 /// on a pure integer arm, and discard the copy if the loop stays scalar.
 pub(crate) fn trial_reduction(f: &mut Function, head: Block) -> bool {
@@ -816,6 +850,9 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             Some((s, ej, _)) => subst(f, s, else_dest.args, ej.args),
             None => f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect(),
         };
+        if is_tag_switched_join(f, join, &npreds, &targs_preview, &eargs_preview) {
+            continue;
+        }
         let is_float = is_float_diamond(f, cond, &targs_preview, &eargs_preview);
         if float_loop_only && !is_float {
             continue;
@@ -1941,6 +1978,38 @@ block6(out: i64):
         assert!(
             !ifconv(m2.bodies[0].as_mut().unwrap()),
             "in-loop switch-default range check must not speculate its saturating_add arm"
+        );
+    }
+
+    #[test]
+    fn tag_switched_join_triangle_is_not_if_converted() {
+        let src = r#"
+func @take_while_step(i64, i64, i8, i8) -> i64 export {
+block0(count: i64, rem: i64, a: i8, b: i8):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  eq = icmp eq a, b
+  brif eq, block1, block2(one, count)
+block1:
+  c1 = iadd count, one
+  jump block2(zero, c1)
+block2(tag: i64, nc: i64):
+  brif rem, block3, block5(nc)
+block3:
+  switch tag, block4 [0: block5(nc), 1: block6(nc)]
+block4: cold
+  trap 1
+block5(r: i64):
+  return r
+block6(r2: i64):
+  z = iadd r2, one
+  return z
+}"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(
+            !ifconv(m.bodies[0].as_mut().unwrap()),
+            "triangle feeding a switch-dispatched tag must stay a branch"
         );
     }
 }

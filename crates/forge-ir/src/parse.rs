@@ -1039,6 +1039,17 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             cur = Some(b);
             continue;
         }
+        if first == "ro_slice_loads" && cur.is_some() {
+            while !p.at_eol() {
+                let pn = p.ident()?;
+                let ln = p.ident()?;
+                let elem: u32 = p.integer("ro_slice_loads element size")?;
+                let pv = cx.use_val(&mut f, pn);
+                let lv = cx.use_val(&mut f, ln);
+                f.ro_slice_loads.push((pv, lv, elem));
+            }
+            continue;
+        }
         let Some(b) = cur else { return p.err("instruction outside of a block") };
         // results
         results.clear();
