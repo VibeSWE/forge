@@ -726,6 +726,17 @@ fn chain_hoist_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_CHAIN_HOIST").is_none())
 }
 
+/// `FORGE_NO_RELOAD_AFTER_CALL=1` turns off
+/// [`RegAllocator::reload_after_call`].
+fn reload_after_call_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if tests::RAC_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_AFTER_CALL").is_none())
+}
+
 /// `FORGE_NO_CALL_EDGE_HOIST=1`: in [`hoist_partial_reloads`], an empty
 /// edge block on the way back from a call does not take reloads.
 fn call_edge_hoist_enabled() -> bool {
@@ -2806,6 +2817,8 @@ struct InactiveEntry {
 #[derive(Default)]
 pub struct RegAllocator {
     inst_block: Vec<u32>,
+    /// Per block: it ends in an invoking call ([`after_invoking_call`]).
+    block_unwinds: Vec<bool>,
     pred_start: Vec<u32>,
     preds: Vec<u32>,
     block_mark: Vec<u32>,
@@ -3396,10 +3409,12 @@ impl RegAllocator {
 
         self.inst_block.clear();
         self.inst_block.resize(ni, 0);
+        self.block_unwinds.clear();
         for (b, bl) in f.blocks.iter().enumerate() {
             if bl.inst_start == bl.inst_end {
                 return Err(format!("block {b} is empty"));
             }
+            self.block_unwinds.push(after_invoking_call(f, b).is_some());
             for i in bl.inst_start..bl.inst_end {
                 self.inst_block[i as usize] = b as u32;
             }
@@ -4644,6 +4659,12 @@ impl RegAllocator {
                 self.stat_inactive += self.inactive.len() as u64;
             }
             let vreg = self.intervals[id as usize].vreg;
+            if !self.fast && self.has_loops && bank == RegClass::Int.bank() && reload_after_call_enabled() {
+                let regs: &[PReg] = if !self.takes_upper(vreg) { &lower } else { regs };
+                if self.reload_after_call(id, regs, env) {
+                    continue;
+                }
+            }
             // If `vreg` is already stored in its spill slot (or rematerializable)
             // and this split child extends past its last register use (e.g. a
             // spilled loop-carried switch value live-through subsequent arms),
@@ -4763,6 +4784,150 @@ impl RegAllocator {
             }
         }
         Ok(())
+    }
+
+    /// A piece that starts in a loop block at or before a call in that
+    /// block (the call, or the moves of its arguments, took its register),
+    /// that nothing reads in a register up to the call, and that lives on to
+    /// the end of the loop (the next turn reads the value before the call),
+    /// is reloaded right after the call into a register free from there to
+    /// the end of the loop: the way back from the call reloads it, not every
+    /// turn of the loop.
+    ///
+    /// Without this, the piece starts where the call's clobbers still cover
+    /// every caller-saved register: no register is free for it, it waits in
+    /// its slot to the end of the loop, and the back edge (the way every
+    /// turn takes, also those that do not call) reloads the value for the
+    /// piece in a register at the top of the loop. The values a loop keeps
+    /// for a rare call (a `memcmp` after a hash match, `RawVec::grow_one`
+    /// in a `push` loop) then go through memory on every turn.
+    ///
+    /// The piece is split right after the call `c`: its start up to `c + 2`
+    /// waits in the slot (no register read in it, and the call itself, where
+    /// the value is in no caller-saved register), `[c + 2, end of loop)`
+    /// takes a register that is free all the way
+    /// (it evicts nothing, and no call or fixed use of the register lies in
+    /// it), and what follows the loop is queued as before. Returns whether
+    /// it did; when no register is free, nothing changes.
+    ///
+    /// Why this is sound (`wave29_eq_short_eq_and_cold_spill_sinking.lean`,
+    /// `sink_refines`): the value was stored to its slot right after its
+    /// definition, which comes before the call on every way to it, and the
+    /// slot is not written again (SSA): the reload after the call reads the
+    /// value (`slot_holds`). The register is written by nothing else in the
+    /// piece (`reg_free`): every later read of it in the piece, and the
+    /// edge moves out of the piece, see the value. The call's block does not
+    /// end in an invoking call, so every edge out of it leaves after the
+    /// reload (`sink_refines_exc`). Which register, and whether to do it at
+    /// all, only decides the cost.
+    fn reload_after_call(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> bool {
+        let (s, e, vreg, class) = {
+            let it = &self.intervals[id as usize];
+            (it.start(), it.end(), it.vreg, it.class)
+        };
+        if s & 1 != 0 || class != RegClass::Int || self.is_remat(vreg) {
+            return false;
+        }
+        // The first standard call at or after `s` (its clobbers at `c + 1`),
+        // in the block of `s`; the reload goes into the gap right after it,
+        // in that block too.
+        let Some(c) = self.std_clobbers.get(self.std_clobbers.partition_point(|r| r.from <= s)).map(|r| r.from - 1) else {
+            return false;
+        };
+        let (i, b) = ((c / 2) as usize, self.inst_block[(s / 2) as usize]);
+        if self.inst_block[i] != b || i + 1 >= self.inst_block.len() || self.inst_block[i + 1] != b {
+            return false;
+        }
+        // Not in a block that ends in an invoking call: if the call is that
+        // one, the reload sits in the gap after it, which its unwind edge
+        // skips, while the edge moves take the register as holding the value
+        // on every edge out of the block (Lean: `unwind_skips_reload_breaks`;
+        // the guard is `noUnwind` in `sink_refines_exc`). The whole block is
+        // refused, an earlier call in it as well, which keeps the rule
+        // simple.
+        if self.block_unwinds[b as usize] {
+            return false;
+        }
+        let s = c;
+        let h = self.loop_inner[b as usize];
+        if h == NONE {
+            return false;
+        }
+        let hs = self.block_start[h as usize];
+        let le = self.block_start.get(self.loop_end[h as usize] as usize + 1).copied().unwrap_or(2 * self.inst_block.len() as u32);
+        let after = s + 2;
+        let cur = &self.intervals[id as usize];
+        // Nothing reads it in a register up to the call (Lean:
+        // `reg_use_before_reload_breaks`), it lives through the last position
+        // of the loop (around the back edge), and the loop reads it in a
+        // register before the call (on the next turn).
+        if cur.next_reg_use(&self.uses, cur.start()).is_some_and(|u| u < after) || after >= e.min(le) || !cur.covers(le - 1) {
+            return false;
+        }
+        let all = &self.uses[self.use_start[vreg as usize] as usize..self.use_start[vreg as usize + 1] as usize];
+        let k = all.partition_point(|&u| (u >> 1) < hs);
+        if !all[k..].iter().any(|&u| u & 1 != 0 && (u >> 1) < s) {
+            return false;
+        }
+        let mut rest: SmallVec<[Range; 4]> = SmallVec::new();
+        for r in &cur.ranges {
+            let (from, to) = (r.from.max(after), r.to.min(le));
+            if from < to {
+                rest.push(Range { from, to });
+            }
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        // Registers some allocated piece, call or fixed use takes in `rest`
+        // (Lean: `Free`; `reg_written_breaks`, `clobbered_breaks`).
+        let mut blocked = PRegSet::EMPTY;
+        if next_intersection(&self.std_clobbers, &rest, 0).is_some() {
+            blocked = blocked.union(self.std_clobber_mask);
+        }
+        for a in self.active.iter().map(|e| (e.id, e.reg)).chain(self.inactive.iter().map(|e| (e.id, e.reg))) {
+            if !blocked.contains(PReg(a.1)) && next_intersection(&self.intervals[a.0 as usize].ranges, &rest, 0).is_some() {
+                blocked.insert(PReg(a.1));
+            }
+        }
+        #[cfg(test)]
+        if tests::RAC_IGNORE_BLOCKED.with(std::cell::Cell::get) {
+            blocked = PRegSet::EMPTY;
+        }
+        let free = |r: PReg| {
+            regs.contains(&r)
+                && !blocked.contains(r)
+                && (!env.callee_saved.contains(r) || self.used_callee.contains(r))
+                && next_intersection(&self.fixed[r.index()], &rest, 0).is_none()
+        };
+        // The register the value has at the top of the loop, so the back
+        // edge moves nothing; else the first free one.
+        let last = self.last_reg[vreg as usize];
+        let Some(reg) = (last != NO_REG).then_some(PReg(last)).filter(|&r| free(r)).or_else(|| regs.iter().copied().find(|&r| free(r))) else {
+            return false;
+        };
+        // The start of the piece waits in the slot, which the spill store
+        // after the definition fills before the call (Lean: `slot_holds`,
+        // `slot_stale_breaks`).
+        self.slot_of(vreg, class);
+        let piece = self.split(id, after);
+        self.intervals[id as usize].spilled = true;
+        self.has_spills = true;
+        if piece == NONE {
+            return true;
+        }
+        if e > le {
+            let tail = self.split(piece, le);
+            if tail != NONE {
+                self.push_unhandled(tail);
+            }
+        }
+        self.assign(piece, reg, env);
+        // It starts after the current position: inactive until then.
+        let from = self.intervals[piece as usize].start();
+        self.inactive.push(InactiveEntry { id: piece, next_from: from, reg: reg.0 });
+        self.min_inactive_from = self.min_inactive_from.min(from);
+        true
     }
 
     #[inline]
