@@ -301,6 +301,13 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
         g.insts.push(d);
     }
     if !f.ro_slice_loads.is_empty() {
+        let mut g_iblock = vec![Block::INVALID; g.insts.len()];
+        for (bi, blk) in blocks.iter().enumerate() {
+            let blk_id = Block::new(bi);
+            for &i in &blk.insts {
+                g_iblock[i.index()] = blk_id;
+            }
+        }
         for &(p, l, elem) in &f.ro_slice_loads {
             // At least one tagged load must remain unaliased so cross-block GVN
             // cannot re-anchor both values to earlier untyped loads in another block
@@ -325,7 +332,10 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                     && np != nl
                     && let ValueDef::Result(nip, 0) = g.values[np.index()].def
                     && let ValueDef::Result(nil, 0) = g.values[nl.index()].def
-                    && blocks.iter().any(|blk| blk.insts.contains(&nip) && blk.insts.contains(&nil))
+                    && {
+                        let bp = g_iblock[nip.index()];
+                        bp.is_valid() && bp == g_iblock[nil.index()]
+                    }
                     && !g.ro_slice_loads.contains(&(np, nl, elem))
                 {
                     g.ro_slice_loads.push((np, nl, elem));
