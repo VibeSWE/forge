@@ -874,7 +874,7 @@ fn ule_rel_run(f: &mut Function) -> bool {
                 // every execution reaching `b` must traverse `ep -> b` on its last visit
                 // to `ep`, so loop-invariant branch guards on `ep -> b` hold throughout `b`
                 // (`UleRelProp.single_ext_entry_edge_fact_preserved`,
-                // `UleRelProp.ssa_gfp_sound_with_dom_and_entry_facts`).
+                // `UleRelProp.ssa_gfp_sound_prefix`).
                 let mut ext_preds: SmallVec<[Block; 2]> = SmallVec::new();
                 for &p in preds {
                     if dt.is_reachable(p) && !dt.dominates(b, p) {
