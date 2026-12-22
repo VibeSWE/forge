@@ -183,7 +183,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 // Soundness. The facts are "field `(off, ty)` of slot `ss` holds the
 // current value of SSA value `v`" at a program point, computed as the
 // greatest fixpoint over the edges found executable so far (an edge whose
-// condition evaluates to a constant under the facts is not executable):
+// condition evaluates to a constant under the facts is not executable; the
+// last round changes no block's facts, no edge and no load's value):
 // the usual SCCP argument makes every runtime path follow executable
 // edges, along which the facts hold. The slot address may only be used as
 // a load/store address (with constant offsets) or as a call argument, so
@@ -385,7 +386,7 @@ fn fold_slot_loads(f: &mut Function, cx: &PassCtx, ss: StackSlot) -> bool {
                 st.fields.retain(|x| x.2 != pv);
             }
             for &i in f.block_insts(b) {
-                grow_transfer(f, cx, ss, &derived_off, &mut st, &mut loadval, i);
+                round_changed |= grow_transfer(f, cx, ss, &derived_off, &mut st, &mut loadval, i);
             }
             // Successors reached under the facts.
             if let Some(t) = f.terminator(b) {
@@ -529,7 +530,9 @@ fn grow_eval(f: &Function, loadval: &FxHashMap<Inst, Option<Value>>, v: Value, d
     }
 }
 
-/// Effect of instruction `i` on the facts about slot `ss`.
+/// Effect of instruction `i` on the facts about slot `ss`. Returns whether the
+/// value `i` loads is another than at its last visit: branches and fresh
+/// addresses in blocks visited before this one may have used that one.
 fn grow_transfer(
     f: &Function,
     cx: &PassCtx,
@@ -538,12 +541,13 @@ fn grow_transfer(
     st: &mut SlotFacts,
     loadval: &mut FxHashMap<Inst, Option<Value>>,
     i: Inst,
-) {
+) -> bool {
+    let mut value_changed = false;
     match *f.inst(i) {
         InstData::Load { ty, flags, addr, offset } => {
             if let Some(o) = derived_off(f, addr) {
                 let known = (!flags.contains(MemFlags::VOLATILE)).then(|| st.get(o + offset as i64, ty)).flatten();
-                loadval.insert(i, known);
+                value_changed = loadval.insert(i, known) != Some(known);
             }
         }
         InstData::Store { flags, value, addr, offset } => {
@@ -587,6 +591,7 @@ fn grow_transfer(
     for r in f.inst_results(i) {
         st.fields.retain(|x| x.2 != r);
     }
+    value_changed
 }
 
 /// Whether `callee` is a promotable Rust allocator entry point; returns
@@ -2567,6 +2572,72 @@ block2:
 "#;
         let (_, changed) = with_fn(src, "l", fold_dead_grow);
         assert!(!changed, "a loop-carried field must not be forwarded");
+    }
+
+    /// In reverse postorder `block2` can come before `block1` (over the edge from
+    /// `block0` that is never taken) and `block1` before `block5`. The store of
+    /// `block5` then reaches the load of `block1` one round after `block2` used
+    /// the 5 that was loaded there before, and no block's facts change with it.
+    #[test]
+    fn grow_fold_sees_a_load_whose_value_changed_in_the_last_round() {
+        for order in 0..8 {
+            let swap = |bit: u32, a: &str, b: &str| if order >> bit & 1 == 0 { format!("{a}, {b}") } else { format!("{b}, {a}") };
+            let src = format!(
+                r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @grow_one(i64) import
+
+func @l(i64, i8, i8, i8) -> i64 export {{
+  ss0 = slot 24 align 8
+block0(v0: i64, v1: i8, v2: i8, v3: i8):
+  v4 = iconst.i64 8
+  v5 = call @__rust_alloc(v4, v4)
+  v6 = stack_addr ss0
+  v7 = iconst.i64 5
+  store v7, v6
+  store v7, v6+16
+  v8 = iconst.i8 {c0}
+  brif v8, {to1}
+block1:
+  v10 = load.i64 v6
+  store v7, v6
+  store v10, v6+8
+  brif v1, block2, block4
+block2:
+  v11 = load.i64 v6+8
+  v12 = icmp eq v11, v7
+  brif v12, block3, block6
+block3:
+  brif v2, {from3}
+block4:
+  v9 = iconst.i8 {c4}
+  brif v9, {to3}
+block5:
+  store v0, v6
+  brif v3, block1, block7
+block6:
+  v13 = iconst.i64 7
+  store v13, v6+16
+  jump block7
+block7:
+  v14 = load.i64 v6+16
+  call @grow_one(v6)
+  return v14
+}}
+"#,
+                c0 = 1 - (order & 1),
+                to1 = swap(0, "block1", "block2"),
+                from3 = swap(1, "block1", "block5"),
+                c4 = 1 - (order >> 2 & 1),
+                to3 = swap(2, "block3", "block5"),
+            );
+            let (m, _) = with_fn(&src, "l", fold_dead_grow);
+            let f = body_of(&m, "l");
+            let ret = f.layout_insts().map(|(_, i)| i).find(|&i| matches!(*f.inst(i), InstData::Return { .. })).unwrap();
+            let mut loaded = false;
+            f.for_each_arg(ret, |v| loaded = matches!(f.value_inst_data(v), Some(InstData::Load { offset: 16, .. })));
+            assert!(loaded, "order {order}: block1 loads v0 on its second trip, so block6 can run:\n{f}");
+        }
     }
 
     #[test]
