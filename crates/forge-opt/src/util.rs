@@ -1059,7 +1059,13 @@ pub(crate) struct PipeFastGuard((usize, bool, bool, bool, bool));
 
 impl Drop for PipeFastGuard {
     fn drop(&mut self) {
-        let _ = PIPE_FAST.try_with(|c| c.set(self.0));
+        // A nested `run_passes` (e.g. `heap2stack` running cleanup passes) may
+        // have mutated the CFG or replaced thread-local `ANALYSES`, so never
+        // restore `cached` / `fast` for the enclosing pipeline.
+        let mut prev = self.0;
+        prev.1 = false;
+        prev.2 = false;
+        let _ = PIPE_FAST.try_with(|c| c.set(prev));
     }
 }
 

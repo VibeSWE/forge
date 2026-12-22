@@ -2424,3 +2424,75 @@ block4:
         assert_eq!(ana.cfg.succs(b1), &[b4], "nested run_pass must not leave stale CFG cached");
     }
 }
+
+#[test]
+fn pipe_fast_guard_drop_invalidates_outer_cfg_cache_on_nested_run_passes() {
+    // Repro from pr34/r3/stale.fir: `cse` caches ANALYSES, then `heap2stack`
+    // invokes nested `run_passes` (which creates/drops an inner `PipeFastGuard`
+    // and modifies the CFG). On return from `heap2stack`, `PipeFastGuard::drop`
+    // must NOT restore `cached = true` / `fast = true` for the outer pipeline,
+    // or a subsequent pass (or `analyses_dom`) observes a stale CFG.
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @sink(i64) import
+func @f(i64, i64) -> i64 export {
+block0(i: i64, x: i64):
+  c64 = iconst.i64 64
+  c16 = iconst.i64 16
+  c8 = iconst.i64 8
+  c7 = iconst.i64 7
+  c3 = iconst.i64 3
+  outer = call @__rust_alloc(c16, c8)
+  brif outer, block1, block9
+block1:
+  inner = call @__rust_alloc(c64, c8)
+  brif inner, block2, block9
+block2:
+  store inner, outer
+  store x, outer+8
+  brif x, block3, block4
+block3:
+  call @sink(x)
+  jump block5
+block4:
+  call @sink(i)
+  jump block5
+block5:
+  p = load.i64 outer
+  store x, p
+  store i, p+8
+  store x, p+16
+  store i, p+24
+  store x, p+32
+  store i, p+40
+  store x, p+48
+  store i, p+56
+  j = band i, c7
+  o = ishl j, c3
+  q = iadd p, o
+  r = load.i64 q
+  call @__rust_dealloc(p, c64, c8)
+  call @__rust_dealloc(outer, c16, c8)
+  return r
+block9:
+  trap 1
+}
+"#;
+    let mut m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let id = m.decls.func_by_name("f").unwrap();
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+    let f = m.bodies[id.index()].as_mut().unwrap();
+    // Run `cse` then `heap2stack` then `dce` (a no-op/cfg_preserving pass)
+    // inside one `run_passes` pipeline, then assert `analyses_dom(f)` matches
+    // fresh `Cfg::compute(f)` (and does not panic under `FORGE_VERIFY_EACH_PASS=1`).
+    crate::run_passes(&["cse", "heap2stack", "cse"], f, &cx);
+    verify_module(&m).unwrap();
+    let f = m.body(id).unwrap();
+    let fresh = forge_ir::analysis::Cfg::compute(f);
+    let ana = crate::util::analyses_dom(f);
+    for &b in &f.layout {
+        assert_eq!(ana.cfg.succs(b), fresh.succs(b), "stale cached CFG at {b}");
+    }
+}
