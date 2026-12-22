@@ -578,7 +578,7 @@ pub(crate) fn for_each_pointer_fact<'tcx>(
 /// or `char`). Excludes `UnsafeCell`, `MaybeUninit`, ZSTs, raw slices, and
 /// arbitrary structs so speculative SIMD reads within `[ptr, ptr + len * elem)`
 /// are always in-bounds, initialized, and race-free.
-fn ro_slice_elem_bytes<'tcx>(tcx: TyCtxt<'tcx>, arg_ty: Ty<'tcx>) -> Option<u32> {
+pub(crate) fn ro_slice_elem_bytes<'tcx>(tcx: TyCtxt<'tcx>, arg_ty: Ty<'tcx>) -> Option<u32> {
     let ty::Ref(_, inner, rustc_middle::mir::Mutability::Not) = *arg_ty.kind() else {
         return None;
     };

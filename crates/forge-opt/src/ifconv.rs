@@ -416,7 +416,7 @@ fn side_block(
     if !all_pure
         && !body
             .iter()
-            .all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an))
+            .all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i) || covered_load(f, i, dest.block, &mut 0) || loaded_before_cached(f, i, h, an))
     {
         return None;
     }
@@ -450,8 +450,8 @@ fn within(off: i64, size: i64, base: i64, len: i64) -> bool {
 /// A load that may run early: the join block loads a range covering it
 /// before any side effect, so if it could fault the program faults anyway
 /// (e.g. `(a.0, a.1) < (b.0, b.1)` on slice elements that are then copied
-/// as a whole).
-fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
+/// as a whole). `work`: as in [`covered_access_at_join`].
+fn covered_load(f: &Function, i: Inst, join: Block, work: &mut usize) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
     if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
@@ -463,14 +463,15 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     if let Base::Slot(s) = base {
         return within(off, size, 0, f.slots[s.index()].size as i64);
     }
-    covered_access_at_join(f, base, off, size, join)
+    covered_access_at_join(f, base, off, size, join, work)
 }
 
 /// Whether the code from `join` on reads `size` bytes at `base + off` before
 /// any side effect. The jumps may lead back to a loop header: once a block
 /// defines the base again, its load is the next trip's and proves nothing here
 /// (Lean `Wave29CoveredLoad.covered_sound`, `old_check_counterexample`).
-fn covered_access_at_join(f: &Function, base: crate::alias::Base, off: i64, size: i64, join: Block) -> bool {
+/// Gives up once `work` is past [`MAX_COND_STORE_WORK`] ([`walk_within`]).
+fn covered_access_at_join(f: &Function, base: crate::alias::Base, off: i64, size: i64, join: Block, work: &mut usize) -> bool {
     use crate::alias::{Base, decompose};
     if matches!(base, Base::Unknown) {
         return false;
@@ -481,6 +482,9 @@ fn covered_access_at_join(f: &Function, base: crate::alias::Base, off: i64, size
     for _ in 0..4 {
         let insts = f.block_insts(blk);
         let Some((&last, body)) = insts.split_last() else { return false };
+        if !walk_within(work, insts.len()) {
+            return false;
+        }
         if let Base::Val(b) = base
             && (f.block_params(blk).contains(&b) || insts.iter().any(|&j| f.inst_results(j).any(|r| r == b)))
         {
@@ -681,6 +685,40 @@ fn is_switch_default_range_test(
         m
     });
     map.get(&h).is_some_and(|vals| vals.contains(&tested))
+}
+
+/// Whether flattening into `join` would turn a branch into `select(cond, c0, c1)`
+/// for a parameter that is immediately switched on in `join` (or a single-pred
+/// successor of `join`), duplicating the test without removing the branch.
+fn is_tag_switched_join(f: &Function, join: Block, npreds: &[u32], targs: &[Value], eargs: &[Value]) -> bool {
+    let jparams = f.block_params(join);
+    if jparams.is_empty() {
+        return false;
+    }
+    let Some(jterm) = f.terminator(join) else { return false };
+    let sw_arg = match *f.inst(jterm) {
+        InstData::Switch { arg, .. } => Some(f.resolve(arg)),
+        InstData::Brif { then_dest, else_dest, .. } => {
+            [then_dest.block, else_dest.block].into_iter().find_map(|sb| {
+                if sb != join && npreds[sb.index()] == 1 {
+                    f.terminator(sb).and_then(|st| match *f.inst(st) {
+                        InstData::Switch { arg, .. } => Some(f.resolve(arg)),
+                        _ => None,
+                    })
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    let Some(sw_arg) = sw_arg else { return false };
+    let Some(k) = jparams.iter().position(|&p| f.resolve(p) == sw_arg) else { return false };
+    let (Some(&ta), Some(&ea)) = (targs.get(k), eargs.get(k)) else { return false };
+    match (iconst_of(f, ta), iconst_of(f, ea)) {
+        (Some((_, ca)), Some((_, cb))) => ca != cb,
+        _ => false,
+    }
 }
 
 /// Only for the vectorizer's private copy. Spend the full diamond budget
@@ -895,6 +933,9 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             Some((s, ej, _)) => subst(f, s, else_dest.args, ej.args),
             None => f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect(),
         };
+        if is_tag_switched_join(f, join, &npreds, &targs_preview, &eargs_preview) {
+            continue;
+        }
         let is_float = is_float_diamond(f, cond, &targs_preview, &eargs_preview);
         if float_loop_only && !is_float {
             continue;
@@ -1524,7 +1565,7 @@ fn try_cond_store_ifconv(
         }
         let in_loop = is_in_loop(f, h, loop_blocks);
         let max_sel = if in_loop { MAX_LOOP_SELECTS } else { MAX_SELECTS };
-        if nsel > max_sel || needs_vector_select(f, &sargs, &jargs) {
+        if nsel > max_sel || needs_vector_select(f, &sargs, &jargs) || is_tag_switched_join(f, join, npreds, &sargs, &jargs) {
             continue;
         }
 
@@ -1562,7 +1603,7 @@ fn try_cond_store_ifconv(
                 deref_proven = true;
                 proven_notrap = true;
             } else if (facts.may_walk(f) && accessed_before_in(f, cfg, dt, base, off, size, h))
-                || covered_access_at_join(f, base, off, size, join)
+                || covered_access_at_join(f, base, off, size, join, &mut facts.work)
             {
                 deref_proven = true;
             }
@@ -1582,7 +1623,7 @@ fn try_cond_store_ifconv(
                 // Exact same address already proven dereferenceable at `h`!
                 side_old_load = Some(f.first_result(i));
             } else if !(dereferenceable_load(f, i)
-                || covered_load(f, i, join)
+                || covered_load(f, i, join, &mut facts.work)
                 || (facts.may_walk(f) && loaded_before_cached(f, i, h, an)))
             {
                 loads_ok = false;
@@ -3213,6 +3254,75 @@ block{side}:
         assert!(converts(&loads(4000)).is_none());
     }
 
+    /// What [`covered_access_at_join`] walks counts against the budget too:
+    /// the blocks up to the load, and nothing is covered once it is spent.
+    #[test]
+    fn the_walk_from_the_join_counts_against_the_budget() {
+        let src = "func @f(ptr, i32) -> i32 export {
+block0(p: ptr, k: i32):
+  a = iadd k, k
+  b = iadd a, k
+  jump block1
+block1:
+  c = iadd b, k
+  x = load.i32 p+8
+  jump block2
+block2:
+  d = iadd c, x
+  return d
+}
+";
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let (entry, base) = (Block::new(0), crate::alias::Base::Val(f.block_params(Block::new(0))[0]));
+        for (from, to, off, covered, walked) in
+            [(1, 0, 8, true, 3), (1, 0, 8, true, 3), (1, MAX_COND_STORE_WORK - 3, 8, true, 3), (1, MAX_COND_STORE_WORK - 2, 8, false, 3), (1, 0, 4, false, 5)]
+        {
+            let mut work = to;
+            assert_eq!(covered_access_at_join(f, base, off, 4, Block::new(from), &mut work), covered, "{to} {off}");
+            assert_eq!(work - to, walked, "{to} {off}");
+        }
+        // `p` is defined in the entry block, so from there nothing is covered.
+        assert!(!covered_access_at_join(f, base, 8, 4, entry, &mut 0));
+    }
+
+    /// A conditional store next to a tag the join switches on: as a select,
+    /// the tag would be tested twice (`is_tag_switched_join`).
+    #[test]
+    fn a_conditional_store_next_to_a_switched_tag_stays_a_branch() {
+        let src = |tag: &str| {
+            format!(
+                "func @f(ptr, i32, i32) -> i32 export {{
+  ss0 = slot 32 align 4
+block0(p: ptr, v: i32, k: i32):
+  a = stack_addr ss0
+  size = iconst.i64 32
+  memcpy a, p, size
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  c = icmp ult v, k
+  brif c, block1, block2({tag}, v)
+block1:
+  store v, a+8
+  jump block2(zero, k)
+block2(t: i64, u: i32):
+  r = load.i32 a+8
+  s = iadd r, u
+  switch t, block5 [0: block3, 1: block4]
+block3:
+  return s
+block4:
+  return r
+block5: cold
+  trap 1
+}}
+"
+            )
+        };
+        assert!(converts(&src("one")).is_none());
+        assert!(converts(&src("zero")).is_some(), "control: the tag is the same either way");
+    }
+
     /// As `the_next_trips_load_does_not_cover_a_side_load`, for a side block
     /// that also stores to a private slot.
     #[test]
@@ -3437,5 +3547,37 @@ block6:
                 "n={n}, seed={seed}"
             );
         }
+    }
+
+    #[test]
+    fn tag_switched_join_triangle_is_not_if_converted() {
+        let src = r#"
+func @take_while_step(i64, i64, i8, i8) -> i64 export {
+block0(count: i64, rem: i64, a: i8, b: i8):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  eq = icmp eq a, b
+  brif eq, block1, block2(one, count)
+block1:
+  c1 = iadd count, one
+  jump block2(zero, c1)
+block2(tag: i64, nc: i64):
+  brif rem, block3, block5(nc)
+block3:
+  switch tag, block4 [0: block5(nc), 1: block6(nc)]
+block4: cold
+  trap 1
+block5(r: i64):
+  return r
+block6(r2: i64):
+  z = iadd r2, one
+  return z
+}"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(
+            !ifconv(m.bodies[0].as_mut().unwrap()),
+            "triangle feeding a switch-dispatched tag must stay a branch"
+        );
     }
 }

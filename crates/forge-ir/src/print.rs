@@ -160,6 +160,9 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.unreachable_traps {
         writeln!(out, "unreachable_traps")?;
     }
+    if d.no_builtins {
+        writeln!(out, "no_builtins")?;
+    }
     if d.commute_float_nans {
         writeln!(out, "commute_float_nans")?;
     }
@@ -385,6 +388,13 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
             write_inst(out, f, decls, inst)?;
             out.push('\n');
         }
+    }
+    if !f.ro_slice_loads.is_empty() {
+        out.push_str("  ro_slice_loads");
+        for &(p, l, e) in &f.ro_slice_loads {
+            write!(out, " {p} {l} {e}")?;
+        }
+        out.push('\n');
     }
     writeln!(out, "}}")
 }

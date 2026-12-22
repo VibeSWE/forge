@@ -230,6 +230,22 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
         }
     }
+    if !f.ro_slice_loads.is_empty() {
+        let ptr_ty = if f.ptr_32 { Type::I32 } else { Type::I64 };
+        for &(ptr, len, elem) in &f.ro_slice_loads {
+            value(ptr)?;
+            value(len)?;
+            if ptr == len {
+                return Err("ro_slice_loads pointer and length must be distinct values".into());
+            }
+            if f.value_type(ptr) != ptr_ty || f.value_type(len) != ptr_ty {
+                return Err("ro_slice_loads values must be pointer-sized".into());
+            }
+            if elem == 0 {
+                return Err("ro_slice_loads element size must be positive".into());
+            }
+        }
+    }
     // Symbols only on laid-out instructions: a dead one may still name a
     // data object a later pass removed (nothing reads it again). Their
     // results and the block parameters are defined where they claim to be

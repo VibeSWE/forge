@@ -1411,3 +1411,93 @@ fn weak_functions_link_across_objects() {
     let out = common::link_objects("strong-weak", objects(), &driver("int64_t wf(void) { return 2; }"), "c").run(&[]);
     assert_eq!(out, "2 2\n", "the strong definition overrides the weak ones");
 }
+
+/// The register allocator reloads a loop value that a call evicts right
+/// after that call, so the back edge finds it in a register
+/// (`reload_after_call`). After an invoking call that gap is run only if
+/// the call returns: a reload there leaves the landing pad reading a
+/// register the call clobbered, while the edge moves take it as holding
+/// the value. Here the loop header reads `k` loop-invariant values, makes
+/// a call or not, then ends in an invoke that returns to the latch or
+/// unwinds to a pad that reads all of them; the callees write junk to the
+/// caller-saved registers.
+#[test]
+fn a_landing_pad_sees_the_loop_values_its_invoking_call_evicted() {
+    require_cc!();
+    let t = common::test_triple();
+    if !landing_pads(&t) {
+        eprintln!("skipping: no landing pads on {t}");
+        return;
+    }
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include "forge-test-personality.h"
+extern "C" int64_t invariants(int64_t, int64_t);
+__attribute__((always_inline)) static inline void poison() {
+#if defined(__x86_64__)
+  asm volatile("mov $9999, %%rcx\n mov $9999, %%rdx\n mov $9999, %%rsi\n mov $9999, %%rdi\n"
+               "mov $9999, %%r8\n mov $9999, %%r9\n mov $9999, %%r10\n mov $9999, %%r11"
+               ::: "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory");
+#endif
+}
+extern "C" int64_t maybe(int64_t i) { int64_t r = i + 1; poison(); return r; }
+extern "C" int64_t step(int64_t i) {
+  poison();
+  if (i == 2) throw std::runtime_error("boom");
+  int64_t r = i * 10;
+  poison();
+  return r;
+}
+extern "C" void seen(int64_t v) { std::printf("%lld ", (long long)v); }
+int main() {
+  std::printf("%lld\n", (long long)invariants(2, 0));
+  std::printf("|%lld\n", (long long)invariants(5, 0));
+  return 0;
+}
+"#;
+    let mut bad = Vec::new();
+    for (k, call) in (6..=10i64).flat_map(|k| [(k, false), (k, true)]) {
+        let mut ir = String::from(
+            "unwind\ndecl @maybe(i64) -> i64 import\ndecl @step(i64) -> i64 import\ndecl @seen(i64) import nounwind\n\
+             decl @__cxa_begin_catch(ptr) -> ptr import nounwind\ndecl @__cxa_end_catch() import nounwind\n\
+             func @invariants(i64, i64) -> i64 export {\nblock0(n: i64, x: i64):\n",
+        );
+        for j in 1..=k {
+            ir += &format!("  c{j} = iconst.i64 {j}\n  a{j} = iadd x, c{j}\n");
+        }
+        ir += "  z = iconst.i64 0\n  jump block1(z, z)\nblock1(i: i64, acc: i64):\n";
+        let mut prev = "acc".to_string();
+        for j in 1..=k {
+            ir += &format!("  s{j} = iadd {prev}, a{j}\n");
+            prev = format!("s{j}");
+        }
+        if call {
+            ir += "  m = call @maybe(i)\n";
+        }
+        ir += "  r = call @step(i)\n  invoke block4, catch block5\n";
+        ir += &format!(
+            "block4:\n  one = iconst.i64 1\n  ni = iadd i, one\n  acc2 = iadd {prev}, r\n  more = icmp ult ni, n\n  brif more, block1(ni, acc2), block6\n\
+             block6:\n  return acc2\nblock5: cold\n  lp = landingpad\n  e = call @__cxa_begin_catch(lp)\n  call @__cxa_end_catch()\n"
+        );
+        for j in 1..=k {
+            ir += &format!("  call @seen(a{j})\n");
+        }
+        ir += "  neg = iconst.i64 -1\n  return neg\n}\n";
+        let ir = for_target(&ir);
+        // Two turns add 2 * (1 + .. + k) and step's 0 + 10; on the third
+        // step throws and the pad prints 1 .. k.
+        let sum = k * (k + 1) + 10;
+        let pad: String = (1..=k).map(|j| format!("{j} ")).collect();
+        let want = format!("{sum}\n{pad}|-1\n");
+        for (opt, o) in [("1", forge::OptLevel::O1), ("2", forge::OptLevel::O2), ("3", forge::OptLevel::O3)] {
+            let tag = format!("padinvariants{k}{}o{opt}", if call { "c" } else { "" });
+            let got = common::run_lang(&tag, &ir, cpp, o, "cpp");
+            if got != want {
+                bad.push(format!("{tag}: got {got:?}, want {want:?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of 30 cases wrong:\n{}", bad.len(), bad.join("\n"));
+}

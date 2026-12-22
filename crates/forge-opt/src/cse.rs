@@ -2946,6 +2946,10 @@ impl Reaching<'_> {
                 return None;
             }
             self.joins[j].2 = Some(r);
+            // The joins inside of this one were looked at while it was open
+            // (`Cycle`: "what this one holds"). Used again now, that would
+            // no longer say so, and a way in would be forgotten.
+            self.joins.truncate(j + 1);
         }
         Some(r)
     }
@@ -5535,6 +5539,59 @@ block13:
 "#
                 );
                 assert_eq!(loads_after_cse(&body, &JOIN_CASES), loads, "{selects} selects, arm `{arm}`");
+            }
+        }
+    }
+
+    /// The loop is left with what `block6` stored or with what was there
+    /// before it. What a join inside of the loop was found to hold assumed
+    /// what its header holds, which is not to be used after the header is
+    /// done: the way around `block6` would be forgotten.
+    #[test]
+    fn join_load_forgets_what_was_found_inside_a_loop_header() {
+        for (l, r) in [("block5", "block2"), ("block2", "block5")] {
+            for (j, k) in [("block3", "block6"), ("block6", "block3")] {
+                for (m, n) in [("block8", "block5"), ("block5", "block8")] {
+                    let body = format!(
+                        r#"
+func @f(i64, i64, i64, i64) -> i64 local {{
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64, c: i64, x: i64):
+  s = stack_addr ss0
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  five = iconst.i64 5
+  seven = iconst.i64 7
+  store five, s
+  jump block1(c)
+block1(i: i64):
+  store i, s+8
+  odd = band i, one
+  brif odd, {l}, {r}
+block2:
+  t2 = icmp eq x, seven
+  brif t2, {j}, {k}
+block3:
+  t3 = icmp sgt i, seven
+  brif t3, {m}, {n}
+block5:
+  i1 = isub i, one
+  t5 = icmp sgt i, zero
+  brif t5, block1(i1), block7
+block6:
+  store seven, s
+  jump block7
+block7:
+  jump block8
+block8:
+  e = load.i64 s
+  return e
+}}
+"#
+                    );
+                    let cases = [[-1, 7, 0], [-1, 9, 0], [0, 7, 0], [0, 9, 0], [1, 7, 0], [1, 9, 0], [8, 7, 0], [9, 9, 0]];
+                    assert_eq!(loads_after_cse(&body, &cases), 1, "{l} {r} / {j} {k} / {m} {n}");
+                }
             }
         }
     }

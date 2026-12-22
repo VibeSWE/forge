@@ -244,6 +244,16 @@ impl<'tcx> CValue<'tcx> {
                 let (fa, fb) = (fx.scalar_load_flags(a), fx.scalar_load_flags(b));
                 let va = ptr.load(fx, ta, fa);
                 let vb = ptr.offset_i64(fx, b_offset.bytes() as i64).load(fx, tb, fb);
+                if fx.emit_nonnull
+                    && ta == fx.ptr_ty()
+                    && tb == fx.ptr_ty()
+                    && matches!(fx.bcx.func.value_inst_data(va), Some(forge_ir::InstData::Load { .. }))
+                    && matches!(fx.bcx.func.value_inst_data(vb), Some(forge_ir::InstData::Load { .. }))
+                    && let Some(elem_bytes) = crate::abi::ro_slice_elem_bytes(fx.tcx, layout.ty)
+                    && elem_bytes > 0
+                {
+                    fx.bcx.func.ro_slice_loads.push((va, vb, elem_bytes));
+                }
                 (fx.mark_nonnull(va, a), fx.mark_nonnull(vb, b))
             }
             _ => bug(format_args!("load_scalar_pair on {:?}", layout.ty)),

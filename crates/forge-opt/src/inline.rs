@@ -7128,6 +7128,47 @@ fn inline_call_ex(
             cache.commit(unwind.block);
         }
     }
+    if !callee.ro_slice_loads.is_empty() {
+        let mut cloned_iblock = vec![Block::INVALID; f.insts.len() - first_clone];
+        for &nb in &blocks {
+            for &i in f.block_insts(nb) {
+                if let Some(off) = i.index().checked_sub(first_clone) {
+                    cloned_iblock[off] = nb;
+                }
+            }
+        }
+        for &(p, l, elem) in &callee.ro_slice_loads {
+            let p_unaliased = !matches!(callee.values[p.index()].def, ValueDef::Alias(_));
+            let l_unaliased = !matches!(callee.values[l.index()].def, ValueDef::Alias(_));
+            if !p_unaliased && !l_unaliased {
+                continue;
+            }
+            let rp = callee.resolve(p);
+            let rl = callee.resolve(l);
+            if rp != rl
+                && let ValueDef::Result(ip, 0) = callee.values[rp.index()].def
+                && let ValueDef::Result(il, 0) = callee.values[rl.index()].def
+                && matches!(callee.insts[ip.index()], InstData::Load { .. })
+                && matches!(callee.insts[il.index()], InstData::Load { .. })
+            {
+                let np = vmap[rp.index()];
+                let nl = vmap[rl.index()];
+                if np.is_valid()
+                    && nl.is_valid()
+                    && np != nl
+                    && let ValueDef::Result(nip, 0) = f.values[np.index()].def
+                    && let ValueDef::Result(nil, 0) = f.values[nl.index()].def
+                    && let Some(op) = nip.index().checked_sub(first_clone)
+                    && let Some(ol) = nil.index().checked_sub(first_clone)
+                    && cloned_iblock[op].is_valid()
+                    && cloned_iblock[op] == cloned_iblock[ol]
+                    && !f.ro_slice_loads.contains(&(np, nl, elem))
+                {
+                    f.ro_slice_loads.push((np, nl, elem));
+                }
+            }
+        }
+    }
     if [bmap.capacity(), vmap.capacity(), smap.capacity(), sigmap.capacity()].into_iter().all(|cap| cap <= 1 << 16) {
         let _ = INLINE_CLONE_SCRATCH.try_with(|s| *s.borrow_mut() = InlineCloneScratch { bmap, vmap, smap, sigmap });
     }

@@ -462,6 +462,10 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // The batch is a `memcpy`/`memmove` call ([`ModuleDecls::no_builtins`]).
+    if cx.decls.no_builtins {
+        return false;
+    }
     let mut changed = false;
     let mut seen: SmallVec<[Block; 4]> = SmallVec::new();
     loop {

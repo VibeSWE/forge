@@ -625,6 +625,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
+                "no_builtins" => m.decls.no_builtins = true,
                 "commute_float_nans" => m.decls.commute_float_nans = true,
                 "home" => {
                     while !p.at_eol() {
@@ -1036,6 +1037,17 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
                 f.blocks[b.index()].cold = true;
             }
             cur = Some(b);
+            continue;
+        }
+        if first == "ro_slice_loads" && cur.is_some() {
+            while !p.at_eol() {
+                let pn = p.ident()?;
+                let ln = p.ident()?;
+                let elem: u32 = p.integer("ro_slice_loads element size")?;
+                let pv = cx.use_val(&mut f, pn);
+                let lv = cx.use_val(&mut f, ln);
+                f.ro_slice_loads.push((pv, lv, elem));
+            }
             continue;
         }
         let Some(b) = cur else { return p.err("instruction outside of a block") };

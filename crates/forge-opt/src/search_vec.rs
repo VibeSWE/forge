@@ -31,7 +31,7 @@ use forge_ir::analysis::Cfg;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::util::{self, edge, iconst_of, incoming_edges, make_const, make1, num_edges};
+use crate::util::{self, edge, edge_mut, iconst_of, incoming_edges, make_const, make1, num_edges};
 
 #[derive(Copy, Clone, Debug)]
 struct SearchTarget {
@@ -145,6 +145,38 @@ struct CompanionIv {
     step: i64,
 }
 
+/// Proof provenance for a vectorized slice/rodata load, determining which
+/// [`MemFlags`] are sound on emitted wide and scalar-hit loads.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum CertKind {
+    /// Local immutable static `DataDecl`: globally `READONLY | NOTRAP`.
+    StaticRodata,
+    /// Function-entry `&[T]`/`&str` (`ro_slices`): call-local `READONLY | SCOPED`
+    /// (no `NOTRAP`; stripped on inline).
+    CallRoSlice,
+    /// Path-certified `&[T]`/`&str` load (`ro_slice_loads`): valid from the load
+    /// site through the loop only — must NOT claim `READONLY`, `SCOPED`, or `NOTRAP`.
+    LoadRoSlice,
+}
+
+impl CertKind {
+    fn wide_flags(self, orig: MemFlags) -> MemFlags {
+        match self {
+            CertKind::StaticRodata => orig.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP),
+            CertKind::CallRoSlice => orig.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED),
+            CertKind::LoadRoSlice => orig.widened().without(MemFlags::NOTRAP).without(MemFlags::READONLY).without(MemFlags::SCOPED),
+        }
+    }
+
+    fn hit_flags(self, orig: MemFlags) -> MemFlags {
+        match self {
+            CertKind::StaticRodata => orig.with(MemFlags::READONLY).with(MemFlags::NOTRAP),
+            CertKind::CallRoSlice => orig.without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED),
+            CertKind::LoadRoSlice => orig.without(MemFlags::NOTRAP).without(MemFlags::READONLY).without(MemFlags::SCOPED),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct SecondLoad {
     inst: Inst,
@@ -152,9 +184,9 @@ struct SecondLoad {
     flags: MemFlags,
     /// `Some(base)` for `Index` mode (`base + idx * elem_bytes`); `None` for `Pointer` mode (`comp`).
     index_base: Option<Value>,
-    /// `Some(true)` = local immutable static rodata; `Some(false)` = call-local `ro_slices`;
-    /// `None` = uncertified (only permitted in full-traversal `run_count` when unconditionally executed).
-    cert_static_rodata: Option<bool>,
+    /// Proof provenance (`None` = uncertified, only permitted in full-traversal
+    /// `run_count` when unconditionally executed).
+    cert_kind: Option<CertKind>,
 }
 
 struct SearchPlan {
@@ -183,9 +215,8 @@ struct SearchPlan {
     known_start_le_end: bool,
     /// What the certificates of both loads assume, for `vec_pre` to test.
     subslice_checks: SmallVec<[SubsliceCheck; 2]>,
-    /// True when certified by an immutable local `ReadOnly` static (`DataDecl`)
-    /// rather than a call-local `ro_slices` argument (controls `SCOPED` + `NOTRAP` flags).
-    from_static_rodata: bool,
+    /// Proof provenance for the primary slice/rodata load (controls emitted `MemFlags`).
+    cert_kind: CertKind,
     comp: Option<CompanionIv>,
     load_inst: Inst,
     load_val: Value,
@@ -544,8 +575,8 @@ struct Footprint {
     /// Every external entry satisfies `init <=u end` (`Forward`) or
     /// `end <=u init` (`Reverse`).
     ordered: bool,
-    /// The object is a local `ReadOnly` static, not a slice parameter.
-    static_rodata: bool,
+    /// Whose promise it is.
+    cert_kind: CertKind,
     /// What the certificate takes for granted and the vector preheader has to
     /// test. The loop does not say that `k <=u m`: when it is false the count
     /// `m - k` wraps, or `ptr + k * E` lies before the slice, and the scalar
@@ -554,11 +585,11 @@ struct Footprint {
 }
 
 impl Footprint {
-    fn whole(ordered: bool, static_rodata: bool) -> Option<Self> {
-        Some(Self { ordered, static_rodata, checks: SmallVec::new() })
+    fn whole(ordered: bool, cert_kind: CertKind) -> Option<Self> {
+        Some(Self { ordered, cert_kind, checks: SmallVec::new() })
     }
     fn subslice(checks: SmallVec<[SubsliceCheck; 2]>) -> Option<Self> {
-        Some(Self { ordered: false, static_rodata: false, checks })
+        Some(Self { ordered: false, cert_kind: CertKind::CallRoSlice, checks })
     }
 }
 
@@ -709,17 +740,140 @@ fn match_subslice_count(f: &Function, val: Value, len_v: Value, k: PtrElemCount,
     }
 }
 
+/// Context for proving `Function::ro_slice_loads` validity at a loop header
+/// (Certificate C; Lean `wave29_lcp_scan_vec.lean`:
+/// `TwoStreamMismatchVec.ro_slice_loads_pure_path_sound`).
+#[derive(Copy, Clone)]
+struct CertCtx<'a> {
+    decls: &'a ModuleDecls,
+    header: Block,
+    loop_blocks: &'a [Block],
+    ext_preds: &'a [Block],
+    cfg: &'a forge_ir::analysis::Cfg,
+    dt: &'a forge_ir::analysis::DomTree,
+    iblock: &'a [Block],
+}
+
+/// Returns `true` if executing `d` cannot mutate, free, invalidate, or
+/// synchronize over any previously loaded `&[T]` shared slice.
+fn inst_preserves_ro_slice(d: &InstData) -> bool {
+    if d.writes_memory() {
+        return false;
+    }
+    match *d {
+        InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
+        InstData::AtomicLoad { .. }
+        | InstData::Lifetime { .. }
+        | InstData::Call { .. }
+        | InstData::CallIndirect { .. }
+        | InstData::Invoke { .. }
+        | InstData::Fence { .. } => false,
+        _ => true,
+    }
+}
+
+/// Backward DFS from `ext_preds` stopping at `def_blk` (which strictly dominates
+/// `header`). Verifies that every instruction strictly after `after_pos` in
+/// `def_blk` and every instruction in every intermediate block on any path from
+/// `def_blk` to `ext_preds` preserves immutable `&[T]` slice validity
+/// (Lean `wave29_lcp_scan_vec.lean`: `TwoStreamMismatchVec.ro_slice_loads_pure_path_sound`).
+fn pure_path_between(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    def_blk: Block,
+    after_pos: usize,
+    ext_preds: &[Block],
+) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let def_insts = f.block_insts(def_blk);
+    if !def_insts[after_pos + 1..].iter().all(|&i| inst_preserves_ro_slice(f.inst(i))) {
+        return false;
+    }
+    let mut visited: SmallVec<[Block; 32]> = SmallVec::new();
+    let mut stack: SmallVec<[Block; 32]> = SmallVec::new();
+    for &ep in ext_preds {
+        if ep == def_blk {
+            continue;
+        }
+        if !visited.contains(&ep) {
+            visited.push(ep);
+            stack.push(ep);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        if visited.len() > 256 {
+            return false;
+        }
+        if !f.block_insts(b).iter().all(|&i| inst_preserves_ro_slice(f.inst(i))) {
+            return false;
+        }
+        if b == entry {
+            return false;
+        }
+        let preds = cfg.preds(b);
+        if preds.is_empty() {
+            return false;
+        }
+        for &p in preds {
+            if p == def_blk {
+                continue;
+            }
+            if !visited.contains(&p) {
+                visited.push(p);
+                stack.push(p);
+            }
+        }
+    }
+    true
+}
+
+/// Validates that `(raw_sp, raw_sl)` denote a live immutable `&[T]` load in a
+/// strictly dominating block `B`:
+/// - At least one of `(raw_sp, raw_sl)` remains an unaliased `ValueDef::Result`
+///   so cross-block GVN cannot re-anchor both loads into an earlier untyped block
+///   (Lean `TwoStreamMismatchVec.cross_block_gvn_unsound_counterexample`);
+/// - Both resolved values are `ValueDef::Result(Load)` in the SAME block `B`
+///   strictly dominating `cctx.header` (`bp != cctx.header && !loop_blocks.contains(&bp)`);
+/// - Every instruction after `min(pos_p, pos_l)` in `B` and along every CFG path
+///   from `B` to `cctx.ext_preds` satisfies `inst_preserves_ro_slice`.
+fn ro_slice_load_valid_at(f: &Function, cctx: CertCtx<'_>, raw_sp: Value, raw_sl: Value) -> bool {
+    let p_unaliased = !matches!(f.values[raw_sp.index()].def, ValueDef::Alias(_));
+    let l_unaliased = !matches!(f.values[raw_sl.index()].def, ValueDef::Alias(_));
+    if !p_unaliased && !l_unaliased {
+        return false;
+    }
+    let (sp, sl) = (f.resolve(raw_sp), f.resolve(raw_sl));
+    if sp == sl {
+        return false;
+    }
+    let ValueDef::Result(ip, 0) = f.values[sp.index()].def else { return false };
+    let ValueDef::Result(il, 0) = f.values[sl.index()].def else { return false };
+    if !matches!(f.inst(ip), InstData::Load { .. }) || !matches!(f.inst(il), InstData::Load { .. }) {
+        return false;
+    }
+    let bp = cctx.iblock[ip.index()];
+    let bl = cctx.iblock[il.index()];
+    if bp == Block::INVALID || bp != bl || bp == cctx.header || cctx.loop_blocks.contains(&bp) || !cctx.dt.dominates(bp, cctx.header) {
+        return false;
+    }
+    let insts = f.block_insts(bp);
+    let Some(pos_p) = insts.iter().position(|&i| i == ip) else { return false };
+    let Some(pos_l) = insts.iter().position(|&i| i == il) else { return false };
+    pure_path_between(f, cctx.cfg, bp, pos_p.min(pos_l), cctx.ext_preds)
+}
+
 /// Certifies that a companion pointer IV `p2` (with external inits `p2_inits`) covers
 /// at least `count` elements in direction `dir` inside an immutable slice or local
-/// `ReadOnly` static `DataDecl` (Lean Wave 28 T5, T5b). Returns `Some(from_static_rodata)`.
+/// `ReadOnly` static `DataDecl` (Lean Wave 28 T5, T5b). Returns `Some(cert_kind)`.
 fn certify_companion_ptr(
     f: &Function,
-    decls: &ModuleDecls,
+    cctx: CertCtx<'_>,
     dir: Direction,
     p2_inits: &[Value],
     count: PtrElemCount,
     elem_bytes: u32,
-) -> Option<bool> {
+) -> Option<CertKind> {
+    let decls = cctx.decls;
     let entry = f.entry_block()?;
     let entry_params = f.block_params(entry);
     let max_bytes: u128 = if f.ptr_32 { i32::MAX as u128 } else { i64::MAX as u128 };
@@ -742,7 +896,18 @@ fn certify_companion_ptr(
                     let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                     let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                     if first == ptr_v && proved_ule_val(f, cnt_v, len_v, 0) {
-                        return Some(false);
+                        return Some(CertKind::CallRoSlice);
+                    }
+                }
+                // Certificate C: `Function::ro_slice_loads` (Lean Wave 29 `ro_slice_loads_pure_path_sound`).
+                for &(raw_sp, raw_sl, slice_elem) in &f.ro_slice_loads {
+                    let (sp, sl) = (f.resolve(raw_sp), f.resolve(raw_sl));
+                    if slice_elem == elem_bytes
+                        && first == sp
+                        && proved_ule_val(f, cnt_v, sl, 0)
+                        && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
+                    {
+                        return Some(CertKind::LoadRoSlice);
                     }
                 }
             }
@@ -759,7 +924,7 @@ fn certify_companion_ptr(
                     && end_off <= d.bytes.len() as u128
                     && total <= max_bytes
                 {
-                    return Some(true);
+                    return Some(CertKind::StaticRodata);
                 }
             }
             None
@@ -783,7 +948,7 @@ fn certify_companion_ptr(
                         )
                     });
                     if all_ok {
-                        return Some(false);
+                        return Some(CertKind::CallRoSlice);
                     }
                 }
             }
@@ -828,7 +993,7 @@ fn certify_companion_ptr(
                         && bytes <= max_bytes
                 });
                 if all_ok && sym_base.is_some() {
-                    return Some(true);
+                    return Some(CertKind::StaticRodata);
                 }
             }
             None
@@ -880,13 +1045,14 @@ fn match_any_ptr_stride_congruent(f: &Function, ptr_base: Value, elem_bytes: u32
 /// [`Footprint::checks`] do.
 fn certify_footprint(
     f: &Function,
-    decls: &ModuleDecls,
+    cctx: CertCtx<'_>,
     dir: Direction,
     iv_kind: IvKind,
     ext_inits: &[Value],
     end_val: Option<Value>,
     elem_bytes: u32,
 ) -> Option<Footprint> {
+    let decls = cctx.decls;
     let entry = f.entry_block()?;
     let entry_params = f.block_params(entry);
     let end_val_resolved = end_val.map(|v| f.resolve(v));
@@ -906,12 +1072,28 @@ fn certify_footprint(
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if base == ptr_v && proved_ule_val(f, end_val, len_v, 0) {
                     let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                    return Footprint::whole(all_zero, false);
+                    return Footprint::whole(all_zero, CertKind::CallRoSlice);
                 }
                 if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
                     && let Some(m) = match_subslice_count(f, end_val, len_v, k, 0)
                 {
                     return Footprint::subslice(smallvec::smallvec![(k, m)]);
+                }
+            }
+            // Certificate C: `Function::ro_slice_loads` `(sp, sl, slice_elem)` with `end_val <=u sl`
+            // and a pure dominating path from the `&[T]` scalar-pair load to `header`
+            // (Lean `wave29_lcp_scan_vec.lean`: `TwoStreamMismatchVec.ro_slice_loads_pure_path_sound`,
+            // `all_loads_in_bounds`).
+            let base_clean = strip_nonnull(f, base);
+            for &(raw_sp, raw_sl, slice_elem) in &f.ro_slice_loads {
+                let (sp, sl) = (f.resolve(raw_sp), f.resolve(raw_sl));
+                if slice_elem == elem_bytes
+                    && base_clean == sp
+                    && proved_ule_val(f, end_val, sl, 0)
+                    && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
+                {
+                    let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
+                    return Footprint::whole(all_zero, CertKind::LoadRoSlice);
                 }
             }
             // Certificate B: local non-interposable `ReadOnly` `DataDecl` (zero relocs) + constant bound.
@@ -927,7 +1109,7 @@ fn certify_footprint(
                     let end_off = (offset as u128).checked_add(total)?;
                     if end_off <= d.bytes.len() as u128 && total <= max_bytes {
                         let all_zero = ext_inits.iter().all(|&v| is_const_zero(f, v));
-                        return Footprint::whole(all_zero, true);
+                        return Footprint::whole(all_zero, CertKind::StaticRodata);
                     }
                 }
             }
@@ -946,7 +1128,7 @@ fn certify_footprint(
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if let Some(m) = match_ptr_end(f, ptr_v, len_v, elem_bytes, end_val) {
                     if ext_inits.iter().all(|&v| strip_nonnull(f, v) == ptr_v) {
-                        return Footprint::whole(true, false);
+                        return Footprint::whole(true, CertKind::CallRoSlice);
                     }
                     let mut checks = SmallVec::new();
                     if ext_inits.iter().all(|&v| {
@@ -967,6 +1149,17 @@ fn certify_footprint(
                     {
                         return Footprint::subslice(smallvec::smallvec![(k, m)]);
                     }
+                }
+            }
+            // Certificate C: `Function::ro_slice_loads` (Lean Wave 29 `ro_slice_loads_pure_path_sound`).
+            for &(raw_sp, raw_sl, slice_elem) in &f.ro_slice_loads {
+                let (sp, sl) = (f.resolve(raw_sp), f.resolve(raw_sl));
+                if slice_elem == elem_bytes
+                    && ext_inits.iter().all(|&v| strip_nonnull(f, v) == sp)
+                    && match_ptr_end(f, sp, sl, elem_bytes, end_val).is_some()
+                    && ro_slice_load_valid_at(f, cctx, raw_sp, raw_sl)
+                {
+                    return Footprint::whole(true, CertKind::LoadRoSlice);
                 }
             }
             // Certificate B: local `ReadOnly` `DataDecl` with `ptr_init == sym` and `end == sym + N * elem`.
@@ -993,7 +1186,7 @@ fn certify_footprint(
                                 && end_off <= d.bytes.len() as u128
                                 && total <= max_bytes
                             {
-                                return Footprint::whole(true, true);
+                                return Footprint::whole(true, CertKind::StaticRodata);
                             }
                         }
                     }
@@ -1014,7 +1207,7 @@ fn certify_footprint(
                 let Some(&ptr_v) = entry_params.get(ptr_p as usize) else { continue };
                 let Some(&len_v) = entry_params.get(len_p as usize) else { continue };
                 if base == ptr_v && ext_inits.iter().all(|&v| proved_ule_val(f, v, len_v, 0)) {
-                    return Footprint::whole(end_is_zero, false);
+                    return Footprint::whole(end_is_zero, CertKind::CallRoSlice);
                 }
                 let mut checks = SmallVec::new();
                 if let Some(k) = extract_ptr_elem_count(f, ptr_v, elem_bytes, base)
@@ -1041,7 +1234,7 @@ fn certify_footprint(
                         })
                     });
                     if all_ok {
-                        return Footprint::whole(true, true);
+                        return Footprint::whole(true, CertKind::StaticRodata);
                     }
                 }
             }
@@ -1062,7 +1255,7 @@ fn certify_footprint(
                 if lo_clean == ptr_v
                     && ext_inits.iter().all(|&v| match_ptr_end(f, ptr_v, len_v, elem_bytes, v).is_some())
                 {
-                    return Footprint::whole(true, false);
+                    return Footprint::whole(true, CertKind::CallRoSlice);
                 }
                 // Here `k` alone decides where the reads stop, whatever proves
                 // the init: a wrapped `k * E` puts `lo` before the slice.
@@ -1105,7 +1298,7 @@ fn certify_footprint(
                         })
                     });
                     if all_ok {
-                        return Footprint::whole(true, true);
+                        return Footprint::whole(true, CertKind::StaticRodata);
                     }
                 }
             }
@@ -1754,13 +1947,23 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             None
         };
 
-        // Certify speculative read footprint for load A (Lean Wave 26 T1–T4, Wave 27 T1–T2, Wave 28 T1–T5).
+        // Certify speculative read footprint for load A (Lean Wave 26 T1–T4, Wave 27 T1–T2, Wave 28 T1–T5, Wave 29).
         let ext_inits: SmallVec<[Value; 4]> = ext_edges
             .iter()
             .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
             .collect();
-        let Some(Footprint { ordered: known_start_le_end, static_rodata: from_static_rodata, checks: mut subslice_checks }) =
-            certify_footprint(f, cx.decls, dir, iv_kind, &ext_inits, end_val, elem_bytes)
+        let ext_preds: SmallVec<[Block; 4]> = ext_edges.iter().map(|&(t, _)| iblock[t.index()]).collect();
+        let cctx = CertCtx {
+            decls: cx.decls,
+            header,
+            loop_blocks: &lp.blocks,
+            ext_preds: &ext_preds,
+            cfg,
+            dt,
+            iblock: &iblock,
+        };
+        let Some(Footprint { ordered: known_start_le_end, cert_kind, checks: mut subslice_checks }) =
+            certify_footprint(f, cctx, dir, iv_kind, &ext_inits, end_val, elem_bytes)
         else {
             continue;
         };
@@ -1780,7 +1983,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                         continue;
                     };
                     let Some(cert2) =
-                        certify_footprint(f, cx.decls, dir, IvKind::Index { base: base2 }, &ext_inits, end_val, elem_bytes)
+                        certify_footprint(f, cctx, dir, IvKind::Index { base: base2 }, &ext_inits, end_val, elem_bytes)
                     else {
                         continue;
                     };
@@ -1790,7 +1993,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                         val: val2,
                         flags: flags2,
                         index_base: Some(base2),
-                        cert_static_rodata: Some(cert2.static_rodata),
+                        cert_kind: Some(cert2.cert_kind),
                     })
                 }
                 IvKind::Pointer => {
@@ -1846,7 +2049,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                         .iter()
                         .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[c.param_idx]))
                         .collect();
-                    let Some(static2) = certify_companion_ptr(f, cx.decls, dir, &comp_inits, count, elem_bytes) else {
+                    let Some(cert2) = certify_companion_ptr(f, cctx, dir, &comp_inits, count, elem_bytes) else {
                         continue;
                     };
                     Some(SecondLoad {
@@ -1854,7 +2057,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
                         val: val2,
                         flags: flags2,
                         index_base: None,
-                        cert_static_rodata: Some(static2),
+                        cert_kind: Some(cert2),
                     })
                 }
             }
@@ -1949,6 +2152,13 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
         let mut promote_to_found: SmallVec<[Value; 4]> = SmallVec::new();
         let mut ext_ok = true;
         let found_unique_pred = (chain_len == 1 || chain_is_and) && cfg.preds(found_exit) == [found_pred_blk];
+        let found_shared_header_pred = shape_kind != LoopShape::BodyLatch
+            && found_exit == not_found_exit
+            && (chain_len == 1 || chain_is_and)
+            && header != found_pred_blk
+            && cfg.preds(found_exit).len() == 2
+            && cfg.preds(found_exit).contains(&header)
+            && cfg.preds(found_exit).contains(&found_pred_blk);
         let nf_pred_blk = if shape_kind == LoopShape::BodyLatch { latch } else { header };
         let nf_unique_pred = cfg.preds(not_found_exit) == [nf_pred_blk];
         for &dv in &loop_defs {
@@ -1968,6 +2178,19 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             // when `dv` is reconstructible and `body` is the sole predecessor of `found_exit`.
             if found_unique_pred
                 && reconstructible(dv)
+                && ext_blks.iter().all(|&ub| dt.dominates(found_exit, ub))
+            {
+                if !promote_to_found.contains(&dv) {
+                    promote_to_found.push(dv);
+                }
+                continue;
+            }
+            // When `found_exit == not_found_exit` has ONLY `{header, found_pred_blk}` as predecessors,
+            // header-defined IV params (`iv_val`, `comp.param_val`) can be promoted to `found_exit`
+            // block params by appending to both `found_pred_blk -> found_exit` and `header -> not_found_exit`.
+            let is_header_iv = dv == iv_val || comp.as_ref().is_some_and(|c| dv == c.param_val);
+            if found_shared_header_pred
+                && is_header_iv
                 && ext_blks.iter().all(|&ub| dt.dominates(found_exit, ub))
             {
                 if !promote_to_found.contains(&dv) {
@@ -2001,7 +2224,7 @@ fn find_one_search_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_h
             end_val,
             known_start_le_end,
             subslice_checks,
-            from_static_rodata,
+            cert_kind,
             comp,
             load_inst,
             load_val,
@@ -2355,6 +2578,33 @@ fn emit_pred_expr(f: &mut Function, ec: PredEmitCtx, pred: &PredExpr, invert: bo
     }
 }
 
+/// Returns `true` if `pred` (under `invert`) evaluates to a top-level `VIcmp::Ne`
+/// comparison, which on x86-64/Wasm (`!target.use_umax_i8x16`) lowers faster as
+/// `VIcmp::Eq` + `VBitmask` + `icmp ne eq_bm, all_lanes` in the hot loop and
+/// `bxor eq_bm, all_lanes` only in the cold `vec_hit` block
+/// (Lean `wave29_lcp_scan_vec.lean`: `TwoStreamMismatchVec.eq_mask_complement_exact`).
+fn is_top_level_ne(pred: &PredExpr, invert: bool) -> bool {
+    match pred {
+        PredExpr::Cmp { cc, .. } => {
+            let eff_cc = if invert { invert_cc(*cc) } else { *cc };
+            eff_cc == IntCC::Ne
+        }
+        PredExpr::Not(inner) => is_top_level_ne(inner, !invert),
+        _ => false,
+    }
+}
+
+/// Redirects every outgoing edge of `term` targeting `from` to `to` through
+/// `util::edge_mut` (which clones shared switch tables via `util::switch_mut`).
+fn redirect_edges_to(f: &mut Function, term: Inst, from: Block, to: Block) {
+    let ne = num_edges(f, term);
+    for e in 0..ne {
+        if edge(f, term, e).block == from {
+            edge_mut(f, term, e).block = to;
+        }
+    }
+}
+
 fn replace_external_uses_of(f: &mut Function, loop_blocks: &[Block], old: Value, new: Value) {
     let blocks: Vec<Block> = f.layout.clone();
     for b in blocks {
@@ -2391,15 +2641,16 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             cur_args.push(dv);
         }
         let new_list = f.make_list(&cur_args);
-        match f.inst_mut(body_term) {
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if plan.found_edge_idx == 0 {
-                    then_dest.args = new_list;
-                } else {
-                    else_dest.args = new_list;
-                }
+        edge_mut(f, body_term, plan.found_edge_idx).args = new_list;
+        if plan.found_exit == plan.not_found_exit && plan.shape_kind != LoopShape::BodyLatch {
+            let header_term = f.terminator(plan.header).unwrap();
+            let mut nf_args: SmallVec<[Value; 8]> =
+                f.list(edge(f, header_term, plan.not_found_edge_idx).args).iter().copied().collect();
+            for &(dv, _) in &new_params {
+                nf_args.push(dv);
             }
-            _ => unreachable!(),
+            let new_nf_list = f.make_list(&nf_args);
+            edge_mut(f, header_term, plan.not_found_edge_idx).args = new_nf_list;
         }
         for &(dv, pv) in &new_params {
             replace_external_uses_of(f, &plan.loop_blocks, dv, pv);
@@ -2436,41 +2687,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             continue;
         }
         let Some(t) = f.terminator(b) else { continue };
-        let ne = num_edges(f, t);
-        let mut touches = false;
-        for e in 0..ne {
-            if edge(f, t, e).block == plan.header {
-                touches = true;
-                break;
-            }
-        }
-        if !touches {
-            continue;
-        }
-        if let InstData::Switch { table, .. } = *f.inst(t) {
-            let sw = &mut f.switches[table.index()];
-            for (_, bc) in &mut sw.cases {
-                if bc.block == plan.header {
-                    bc.block = vec_pre;
-                }
-            }
-            if sw.default.block == plan.header {
-                sw.default.block = vec_pre;
-            }
-        } else {
-            match f.inst_mut(t) {
-                InstData::Jump { dest } if dest.block == plan.header => dest.block = vec_pre,
-                InstData::Brif { then_dest, else_dest, .. } => {
-                    if then_dest.block == plan.header {
-                        then_dest.block = vec_pre;
-                    }
-                    if else_dest.block == plan.header {
-                        else_dest.block = vec_pre;
-                    }
-                }
-                _ => {}
-            }
-        }
+        redirect_edges_to(f, t, plan.header, vec_pre);
     }
 
     // Build `vec_pre` constant `chunk_step = VL * iv_step`.
@@ -2527,15 +2744,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             (av, Some(off_val))
         }
     };
-    // Preserve call-local vs global readonly scope independently for each slice:
-    // - Local immutable static `DataDecl`: globally `READONLY | NOTRAP`.
-    // - Call-local `ro_slices`: `READONLY | SCOPED` (stripped by `inline.rs:6908`
-    //   if ever inlined, and no unconditional `NOTRAP` above the `rem >= VL` guard).
-    let wide_flags = if plan.from_static_rodata {
-        plan.load_flags.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP)
-    } else {
-        plan.load_flags.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED)
-    };
+    let wide_flags = plan.cert_kind.wide_flags(plan.load_flags);
     let (vload_i, vload_v) = make1(
         f,
         InstData::Load { ty: plan.vec_shape.vec_type(), flags: wide_flags, addr: load_addr, offset: 0 },
@@ -2567,11 +2776,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
                 (Some(cb), cb)
             }
         };
-        let wide_flags_b = if sec.cert_static_rodata == Some(true) {
-            sec.flags.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP)
-        } else {
-            sec.flags.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED)
-        };
+        let wide_flags_b = sec.cert_kind.map_or_else(|| sec.flags.widened(), |ck| ck.wide_flags(sec.flags));
         let (vli, vlv) = make1(
             f,
             InstData::Load { ty: plan.vec_shape.vec_type(), flags: wide_flags_b, addr: load_b_addr, offset: 0 },
@@ -2594,10 +2799,11 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         loc_from,
         target,
     };
-    let mask_v = emit_pred_root(f, ec, &plan.pred, invert_pred);
+    let complement_ne = !target.use_umax_i8x16 && is_top_level_ne(&plan.pred, invert_pred);
+    let mask_v = emit_pred_root(f, ec, &plan.pred, if complement_ne { !invert_pred } else { invert_pred });
     let mask_shape = plan.vec_shape.as_int();
 
-    let (bm_in_body, hit_cond) = if target.use_umax_i8x16 {
+    let (bm_in_body, hit_cond, all_lanes_const) = if target.use_umax_i8x16 {
         // Apple Silicon / AArch64 NEON fast path (Lean T7): single `umaxv` + `fmov`
         // over the canonical full-lane mask viewed as 16 bytes!
         let (ui, uv) = make1(
@@ -2613,7 +2819,24 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         f.append_inst(vec_pre, zi);
         f.append_inst(vec_body, ui);
         f.append_inst(vec_body, ci);
-        (None, cv)
+        (None, cv, None)
+    } else if complement_ne {
+        // Fast x86-64/Wasm mismatch path (Lean `wave29_lcp_scan_vec.lean`:
+        // `TwoStreamMismatchVec.eq_mask_complement_exact` + `result_eq_scalar`):
+        // emit `vpcmpeqb` + `vpmovmskb` + `cmp all_lanes` in the hot loop and
+        // complement `eq_bm ^ all_lanes` only in the cold `vec_hit` exit.
+        let bm_ty = mask_shape.bitmask_ty();
+        let all_lanes: u128 = (1u128 << mask_shape.lanes()) - 1;
+        let (bi, bv) = make1(f, InstData::VBitmask { shape: mask_shape, arg: mask_v }, bm_ty);
+        let (ai, av) = make_const(f, bm_ty, all_lanes).unwrap();
+        let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [bv, av] }, Type::I8);
+        f.copy_loc(loc_from, bi);
+        f.copy_loc(loc_from, ai);
+        f.copy_loc(loc_from, ci);
+        f.append_inst(vec_pre, ai);
+        f.append_inst(vec_body, bi);
+        f.append_inst(vec_body, ci);
+        (Some(bv), cv, Some(av))
     } else {
         let bm_ty = mask_shape.bitmask_ty();
         let (bi, bv) = make1(f, InstData::VBitmask { shape: mask_shape, arg: mask_v }, bm_ty);
@@ -2625,7 +2848,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         f.append_inst(vec_pre, zi);
         f.append_inst(vec_body, bi);
         f.append_inst(vec_body, ci);
-        (Some(bv), cv)
+        (Some(bv), cv, None)
     };
 
     let br_body = f.make_inst(
@@ -2759,20 +2982,26 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
             || plan.comp.as_ref().is_some_and(|c| a == c.param_val || a == c.next_val)
     });
     let lane_ptr = if needs_lane {
-        let bm_val = match bm_in_body {
+        let bm_ty = mask_shape.bitmask_ty();
+        let mut bm_val = match bm_in_body {
             Some(bv) => bv,
             None => {
                 let (bi, bv) = make1(
                     f,
                     InstData::VBitmask { shape: mask_shape, arg: mask_v },
-                    mask_shape.bitmask_ty(),
+                    bm_ty,
                 );
                 f.copy_loc(loc_from, bi);
                 f.append_inst(vec_hit, bi);
                 bv
             }
         };
-        let bm_ty = mask_shape.bitmask_ty();
+        if let Some(all_v) = all_lanes_const {
+            let (xi, xv) = make1(f, InstData::Binary { op: BinaryOp::Bxor, args: [bm_val, all_v] }, bm_ty);
+            f.copy_loc(loc_from, xi);
+            f.append_inst(vec_hit, xi);
+            bm_val = xv;
+        }
         let lane_bm = match plan.dir {
             Direction::Forward => {
                 let (ctzi, ctzv) = make1(f, InstData::Unary { op: UnaryOp::Ctz, arg: bm_val, ty: bm_ty }, bm_ty);
@@ -2923,11 +3152,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
                         av
                     }
                 };
-                let hit_flags = if plan.from_static_rodata {
-                    plan.load_flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP)
-                } else {
-                    plan.load_flags.without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED)
-                };
+                let hit_flags = plan.cert_kind.hit_flags(plan.load_flags);
                 let (li, lv) = make1(
                     f,
                     InstData::Load {
@@ -2980,11 +3205,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
                         av
                     }
                 };
-                let hit_flags_b = if sec.cert_static_rodata == Some(true) {
-                    sec.flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP)
-                } else {
-                    sec.flags.without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED)
-                };
+                let hit_flags_b = sec.cert_kind.map_or(sec.flags, |ck| ck.hit_flags(sec.flags));
                 let (li, lv) = make1(
                     f,
                     InstData::Load { ty: plan.load_ty, flags: hit_flags_b, addr: haddr_b, offset: 0 },
@@ -3058,6 +3279,7 @@ fn apply_search_plan(f: &mut Function, target: SearchTarget, plan: SearchPlan) {
         new_blks.push(tc);
     }
     f.layout.splice(insert_pos..insert_pos, new_blks);
+    crate::util::pipe_fast_mark_cfg_dirty();
     let _ = plan.not_found_edge_idx;
 }
 
@@ -3112,10 +3334,8 @@ struct CountPlan {
     known_start_le_end: bool,
     /// What the certificates of both loads assume, for `vec_pre` to test.
     subslice_checks: SmallVec<[SubsliceCheck; 2]>,
-    /// `None` = uncertified full-traversal (keep original `load_flags.widened()`);
-    /// `Some(false)` = `ro_slices` (`READONLY | SCOPED`, no `NOTRAP`);
-    /// `Some(true)` = local static `ReadOnly` (`READONLY | NOTRAP`).
-    cert_static_rodata: Option<bool>,
+    /// Proof provenance (`None` = uncertified full-traversal, keep `load_flags.widened()`).
+    cert_kind: Option<CertKind>,
     load_inst: Inst,
     load_ty: Type,
     load_flags: MemFlags,
@@ -3829,18 +4049,28 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
         }
         let acc_next = if acc_exit_val != Value::INVALID { acc_exit_val } else { ba0[acc_param_idx] };
 
-        // Check full-traversal footprint & pointer stride congruence for load A (Lean W27 T22, W28 T1–T5).
+        // Check full-traversal footprint & pointer stride congruence for load A (Lean W27 T22, W28 T1–T5, W29).
         let ext_inits: SmallVec<[Value; 4]> = ext_edges
             .iter()
             .map(|&(t, e_idx)| f.resolve(f.list(edge(f, t, e_idx).args)[iv_param_idx]))
             .collect();
-        let cert = certify_footprint(f, cx.decls, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes)
+        let ext_preds: SmallVec<[Block; 4]> = ext_edges.iter().map(|&(t, _)| iblock[t.index()]).collect();
+        let cctx = CertCtx {
+            decls: cx.decls,
+            header,
+            loop_blocks: &lp.blocks,
+            ext_preds: &ext_preds,
+            cfg,
+            dt,
+            iblock: &iblock,
+        };
+        let cert = certify_footprint(f, cctx, Direction::Forward, iv_kind, &ext_inits, Some(end_val), elem_bytes)
             .filter(|c| checks_available(f, &iblock, dt, header, &c.checks));
         let mut subslice_checks = SmallVec::new();
-        let (known_start_le_end, cert_static_rodata) = match cert {
+        let (known_start_le_end, cert_kind) = match cert {
             Some(c) => {
                 subslice_checks = c.checks;
-                (c.ordered, Some(c.static_rodata))
+                (c.ordered, Some(c.cert_kind))
             }
             None => {
                 if iv_kind == IvKind::Pointer
@@ -3867,7 +4097,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                     };
                     let cert_b = certify_footprint(
                         f,
-                        cx.decls,
+                        cctx,
                         Direction::Forward,
                         IvKind::Index { base: base2 },
                         &ext_inits,
@@ -3877,7 +4107,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                     .filter(|c| checks_available(f, &iblock, dt, header, &c.checks))
                     .map(|c| {
                         c.checks.iter().for_each(|&c| add_check(&mut subslice_checks, c));
-                        c.static_rodata
+                        c.cert_kind
                     });
                     if !uncond_b && cert_b.is_none() {
                         continue;
@@ -3887,7 +4117,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         val: val2,
                         flags: flags2,
                         index_base: Some(base2),
-                        cert_static_rodata: cert_b,
+                        cert_kind: cert_b,
                     })
                 }
                 IvKind::Pointer => {
@@ -3901,7 +4131,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         if ext_inits.iter().all(|&v| strip_nonnull(f, v) == first_p1)
                             && let Some(cnt) = extract_ptr_elem_count(f, first_p1, elem_bytes, end_val)
                         {
-                            certify_companion_ptr(f, cx.decls, Direction::Forward, &comp_inits, cnt, elem_bytes)
+                            certify_companion_ptr(f, cctx, Direction::Forward, &comp_inits, cnt, elem_bytes)
                         } else {
                             None
                         }
@@ -3914,7 +4144,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
                         val: val2,
                         flags: flags2,
                         index_base: None,
-                        cert_static_rodata: cert_b,
+                        cert_kind: cert_b,
                     })
                 }
             }
@@ -4061,7 +4291,7 @@ fn find_one_count_plan(f: &Function, cx: &PassCtx, target: SearchTarget, skip_he
             comp_ptr,
             known_start_le_end,
             subslice_checks,
-            cert_static_rodata,
+            cert_kind,
             load_inst,
             load_ty,
             load_flags,
@@ -4108,34 +4338,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
             continue;
         }
         let Some(t) = f.terminator(b) else { continue };
-        let ne = num_edges(f, t);
-        if !(0..ne).any(|e| edge(f, t, e).block == plan.header) {
-            continue;
-        }
-        if let InstData::Switch { table, .. } = *f.inst(t) {
-            let sw = &mut f.switches[table.index()];
-            for (_, bc) in &mut sw.cases {
-                if bc.block == plan.header {
-                    bc.block = vec_pre;
-                }
-            }
-            if sw.default.block == plan.header {
-                sw.default.block = vec_pre;
-            }
-        } else {
-            match f.inst_mut(t) {
-                InstData::Jump { dest } if dest.block == plan.header => dest.block = vec_pre,
-                InstData::Brif { then_dest, else_dest, .. } => {
-                    if then_dest.block == plan.header {
-                        then_dest.block = vec_pre;
-                    }
-                    if else_dest.block == plan.header {
-                        else_dest.block = vec_pre;
-                    }
-                }
-                _ => {}
-            }
-        }
+        redirect_edges_to(f, t, plan.header, vec_pre);
     }
 
     let (step_ci, step_cv) = make_const(f, ptr_ty, chunk_step as u128).unwrap();
@@ -4171,11 +4374,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
             (av, Some(off_val))
         }
     };
-    let wide_flags = match plan.cert_static_rodata {
-        Some(true) => plan.load_flags.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP),
-        Some(false) => plan.load_flags.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED),
-        None => plan.load_flags.widened(),
-    };
+    let wide_flags = plan.cert_kind.map_or_else(|| plan.load_flags.widened(), |ck| ck.wide_flags(plan.load_flags));
     let (vload_i, vload_v) = make1(
         f,
         InstData::Load { ty: plan.vec_shape.vec_type(), flags: wide_flags, addr: load_addr, offset: 0 },
@@ -4195,11 +4394,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
             }
             None => v_comp.expect("pointer-mode count second load requires companion IV"),
         };
-        let wide_flags_b = match sec.cert_static_rodata {
-            Some(true) => sec.flags.widened().with(MemFlags::READONLY).with(MemFlags::NOTRAP),
-            Some(false) => sec.flags.widened().without(MemFlags::NOTRAP).with(MemFlags::READONLY).with(MemFlags::SCOPED),
-            None => sec.flags.widened(),
-        };
+        let wide_flags_b = sec.cert_kind.map_or_else(|| sec.flags.widened(), |ck| ck.wide_flags(sec.flags));
         let (vli, vlv) = make1(
             f,
             InstData::Load { ty: plan.vec_shape.vec_type(), flags: wide_flags_b, addr: load_b_addr, offset: 0 },
@@ -4413,13 +4608,13 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
             }
         });
     };
-    if plan.cert_static_rodata.is_none()
+    if plan.cert_kind.is_none()
         && let IvKind::Index { base } = plan.iv_kind
     {
         emit_index_nonwrap(f, base, &mut pre_guard);
     }
     if let Some(sec) = plan.second
-        && sec.cert_static_rodata.is_none()
+        && sec.cert_kind.is_none()
     {
         match sec.index_base {
             Some(base_b) => emit_index_nonwrap(f, base_b, &mut pre_guard),
@@ -4473,6 +4668,7 @@ fn apply_count_plan(f: &mut Function, target: SearchTarget, plan: CountPlan) -> 
         new_blks.push(tc);
     }
     f.layout.splice(insert_pos..insert_pos, new_blks);
+    crate::util::pipe_fast_mark_cfg_dirty();
     (vec_hdr, plan.header)
 }
 
@@ -6651,5 +6847,759 @@ block4:
         assert!(ch_wasm, "wasm32 ws_count must vectorize via standard vicmp+vbor");
         let ir_wasm = dump(&opt_wasm);
         assert!(!ir_wasm.contains("vushr.i8x16"), "wasm32 must not emit vushr.i8x16:\n{ir_wasm}");
+    }
+
+    #[test]
+    fn wave29_two_stream_lcp_ro_slice_loads_avx2_and_shared_exit() {
+        // 1. Two-stream mismatch scan certified via `ro_slice_loads` (as produced
+        //    when indexing `&[&[u8]]` in `rk-store-api::tests::lcp_bench`), with
+        //    nested `umin(umin(len_a, len_b), take_n)`. Must vectorize to AVX2
+        //    `vicmp.eq` + `vbitmask` + `bxor` + `ctz` (no `vicmp.ne` in hot loop).
+        let lcp_src = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64, take_n: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  npa = nonnull.i64 pa
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  npb = nonnull.i64 pb
+  m1 = umin la, lb
+  lim = umin m1, take_n
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd npa, i
+  ba = iadd npb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        let orig = parse_module(lcp_src).unwrap();
+        let (opt, changed) = run_target(lcp_src, true, false, true, false);
+        assert!(changed, "2-stream ro_slice_loads mismatch scan must vectorize on AVX2");
+        let ir = dump(&opt);
+        assert!(ir.contains("vicmp.i8x32 eq"), "hot loop must use vpcmpeqb (vicmp.i8x32 eq):\n{ir}");
+        assert!(!ir.contains("vicmp.i8x32 ne"), "hot loop must not emit vicmp.i8x32 ne:\n{ir}");
+        assert!(ir.contains("vbitmask.i8x32"), "must emit vpmovmskb:\n{ir}");
+        assert!(ir.contains("bxor"), "must complement eq mask in cold vec_hit:\n{ir}");
+        assert!(ir.contains("ctz.i32"), "must emit tzcnt on mismatch mask:\n{ir}");
+        // P3: `ro_slice_loads`-certified wide loads must NOT claim `READONLY`, `SCOPED`, or `NOTRAP`.
+        let opt_f = opt.body(opt.decls.func_by_name("f").unwrap()).unwrap();
+        let wide_loads: Vec<MemFlags> = opt_f
+            .layout_insts()
+            .filter_map(|(_, i)| match *opt_f.inst(i) {
+                InstData::Load { ty, flags, .. } if ty.is_vector() => Some(flags),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wide_loads.len(), 2, "expected 2 wide vector loads");
+        for fl in wide_loads {
+            assert!(!fl.contains(MemFlags::READONLY), "LoadRoSlice wide load must not set READONLY: {fl:?}");
+            assert!(!fl.contains(MemFlags::SCOPED), "LoadRoSlice wide load must not set SCOPED: {fl:?}");
+            assert!(!fl.contains(MemFlags::NOTRAP), "LoadRoSlice wide load must not set NOTRAP: {fl:?}");
+        }
+
+        let fid = orig.decls.func_by_name("f").unwrap();
+        for &(la, lb, take_n, mm) in &[
+            (0usize, 0usize, 0usize, 0usize),
+            (0, 40, 40, 0),
+            (1, 1, 1, 0),
+            (1, 1, 1, 1),
+            (15, 15, 15, 7),
+            (31, 31, 31, 31),
+            (32, 32, 32, 0),
+            (32, 32, 32, 17),
+            (32, 32, 32, 31),
+            (32, 32, 32, 32),
+            (33, 33, 33, 32),
+            (64, 64, 60, 60),
+            (64, 64, 64, 60),
+            (65, 64, 100, 64),
+            (130, 130, 128, 95),
+            (130, 130, 130, 130),
+        ] {
+            let a_buf = vec![b'a'; la];
+            let mut b_buf = vec![b'a'; lb];
+            if mm < lb {
+                b_buf[mm] = b'z';
+            }
+            let eval = |m: &Module| -> u64 {
+                let mut interp = forge_interp::Interpreter::new(m);
+                let pa = interp.mem.malloc(la.max(1) as u64).unwrap();
+                let pb = interp.mem.malloc(lb.max(1) as u64).unwrap();
+                if !a_buf.is_empty() {
+                    interp.mem.slice_mut(pa, la as u64).unwrap().copy_from_slice(&a_buf);
+                }
+                if !b_buf.is_empty() {
+                    interp.mem.slice_mut(pb, lb as u64).unwrap().copy_from_slice(&b_buf);
+                }
+                let sa = interp.mem.malloc(16).unwrap();
+                let sb = interp.mem.malloc(16).unwrap();
+                let mut raw_a = [0u8; 16];
+                raw_a[..8].copy_from_slice(&pa.to_le_bytes());
+                raw_a[8..].copy_from_slice(&(la as u64).to_le_bytes());
+                let mut raw_b = [0u8; 16];
+                raw_b[..8].copy_from_slice(&pb.to_le_bytes());
+                raw_b[8..].copy_from_slice(&(lb as u64).to_le_bytes());
+                interp.mem.slice_mut(sa, 16).unwrap().copy_from_slice(&raw_a);
+                interp.mem.slice_mut(sb, 16).unwrap().copy_from_slice(&raw_b);
+                interp
+                    .call(
+                        fid,
+                        &[
+                            forge_interp::Val::u64(sa),
+                            forge_interp::Val::u64(sb),
+                            forge_interp::Val::u64(take_n as u64),
+                        ],
+                    )
+                    .unwrap()[0]
+                    .as_u64()
+            };
+            let expect = la.min(lb).min(take_n).min(mm) as u64;
+            assert_eq!(eval(&orig), expect);
+            assert_eq!(eval(&opt), expect, "mismatch for la={la} lb={lb} take={take_n} mm={mm}");
+        }
+
+        // 2. Shared exit (`found_exit == not_found_exit`) with direct external use of `i`
+        //    (e.g. `a.iter().zip(b).take_while(|(x,y)| x == y).count()` without `.take(n)`).
+        let shared_exit_src = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64):
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3
+block2:
+  aa = iadd a, i
+  ba = iadd b, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3
+block3:
+  return i
+}
+"#;
+        let orig2 = parse_module(shared_exit_src).unwrap();
+        let (opt2, changed2) = run_target(shared_exit_src, true, false, true, false);
+        assert!(changed2, "shared-exit direct-use 2-stream mismatch scan must vectorize");
+        let fid2 = orig2.decls.func_by_name("f").unwrap();
+        for &(la, lb, mm) in &[(0usize, 0usize, 0usize), (10, 10, 10), (32, 32, 15), (64, 48, 48), (70, 70, 67)] {
+            let a_buf = vec![b'k'; la];
+            let mut b_buf = vec![b'k'; lb];
+            if mm < lb {
+                b_buf[mm] = b'q';
+            }
+            let eval2 = |m: &Module| -> u64 {
+                let mut interp = forge_interp::Interpreter::new(m);
+                let pa = interp.mem.malloc(la.max(1) as u64).unwrap();
+                let pb = interp.mem.malloc(lb.max(1) as u64).unwrap();
+                if !a_buf.is_empty() {
+                    interp.mem.slice_mut(pa, la as u64).unwrap().copy_from_slice(&a_buf);
+                }
+                if !b_buf.is_empty() {
+                    interp.mem.slice_mut(pb, lb as u64).unwrap().copy_from_slice(&b_buf);
+                }
+                interp
+                    .call(
+                        fid2,
+                        &[
+                            forge_interp::Val::u64(pa),
+                            forge_interp::Val::u64(la as u64),
+                            forge_interp::Val::u64(pb),
+                            forge_interp::Val::u64(lb as u64),
+                        ],
+                    )
+                    .unwrap()[0]
+                    .as_u64()
+            };
+            assert_eq!(eval2(&orig2), eval2(&opt2));
+        }
+
+        // 3. CSE-aliased `ro_slice_loads` (as in `rk-store-api::bytewise`, where
+        //    `first.len()` loads `la1 = load p+8` before `first.iter()` loads
+        //    `(pa, la2)` and CSE aliases `la2 -> la1` in the same block).
+        let cse_src = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  la1 = load.i64 notrap aligned slot_a+8
+  pa = load.i64 notrap aligned slot_a
+  la2 = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  lim = umin la2, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la2 1 pb lb 1
+}
+"#;
+        let mut cse_m = parse_module(cse_src).unwrap();
+        cse_m.decls.x86_64 = true;
+        let cse_id = cse_m.decls.func_by_name("f").unwrap();
+        let vec_ok = {
+            let cx_cse = PassCtx { decls: &cse_m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = cse_m.bodies[cse_id.index()].as_mut().unwrap();
+            crate::cse::cse(f, &cx_cse);
+            crate::compact::compact(f);
+            run(f, &cx_cse, true)
+        };
+        verify_module(&cse_m).unwrap();
+        assert!(vec_ok, "CSE-deduplicated ro_slice_loads in same block must survive compact and vectorize");
+    }
+
+    #[test]
+    fn wave29_load_ro_slice_hit_flags_stripped() {
+        // P3: 2-stream `ro_slice_loads` search passing BOTH mismatching elements
+        // `(xa, xb)` to `found_exit`, exercising `CertKind::LoadRoSlice::hit_flags`
+        // (`search_vec.rs:170`) for both primary and secondary scalar loads in `vec_hit`.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block4
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap readonly aligned aa
+  xb = load.i8 notrap readonly aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i, xa, xb)
+block3(idx: i64, va: i8, vb: i8):
+  ea = uext.i64 va
+  eb = uext.i64 vb
+  k256 = iconst.i64 256
+  t1 = imul idx, k256
+  t2 = iadd t1, ea
+  t3 = imul t2, k256
+  res = iadd t3, eb
+  return res
+block4:
+  return lim
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let (opt, changed) = run_target(src, true, false, true, false);
+        assert!(changed, "2-stream ro_slice_loads find-mismatch returning (i, xa, xb) must vectorize");
+        verify_module(&opt).unwrap();
+
+        let f = opt.body(opt.decls.func_by_name("f").unwrap()).unwrap();
+        let vec_hit = f
+            .layout
+            .iter()
+            .copied()
+            .find(|&b| f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Ctz, .. })))
+            .expect("expected vec_hit block containing ctz");
+        let hit_loads: Vec<MemFlags> = f
+            .block_insts(vec_hit)
+            .iter()
+            .filter_map(|&i| match *f.inst(i) {
+                InstData::Load { ty: Type::I8, flags, .. } => Some(flags),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hit_loads.len(), 2, "expected 2 scalar hit loads in vec_hit (primary + secondary)");
+        for fl in hit_loads {
+            assert!(!fl.contains(MemFlags::READONLY), "LoadRoSlice hit load must not set READONLY: {fl:?}");
+            assert!(!fl.contains(MemFlags::SCOPED), "LoadRoSlice hit load must not set SCOPED: {fl:?}");
+            assert!(!fl.contains(MemFlags::NOTRAP), "LoadRoSlice hit load must not set NOTRAP: {fl:?}");
+        }
+
+        // Interpreter parity across lengths and mismatch positions.
+        let fid = orig.decls.func_by_name("f").unwrap();
+        for &(len, mm) in &[(0usize, 0usize), (1, 0), (15, 7), (31, 30), (32, 0), (32, 19), (32, 31), (32, 32), (65, 33), (97, 96)] {
+            let a_buf = vec![b'A'; len];
+            let mut b_buf = a_buf.clone();
+            if mm < len {
+                b_buf[mm] = b'Z';
+            }
+            let eval = |m: &Module| {
+                let mut it = forge_interp::Interpreter::new(m);
+                let pa = it.mem.malloc(a_buf.len().max(1) as u64).unwrap();
+                if !a_buf.is_empty() {
+                    it.mem.slice_mut(pa, a_buf.len() as u64).unwrap().copy_from_slice(&a_buf);
+                }
+                let pb = it.mem.malloc(b_buf.len().max(1) as u64).unwrap();
+                if !b_buf.is_empty() {
+                    it.mem.slice_mut(pb, b_buf.len() as u64).unwrap().copy_from_slice(&b_buf);
+                }
+                let sa = it.mem.malloc(16).unwrap();
+                it.mem.write_uint(sa, 8, pa as u128).unwrap();
+                it.mem.write_uint(sa + 8, 8, len as u128).unwrap();
+                let sb = it.mem.malloc(16).unwrap();
+                it.mem.write_uint(sb, 8, pb as u128).unwrap();
+                it.mem.write_uint(sb + 8, 8, len as u128).unwrap();
+                it.call(fid, &[forge_interp::Val::u64(sa), forge_interp::Val::u64(sb)]).unwrap()
+            };
+            assert_eq!(eval(&opt), eval(&orig), "len={len} mm={mm}");
+        }
+    }
+
+    #[test]
+    fn wave29_ro_slice_loads_and_shared_exit_negative_controls() {
+        // 1. Missing `ro_slice_loads` (uncertified raw pointer loads) MUST be rejected!
+        let uncert = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+}
+"#;
+        assert!(!run_target(uncert, true, false, true, false).1, "uncertified loads must not vectorize");
+
+        // 2. Store between `ro_slice_loads` and loop MUST be rejected (Lean mutating_path counterexample)!
+        let with_store = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64, mut_p: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  z = iconst.i64 0
+  store notrap aligned z, mut_p
+  lim = umin la, lb
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        assert!(!run_target(with_store, true, false, true, false).1, "store on path must invalidate ro_slice_loads");
+
+        // 3. Call between `ro_slice_loads` and loop MUST be rejected!
+        let with_call = r#"
+decl @side_effect() import
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  call @side_effect()
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        assert!(!run_target(with_call, true, false, true, false).1, "call on path must invalidate ro_slice_loads");
+
+        // 4. Volatile load between `ro_slice_loads` and loop MUST be rejected!
+        let with_vol = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64, vp: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  _v = load.i64 volatile vp
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        assert!(!run_target(with_vol, true, false, true, false).1, "volatile load must invalidate ro_slice_loads");
+
+        // 5. `ptr` and `len` loads in DIFFERENT blocks MUST be rejected!
+        let split_blocks = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pa = load.i64 notrap aligned slot_a
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  jump block0b
+block0b:
+  la = load.i64 notrap aligned slot_a+8
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        assert!(!run_target(split_blocks, true, false, true, false).1, "split-block ro_slice_loads must be rejected");
+
+        // 6. Unbounded `end_val` (not `<=u la`) MUST be rejected!
+        let bad_bound = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64, bad_lim: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  lim = umin bad_lim, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        assert!(!run_target(bad_bound, true, false, true, false).1, "unbounded end_val must be rejected");
+
+        // 7. Shared exit with an extra external predecessor to `found_exit` MUST reject direct-use promotion!
+        let extra_pred_shared = r#"
+func @f(i64, i64, i64, i64, i8) -> i64 export {
+  ro_slices 0 1 1 2 3 1
+block0(a: i64, la: i64, b: i64, lb: i64, flag: i8):
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3
+block2:
+  aa = iadd a, i
+  ba = iadd b, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block4
+block4:
+  brif flag, block3, block5
+block5:
+  jump block3
+block3:
+  return i
+}
+"#;
+        assert!(!run_target(extra_pred_shared, true, false, true, false).1, "extra pred to shared exit must reject promotion");
+
+        // 8. Cross-block GVN alias hazard (P3-1): untyped loads `(pa0, la0)` in `block0`,
+        //    tagged `ro_slice_loads (pa5, la5)` in `block5` (on `flag != 0`) CSE-aliased to
+        //    `(pa0, la0)`, while the loop lives in sibling `block2` (on `flag == 0`) where
+        //    `block5` NEVER executed -> MUST be dropped by `compact` and rejected by `search_vec`!
+        let gvn_cross_blk = r#"
+func @f(i64, i64, i8) -> i64 export {
+block0(slot_a: i64, slot_b: i64, is_slice: i8):
+  pa0 = load.i64 notrap aligned slot_a
+  la0 = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  brif is_slice, block5, block2
+block5:
+  pa5 = load.i64 notrap aligned slot_a
+  la5 = load.i64 notrap aligned slot_a+8
+  sum5 = iadd pa5, la5
+  return sum5
+block2:
+  lim = umin la0, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block3, block4(i)
+block3:
+  aa = iadd pa0, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block4(i)
+block4(res: i64):
+  return res
+  ro_slice_loads pa5 la5 1 pb lb 1
+}
+"#;
+        let mut gm = parse_module(gvn_cross_blk).unwrap();
+        gm.decls.x86_64 = true;
+        let gid = gm.decls.func_by_name("f").unwrap();
+        let gf = gm.bodies[gid.index()].as_mut().unwrap();
+        let gcx = PassCtx { decls: &gm.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::cse::run(gf, &gcx);
+        // Even before compact, search_vec must reject the both-aliased entry.
+        assert!(!run(gf, &gcx, true), "cross-block GVN aliased ro_slice_loads must not certify sibling branch before compact");
+        crate::compact::run(gf, &gcx);
+        // Compact must drop `(pa5, la5)` since both were aliased into `block0`.
+        assert!(!run(gf, &gcx, true), "cross-block GVN aliased ro_slice_loads must be dropped by compact and not vectorize sibling branch");
+        verify_module(&gm).unwrap();
+
+        // 9. Direct unit tests for `ro_slice_load_valid_at` header, loop-block, and dominance guards:
+        //    each fails if the corresponding check in `ro_slice_load_valid_at` is removed.
+        // 9a. `bp == cctx.header` (loads inside header itself, full `run` + direct check):
+        let in_header = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  lim = umin la, lb
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        assert!(!run_target(in_header, true, false, true, false).1, "loads inside loop header must be rejected");
+        {
+            let hm = parse_module(in_header).unwrap();
+            let hf = hm.body(hm.decls.func_by_name("f").unwrap()).unwrap();
+            let ana = crate::util::analyses_loops(hf);
+            let ib = crate::util::inst_blocks(hf);
+            let hdr = hf.layout[1];
+            let ext_preds = [hf.layout[0]];
+            let (pa, la, _) = hf.ro_slice_loads[0];
+            // Even with `loop_blocks` excluding `hdr`, `bp == cctx.header` must reject.
+            let cctx_hdr = CertCtx {
+                decls: &hm.decls,
+                header: hdr,
+                loop_blocks: &[],
+                ext_preds: &ext_preds,
+                cfg: &ana.cfg,
+                dt: ana.dt(),
+                iblock: &ib,
+            };
+            assert!(!ro_slice_load_valid_at(hf, cctx_hdr, pa, la), "bp == cctx.header guard must reject");
+        }
+
+        // 9b. `cctx.loop_blocks.contains(&bp)` (isolated from `bp == header` and `!dominates`):
+        let pre_load = r#"
+func @f(i64, i64) -> i64 export {
+block0(slot_a: i64, slot_b: i64):
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  lim = umin la, lb
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lim
+  brif lt, block2, block3(i)
+block2:
+  aa = iadd pa, i
+  ba = iadd pb, i
+  xa = load.i8 notrap aligned aa
+  xb = load.i8 notrap aligned ba
+  eq = icmp eq xa, xb
+  i2 = iadd i, one
+  brif eq, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        {
+            let lm = parse_module(pre_load).unwrap();
+            let lf = lm.body(lm.decls.func_by_name("f").unwrap()).unwrap();
+            let ana = crate::util::analyses_loops(lf);
+            let ib = crate::util::inst_blocks(lf);
+            let b0 = lf.layout[0];
+            let hdr = lf.layout[1];
+            let ext_preds = [b0];
+            let (pa, la, _) = lf.ro_slice_loads[0];
+            // Control: valid when `b0` is outside `loop_blocks`.
+            let cctx_ok = CertCtx {
+                decls: &lm.decls,
+                header: hdr,
+                loop_blocks: &[hdr, lf.layout[2]],
+                ext_preds: &ext_preds,
+                cfg: &ana.cfg,
+                dt: ana.dt(),
+                iblock: &ib,
+            };
+            assert!(ro_slice_load_valid_at(lf, cctx_ok, pa, la), "control strictly dominating load must pass");
+            // When `b0` is in `loop_blocks`, `loop_blocks.contains(&bp)` MUST reject even though `b0 != hdr` and `dom(b0, hdr)`.
+            let cctx_in_lp = CertCtx {
+                decls: &lm.decls,
+                header: hdr,
+                loop_blocks: &[b0, hdr, lf.layout[2]],
+                ext_preds: &ext_preds,
+                cfg: &ana.cfg,
+                dt: ana.dt(),
+                iblock: &ib,
+            };
+            assert!(!ro_slice_load_valid_at(lf, cctx_in_lp, pa, la), "loop_blocks.contains(&bp) guard must reject");
+        }
+
+        // 9c. `!cctx.dt.dominates(bp, cctx.header)` (sibling block does not dominate header):
+        let nondom = r#"
+func @f(i64, i64, i8) -> i64 export {
+block0(slot_a: i64, slot_b: i64, flag: i8):
+  pb = load.i64 notrap aligned slot_b
+  lb = load.i64 notrap aligned slot_b+8
+  z = iconst.i64 0
+  one = iconst.i64 1
+  brif flag, block4, block1(z)
+block4:
+  pa = load.i64 notrap aligned slot_a
+  la = load.i64 notrap aligned slot_a+8
+  jump block1(z)
+block1(i: i64):
+  lt = icmp ult i, lb
+  brif lt, block2, block3(i)
+block2:
+  ba = iadd pb, i
+  xb = load.i8 notrap aligned ba
+  i2 = iadd i, one
+  brif xb, block1(i2), block3(i)
+block3(res: i64):
+  return res
+  ro_slice_loads pa la 1 pb lb 1
+}
+"#;
+        {
+            let nm = parse_module(nondom).unwrap();
+            let nf = nm.body(nm.decls.func_by_name("f").unwrap()).unwrap();
+            let ana = crate::util::analyses_loops(nf);
+            let ib = crate::util::inst_blocks(nf);
+            let hdr = nf.layout[2]; // block1
+            let ext_preds = [nf.layout[1]]; // only block4 in ext_preds so pure_path_between would pass if dominance weren't checked!
+            let (pa, la, _) = nf.ro_slice_loads[0];
+            let cctx_nd = CertCtx {
+                decls: &nm.decls,
+                header: hdr,
+                loop_blocks: &[hdr, nf.layout[3]],
+                ext_preds: &ext_preds,
+                cfg: &ana.cfg,
+                dt: ana.dt(),
+                iblock: &ib,
+            };
+            assert!(!ro_slice_load_valid_at(nf, cctx_nd, pa, la), "non-dominating block4 must be rejected by dominance guard");
+        }
     }
 }

@@ -735,7 +735,7 @@ impl FunctionCache {
         // Module-wide settings only: the declarations a body depends on are
         // in its own key (see `key`), named by symbol, not by position.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v11");
+        common.update(b"forge-fn-cache-v12");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(128);
@@ -754,11 +754,13 @@ impl FunctionCache {
             // decisions (`tagsplit` in the early pipeline, the vectorizers
             // in the late one, both cached per function). Bit 1: aarch64
             // target (arch-dependent target-feature implications). Bit 2:
-            // whole-program visibility mode. Bit 3: debug info.
+            // whole-program visibility mode. Bit 3: no synthesized memory
+            // routine calls (`no_builtins`). Bit 4: debug info.
             w.u8((d.x86_64 as u8)
                 | ((d.aarch64 as u8) << 1)
                 | ((d.whole_program as u8) << 2)
-                | ((d.debug.is_some() as u8) << 3));
+                | ((d.no_builtins as u8) << 3)
+                | ((d.debug.is_some() as u8) << 4));
             if let Some(p) = d.personality {
                 // By name and declaration: the same routine at another id.
                 let pd = d.funcs.get(p.index())?;
@@ -1931,9 +1933,10 @@ mod tests {
         // on the same body: each must give the body another key, or the body
         // recorded above is restored for a module it was not optimized for.
         type Flip = (&'static str, fn(&mut Module));
-        let flips: [Flip; 13] = [
+        let flips: [Flip; 14] = [
             ("unwind", |m| m.decls.unwind = true),
             ("unreachable_traps", |m| m.decls.unreachable_traps = true),
+            ("no_builtins", |m| m.decls.no_builtins = true),
             ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
             ("commute_float_nans", |m| m.decls.commute_float_nans = true),
             ("personality", |m| m.decls.personality = Some(FuncId::new(1))),

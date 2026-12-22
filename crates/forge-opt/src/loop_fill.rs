@@ -60,6 +60,10 @@ const MAX_FILL: u64 = 1 << 30;
 const MAX_FILLS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // The fill becomes a `memset` call ([`ModuleDecls::no_builtins`]).
+    if cx.decls.no_builtins {
+        return false;
+    }
     // Single-block loops that store: the terminator is a `brif` with one
     // side back to the block.
     let heads: SmallVec<[Block; 4]> = f
@@ -533,6 +537,16 @@ block2:
 
     fn kept(src: &str) {
         assert!(!pass(src).0, "{src}");
+    }
+
+    /// `no_builtins` ([`ModuleDecls::no_builtins`]): the fill would be a
+    /// `memset` call the crate may not make.
+    #[test]
+    fn no_builtins_crates_keep_the_fill_in_the_loop() {
+        for src in [BUILDER, WALK] {
+            filled(src, 64);
+            kept(&format!("no_builtins\n{src}"));
+        }
     }
 
     #[test]

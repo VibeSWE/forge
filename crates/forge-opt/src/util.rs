@@ -1059,7 +1059,13 @@ pub(crate) struct PipeFastGuard((usize, bool, bool, bool, bool));
 
 impl Drop for PipeFastGuard {
     fn drop(&mut self) {
-        let _ = PIPE_FAST.try_with(|c| c.set(self.0));
+        // A nested `run_passes` (e.g. `heap2stack` running cleanup passes) may
+        // have mutated the CFG or replaced thread-local `ANALYSES`, so never
+        // restore `cached` / `fast` for the enclosing pipeline.
+        let mut prev = self.0;
+        prev.1 = false;
+        prev.2 = false;
+        let _ = PIPE_FAST.try_with(|c| c.set(prev));
     }
 }
 
@@ -1081,7 +1087,13 @@ pub(crate) fn pipe_fast_before_pass(cfg_preserving: bool, cfg_read_first: bool) 
 }
 
 #[inline]
-pub(crate) fn pipe_fast_after_pass(f: &Function, pass_name: &str, changed: bool, cfg_preserving: bool, is_compact: bool) {
+pub(crate) fn pipe_fast_after_pass(
+    f: &Function,
+    pass_name: &str,
+    changed: bool,
+    cfg_preserving: bool,
+    is_compact: bool,
+) {
     let _ = PIPE_FAST.try_with(|c| {
         let (ptr, cached, fast, _, res) = c.get();
         if ptr == f as *const Function as usize {
@@ -1096,12 +1108,12 @@ pub(crate) fn pipe_fast_after_pass(f: &Function, pass_name: &str, changed: bool,
             };
             let next_res = res || is_compact;
             c.set((ptr, next_cached, next_fast, false, next_res));
-            if next_cached && (cfg!(debug_assertions) || crate::options().verify_each) {
+            if (cfg!(debug_assertions) || crate::options().verify_each) && next_cached {
                 ANALYSES.with(|a| {
                     if let Some(a) = &*a.borrow() {
                         assert!(
                             a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f),
-                            "forge-opt: pass `{pass_name}` (cfg_preserving={cfg_preserving}, changed={changed}) changed the control flow without marking it dirty in {}",
+                            "forge-opt: pass `{pass_name}` (cfg_preserving={cfg_preserving}, changed={changed}) mutated CFG without marking it dirty in {}",
                             f.name,
                         );
                     }
@@ -1741,6 +1753,17 @@ pub(crate) fn drop_speculation_unsafe_flags(f: &mut Function, insts: &[Inst]) {
             *flags = flags.without(MemFlags::BOOL).without(MemFlags::ALIGN16);
         }
     }
+    if !f.ro_slice_loads.is_empty() {
+        let mut kept = std::mem::take(&mut f.ro_slice_loads);
+        kept.retain(|&(p, l, _)| {
+            let dead = |v: Value| {
+                let rv = f.resolve(v);
+                matches!(f.values[rv.index()].def, ValueDef::Result(i, 0) if insts.contains(&i))
+            };
+            !dead(p) && !dead(l)
+        });
+        f.ro_slice_loads = kept;
+    }
 }
 
 /// Give `inst` private copies of any pooled `ValueList`s and `SwitchData`
@@ -1887,7 +1910,7 @@ block2:
     }
 
     #[test]
-    #[should_panic(expected = "pass `quiet` (cfg_preserving=true, changed=true) changed the control flow without marking it dirty")]
+    #[should_panic(expected = "pass `quiet` (cfg_preserving=true, changed=true) mutated CFG without marking it dirty")]
     fn a_pass_that_hides_a_changed_edge_is_reported() {
         let mut m = parse_module(LOOP).unwrap();
         let f = m.bodies[0].as_mut().unwrap();

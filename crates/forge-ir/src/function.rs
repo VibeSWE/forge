@@ -110,8 +110,8 @@ impl StackProtector {
 }
 
 /// Per-function size optimization preference (rustc's `-Copt-level=s` / `z`).
-/// Carried by the text and wire (`forge-lto 7`) formats; legacy bincode
-/// `forge-lto 3` bodies predate it and keep their layout.
+/// Carried by the text and wire (`forge-lto 7` and later)
+/// formats; legacy bincode `forge-lto 3` bodies predate it and keep their layout.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub enum OptSize {
     #[default]
@@ -224,6 +224,22 @@ pub struct Function {
     /// `len <= isize::MAX / elem_bytes` and `elem_bytes > 0`.
     #[serde(skip)]
     pub ro_slices: Vec<(u32, u32, u32)>,
+    /// Value triples `(ptr_val, len_val, elem_bytes)` produced together by
+    /// loading an immutable primitive slice (`&[T]` or `&str`) from memory.
+    ///
+    /// **Rust validity assumption** (same as Wave 28 [`Self::ro_slices`]):
+    /// `rustc_codegen_forge::place::CValue::load_scalar_pair` only records
+    /// pairs whose Rust type is `&[T]` or `&str` with primitive `T` (excluding
+    /// `UnsafeCell`, `MaybeUninit`, ZSTs, and raw slices). Rust guarantees the
+    /// loaded `&[T]` is non-dangling, properly aligned, initialized, and
+    /// immutable over `[ptr, ptr + len * elem_bytes)` with
+    /// `len <= isize::MAX / elem_bytes` and `elem_bytes > 0` at the load site.
+    /// Valid at a consumer only while at least one value stays unaliased, both
+    /// resolved values are `ValueDef::Result(Load)` in the same strictly
+    /// dominating block, and no memory-writing/synchronizing/volatile/call/
+    /// lifetime instruction executes on any path from those loads to the loop.
+    #[serde(skip)]
+    pub ro_slice_loads: Vec<(Value, Value, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.
     pub emit_order: Vec<Block>,
@@ -236,8 +252,9 @@ pub struct Function {
     pub opt_cap: u8,
     /// Per-function size optimization level (`-Copt-level=s`/`z`), preserved
     /// across whole-program LTO when a dependency crate was compiled for size.
-    /// Carried by the text and wire (`forge-lto 7` and `FunctionCache`) formats;
-    /// legacy bincode `forge-lto 3` bodies predate it and keep their layout.
+    /// Carried by the text and wire (`forge-lto 7` and later, and
+    /// `FunctionCache`) formats; legacy bincode `forge-lto 3` bodies predate it
+    /// and keep their layout.
     #[serde(skip)]
     pub opt_size: OptSize,
     /// The body went through inlining and the early pipeline in its own

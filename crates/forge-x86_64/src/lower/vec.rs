@@ -353,6 +353,10 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAlu { op: mul, comm: true, rd, rn, rm });
                     return Ok(());
                 }
+                if op == BinaryOp::Imul && shape == VecShape::I64x2 {
+                    self.lower_mul64(args, rd, false);
+                    return Ok(());
+                }
                 // Shifts by a constant splat.
                 if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
                     && let Some(k) = self.splat_const(args[1], shape)
@@ -1429,6 +1433,99 @@ impl<'a> Lower<'a> {
             let bias = self.vconst([CLAMP_ADD; 2]);
             self.emit(MInst::VAlu { op: sse::PADDUSB, comm: true, rd: clamped, rn: rm, rm: bias });
             self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn, rm: clamped });
+        }
+    }
+
+    /// The 64-bit lane product of `args` into `rd` (`wide`: `v256`, AVX2),
+    /// without the lane-by-lane fallback: x86 has no 64-bit lane multiply
+    /// below AVX-512DQ, but `pmuludq` (SSE2, AVX2) multiplies the low 32
+    /// bits of each lane into 64. With `a = ah 2^32 + al` and
+    /// `b = bh 2^32 + bl`, `a b mod 2^64 = al bl + ((ah bl + al bh) << 32)`
+    /// ([`Mul64::General`]); a constant splat `b` takes fewer instructions
+    /// ([`mul64_plan`]). Lean: `wave29_collect_mul64.lean`
+    /// (`Wave29Mul64.lower_correct`).
+    fn lower_mul64(&mut self, args: [Value; 2], rd: Reg, wide: bool) {
+        let shape = if wide { VecShape::I64x4 } else { VecShape::I64x2 };
+        let (x, y, c) = match (self.splat_const_of(args[0], shape), self.splat_const_of(args[1], shape)) {
+            (_, Some(c)) => (args[0], args[1], Some(c)),
+            (Some(c), None) => (args[1], args[0], Some(c)),
+            (None, None) => (args[0], args[1], None),
+        };
+        let plan = mul64_plan(c);
+        let shift = |me: &mut Self, ext: u8, rd: Reg, rn: Reg, amt: u8| {
+            if wide {
+                me.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext, rd, rn, amt });
+            } else {
+                me.emit(MInst::VShiftImm { op: sse::PSHIFTQ, ext, rd, rn, amt });
+            }
+        };
+        let alu = |me: &mut Self, op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg| {
+            if wide {
+                me.emit(MInst::VexAlu256 { op, rd, rn, rm });
+            } else {
+                me.emit(MInst::VAlu { op, comm, rd, rn, rm });
+            }
+        };
+        // ext 6: shift left, ext 2: logical shift right.
+        match plan {
+            Mul64::Shl(0) => {
+                self.consume(y);
+                let rn = self.reg(x);
+                self.emit(MInst::VMov { rd, rn });
+            }
+            Mul64::Shl(1) => {
+                self.consume(y);
+                let rn = self.reg(x);
+                alu(self, sse::PADDQ, true, rd, rn, rn);
+            }
+            Mul64::Shl(k) => {
+                self.consume(y);
+                let rn = self.reg(x);
+                shift(self, 6, rd, rn, k);
+            }
+            Mul64::ShlAdd(k) | Mul64::ShlSub(k) => {
+                self.consume(y);
+                let rn = self.reg(x);
+                let t = self.new_vec();
+                shift(self, 6, t, rn, k);
+                if matches!(plan, Mul64::ShlAdd(_)) {
+                    alu(self, sse::PADDQ, true, rd, t, rn);
+                } else {
+                    alu(self, sse::PSUBQ, false, rd, t, rn);
+                }
+            }
+            Mul64::Neg => {
+                self.consume(y);
+                let rn = self.reg(x);
+                let z = if wide { self.vconst256([0; 4]) } else { self.vconst([0; 2]) };
+                alu(self, sse::PSUBQ, false, rd, z, rn);
+            }
+            Mul64::Lo32 => {
+                // `al c + ((ah c) << 32)`: `pmuludq` reads `c` from the low dword of each lane.
+                let rn = self.reg(x);
+                let rm = self.reg(y);
+                let (hi, hc, lo) = (self.new_vec(), self.new_vec(), self.new_vec());
+                shift(self, 2, hi, rn, 32);
+                alu(self, sse::PMULUDQ, true, hc, hi, rm);
+                let hs = self.new_vec();
+                shift(self, 6, hs, hc, 32);
+                alu(self, sse::PMULUDQ, true, lo, rn, rm);
+                alu(self, sse::PADDQ, true, rd, hs, lo);
+            }
+            Mul64::General => {
+                let rn = self.reg(x);
+                let rm = self.reg(y);
+                let (ah, bh, p1, p2, cross, cs, lo) =
+                    (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                shift(self, 2, ah, rn, 32);
+                alu(self, sse::PMULUDQ, true, p1, ah, rm);
+                shift(self, 2, bh, rm, 32);
+                alu(self, sse::PMULUDQ, true, p2, bh, rn);
+                alu(self, sse::PADDQ, true, cross, p1, p2);
+                shift(self, 6, cs, cross, 32);
+                alu(self, sse::PMULUDQ, true, lo, rn, rm);
+                alu(self, sse::PADDQ, true, rd, cs, lo);
+            }
         }
     }
 
@@ -2556,6 +2653,10 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VexAlu256 { op: mul, rd, rn, rm });
                 return Ok(());
             }
+            if op == BinaryOp::Imul && shape == VecShape::I64x4 {
+                self.lower_mul64(args, rd, true);
+                return Ok(());
+            }
             // Shifts by a constant splat -> vpsll/vpsrl/vpsra immediate.
             if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
                 && let Some(k) = self.splat_const_256(args[1], shape)
@@ -3152,6 +3253,45 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// How [`Lower::lower_mul64`] multiplies 64-bit lanes by `c` (the
+/// constant splat operand, if any). The same choice as
+/// `forge_opt::vectorize::mul64_plan`, which vectorizes a product only if
+/// it pays. Lean: `wave29_collect_mul64.lean` (`Wave29Mul64.plan`,
+/// `Wave29Mul64.plan_valid`; the guards' counterexamples `lo32_needs_small_c`,
+/// `shlSub_needs_its_constant`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mul64 {
+    /// `c = 2^k`: one shift (`x + x` for `k = 1`, a move for `k = 0`).
+    Shl(u8),
+    /// `c = 2^k + 1`, `1 <= k <= 63`: `(x << k) + x`.
+    ShlAdd(u8),
+    /// `c = 2^k - 1`, `2 <= k <= 63`: `(x << k) - x`.
+    ShlSub(u8),
+    /// `c = 2^64 - 1`: `0 - x`.
+    Neg,
+    /// `c < 2^32`: `xl c + ((xh c) << 32)`.
+    Lo32,
+    /// `xl yl + ((xh yl + xl yh) << 32)`.
+    General,
+}
+
+pub(crate) fn mul64_plan(c: Option<u64>) -> Mul64 {
+    let Some(c) = c else { return Mul64::General };
+    if c.is_power_of_two() {
+        Mul64::Shl(c.trailing_zeros() as u8)
+    } else if c > 2 && (c - 1).is_power_of_two() {
+        Mul64::ShlAdd((c - 1).trailing_zeros() as u8)
+    } else if c == u64::MAX {
+        Mul64::Neg
+    } else if c > 2 && (c + 1).is_power_of_two() {
+        Mul64::ShlSub((c + 1).trailing_zeros() as u8)
+    } else if c <= u64::from(u32::MAX) {
+        Mul64::Lo32
+    } else {
+        Mul64::General
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3379,9 +3519,9 @@ block2:
              k = vconcat lo, hi\n  r = vimul.i64x4 x, k"
         ));
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PAND), scalarized(&insts)), (1, 0, false), "{insts:#?}");
-        // One set bit in a high half, and the product needs all 64 bits.
+        // One set bit in a high half, and the product needs all 64 bits: three (`lower_mul64`).
         let insts = f128(&format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x100000000\n  r = vimul.i64x2 x, k"));
-        assert_eq!((count(&insts, sse::PMULUDQ), scalarized(&insts)), (0, true), "{insts:#?}");
+        assert_eq!((count(&insts, sse::PMULUDQ), scalarized(&insts)), (3, false), "{insts:#?}");
     }
 
     #[test]
@@ -3412,12 +3552,12 @@ block2:
             let shifts = insts.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 2, .. })).count();
             assert_eq!(shifts, 1, "{shift}: {insts:#?}");
         }
-        // 31 bits down leaves 33, and a count of 64 is one of 0.
+        // 31 bits down leaves 33, and a count of 64 is one of 0: the full product.
         for shift in [31, 64] {
             let insts = f128(&format!(
                 "  m = vconst {MASK}\n  n = vconst {shift}, {shift}\n  x = vushr.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"
             ));
-            assert_eq!((count(&insts, sse::PMULUDQ), scalarized(&insts)), (0, true), "{shift}: {insts:#?}");
+            assert_eq!((count(&insts, sse::PMULUDQ), scalarized(&insts)), (3, false), "{shift}: {insts:#?}");
         }
         let insts = f256(&format!(
             "  h = vconst {MASK}\n  m = vconcat h, h\n  s = iconst.i64 32\n  n = splat.i64x4 s\n  x = vushr.i64x4 a, n\n  \
@@ -3473,21 +3613,22 @@ block2:
              hi = vconst 0xffffffff80000000, 0x7fffffff\n  k = vconcat lo, hi\n  r = vimul.i64x4 x, k",
         );
         assert_eq!((count(&insts, sse::PMULDQ), scalarized(&insts)), (1, false), "{insts:#?}");
-        // `0x80000000` is a `u32` and no `i32`: neither multiply has both operands.
+        // `0x80000000` is a `u32` and no `i32`: neither multiply has both operands, the full product it is.
         let insts = f128("  n = vconst 32, 32\n  x = vsshr.i64x2 a, n\n  k = vconst 0x80000000, 1\n  r = vimul.i64x2 x, k");
-        assert_eq!((count(&insts, sse::PMULDQ), count(&insts, sse::PMULUDQ)), (0, 0), "{insts:#?}");
+        assert_eq!((count(&insts, sse::PMULDQ), count(&insts, sse::PMULUDQ)), (0, 3), "{insts:#?}");
     }
 
     #[test]
     fn full_64_bit_multiplies_keep_every_bit() {
-        // Nothing known about the high halves: no 32-bit multiply.
+        // Nothing known about the high halves: three 32-bit multiplies,
+        // `al bl + ((ah bl + al bh) << 32)` (`lower_mul64`), no lane-by-lane `imul`.
         let insts = f128("  r = vimul.i64x2 a, b");
-        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
-        // One operand alone is not enough.
+        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (3, 0, false), "{insts:#?}");
+        // One operand alone is not enough for one.
         let insts = f128(&format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  r = vimul.i64x2 x, b"));
-        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (3, 0, false), "{insts:#?}");
         let insts = f256("  r = vimul.i64x4 a, b");
-        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (3, 0, false), "{insts:#?}");
     }
 
     #[test]
