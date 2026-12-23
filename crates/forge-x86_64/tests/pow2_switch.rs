@@ -295,3 +295,27 @@ fn an_exhaustive_switch_on_powers_of_two_is_a_bare_bsf() {
     }
     run("exhaustive", &all);
 }
+
+/// With BMI1 a `ctz` of a nonzero value is a `tzcnt`, but the scan of a
+/// switch stays a `bsf`: its ZF is read, and `tzcnt` sets ZF for 1 (which
+/// would go to the default) and not for 0.
+#[test]
+fn bmi1_keeps_the_bsf_of_a_switch() {
+    let mut all = Runs::new();
+    for (ty, bits) in TYPES {
+        let keys: Vec<u64> = (0..8).map(|k| 1u64 << k).collect();
+        for trap_default in [false, true] {
+            let src = ir(&trunc(ty, "n", "s"), &keys, trap_default).replace(" export {", " export target_features \"bmi1\" {");
+            assert!(src.contains("bmi1"));
+            let f = compile(&src);
+            assert_eq!(bsfs(&f), 1, "{ty}: {:02x?}", f.code);
+            let runs = if trap_default {
+                keys.iter().map(|&k| (k, want(&keys, k))).collect()
+            } else {
+                probes().into_iter().map(|x| (x, want(&keys, x & mask(bits)))).collect()
+            };
+            all.push((f, runs));
+        }
+    }
+    run("bmi1", &all);
+}
