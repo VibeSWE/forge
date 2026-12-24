@@ -1438,7 +1438,7 @@ impl<'a> Lower<'a> {
             // scans the 32-bit register as it is.
             UnaryOp::Ctz | UnaryOp::Clz if (aty.bits() >= 32 || op == UnaryOp::Ctz) && self.nonzero_at(inst, arg) => {
                 let rn = self.reg(arg);
-                let op = if op == UnaryOp::Ctz { BitOp::CtzNonZero } else { BitOp::ClzNonZero };
+                let op = if op == UnaryOp::Ctz { self.ctz_nonzero_op() } else { BitOp::ClzNonZero };
                 let sz = if aty.bits() >= 32 { op_sz(aty) } else { Sz::L };
                 self.emit(MInst::Bit { op, sz, rd, rn });
             }
@@ -1553,10 +1553,11 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Bit { op: BitOp::Ctz, sz, rd, rn });
                 } else {
                     // The bit above the operand stops the scan at `bits` for
-                    // a zero input, so `bsf` never sees zero: no fix-up.
+                    // a zero input, so the scan never sees zero: no fix-up.
                     let t = self.new_int();
                     self.emit(MInst::AluImm { op: AluOp::Or, sz: Sz::L, flags: false, rd: t, rn, imm: 1 << bits });
-                    self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz: Sz::L, rd, rn: t });
+                    let op = self.ctz_nonzero_op();
+                    self.emit(MInst::Bit { op, sz: Sz::L, rd, rn: t });
                 }
             }
             UnaryOp::Popcnt => {
@@ -2407,6 +2408,14 @@ impl<'a> Lower<'a> {
             return true;
         }
         false
+    }
+
+    /// The scan for the trailing zeros of a nonzero input. `bsf` waits for
+    /// the old value of its destination, `tzcnt` does not; both write the
+    /// same register (`docs/proofs/ctz_nonzero_tzcnt.lean` T1-T5). Their
+    /// flags differ: not for a scan whose ZF is read (`pow2_exponent`).
+    fn ctz_nonzero_op(&self) -> BitOp {
+        if self.c.features.bmi1 { BitOp::Ctz } else { BitOp::CtzNonZero }
     }
 
     /// BMI1 bit-manipulation idioms (gated on `features.bmi1`):

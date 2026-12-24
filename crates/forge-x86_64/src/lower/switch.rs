@@ -557,7 +557,8 @@ impl Lower<'_> {
             return (k, Sz::L);
         }
         // `bsf` sets ZF for 0, whose index is then `~0`; `x & (x - 1)` is
-        // not 0 for several bits.
+        // not 0 for several bits. Never `tzcnt`, even with BMI1: its ZF is
+        // set for 1, not for 0 (`docs/proofs/ctz_nonzero_tzcnt.lean` T8-T9).
         let m = self.load_const(Sz::L, u64::from(u32::MAX));
         self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz, rd: k, rn: x });
         let k1 = self.new_int();
