@@ -3665,6 +3665,62 @@ impl<'a> Lower<'a> {
                     self.fuse(d);
                     return self.masked_nonzero(args, Some(d), user);
                 }
+                // Wave 31 Pillar 3 (`wave31_forge_zero_risk.lean` T22–T24, G3.1–G3.3, G3.6):
+                // `bxor(cmp, 1)` for a fusable or in-block `Icmp`/`Fcmp`: invert flags
+                // directly instead of `setcc; cmp v, 1` (exact for NaN via `Cc::invert()`).
+                InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }
+                    if self.ty(x).bits() <= 64 && (self.iconst(y) == Some(1) || self.iconst(x) == Some(1)) =>
+                {
+                    let (v, one) = if self.iconst(y) == Some(1) { (x, y) } else { (y, x) };
+                    if let Some(vi) = self.fusable(v, d) {
+                        match *self.f.inst(vi) {
+                            InstData::Icmp { cc, args } => {
+                                self.fuse(d);
+                                self.fuse(vi);
+                                self.consume(one);
+                                return self.emit_icmp(cc.inverse(), args[0], args[1], Some(vi), user);
+                            }
+                            InstData::Fcmp { cc, args } => {
+                                self.fuse(d);
+                                self.fuse(vi);
+                                self.consume(one);
+                                return self.emit_fcmp(cc, args[0], args[1], Some(vi), user).invert();
+                            }
+                            _ => {}
+                        }
+                    }
+                    let vr = self.f.resolve(v);
+                    if let Some(vi) = self.f.value_inst(vr)
+                        && self.c.inst_block[vi.index()] == self.c.inst_block[user.index()]
+                        && !self.c.fused[vi.index()]
+                    {
+                        match *self.f.inst(vi) {
+                            InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
+                                self.fuse(d);
+                                self.consume(one);
+                                self.consume(v);
+                                for a in args {
+                                    let a = self.f.resolve(a);
+                                    self.c.uses[a.index()] += 1;
+                                }
+                                return self.emit_icmp(cc.inverse(), args[0], args[1], None, user);
+                            }
+                            InstData::Fcmp { cc, args } => {
+                                self.fuse(d);
+                                self.consume(one);
+                                self.consume(v);
+                                for a in args {
+                                    let a = self.f.resolve(a);
+                                    self.c.uses[a.index()] += 1;
+                                }
+                                return self.emit_fcmp(cc, args[0], args[1], None, user).invert();
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.fuse(d);
+                    return self.emit_icmp(IntCC::Ne, x, y, Some(d), user);
+                }
                 // `x ^ y` and `x - y` are nonzero just where `x != y`: a
                 // `cmp` that keeps both inputs and can read one from memory.
                 InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args } if self.ty(args[0]).bits() <= 64 => {

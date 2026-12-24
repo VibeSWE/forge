@@ -8747,4 +8747,117 @@ block0(p: ptr):
             "overlapping 2x16B copy must not widen to MemCopy256: {insts_ov:?}"
         );
     }
+
+    #[test]
+    fn wave31_x64_bxor_cmp_inversion_brif_and_select() {
+        let lower_x64 = |src: &str| -> Vec<MInst> {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_ref().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c.insts
+        };
+
+        // 1. `brif (bxor(icmp eq x, y, 1))` -> `cmp; jne` (no Setcc, no CmpImm 1).
+        let insts_icmp = lower_x64(r#"
+func @inv_icmp(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  c = icmp eq x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  brif nc, block1, block2
+block1:
+  r1 = iconst.i64 10
+  return r1
+block2:
+  r2 = iconst.i64 20
+  return r2
+}
+"#);
+        assert!(
+            !insts_icmp.iter().any(|i| matches!(i, MInst::Setcc { .. } | MInst::CmpImm { imm: 1, .. })),
+            "single-use bxor(icmp, 1) must not emit Setcc or CmpImm 1: {insts_icmp:?}"
+        );
+        assert!(
+            insts_icmp.iter().any(|i| matches!(i, MInst::CondBr { cc: Cc::Ne, .. })),
+            "expected inverted Cc::Ne branch: {insts_icmp:?}"
+        );
+
+        // 2. `brif (bxor(fcmp eq x, y, 1))` -> two-flag `FNe` (NaN-safe invert of `FEq`), no Setcc.
+        let insts_fcmp = lower_x64(r#"
+func @inv_fcmp_eq(f64, f64) -> i64 export {
+block0(x: f64, y: f64):
+  c = fcmp eq x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  brif nc, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r2 = iconst.i64 2
+  return r2
+}
+"#);
+        assert!(
+            !insts_fcmp.iter().any(|i| matches!(i, MInst::Setcc { .. } | MInst::CmpImm { imm: 1, .. })),
+            "single-use bxor(fcmp eq, 1) must not emit Setcc or CmpImm 1: {insts_fcmp:?}"
+        );
+        assert!(
+            insts_fcmp.iter().any(|i| matches!(i, MInst::CondBr { cc: Cc::FNe, .. })),
+            "expected NaN-safe inverted Cc::FNe branch for !(fcmp eq): {insts_fcmp:?}"
+        );
+
+        // 3. `select(bxor(icmp ult x, y, 1), a, b)` -> `cmov` with inverted Cc::Ae, no Setcc (G3.6).
+        let insts_sel = lower_x64(r#"
+func @inv_select(i64, i64, i64, i64) -> i64 export {
+block0(x: i64, y: i64, a: i64, b: i64):
+  c = icmp ult x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  r = select nc, a, b
+  return r
+}
+"#);
+        assert!(
+            !insts_sel.iter().any(|i| matches!(i, MInst::Setcc { .. } | MInst::CmpImm { imm: 1, .. })),
+            "select(bxor(icmp, 1), a, b) must not emit Setcc or CmpImm 1: {insts_sel:?}"
+        );
+        assert!(
+            insts_sel.iter().any(|i| matches!(i, MInst::Cmov { cc: Cc::Ae, .. })),
+            "expected Cmov Cc::Ae for select(!(x <u y)): {insts_sel:?}"
+        );
+
+        // 4. Multi-use in-block `icmp` (`c` returned AND used in `brif (bxor(c, 1))`) with a
+        //    loaded operand: exercises `x86_64/lower.rs` multi-use recompare path (`user = None`,
+        //    so `load` stays intact for `c`, zero `CmpImm 1`, and inverted `Cc::Ne` branch).
+        let insts_multi = lower_x64(r#"
+func @inv_multi_icmp(ptr, i64) -> i8 export {
+block0(p: ptr, y: i64):
+  x = load.i64 p
+  c = icmp eq x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  brif nc, block1, block2
+block1:
+  return c
+block2:
+  z = iconst.i8 1
+  return z
+}
+"#);
+        assert!(
+            !insts_multi.iter().any(|i| matches!(i, MInst::CmpImm { imm: 1, .. })),
+            "multi-use bxor(icmp, 1) must not emit CmpImm 1: {insts_multi:?}"
+        );
+        assert!(
+            insts_multi.iter().any(|i| matches!(i, MInst::CondBr { cc: Cc::Ne, .. })),
+            "expected inverted Cc::Ne branch for multi-use !(icmp eq): {insts_multi:?}"
+        );
+        assert!(
+            insts_multi.iter().any(|i| matches!(i, MInst::Load { .. })),
+            "multi-use recompare must keep Load unfused (user = None): {insts_multi:?}"
+        );
+    }
 }

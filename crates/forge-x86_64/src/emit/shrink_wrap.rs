@@ -121,6 +121,7 @@ type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut 
 
 #[inline]
 fn is_ret_owned_scratch(p: PReg) -> bool {
+    // G4.2: caller-saved R10 only under SysV and Darwin.
     p == regs::R10
 }
 
@@ -782,6 +783,41 @@ fn push_unique(v: &mut Vec<u32>, x: u32) {
     }
 }
 
+/// G4.1 (`wave31_forge_zero_risk.lean` T27): verify that no synchronous
+/// unwind-capable instruction or stack-slot access appears in any pre-prologue
+/// or early-return block.
+#[cfg(debug_assertions)]
+fn debug_assert_pre_blocks_frame_free(p: &ShrinkWrapPlan) {
+    let mem_uses_stack = |m: AMode| {
+        matches!(m, AMode::Slot { .. } | AMode::SlotIndex { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Spill(_))
+    };
+    for pb in &p.pre_blocks {
+        for &(_, mi) in &pb.insts {
+            debug_assert!(
+                !matches!(
+                    mi,
+                    MInst::Call { .. }
+                        | MInst::CallInd { .. }
+                        | MInst::CallIndMem { .. }
+                        | MInst::RawCall { .. }
+                        | MInst::Asm { .. }
+                        | MInst::Invoke { .. }
+                        | MInst::TailCall { .. }
+                        | MInst::TailCallInd { .. }
+                        | MInst::TlsAddr { .. }
+                        | MInst::JumpTable { .. }
+                        | MInst::Trap { .. }
+                        | MInst::StackAddr { .. }
+                ),
+                "shrink-wrap pre-block contains non-frame-free instruction: {mi:?}"
+            );
+            if let MInst::Load { mem, .. } | MInst::Store { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Lea { mem, .. } = mi {
+                debug_assert!(!mem_uses_stack(mem), "shrink-wrap pre-block touches stack memory: {mi:?}");
+            }
+        }
+    }
+}
+
 pub(super) fn plan(
     lc: &LowerCtx,
     frame: &Frame,
@@ -789,27 +825,31 @@ pub(super) fn plan(
     edits: &[Edit],
     remat_def: &[u32],
     live: &[usize],
-    darwin: bool,
+    _darwin: bool,
 ) -> Option<ShrinkWrapPlan> {
     if !enabled() || !frame.needs_frame || frame.win64 || frame.win64_abi || lc.canary_slot.is_some() || live.len() < 2 {
         return None;
     }
-    // Wave 30.1: gate early-return owned-scratch def redirection off on Mach-O
-    // (`darwin`), where compact unwind records a single prefix boundary.
-    // On ELF, try with `allow_owned_ret_def = true` first and fall back to
-    // `false` only if a newly admitted callee-saved def candidate prevented
-    // shrink-wrapping an earlier guard prefix.
-    if !darwin {
-        let mut saw_cs_def = false;
-        if let Some(p) = plan_inner(lc, forward, edits, remat_def, live, true, &mut saw_cs_def) {
-            return Some(p);
-        }
-        if !saw_cs_def {
-            return None;
-        }
+    // Wave 31 Pillar 4 (`wave31_forge_zero_risk.lean` T27–T28): enable
+    // early-return owned-scratch def redirection on both ELF and Mach-O
+    // (`darwin`), falling back to `false` only if a newly admitted callee-saved
+    // def candidate prevented shrink-wrapping an earlier guard prefix.
+    let mut saw_cs_def = false;
+    if let Some(p) = plan_inner(lc, forward, edits, remat_def, live, true, &mut saw_cs_def) {
+        #[cfg(debug_assertions)]
+        debug_assert_pre_blocks_frame_free(&p);
+        return Some(p);
+    }
+    if !saw_cs_def {
+        return None;
     }
     let mut ignored = false;
-    plan_inner(lc, forward, edits, remat_def, live, false, &mut ignored)
+    let res = plan_inner(lc, forward, edits, remat_def, live, false, &mut ignored);
+    #[cfg(debug_assertions)]
+    if let Some(ref p) = res {
+        debug_assert_pre_blocks_frame_free(p);
+    }
+    res
 }
 
 fn plan_inner(
@@ -1899,8 +1939,30 @@ mod tests {
             "deferred must restore r15 from r10 on slow path"
         );
 
-        // 2. Negative (Mach-O gate): identical `Vec::push` shape declines when `darwin == true`.
-        assert!(plan(&lc, &frame, &forward, &[], &[], &live, true).is_none(), "Mach-O must gate off early-return owned-def redirection");
+        // 2. Wave 31 Pillar 4 (Mach-O parity, G4.1–G4.3): identical `Vec::push` shape ALSO
+        //    shrink-wraps when `darwin == true`, using R10 only and identical `post_blocks`.
+        let pd = plan(&lc, &frame, &forward, &[], &[], &live, true)
+            .expect("Mach-O must enable early-return owned-def redirection");
+        assert_eq!(pd.post_blocks, p.post_blocks, "Darwin and ELF shrink-wrap plans must partition identically");
+        assert!(
+            pd.pre_blocks.iter().flat_map(|pb| &pb.insts).any(|&(_, mi)| {
+                matches!(mi, MInst::AluImm { op: AluOp::Add, rd, rn, imm: 1, .. } if rd == r10 && rn == r10)
+            }),
+            "expected R10 redirection on Darwin"
+        );
+
+        // 2b. Wave 31 Pillar 4 (G4.3): Darwin function with `Invoke` + landing pad (LSDA shape)
+        //     must keep `Invoke` and landing pad strictly in `post_blocks`.
+        let slow_invoke = [
+            MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 },
+            MInst::Invoke { normal: 1, pad: 3, catch: true, noreturn: false },
+        ];
+        let lpad = [MInst::Ret { info: 0 }];
+        let (lc_lsda, fwd_l, live_l) = build_lc(&[(0, &guard), (1, &fast_ret), (2, &slow_invoke), (3, &lpad)]);
+        let pl = plan(&lc_lsda, &frame, &fwd_l, &[], &[], &live_l, true)
+            .expect("Darwin LSDA function must shrink-wrap");
+        assert!(pl.post_blocks.contains(&2), "Invoke block must stay post-prologue");
+        assert!(pl.post_blocks.contains(&3), "Landing pad must stay post-prologue");
 
         // 3. Negative (Astra 6 T2 counterexample): `mov r15, rdi` is sunk (NOT owned_tmp!), so
         //    `add r15, 1; mov rax, rdi; ret` MUST NOT redirect `r15 -> rdi` (would clobber `rdi`).

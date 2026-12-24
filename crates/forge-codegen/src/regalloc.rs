@@ -1805,19 +1805,41 @@ fn sink_spill_stores_with_limit(
                                 };
                                 fronts.get(ui).is_some_and(|fr| has_w(fr)) || (ui < b && has_w(&next_edits[ui]))
                             };
+                            // Wave 31 Pillar 1 (`wave31_forge_zero_risk.lean` T1–T2, G1.1):
+                            // `defs[ui]` intentionally skips post-invoke stores (`gap >= tail`),
+                            // so for `has_invoke[ui]` we inspect every edit in the block
+                            // (pre- and post-invoke, plus `fronts` and `next_edits`) via `overlaps_s`.
                             let slot_clean = |u: u32| -> bool {
                                 let ui = u as usize;
-                                !has_invoke[ui]
-                                    && !units(s, e.class).any(|x| get(&defs[ui * w..], x))
-                                    && !slot_written_by_sunk(ui)
+                                if has_invoke[ui] {
+                                    let eds: &[Edit] = if ui < b { &next_edits[ui] } else { &block_edits_vec[ui] };
+                                    let writes_s = |list: &[Edit]| {
+                                        list.iter().any(|ed| matches!(ed.to, Loc::Stack(st) if overlaps_s(st, ed.class)))
+                                    };
+                                    !writes_s(eds) && !fronts.get(ui).is_some_and(|fr| writes_s(fr))
+                                } else {
+                                    !units(s, e.class).any(|x| get(&defs[ui * w..], x))
+                                        && !slot_written_by_sunk(ui)
+                                }
                             };
                             // Forward transfer of predicate `R` (`r` holds the same value as stack
                             // slot `s` of class `e.class`) across block `u`, given `r_in` at entry
                             // to `u` (assuming `slot_clean(u)` holds so `s` is never overwritten in `u`).
+                            // Wave 31 Pillar 1 (`wave31_forge_zero_risk.lean` T3–T7, G1.2–G1.3):
+                            // for `has_invoke[ui]`, compute BOTH `r_unwind` (state at the invoking
+                            // call before `gap >= tail` edits, killing non-callee-saved / partially-
+                            // saved vector regs including exception-data regs) and `r_normal` (full
+                            // block), returning `r_unwind && r_normal`.
                             let simulate_block_r = |u: u32, r_in: bool| -> bool {
                                 let ui = u as usize;
                                 let tb = &f.blocks[ui];
+                                let inv_tail = if has_invoke[ui] {
+                                    after_invoking_call(f, ui)
+                                } else {
+                                    None
+                                };
                                 let mut holds = r_in;
+                                let mut r_unwind = true;
                                 let apply_edit = |ed: Edit, holds: &mut bool| {
                                     if matches!(ed.to, Loc::Reg(q) if q == r) {
                                         *holds = ed.from == Loc::Stack(s) && ed.class == e.class;
@@ -1833,6 +1855,24 @@ fn sink_spill_stores_with_limit(
                                 let eds: &[Edit] = if ui < b { &next_edits[ui] } else { &block_edits_vec[ui] };
                                 let mut ei = 0usize;
                                 for inst_idx in tb.inst_start..tb.inst_end {
+                                    if inv_tail == Some(inst_idx) {
+                                        // Snapshot unwind-edge state strictly before `gap >= tail`
+                                        // normal-only edits execute. Also apply any clobber on the
+                                        // unwinding terminator itself (synthetic 1-inst blocks) and
+                                        // kill any non-callee-saved / partially-saved vector reg
+                                        // (which covers all exception-data regs x0/x1, rax/rdx).
+                                        let mut unw = holds
+                                            && env.callee_saved.contains(r)
+                                            && !(e.class == RegClass::Vector && env.partially_saved.contains(r));
+                                        let term = &f.insts[inst_idx as usize];
+                                        if term.clobber != NO_CLOBBER
+                                            && (f.clobbers[term.clobber as usize].contains(r)
+                                                || (e.class == RegClass::Vector && env.partially_saved.contains(r)))
+                                        {
+                                            unw = false;
+                                        }
+                                        r_unwind = unw;
+                                    }
                                     while ei < eds.len() && eds[ei].gap <= inst_idx {
                                         apply_edit(eds[ei], &mut holds);
                                         ei += 1;
@@ -1854,7 +1894,7 @@ fn sink_spill_stores_with_limit(
                                     apply_edit(eds[ei], &mut holds);
                                     ei += 1;
                                 }
-                                holds
+                                holds && r_unwind
                             };
                             let mut pass: SmallVec<[u32; 16]> = SmallVec::new();
                             let mut targets: SmallVec<[u32; 8]> = SmallVec::new();
@@ -1874,7 +1914,15 @@ fn sink_spill_stores_with_limit(
                                 let ui = u as usize;
                                 let uw = block_weight.get(ui).copied().unwrap_or(1);
                                 if uw < bw {
-                                    if !own_code(u) || targets.len() >= MAX_TARGETS {
+                                    // G1.5 (`wave31_forge_zero_risk.lean` T8): an invoke target
+                                    // must have `inst_start < after_invoking_call` so the sunk
+                                    // store placed at `inst_start` executes strictly before the
+                                    // invoking call (visible on both normal and unwind edges).
+                                    if !own_code(u)
+                                        || targets.len() >= MAX_TARGETS
+                                        || (has_invoke[ui]
+                                            && f.blocks[ui].inst_start >= after_invoking_call(f, ui).unwrap_or(0))
+                                    {
                                         return None;
                                     }
                                     targets.push(u);
@@ -2073,6 +2121,10 @@ fn sink_spill_stores_with_limit(
                                 keep[k] = false;
                                 for t in targets {
                                     let ti = t as usize;
+                                    debug_assert!(
+                                        f.blocks[ti].inst_start < after_invoking_call(f, ti).unwrap_or(u32::MAX),
+                                        "sunk store at inst_start must precede invoking call"
+                                    );
                                     if ti < b {
                                         next_edits[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
                                         sunk_backward = true;
@@ -9822,7 +9874,185 @@ mod hotness_eviction_tests {
         assert!(run_diamond(true, false, false), "multi-block cold diamond restoring r0 on all arms must sink");
         assert!(!run_diamond(false, false, false), "one unrestored arm in cold diamond must block sinking");
         assert!(!run_diamond(true, true, false), "pass -> cold bypass skipping target init must block sinking");
-        assert!(!run_diamond(true, false, true), "invoke in cold region must block sinking");
+        assert!(
+            !run_diamond(true, false, true),
+            "caller-saved reg + tail-gap reload across invoke in cold region must block sinking"
+        );
+
+        // 4b. Wave 31 Pillar 1 (`wave31_forge_zero_risk.lean` T1–T8, G1.1–G1.5):
+        //     Invoke-aware `slot_clean` & `simulate_block_r`:
+        //     - Positive: callee-saved `r1` preserved across 2-inst cold `Invoke` target
+        //       (with pad looping back into cold_ok -> pass!) must sink to `inst_start < tail`.
+        //     - Negative (G1.1): post-invoke store (`gap >= tail`) to `Stack(0)` blocks.
+        //     - Negative (G1.2): tail-gap reload (`gap >= tail`) restoring `r1` only on normal edge blocks.
+        //     - Negative (G1.3): caller-saved `r0` (even with NO_CLOBBER on call) blocks on unwind.
+        //     - Negative (G1.3 vector): `partially_saved` vector reg across invoke blocks.
+        //     - Negative (G1.5): 1-inst invoke target (`inst_start == tail`) blocks.
+        #[derive(Copy, Clone)]
+        enum InvokeCase {
+            CalleeSavedOk,
+            PostInvokeStore,
+            TailReloadOnly,
+            CallerSavedNoClobber,
+            PartiallySavedVec,
+            OneInstInvokeTarget,
+        }
+        let run_invoke_cold = |case: InvokeCase| -> bool {
+            let mut f = RaFunc::default();
+            let reg = match case {
+                InvokeCase::CallerSavedNoClobber => r0,
+                InvokeCase::PartiallySavedVec => v0,
+                _ => r1,
+            };
+            let class = if matches!(case, InvokeCase::PartiallySavedVec) {
+                RegClass::Vector
+            } else {
+                RegClass::Int
+            };
+            let env_cs = RegEnv {
+                allocatable: [vec![r0, r1], vec![v0]],
+                callee_saved: PRegSet::EMPTY.with(r1).with(v0),
+                partially_saved: PRegSet::EMPTY.with(v0),
+                vector_units: 2,
+            };
+            // Call clobbers r0 only (NO_CLOBBER for CallerSavedNoClobber and PartiallySavedVec
+            // so the unwind-edge snapshot guard G1.3 itself is what rejects them).
+            let call_clob = if matches!(case, InvokeCase::CallerSavedNoClobber | InvokeCase::PartiallySavedVec) {
+                NO_CLOBBER
+            } else {
+                f.add_clobber_set(PRegSet::EMPTY.with(r0))
+            };
+            // B0 (hot preheader, w=16): defines `reg`, spills `reg -> Stack(0)` -> B1
+            f.begin_block();
+            inst(&mut f, &[(reg.into(), Def)]);
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            // B1 (hot inner loop, w=64): preserves `reg` -> B1, B2 (cold invoke target), B5 (cold exit), B6 (hot exit)
+            f.begin_block();
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            f.add_succ(2);
+            f.add_succ(5);
+            f.add_succ(6);
+            // B2 (cold invoke target, w=1): [optional def, Call, Invoke] -> [normal: B3, pad: B4]
+            f.begin_block();
+            if matches!(case, InvokeCase::OneInstInvokeTarget) {
+                let op_s = f.operands.len() as u32;
+                f.add_inst(op_s, 0, call_clob);
+                f.insts.last_mut().unwrap().flags |= INST_UNWINDS;
+            } else {
+                if matches!(case, InvokeCase::TailReloadOnly) {
+                    // Clobber `reg` before call; only tail-gap reload restores it on normal edge.
+                    inst(&mut f, &[(reg.into(), Def)]);
+                }
+                let op_s = f.operands.len() as u32;
+                f.add_inst(op_s, 0, call_clob); // invoking call at tail - 1
+                inst(&mut f, &[]); // Invoke terminator at tail
+                f.insts.last_mut().unwrap().flags |= INST_UNWINDS;
+            }
+            f.add_succ(3);
+            f.add_succ(4);
+            // B3 (cold normal continuation, w=1): rejoins B1
+            f.begin_block();
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            // B4 (cold catch_unwind pad, w=1): loops back into B1 (tests unwind edge!)
+            f.begin_block();
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            // B5 (cold exit target, w=1): reads Stack(0) -> B6
+            f.begin_block();
+            inst(&mut f, &[(reg.into(), Use)]);
+            inst(&mut f, &[]);
+            f.add_succ(6);
+            // B6 (hot exit, w=16)
+            f.begin_block();
+            inst(&mut f, &[]);
+
+            let mut edits = vec![Edit {
+                gap: f.blocks[0].inst_start + 1,
+                from: Loc::Reg(reg),
+                to: Loc::Stack(0),
+                class,
+            }];
+            match case {
+                InvokeCase::PostInvokeStore => {
+                    // Post-invoke store at `gap == tail` overwrites Stack(0) on normal edge.
+                    edits.push(Edit {
+                        gap: f.blocks[2].inst_end - 1,
+                        from: Loc::Reg(r0),
+                        to: Loc::Stack(0),
+                        class: RegClass::Int,
+                    });
+                }
+                InvokeCase::TailReloadOnly => {
+                    // Tail-gap reload at `gap == tail` restores `reg` on normal edge only, not pad.
+                    edits.push(Edit {
+                        gap: f.blocks[2].inst_end - 1,
+                        from: Loc::Stack(0),
+                        to: Loc::Reg(reg),
+                        class,
+                    });
+                }
+                InvokeCase::OneInstInvokeTarget => {
+                    // Unrelated edit so `own_code(2)` is true, isolating the G1.5 guard
+                    // (`inst_start < after_invoking_call`) as the sole rejection reason.
+                    edits.push(Edit {
+                        gap: f.blocks[2].inst_start,
+                        from: Loc::Stack(1),
+                        to: Loc::Reg(r0),
+                        class: RegClass::Int,
+                    });
+                }
+                _ => {}
+            }
+            edits.push(Edit {
+                gap: f.blocks[5].inst_start,
+                from: Loc::Stack(0),
+                to: Loc::Reg(reg),
+                class,
+            });
+            let mut allocs = vec![reg];
+            if matches!(case, InvokeCase::TailReloadOnly) {
+                allocs.push(reg);
+            }
+            allocs.push(reg);
+            let mut out = RaOutput {
+                allocs,
+                edits,
+                used: PRegSet::EMPTY.with(r0).with(r1).with(v0),
+                num_spill_slots: 2,
+                dead_remat_defs: Vec::new(),
+            };
+            sink_spill_stores_with(&f, &env_cs, &[16, 64, 1, 1, 1, 1, 16], false, &mut out);
+            !out.edits.iter().any(|e| e.gap == f.blocks[0].inst_start + 1 && e.to == Loc::Stack(0))
+                && out.edits.iter().any(|e| e.gap == f.blocks[2].inst_start && e.to == Loc::Stack(0))
+                && out.edits.iter().any(|e| e.gap == f.blocks[5].inst_start && e.to == Loc::Stack(0))
+        };
+        assert!(
+            run_invoke_cold(InvokeCase::CalleeSavedOk),
+            "callee-saved reg across 2-inst cold Invoke target with pad loopback must sink to inst_start"
+        );
+        assert!(
+            !run_invoke_cold(InvokeCase::PostInvokeStore),
+            "G1.1: post-invoke store (gap >= tail) to slot must block sinking"
+        );
+        assert!(
+            !run_invoke_cold(InvokeCase::TailReloadOnly),
+            "G1.2: tail-gap reload restoring reg only on normal edge must block sinking"
+        );
+        assert!(
+            !run_invoke_cold(InvokeCase::CallerSavedNoClobber),
+            "G1.3: non-callee-saved reg across Invoke unwind edge must block sinking even with NO_CLOBBER"
+        );
+        assert!(
+            !run_invoke_cold(InvokeCase::PartiallySavedVec),
+            "G1.3: partially-saved vector reg across Invoke unwind edge must block sinking"
+        );
+        assert!(
+            !run_invoke_cold(InvokeCase::OneInstInvokeTarget),
+            "G1.5: 1-inst Invoke target (inst_start == tail) must block sinking"
+        );
 
         // 5. Wave 25.1b cyclic cold restoration + partially-saved vector clobber.
         let run_vec_cycle = |reload_vec: bool| -> bool {

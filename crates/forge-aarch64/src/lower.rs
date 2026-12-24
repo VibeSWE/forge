@@ -3057,6 +3057,71 @@ impl<'a> Lower<'a> {
                         return CondBrKind::Cond(Cond::Ne);
                     }
                 }
+                // Wave 31 Pillar 3 (`wave31_forge_zero_risk.lean` T20–T26, G3.1–G3.5):
+                // Invert `brif (bxor(bool, 1))` directly into `b.!cc` / `cbz` instead
+                // of materializing `cset; eor #1; cbnz`; also fuse general `bxor`/`isub`
+                // into `cmp` (`x != y`) when `cmp_ok` holds.
+                InstData::Binary { op: BinaryOp::Bxor, args: [x, y] } if self.ty(x).bits() <= 64 => {
+                    let one_pair = if self.iconst(y) == Some(1) {
+                        Some((x, y))
+                    } else if self.iconst(x) == Some(1) {
+                        Some((y, x))
+                    } else {
+                        None
+                    };
+                    if let Some((v, one)) = one_pair {
+                        // (i) Single-use fusable `Icmp`/`Fcmp`: fuse both and invert.
+                        if let Some(vi) = self.fusable(v, d) {
+                            match *self.f.inst(vi) {
+                                InstData::Icmp { cc, args } => {
+                                    self.fuse(d);
+                                    self.fuse(vi);
+                                    self.consume(one);
+                                    return self.lower_icmp_branch(cc.inverse(), args[0], args[1], vi);
+                                }
+                                InstData::Fcmp { cc, args } => {
+                                    self.fuse(d);
+                                    self.fuse(vi);
+                                    self.consume(one);
+                                    let c = self.emit_fcmp(cc, args[0], args[1]);
+                                    debug_assert!(c != Cond::Al);
+                                    return CondBrKind::Cond(c.invert());
+                                }
+                                _ => {}
+                            }
+                        }
+                        // (iv) Known 0/1 boolean (including multi-use `Icmp`/`Fcmp`) with
+                        // provably zero upper bits: `cbz v` (saves `eor #1`).
+                        let bits = self.ty(v).bits();
+                        let full = bits == 64;
+                        if self.known_width(v, full, WIDTH_DEPTH) <= 1 {
+                            self.fuse(d);
+                            self.consume(one);
+                            let sz = if full { Size::X } else { Size::W };
+                            return CondBrKind::Zero(self.reg(v), sz);
+                        }
+                    }
+                    // (v) General `x ^ y != 0` -> `x != y` when `cmp_ok` (G3.5).
+                    let bits = self.ty(x).bits();
+                    let sz = if bits == 64 { Size::X } else { Size::W };
+                    let cmp_ok = |val: Value| match self.iconst(val) {
+                        None => true,
+                        Some(c) => {
+                            let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
+                            imm12(cv as u64).is_some()
+                                || (cv != i64::MIN && imm12(cv.wrapping_neg() as u64).is_some())
+                                || logical_imm(c, sz.bits()).is_none()
+                        }
+                    };
+                    if cmp_ok(x) && cmp_ok(y) {
+                        self.fuse(d);
+                        return self.lower_icmp_branch(IntCC::Ne, x, y, d);
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if self.ty(x).bits() <= 64 => {
+                    self.fuse(d);
+                    return self.lower_icmp_branch(IntCC::Ne, x, y, d);
+                }
                 _ => {}
             }
         }
@@ -6842,4 +6907,177 @@ const MIN_JUMP_TABLE_RANGES: usize = 10;
 fn pow2_switch_off() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("FORGE_NO_POW2_SWITCH").is_some())
+}
+
+#[cfg(test)]
+mod wave31_tests {
+    use super::*;
+    use forge_ir::parse::parse_module;
+
+    fn lower_ir(src: &str) -> Vec<MInst> {
+        let m = parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let mut c = LowerCtx::default();
+        let mut l = Lower {
+            f,
+            decls: &m.decls,
+            c: &mut c,
+            platform: Platform::Linux,
+            lse: false,
+            crc: false,
+            dotprod: false,
+            fp16: false,
+            x18: false,
+            cur_block: 0,
+        };
+        l.run().unwrap();
+        c.insts
+    }
+
+    #[test]
+    fn wave31_bxor_branch_inversion_and_isub_fusion() {
+        // 1. Single-use `brif (bxor(icmp eq x, y, 1))` -> `cmp; b.ne` (no Cset, no Eor).
+        let insts_icmp = lower_ir(r#"
+func @inv_icmp(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  c = icmp eq x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  brif nc, block1, block2
+block1:
+  r1 = iconst.i64 10
+  return r1
+block2:
+  r2 = iconst.i64 20
+  return r2
+}
+"#);
+        assert!(
+            !insts_icmp.iter().any(|i| matches!(i, MInst::CSel { .. } | MInst::AluRRImmLogic { op: AluOp::Eor, .. })),
+            "single-use bxor(icmp, 1) must not emit CondSel/Cset or Eor: {insts_icmp:?}"
+        );
+        assert!(
+            insts_icmp.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), .. })),
+            "expected inverted Cond::Ne branch: {insts_icmp:?}"
+        );
+
+        // 2. Single-use `brif (bxor(fcmp lt x, y, 1))` -> `fcmp; b.pl` (exact NaN-safe invert of Mi).
+        let insts_fcmp = lower_ir(r#"
+func @inv_fcmp(f64, f64) -> i64 export {
+block0(x: f64, y: f64):
+  c = fcmp lt x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  brif nc, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r2 = iconst.i64 2
+  return r2
+}
+"#);
+        assert!(
+            !insts_fcmp.iter().any(|i| matches!(i, MInst::CSel { .. } | MInst::AluRRImmLogic { op: AluOp::Eor, .. })),
+            "single-use bxor(fcmp, 1) must not emit CondSel/Cset or Eor: {insts_fcmp:?}"
+        );
+        assert!(
+            insts_fcmp.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Cond(Cond::Pl), .. })),
+            "expected NaN-safe inverted Cond::Pl branch for !(fcmp lt): {insts_fcmp:?}"
+        );
+
+        // 3. Known 0/1 bool (`band(x, 1)` used both as return and inverted branch) -> `cbz`, no Eor.
+        let insts_bool = lower_ir(r#"
+func @inv_known_bool(i32) -> i32 export {
+block0(x: i32):
+  one = iconst.i32 1
+  b = band x, one
+  nb = bxor b, one
+  brif nb, block1, block2
+block1:
+  return b
+block2:
+  z = iconst.i32 7
+  return z
+}
+"#);
+        assert!(
+            !insts_bool.iter().any(|i| matches!(i, MInst::AluRRImmLogic { op: AluOp::Eor, .. })),
+            "known 0/1 bool bxor(_, 1) must fuse to cbz without Eor: {insts_bool:?}"
+        );
+        assert!(
+            insts_bool.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Zero(_, Size::W), .. })),
+            "expected CondBrKind::Zero(W) for !(x & 1): {insts_bool:?}"
+        );
+
+        // 3b. Multi-use `icmp` (`c` returned AND used in `brif (bxor(c, 1))`):
+        //     path (iv) fuses `bxor` to `cbz` without `eor #1`.
+        let insts_multi_icmp = lower_ir(r#"
+func @inv_multi_icmp(i64, i64) -> i8 export {
+block0(x: i64, y: i64):
+  c = icmp eq x, y
+  one = iconst.i8 1
+  nc = bxor c, one
+  brif nc, block1, block2
+block1:
+  return c
+block2:
+  z = iconst.i8 1
+  return z
+}
+"#);
+        assert!(
+            !insts_multi_icmp.iter().any(|i| matches!(i, MInst::AluRRImmLogic { op: AluOp::Eor, .. })),
+            "multi-use icmp in bxor(_, 1) must fold to cbz without Eor: {insts_multi_icmp:?}"
+        );
+        assert!(
+            insts_multi_icmp.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Zero(_, Size::W), .. })),
+            "expected CondBrKind::Zero(W) for multi-use !(icmp): {insts_multi_icmp:?}"
+        );
+
+        // 4. Negative (G3.1): arbitrary i8 param `x` is NOT known 0/1; `brif (bxor(x, 1))`
+        //    must NOT fold to `cbz x` (`x == 2` must take taken branch!).
+        let insts_nonbool = lower_ir(r#"
+func @nonbool_bxor1(i8) -> i64 export {
+block0(x: i8):
+  one = iconst.i8 1
+  nb = bxor x, one
+  brif nb, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r2 = iconst.i64 2
+  return r2
+}
+"#);
+        assert!(
+            !insts_nonbool.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Zero(..), .. })),
+            "non-bool i8 bxor(_, 1) must not emit CondBrKind::Zero: {insts_nonbool:?}"
+        );
+
+        // 5. `brif (isub(x, y))` -> `cmp x, y; b.ne` without `sub`.
+        let insts_sub = lower_ir(r#"
+func @brif_isub(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  d = isub x, y
+  brif d, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r2 = iconst.i64 2
+  return r2
+}
+"#);
+        assert!(
+            !insts_sub.iter().any(|i| matches!(i, MInst::AluRRR { op: AluOp::Sub, .. })),
+            "brif(isub(x, y)) should compare directly without sub: {insts_sub:?}"
+        );
+        assert!(
+            insts_sub.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), .. })),
+            "expected Cond::Ne for brif(isub): {insts_sub:?}"
+        );
+    }
 }

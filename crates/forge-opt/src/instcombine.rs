@@ -6026,6 +6026,59 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
     }
 
     let ((cc1, x, k1), (cc2, y, k2)) = (left, right);
+    // Wave 31 Pillar 2b (`wave31_forge_zero_risk.lean` T14–T19, G2b.1–G2b.3):
+    // Power-of-2 `Layout::array` / `RawVec` double-shift overflow fold:
+    //   `n <u 2^(W-k) && (n << k) <u 2^(W-1)` (or `>=s 0` / `<=u smax`, and `||` dual)
+    //   -> `n <u 2^(W-1-k)` (`>=u` for `||`), for `W ∈ {32, 64}` and `1 <= k <= W - 2`.
+    if c.single_use(a) && c.single_use(b) {
+        let (cc1_eff, cc2_eff) = if outside { (cc1.inverse(), cc2.inverse()) } else { (cc1, cc2) };
+        let mut try_double_shift = |ca: IntCC, xa: Value, ka: u128, cb: IntCC, xb: Value, kb: u128| -> Option<Act> {
+            let ty = c.ty(xa);
+            if !matches!(ty, Type::I32 | Type::I64) || c.ty(xb) != ty {
+                return None;
+            }
+            let w = ty.bits();
+            // Match predicate A: `n <u 2^(W-k)` or `n <=u (2^(W-k) - 1)` with `1 <= k <= W - 2`.
+            let bound_a = match ca {
+                Ult => ka,
+                Ule if ka < mask(ty, u128::MAX) => ka + 1,
+                _ => return None,
+            };
+            if !bound_a.is_power_of_two() {
+                return None;
+            }
+            let shift_a = bound_a.trailing_zeros();
+            if shift_a < 2 || shift_a >= w {
+                return None;
+            }
+            let k = w - shift_a; // 1 <= k <= W - 2
+            // Match predicate B: `(n << k) <u 2^(W-1)` / `<=u (2^(W-1)-1)` / `>=s 0` / `>s -1`.
+            let smin = 1u128 << (w - 1);
+            let smax = smin - 1;
+            let neg1 = mask(ty, u128::MAX);
+            let b_nonneg = (cb == Ult && kb == smin)
+                || (cb == Ule && kb == smax)
+                || (cb == Sge && kb == 0)
+                || (cb == Sgt && kb == neg1);
+            if !b_nonneg {
+                return None;
+            }
+            let InstData::Binary { op: BinaryOp::Ishl, args: [n_shl, sh_val] } = c.def(xb)? else {
+                return None;
+            };
+            let raw_sh = c.ic(sh_val)?;
+            if raw_sh >= u128::from(w) || raw_sh != u128::from(k) || c.f.resolve(n_shl) != c.f.resolve(xa) {
+                return None;
+            }
+            let new_bound = c.konst(ty, 1u128 << (w - 1 - k))?;
+            Some(Act::Rewrite(InstData::Icmp { cc: if outside { Uge } else { Ult }, args: [xa, new_bound] }))
+        };
+        if let Some(act) = try_double_shift(cc1_eff, x, k1, cc2_eff, y, k2)
+            .or_else(|| try_double_shift(cc2_eff, y, k2, cc1_eff, x, k1))
+        {
+            return Some(act);
+        }
+    }
     if x != y || !c.single_use(a) || !c.single_use(b) {
         return None;
     }
@@ -6115,6 +6168,44 @@ fn tested_bit(c: &Cx, v: Value) -> Option<(Value, u32)> {
     Some((c.f.resolve(u), bit))
 }
 
+/// Returns true if scalar integer value `v` provably evaluates to `0` whenever
+/// scalar integer value `x` evaluates to `0` (pure, total ops only; never looks
+/// through `NonNull`, divisions, `Clz`/`Ctz`/`Bnot`, or truncations on `x`).
+/// Proved in `wave31_forge_zero_risk.lean` T12–T13 (G2a.1, G2a.3).
+fn zero_preserves(f: &Function, v: Value, x: Value, depth: u8) -> bool {
+    let vr = f.resolve(v);
+    let xr = f.resolve(x);
+    if vr == xr {
+        return true;
+    }
+    if depth == 0 || !f.value_type(vr).is_int() {
+        return false;
+    }
+    match f.value_inst_data(vr) {
+        Some(&InstData::Binary { op, args: [lhs, rhs] }) => match op {
+            BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr => {
+                zero_preserves(f, lhs, xr, depth - 1)
+            }
+            BinaryOp::Imul | BinaryOp::Band | BinaryOp::Umin => {
+                zero_preserves(f, lhs, xr, depth - 1) || zero_preserves(f, rhs, xr, depth - 1)
+            }
+            _ => false,
+        },
+        Some(&InstData::Unary {
+            op: UnaryOp::Ineg
+                | UnaryOp::Uext
+                | UnaryOp::Sext
+                | UnaryOp::Trunc
+                | UnaryOp::Bswap
+                | UnaryOp::Bitrev
+                | UnaryOp::Popcnt,
+            arg,
+            ..
+        }) => zero_preserves(f, arg, xr, depth - 1),
+        _ => false,
+    }
+}
+
 fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     let ty = c.ty(a);
     if let Some(k) = c.ic(cond) {
@@ -6128,6 +6219,32 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         return Act::Replace(a);
     }
     let cmp = c.def(cond);
+    // Wave 31 Pillar 2a (`wave31_forge_zero_risk.lean` T9–T13, G2a.1–G2a.3):
+    // `x == 0 ? 0 : f(x)` / `x != 0 ? f(x) : 0` / canonicalized `select(x, f(x), 0)`
+    // -> `f(x)` when `f` is a pure total op with `f(0) == 0`. Placed before the
+    // `icmp eq/ne x, 0` -> `select(x, ...)` rewrite and also matching its result.
+    if ty.is_int() {
+        if let Some(InstData::Icmp { cc: ec @ (IntCC::Eq | IntCC::Ne), args: [x, y] }) = cmp {
+            let xv = if c.ic(y) == Some(0) {
+                Some(x)
+            } else if c.ic(x) == Some(0) {
+                Some(y)
+            } else {
+                None
+            };
+            if let Some(xv) = xv
+                && c.ty(xv).is_int()
+            {
+                let (on_zero, on_nz) = if ec == IntCC::Eq { (a, b) } else { (b, a) };
+                if c.ic(on_zero) == Some(0) && zero_preserves(c.f, on_nz, xv, 2) {
+                    return Act::Replace(on_nz);
+                }
+            }
+        }
+        if c.ty(cond).is_int() && c.ic(b) == Some(0) && zero_preserves(c.f, a, cond, 2) {
+            return Act::Replace(a);
+        }
+    }
     let same = |p, q| p == q || iconst_of(c.f, p).is_some_and(|k| iconst_of(c.f, q) == Some(k));
     // `x != y ? x < y : false` is `x < y`: the arm taken when the operands
     // are equal is what the other arm's compare of them gives then (the
@@ -11017,5 +11134,248 @@ block0(x: i8):
         let (_, after) = i128_divrem_module("srem", -1, None, OptSize::None);
         let r = forge_interp::Interpreter::new(&after).call("f", &[Val::i128(i128::MIN)]).unwrap()[0].bits as i128;
         assert_eq!(r, 0);
+    }
+
+    #[test]
+    fn wave31_zero_preserving_select_and_double_shift_overflow() {
+        let src = r#"
+func @zsel_shl(i64) -> i64 export {
+block0(x: i64):
+  z = iconst.i64 0
+  k = iconst.i64 3
+  eq = icmp eq x, z
+  sh = ishl x, k
+  r = select eq, z, sh
+  return r
+}
+func @zsel_mul_ne(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  z = iconst.i64 0
+  ne = icmp ne x, z
+  p = imul y, x
+  r = select ne, p, z
+  return r
+}
+func @zsel_direct_uext(i32) -> i64 export {
+block0(x: i32):
+  z = iconst.i64 0
+  u = uext.i64 x
+  r = select x, u, z
+  return r
+}
+func @zsel_nested_sext_bswap(i32) -> i64 export {
+block0(x: i32):
+  z32 = iconst.i32 0
+  z64 = iconst.i64 0
+  eq = icmp eq x, z32
+  b = bswap.i32 x
+  s = sext.i64 b
+  r = select eq, z64, s
+  return r
+}
+func @zsel_i128_popcnt(i128) -> i128 export {
+block0(x: i128):
+  z = iconst.i128 0
+  eq = icmp eq x, z
+  p = popcnt.i128 x
+  r = select eq, z, p
+  return r
+}
+func @zsel_neg_trunc_cond(i32) -> i32 export {
+block0(y: i32):
+  z8 = iconst.i8 0
+  z32 = iconst.i32 0
+  t = trunc.i8 y
+  eq = icmp eq t, z8
+  r = select eq, z32, y
+  return r
+}
+func @zsel_neg_clz(i64) -> i64 export {
+block0(x: i64):
+  z = iconst.i64 0
+  eq = icmp eq x, z
+  c = clz.i64 x
+  r = select eq, z, c
+  return r
+}
+func @zsel_neg_nonnull(i64) -> i64 export {
+block0(x: i64):
+  z = iconst.i64 0
+  eq = icmp eq x, z
+  nn = nonnull.i64 x
+  r = select eq, z, nn
+  return r
+}
+func @dshift_and_i64_k3(i64) -> i8 export {
+block0(n: i64):
+  s61 = iconst.i64 61
+  s3 = iconst.i64 3
+  s63 = iconst.i64 63
+  z = iconst.i64 0
+  hi = ushr n, s61
+  a = icmp eq hi, z
+  sh = ishl n, s3
+  topbit = ushr sh, s63
+  b = icmp eq topbit, z
+  r = band a, b
+  return r
+}
+func @dshift_and_i64_sge(i64) -> i8 export {
+block0(n: i64):
+  lim = iconst.i64 4611686018427387904
+  s2 = iconst.i64 2
+  z = iconst.i64 0
+  a = icmp ult n, lim
+  sh = ishl n, s2
+  b = icmp sge sh, z
+  r = band a, b
+  return r
+}
+func @dshift_or_i32_k1(i32) -> i8 export {
+block0(n: i32):
+  lim = iconst.i32 2147483648
+  s1 = iconst.i32 1
+  smin = iconst.i32 2147483648
+  a = icmp uge n, lim
+  sh = ishl n, s1
+  b = icmp uge sh, smin
+  r = bor a, b
+  return r
+}
+func @dshift_and_i64_ule_sgt(i64) -> i8 export {
+block0(n: i64):
+  lim = iconst.i64 4611686018427387903
+  s2 = iconst.i64 2
+  neg1 = iconst.i64 -1
+  a = icmp ule n, lim
+  sh = ishl n, s2
+  b = icmp sgt sh, neg1
+  r = band a, b
+  return r
+}
+func @dshift_neg_multi_use(i64) -> i8 export {
+block0(n: i64):
+  lim = iconst.i64 4611686018427387904
+  s2 = iconst.i64 2
+  smin = iconst.i64 9223372036854775808
+  a = icmp ult n, lim
+  sh = ishl n, s2
+  b = icmp ult sh, smin
+  r = band a, b
+  r2 = bor r, a
+  return r2
+}
+func @dshift_neg_i16(i16) -> i8 export {
+block0(n: i16):
+  lim = iconst.i16 16384
+  s2 = iconst.i16 2
+  smin = iconst.i16 32768
+  a = icmp ult n, lim
+  sh = ishl n, s2
+  b = icmp ult sh, smin
+  r = band a, b
+  return r
+}
+func @dshift_neg_mismatched_k(i64) -> i8 export {
+block0(n: i64):
+  lim = iconst.i64 4611686018427387904
+  s3 = iconst.i64 3
+  smin = iconst.i64 9223372036854775808
+  a = icmp ult n, lim
+  sh = ishl n, s3
+  b = icmp ult sh, smin
+  r = band a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        // Positive zero-preserving selects: 0 selects left.
+        for name in ["zsel_shl", "zsel_mul_ne", "zsel_direct_uext", "zsel_nested_sext_bswap", "zsel_i128_popcnt"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            assert!(
+                !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Select { .. })),
+                "{name} should eliminate select:\n{}",
+                forge_ir::print::function_to_string(f, None)
+            );
+        }
+        // Negative zero-preserving selects: must retain select.
+        for name in ["zsel_neg_trunc_cond", "zsel_neg_clz", "zsel_neg_nonnull"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Select { .. })),
+                "{name} must keep select:\n{}",
+                forge_ir::print::function_to_string(f, None)
+            );
+        }
+        // Positive double-shift overflow folds: 0 `band`/`bor`, 0 `ishl`, 1 `icmp`.
+        for name in ["dshift_and_i64_k3", "dshift_and_i64_sge", "dshift_and_i64_ule_sgt", "dshift_or_i32_k1"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let icmps = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::Icmp { .. })).count();
+            let shls = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+            assert_eq!(icmps, 1, "{name} expected 1 icmp:\n{}", forge_ir::print::function_to_string(f, None));
+            assert_eq!(shls, 0, "{name} expected 0 ishl:\n{}", forge_ir::print::function_to_string(f, None));
+        }
+        // Negative mismatched k, multi-use operand, and i16: must keep 2 icmps.
+        for name in ["dshift_neg_mismatched_k", "dshift_neg_multi_use", "dshift_neg_i16"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let icmps = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::Icmp { .. })).count();
+            assert_eq!(icmps, 2, "{name} must not fold:\n{}", forge_ir::print::function_to_string(f, None));
+        }
+        // Interpreter refinement across boundary values.
+        let i64_vals: [u64; 10] = [
+            0, 1, (1u64 << 60) - 1, 1u64 << 60, (1u64 << 61) - 1, 1u64 << 61,
+            (1u64 << 62) - 1, 1u64 << 62, 1u64 << 63, u64::MAX,
+        ];
+        for name in [
+            "zsel_shl",
+            "zsel_neg_clz",
+            "dshift_and_i64_k3",
+            "dshift_and_i64_sge",
+            "dshift_and_i64_ule_sgt",
+            "dshift_neg_mismatched_k",
+        ] {
+            let id = m.decls.func_by_name(name).unwrap();
+            for &x in &i64_vals {
+                let args = [Val::i64(x as i64)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                    .unwrap_or_else(|e| panic!("{name} x={x:#x}: {e}"));
+            }
+        }
+        for name in ["zsel_direct_uext", "zsel_nested_sext_bswap", "zsel_neg_trunc_cond", "dshift_or_i32_k1"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            for x in [0u32, 1, 256, (1u32 << 30) - 1, 1u32 << 30, (1u32 << 31) - 1, 1u32 << 31, u32::MAX] {
+                let args = [Val::i32(x as i32)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                    .unwrap_or_else(|e| panic!("{name} x={x:#x}: {e}"));
+            }
+        }
+        {
+            let id = m.decls.func_by_name("zsel_mul_ne").unwrap();
+            for x in [0u64, 1, 7, u64::MAX] {
+                for y in [0u64, 3, u64::MAX] {
+                    let args = [Val::i64(x as i64), Val::i64(y as i64)];
+                    forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                        .unwrap();
+                }
+            }
+        }
+        {
+            let id = m.decls.func_by_name("zsel_i128_popcnt").unwrap();
+            for x in [0u128, 1, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, u128::MAX] {
+                let args = [Val::i128(x as i128)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                    .unwrap();
+            }
+        }
     }
 }
