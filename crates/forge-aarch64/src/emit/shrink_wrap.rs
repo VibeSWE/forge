@@ -125,6 +125,7 @@ type GuardTemps<'a> = (&'a mut PRegSet, &'a PRegSet, &'a mut Vec<PReg>, &'a mut 
 
 #[inline]
 fn is_ret_owned_scratch(p: PReg) -> bool {
+    // G4.2: caller-saved temporary registers x9..=x15 only (excludes x16/x17/x18 under Darwin).
     (9..=15).contains(&p.0)
 }
 
@@ -835,6 +836,38 @@ fn push_unique(v: &mut Vec<u32>, x: u32) {
     }
 }
 
+/// G4.1 (`wave31_forge_zero_risk.lean` T27): verify that no synchronous
+/// unwind-capable instruction or stack-slot access appears in any pre-prologue
+/// or early-return block.
+#[cfg(debug_assertions)]
+fn debug_assert_pre_blocks_frame_free(p: &ShrinkWrapPlan) {
+    for pb in &p.pre_blocks {
+        for &(_, mi) in &pb.insts {
+            debug_assert!(
+                !matches!(
+                    mi,
+                    MInst::Call { .. }
+                        | MInst::CallInd { .. }
+                        | MInst::Invoke { .. }
+                        | MInst::TailCall { .. }
+                        | MInst::TailCallInd { .. }
+                        | MInst::TlsAddr { .. }
+                        | MInst::JumpTable { .. }
+                        | MInst::Raw { .. }
+                        | MInst::VecLdSt { .. }
+                        | MInst::Trap { .. }
+                        | MInst::Load { mem: AMode::Slot { .. } | AMode::OutArg { .. }, .. }
+                        | MInst::Store { mem: AMode::Slot { .. } | AMode::OutArg { .. }, .. }
+                        | MInst::LoadPair { mem: AMode::Slot { .. } | AMode::OutArg { .. }, .. }
+                        | MInst::StorePair { mem: AMode::Slot { .. } | AMode::OutArg { .. }, .. }
+                        | MInst::StackAddr { .. }
+                ),
+                "shrink-wrap pre-block contains non-frame-free instruction: {mi:?}"
+            );
+        }
+    }
+}
+
 pub(super) fn plan(
     lc: &LowerCtx,
     frame: &Frame,
@@ -847,20 +880,26 @@ pub(super) fn plan(
     if !enabled() || !frame.needs_frame || frame.ms || frame.varargs_home != 0 || lc.canary_slot.is_some() || live.len() < 2 {
         return None;
     }
-    // Wave 30.1: gate early-return owned-scratch def redirection off on Mach-O
-    // (`lc.darwin`); on ELF try with `allow_owned_ret_def = true` first and
-    // fall back to `false` if a newly admitted candidate prevented a valid plan.
-    if !lc.darwin {
-        let mut saw_cs_def = false;
-        if let Some(p) = plan_inner(lc, forward, edits, remat_def, selects, live, true, &mut saw_cs_def) {
-            return Some(p);
-        }
-        if !saw_cs_def {
-            return None;
-        }
+    // Wave 31 Pillar 4 (`wave31_forge_zero_risk.lean` T27–T28): enable
+    // early-return owned-scratch def redirection on both ELF and Mach-O
+    // (`lc.darwin`), falling back to `false` only if a newly admitted candidate
+    // prevented a valid plan.
+    let mut saw_cs_def = false;
+    if let Some(p) = plan_inner(lc, forward, edits, remat_def, selects, live, true, &mut saw_cs_def) {
+        #[cfg(debug_assertions)]
+        debug_assert_pre_blocks_frame_free(&p);
+        return Some(p);
+    }
+    if !saw_cs_def {
+        return None;
     }
     let mut ignored = false;
-    plan_inner(lc, forward, edits, remat_def, selects, live, false, &mut ignored)
+    let res = plan_inner(lc, forward, edits, remat_def, selects, live, false, &mut ignored);
+    #[cfg(debug_assertions)]
+    if let Some(ref p) = res {
+        debug_assert_pre_blocks_frame_free(p);
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,10 +1608,37 @@ mod tests {
             "deferred must restore x21 from its owned scratch temp"
         );
 
-        // 2. Negative (Mach-O gate): identical shape declines when `lc.darwin == true`.
+        // 2. Wave 31 Pillar 4 (Mach-O parity, G4.1–G4.3): identical shape ALSO shrink-wraps
+        //    when `lc.darwin == true`, using caller-saved scratch regs x9..=x15 only (never x16..=x18)
+        //    and producing the identical compact unwind encoding (`frame` untouched).
         let (mut lc_darwin, fwd_d, live_d) = build_lc(&[(0, &guard), (1, &fast_ret), (2, &slow_grow)]);
         lc_darwin.darwin = true;
-        assert!(plan(&lc_darwin, &frame, &fwd_d, &[], &[], &[], &live_d).is_none(), "Mach-O must gate off owned ret def");
+        let pd = plan(&lc_darwin, &frame, &fwd_d, &[], &[], &[], &live_d)
+            .expect("Mach-O must enable Wave 30.1 owned ret def redirection");
+        for pb in &pd.pre_blocks {
+            for &(_, mi) in &pb.insts {
+                mi.visit_operands_ref(&lc_darwin.call_infos, |r, _| {
+                    let p = r.to_preg();
+                    assert!(!callee_saved.contains(p), "callee-saved reg leaked on Darwin: {mi:?}");
+                    assert!(!(16..=18).contains(&p.0), "platform/IP reg x16..=x18 leaked on Darwin: {mi:?}");
+                });
+            }
+        }
+        assert_eq!(pd.post_blocks, p.post_blocks, "Darwin and ELF shrink-wrap plans must partition identically");
+
+        // 2b. Wave 31 Pillar 4 (G4.3): Darwin function with `Invoke` + landing pad (LSDA shape)
+        //     must keep `Invoke` and landing pad strictly in `post_blocks` and frame-free `pre_blocks`.
+        let slow_invoke = [
+            MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 },
+            MInst::Invoke { normal: 1, pad: 3, catch: true, noreturn: false },
+        ];
+        let lpad = [MInst::Ret { info: 0 }];
+        let (mut lc_lsda, fwd_l, live_l) = build_lc(&[(0, &guard), (1, &fast_ret), (2, &slow_invoke), (3, &lpad)]);
+        lc_lsda.darwin = true;
+        let pl = plan(&lc_lsda, &frame, &fwd_l, &[], &[], &[], &live_l)
+            .expect("Darwin LSDA function with frame-free guard+fast_ret must shrink-wrap");
+        assert!(pl.post_blocks.contains(&2), "Invoke block must stay post-prologue");
+        assert!(pl.post_blocks.contains(&3), "Landing pad must stay post-prologue");
 
         // 3. Negative (Astra 6 T2 counterexample): `mov x21, x0` is sunk (NOT owned_tmp),
         //    so `add x21, x21, #1; mov x0, x0; ret` MUST NOT redirect `x21 -> x0`.
