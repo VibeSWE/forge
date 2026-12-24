@@ -55,6 +55,7 @@ usage: forge test --fast [runner options] [cargo test options] [TESTNAME] [-- ha
   -j, --test-threads <N>   tests running at once (default: the number of cores)
       --retries <N>        run a failing test up to N more times; one that then passes is FLAKY
       --timeout <SECS>     stop a test that runs longer, and count it as failed
+      --minimal            show only errors and a private log path on failure
       --slow <SECS>        report a test still running after SECS (default 60)
       --fail-fast          start no more tests after the first failure (the default)
       --no-fail-fast       run every test

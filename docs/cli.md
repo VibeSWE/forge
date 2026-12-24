@@ -31,6 +31,7 @@ These flags are taken out of the command line before Cargo sees it.
 
 | Flag | Effect |
 |---|---|
+| `--minimal` | Keep successful checks silent and show [failure diagnostics](#minimal-output) with a private log path |
 | `--llvm` | Compile with LLVM instead of the Forge backend (the store and parallel frontend stay on) |
 | `--no-store` | Do not read or write the shared store |
 | `--explain-misses` | Record what went into the key of every unit the build stores or reuses, and end the build with why units were compiled instead of taken from the store. Off by default: without it, a build hashes no key twice and writes no key record. Same as `FORGE_EXPLAIN_MISSES=1`. See [Why units miss the store](#why-units-miss-the-store) |
@@ -39,6 +40,21 @@ These flags are taken out of the command line before Cargo sees it.
 | `--host-macros` | Compile proc-macros and host libraries with Forge: the default where it is supported, so only needed to override `FORGE_HOST_MACROS=0`. The last of `--host-macros` and `--no-host-macros` wins, and either wins over `FORGE_HOST_MACROS`. Either way, an up-to-date proc-macro that plain `cargo` compiled in the same target directory (rust-analyzer's `cargo check`) is kept as it is, so `cargo check` and `forge build` never compile it again in turn |
 | `--no-llvm-fallback` | Fail instead of falling back to LLVM for target code, proc-macros, or host libraries (see below). Same as `FORGE_NO_LLVM_FALLBACK=1`. For CI and release gates |
 | `--power auto\|eco\|max` | How much of the machine a build uses. Same as `FORGE_POWER`, and the flag wins |
+
+### Minimal output
+
+Use `forge --minimal check`, `forge clippy --minimal -- -D warnings` or
+`forge test --fast --minimal` for repeated checks. The flag works on either side
+of the build or test command. Arguments after `--` belong to the program or harness.
+
+On success Forge discards the captured output. On failure it returns the original
+exit code and prints a short diagnostic on stderr, including the path to a private
+temporary log with the full output. For unfamiliar failures it prints up to three
+lines of context. Omit the flag for live progress and warnings.
+
+Help, test listings and explicit JSON output pass through. `forge run --minimal`
+keeps application stdout visible and captures stderr. Unknown plugins keep their
+own arguments.
 
 ### When LLVM is used instead
 

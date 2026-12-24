@@ -1157,7 +1157,7 @@ pub(crate) fn tee_stderr<R: io::Read>(
 
 /// Strip ANSI CSI sequences (`\x1b[...<final>`) for inspection of Cargo's
 /// stderr lines.
-fn strip_ansi_csi(s: &str) -> String {
+pub(crate) fn strip_ansi_csi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
