@@ -1999,4 +1999,25 @@ block0(x: i64):
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unwind_info_option_controls_eh_frame_emission() {
+        use object::{Object, ObjectSection};
+        let ir = "func @id(i64) -> i64 export {\nblock0(x: i64):\n  return x\n}\n";
+        for unwind_info in [true, false] {
+            let module = ir::parse::parse_module(ir).unwrap();
+            let opts = CompileOptions {
+                triple: "x86_64-unknown-linux-gnu".to_string(),
+                opt_level: OptLevel::O2,
+                verify: true,
+                threads: 1,
+                unwind_info,
+                ..Default::default()
+            };
+            let bytes = compile_module(module, &opts).unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            let has_eh = file.sections().any(|s| s.name() == Ok(".eh_frame"));
+            assert_eq!(has_eh, unwind_info, "expected .eh_frame={unwind_info}");
+        }
+    }
 }
