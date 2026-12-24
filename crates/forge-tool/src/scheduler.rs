@@ -2631,6 +2631,14 @@ Cached:          8000000 kB
     }
 
     #[test]
+    fn parse_proc_status_vmrss_reads_kib_and_ignores_missing() {
+        let status = "Name:\trustc\nVmPeak:\t   512000 kB\nVmRSS:\t   123456 kB\nThreads:\t4\n";
+        assert_eq!(mem::parse_proc_status_vmrss(status), 123_456 * 1024);
+        assert_eq!(mem::parse_proc_status_vmrss("Name:\tsh\nVmPeak:\t10 kB\n"), 0);
+        assert_eq!(mem::parse_proc_status_vmrss("VmRSS:\tnotanumber kB\n"), 0);
+    }
+
+    #[test]
     fn memory_policy_gates_budget_heavy_crates_and_guarantees_forward_progress() {
         let snap = mem::MemorySnapshot { total_bytes: 16 << 30, available_bytes: 12 << 30 };
         let policy = mem::MemoryPolicy::from_snapshot(snap, Some(4 << 30));
