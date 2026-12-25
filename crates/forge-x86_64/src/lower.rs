@@ -4285,7 +4285,8 @@ fn has_live_in_flags(insts: &[MInst]) -> bool {
 /// Moving such instructions past the branch avoids executing them on the other
 /// path, shrinks their live ranges in the branching block, and lets two-address
 /// operations (like pointer increments or shifts) update operands in place once
-/// those operands are dead along the target edge.
+/// those operands are dead along the target edge. An empty block of a warm
+/// edge takes two instructions or more: one does not pay for its jump.
 fn sink_edge_insts(c: &mut LowerCtx) {
     let nb = c.mblocks.len();
     if nb < 2 || c.insts.is_empty() {
@@ -4350,11 +4351,46 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     if !has_candidate {
         return;
     }
+    // The branching blocks that hold an instruction to sink and a successor
+    // to sink it into. The rest needs every operand of the function.
+    let sinks_into = |c: &LowerCtx, p_li: usize, target: u32| -> Option<usize> {
+        let si = id_to_idx[target as usize];
+        let smb = c.mblocks.get(si as usize)?;
+        (si as usize != p_li
+            && pred_count[si as usize] == 1
+            && smb.params.0 == smb.params.1
+            && !has_live_in_flags(&c.insts[smb.start as usize..smb.end as usize]))
+        .then_some(si as usize)
+    };
+    let mut branches: Vec<(usize, [Option<usize>; 2])> = Vec::new();
+    for (li, mb) in c.mblocks.iter().enumerate() {
+        let Some((MInst::CondBr { taken, not_taken, .. }, body)) = c.insts[mb.start as usize..mb.end as usize].split_last() else {
+            continue;
+        };
+        if taken == not_taken || !body.iter().any(|mi| is_sinkable_pure(mi).is_some()) {
+            continue;
+        }
+        let succs = [sinks_into(c, li, *taken), sinks_into(c, li, *not_taken)];
+        if succs != [None, None] {
+            branches.push((li, succs));
+        }
+    }
+    if branches.is_empty() {
+        return;
+    }
 
     let nv = c.vreg_class.len();
     let mut total_uses = vec![0u32; nv];
     let mut def_count = vec![0u32; nv];
-    for mb in &c.mblocks {
+    // The one block that holds the uses of each register.
+    const MANY: u32 = NONE - 1;
+    let mut use_block = vec![NONE; nv];
+    for (li, mb) in c.mblocks.iter().enumerate() {
+        let mut count_use = |v: VReg| {
+            total_uses[v.index()] += 1;
+            let b = &mut use_block[v.index()];
+            *b = if *b == NONE || *b == li as u32 { li as u32 } else { MANY };
+        };
         for &p in &c.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
             def_count[p.index()] += 1;
         }
@@ -4362,7 +4398,7 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
                 if let Some(v) = r.as_vreg() {
                     match k {
-                        forge_codegen::OperandKind::Use => total_uses[v.index()] += 1,
+                        forge_codegen::OperandKind::Use => count_use(v),
                         forge_codegen::OperandKind::Def | forge_codegen::OperandKind::EarlyDef => {
                             def_count[v.index()] += 1;
                         }
@@ -4371,8 +4407,19 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             });
         }
         for &a in &c.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
-            total_uses[a.index()] += 1;
+            count_use(a);
         }
+    }
+    // The first instruction to leave a block has all its uses in one of the
+    // successors: without one, the block keeps them all.
+    branches.retain(|&(li, succs)| {
+        let mb = &c.mblocks[li];
+        c.insts[mb.start as usize..mb.end as usize - 1].iter().filter_map(is_sinkable_pure).any(|rd| {
+            def_count[rd.index()] == 1 && succs.iter().flatten().any(|&s| use_block[rd.index()] == s as u32)
+        })
+    });
+    if branches.is_empty() {
+        return;
     }
 
     let mut uses_in_p = vec![0u32; nv];
@@ -4384,8 +4431,9 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     let mut removed = vec![false; c.insts.len()];
     let mut prepend: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut any_sunk = false;
+    let mut steps: Vec<(usize, VReg, usize)> = Vec::new();
 
-    for p_li in 0..nb {
+    for (p_li, succs) in branches {
         if !prepend[p_li].is_empty() {
             continue;
         }
@@ -4393,41 +4441,10 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             let p_mb = &c.mblocks[p_li];
             (p_mb.start as usize, p_mb.end as usize, p_mb.args)
         };
-        if p_end - p_start < 2 {
-            continue;
-        }
-        let MInst::CondBr { taken, not_taken, .. } = c.insts[p_end - 1] else {
-            continue;
-        };
-        if taken == not_taken {
-            continue;
-        }
-        let targets = [taken, not_taken];
-        let mut s_idx = [usize::MAX; 2];
-        let mut eligible = [false; 2];
-        let mut s_empty = [false; 2];
-        let mut s_cold = [false; 2];
-        for t in 0..2 {
-            let si = id_to_idx[targets[t] as usize];
-            if si == NONE {
-                continue;
-            }
-            let si = si as usize;
-            let smb = &c.mblocks[si];
-            if si != p_li
-                && pred_count[si] == 1
-                && smb.params.0 == smb.params.1
-                && !has_live_in_flags(&c.insts[smb.start as usize..smb.end as usize])
-            {
-                s_idx[t] = si;
-                eligible[t] = true;
-                s_empty[t] = smb.end - smb.start == 1;
-                s_cold[t] = smb.cold;
-            }
-        }
-        if !eligible[0] && !eligible[1] {
-            continue;
-        }
+        let s_idx = succs.map(|s| s.unwrap_or(usize::MAX));
+        let eligible = succs.map(|s| s.is_some());
+        let s_empty = succs.map(|s| s.is_some_and(|s| c.mblocks[s].end - c.mblocks[s].start == 1));
+        let s_cold = succs.map(|s| s.is_some_and(|s| c.mblocks[s].cold));
 
         touched.clear();
         let mark = |v: VReg, touched_mark: &mut [bool], touched: &mut Vec<u32>| {
@@ -4558,8 +4575,21 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             }
         }
         for t in 0..2 {
+            // An empty edge block goes away when its parameter moves do. One
+            // instruction would make it a block with a jump of its own, taken
+            // on that path, to save as little on the other one. No other sunk
+            // instruction depends on it: its inputs' only uses would be here.
+            if s_empty[t] && !s_cold[t] && let [lone] = sunk_for[t][..] {
+                removed[lone] = false;
+                sunk_for[t].clear();
+                if let Some(rd) = is_sinkable_pure(&c.insts[lone]) {
+                    steps.push((p_li, rd, s_idx[1 - t]));
+                }
+            }
             if !sunk_for[t].is_empty() {
-                prepend[s_idx[t]] = std::mem::take(&mut sunk_for[t]);
+                let mut sunk = std::mem::take(&mut sunk_for[t]);
+                compute_passed_last(c, s_idx[t], &mut sunk, &id_to_idx, &total_uses);
+                prepend[s_idx[t]] = sunk;
             }
         }
         for &v in &touched {
@@ -4573,10 +4603,17 @@ fn sink_edge_insts(c: &mut LowerCtx) {
         }
     }
 
-    if !any_sunk {
-        return;
+    if any_sunk {
+        rebuild_sunk(c, &removed, &prepend);
     }
+    // (Indices of the instructions change above, not the registers.)
+    for (p_li, next, other) in steps {
+        step_base(c, p_li, next, other, &id_to_idx, &pred_count);
+    }
+}
 
+/// Rewrites the block instructions after `sink_edge_insts`.
+fn rebuild_sunk(c: &mut LowerCtx, removed: &[bool], prepend: &[Vec<usize>]) {
     let dbg = !c.inst_locs.is_empty();
     let mut new_insts = Vec::with_capacity(c.insts.len());
     let mut new_locs = if dbg { Vec::with_capacity(c.inst_locs.len()) } else { Vec::new() };
@@ -4602,6 +4639,193 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     c.insts = new_insts;
     if dbg {
         c.inst_locs = new_locs;
+    }
+}
+
+/// Lets a loop step its pointer in place: with `next = base + k` computed in
+/// block `p` for one edge only, the other edge (to block `other`) reads through
+/// `next` as well, `k` lower.
+///
+/// ```text
+///     lea  next, [base + 1]              movzx b, [base]
+///     movzx b, [base]                    lea  next, [base + 1]
+///     test b, b                          test b, b
+///     jns  next char          =>         jns  next char
+///     movzx c, [base + 1]                movzx c, [next]
+///     lea  next2, [base + 2]             lea  next2, [next + 1]
+/// ```
+///
+/// `base` then dies where `next` starts, and both take one register. Else the
+/// shortest way through the loop copies `next` to `base`, in a block of its own
+/// that it leaves by a jump. The same bytes are read, in the same order.
+fn step_base(c: &mut LowerCtx, p: usize, next: VReg, other: usize, id_to_idx: &[u32], pred_count: &[u32]) {
+    let l = c.loop_of.get(c.mblocks[p].ir_block as usize).copied().unwrap_or(NONE);
+    if c.opt_size || l == NONE || other == usize::MAX {
+        return;
+    }
+    let (start, end) = (c.mblocks[p].start as usize, c.mblocks[p].end as usize);
+    let Some(at) = (start..end).find(|&i| is_sinkable_pure(&c.insts[i]) == Some(next)) else { return };
+    let (base, k) = match c.insts[at] {
+        MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rn, imm, .. } => (rn, imm),
+        MInst::Lea { sz: Sz::Q, mem: AMode::Base { base, disp }, .. } => (base, disp),
+        _ => return,
+    };
+    let Some(b) = base.as_vreg() else { return };
+    // The place in `p` from which `next` is read: as late as the flags of the
+    // branch allow, so that the reads before it keep `base`.
+    let Some(from) = (at + 1..end).rev().find(|&i| !has_live_in_flags(&c.insts[i..end])) else { return };
+    // What only the other edge leads to.
+    let mut region: SmallVec<[usize; 16]> = SmallVec::new();
+    region.push(other);
+    let mut i = 0;
+    while i < region.len() {
+        let mb = &c.mblocks[region[i]];
+        i += 1;
+        let ts: [u32; 2] = match c.insts[mb.end as usize - 1] {
+            MInst::Jump { target } => [target; 2],
+            MInst::CondBr { taken, not_taken, .. } => [taken, not_taken],
+            _ => continue,
+        };
+        for t in ts {
+            let s = id_to_idx[t as usize];
+            if s != NONE && pred_count[s as usize] == 1 && s as usize != p && !region.contains(&(s as usize)) {
+                if region.len() == 16 {
+                    return;
+                }
+                region.push(s as usize);
+            }
+        }
+    }
+    // All other uses of `base` are in the block that defines it: they come
+    // before `p`, whatever the way back to them.
+    let next_reg = Reg::from(next);
+    let mut edits: SmallVec<[(usize, MInst); 8]> = SmallVec::new();
+    for li in 0..c.mblocks.len() {
+        let mb = &c.mblocks[li];
+        let (s, e) = (mb.start as usize, mb.end as usize);
+        let mut defines = c.params_pool[mb.params.0 as usize..mb.params.1 as usize].contains(&b);
+        let passed = c.args_pool[mb.args.0 as usize..mb.args.1 as usize].contains(&b);
+        let inside = li == p || region.contains(&li);
+        if passed && (inside || !defines) {
+            return;
+        }
+        let mut used = false;
+        for i in s..e {
+            let mut uses = 0;
+            c.insts[i].visit_operands(&c.call_infos, &mut |r, kind| {
+                if *r == base {
+                    if kind == forge_codegen::OperandKind::Use {
+                        uses += 1;
+                    } else {
+                        defines = true;
+                    }
+                }
+            });
+            if uses == 0 || li == p && i < from {
+                continue;
+            }
+            used = true;
+            if inside {
+                let Some(mi) = rebased(&c.insts[i], base, next_reg, k).filter(|_| uses == 1) else { return };
+                edits.push((i, mi));
+            }
+        }
+        if (used || passed) && !inside && !defines {
+            return;
+        }
+    }
+    if edits.is_empty() {
+        return;
+    }
+    for (i, mi) in edits {
+        c.insts[i] = mi;
+    }
+    c.insts[at..from].rotate_left(1);
+    if !c.inst_locs.is_empty() {
+        c.inst_locs[at..from].rotate_left(1);
+    }
+}
+
+/// `mi` with its one use of `base`, an address or the input of an add, made of
+/// `next = base + k`.
+fn rebased(mi: &MInst, base: Reg, next: Reg, k: i32) -> Option<MInst> {
+    let mut mi = *mi;
+    let through = |mem: &mut AMode| -> bool {
+        match mem {
+            AMode::Base { base: b, disp } | AMode::Index { base: b, disp, .. } if *b == base => {
+                *b = next;
+                disp.checked_sub(k).map(|d| *disp = d).is_some()
+            }
+            _ => false,
+        }
+    };
+    let ok = match &mut mi {
+        MInst::Load { mem, .. }
+        | MInst::Store { mem, .. }
+        | MInst::StoreImm { mem, .. }
+        | MInst::Lea { mem, .. }
+        | MInst::AluMem { mem, .. }
+        | MInst::CmpMem { mem, .. }
+        | MInst::CmpMemImm { mem, .. }
+        | MInst::TestMem { mem, .. }
+        | MInst::TestMemImm { mem, .. } => through(mem),
+        MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rn, imm, .. } if *rn == base => {
+            *rn = next;
+            imm.checked_sub(k).map(|d| *imm = d).is_some()
+        }
+        _ => false,
+    };
+    if let MInst::AluImm { rd, rn, imm: 0, .. } = mi {
+        mi = MInst::Mov { rd, rm: rn };
+    }
+    ok.then_some(mi)
+}
+
+/// Orders `sunk`, the instructions sunk into the edge block at `edge` (last one
+/// first).
+///
+/// A value that only the edge passes on, computed from one the next block still
+/// reads, needs a register of its own. Like the operands of a plain jump it
+/// comes after the rest: by then the values between are dead, and that register
+/// is free. Only in outermost loops, the ones whose edge blocks may move (see
+/// `edge_order` in the emitter): the order elsewhere stays.
+fn compute_passed_last(c: &mut LowerCtx, edge: usize, sunk: &mut Vec<usize>, id_to_idx: &[u32], total_uses: &[u32]) {
+    let smb = &c.mblocks[edge];
+    let l = c.loop_of.get(smb.ir_block as usize).copied().unwrap_or(NONE);
+    if c.opt_size || l == NONE {
+        return;
+    }
+    let MInst::Jump { target } = c.insts[smb.end as usize - 1] else { return };
+    let Some(next) = c.mblocks.get(id_to_idx[target as usize] as usize) else { return };
+    let params = next.params.0 as usize..next.params.1 as usize;
+    let next = next.start as usize..next.end as usize;
+    let passed: SmallVec<[usize; 4]> = c.args_pool[smb.args.0 as usize..smb.args.1 as usize]
+        .iter()
+        .filter(|a| total_uses[a.index()] == 1)
+        .filter_map(|&a| sunk.iter().copied().find(|&i| is_sinkable_pure(&c.insts[i]) == Some(a)))
+        .collect();
+    let mut inputs: SmallVec<[VReg; 4]> = SmallVec::new();
+    for i in passed {
+        inputs.clear();
+        c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+            // (A parameter of the next block has its new value there.)
+            if k == forge_codegen::OperandKind::Use
+                && let Some(v) = r.as_vreg()
+                && !c.params_pool[params.clone()].contains(&v)
+            {
+                inputs.push(v);
+            }
+        });
+        let mut read = false;
+        for mi in c.insts[next.clone()].iter_mut().take(32) {
+            mi.visit_operands(&c.call_infos, &mut |r, k| {
+                read |= k == forge_codegen::OperandKind::Use && r.as_vreg().is_some_and(|v| inputs.contains(&v));
+            });
+        }
+        if read {
+            sunk.retain(|&j| j != i);
+            sunk.insert(0, i);
+        }
     }
 }
 

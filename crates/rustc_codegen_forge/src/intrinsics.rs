@@ -147,14 +147,14 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     }
 
     match intrinsic {
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         sym::abort_immediate => {
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
             fx.bcx.trap(2);
             return Ok(());
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         sym::abort | sym::immediate_abort => {
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
@@ -1532,15 +1532,15 @@ fn codegen_float_intrinsic<'tcx>(
     })
 }
 
-#[cfg(forge_rustc_1_102)]
+#[cfg(forge_rustc_1_101)]
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
-#[cfg(not(forge_rustc_1_102))]
+#[cfg(not(forge_rustc_1_101))]
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
 
 /// Extracts the `const LOCALITY: i32` generic argument of a `prefetch_*`
 /// intrinsic, returning `None` if it is not a concrete scalar `i32` value.
 fn prefetch_const_locality<'tcx>(args: GenericArgs<'tcx>) -> Option<i32> {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     let c = args.get(1)?.as_const()?;
     let leaf = c.try_to_value()?.try_to_leaf()?;
@@ -1597,7 +1597,7 @@ fn codegen_prefetch<'tcx>(
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.
 fn atomic_order<'tcx>(args: GenericArgs<'tcx>, idx: usize) -> AtomicOrdering {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     let discr = args.const_at(idx).to_value().to_branch()[0].to_leaf();
     match discr.to_atomic_ordering() {

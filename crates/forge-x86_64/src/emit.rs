@@ -34,7 +34,7 @@
 
 use forge_codegen::{Constant, Literal, intern_literal, intern_literal256, intern_literal512};
 use forge_codegen::regalloc::{
-    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_COMMUTES as INST_REUSE_COMMUTES_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
+    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_COMMUTES as INST_REUSE_COMMUTES_FLAG, INST_REUSE_FREE as INST_REUSE_FREE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
 use forge_codegen::{
     CodegenError, CompiledFunction, Loc, Operand, OperandKind, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
@@ -51,6 +51,7 @@ use crate::regs::*;
 mod backedge_layout;
 mod call_sink;
 mod edge_hoist;
+mod edge_order;
 mod shrink_wrap;
 mod tail_merge;
 
@@ -75,9 +76,9 @@ struct Fixup {
     target: u32,
     /// Jump-table entry: `target - base`; branches use `target - (at + 4)`.
     jt_base: u32,
-    /// Ordinal of the branch among the function's branches to labels
-    /// (NONE: a jump-table entry, a backward branch, a jump to the
-    /// epilogue).
+    /// Ordinal of the branch among those of the function that relaxation can
+    /// make short (NONE: a jump-table entry, a jump inside one instruction's
+    /// code).
     ord: u32,
     /// Owning IR block of the emitting machine block, or `NONE` for cold /
     /// `call_sink`-sunk blocks and non-branch fixups.
@@ -99,6 +100,37 @@ enum FixKind {
     Jcc32,
     /// A rel8: `target - (at + 1)`.
     Rel8,
+}
+
+/// The way into a decoder's short loop (see [`decoder_entries`]).
+#[derive(Copy, Clone, Debug)]
+struct DecoderEntry {
+    /// The first block of the loop, laid out right after the entry.
+    header: u32,
+    /// The block of the loop's first test, which the entry jumps to.
+    test: u32,
+    /// The instructions of that block and of the one with the second test,
+    /// each with the block that follows it in the copy.
+    tests: [((u32, u32), u32); 2],
+    /// The first block after the short loop.
+    end: u32,
+    /// The blocks of the longer paths that only a branch gets to: the jump
+    /// back of another path comes before them. `NONE` for none: the paths
+    /// then share their end.
+    paths: [u32; 4],
+    /// The entry runs copies of the two tests and falls into the loop.
+    copied: bool,
+    /// The loop starts with a `nop` (see [`TURN`]).
+    fill: bool,
+}
+
+/// A short loop that is laid out behind a longer path (see [`short_loops`]):
+/// its first block, and the first one after it.
+#[derive(Copy, Clone, Debug)]
+struct ShortLoop {
+    loop_id: u32,
+    header: u32,
+    end: u32,
 }
 
 /// Per-thread emission scratch.
@@ -144,6 +176,13 @@ pub struct EmitCtx {
     /// Per block label: the compare of a block that only compares and
     /// branches (see [`entry_tests`]), `NONE` for other blocks.
     entry_tests: Vec<u32>,
+    /// Per block id: the instructions of the block, if the jumps to it from
+    /// its loop are emitted as copies of it (see [`join_tests`]).
+    join_tests: Vec<(u32, u32)>,
+    /// With some of these, the blocks that a later one branches back to.
+    loop_tops: Vec<bool>,
+    decoder_entries: Vec<DecoderEntry>,
+    short_loops: Vec<ShortLoop>,
     live_blocks: Vec<usize>,
     pool: Vec<Literal>,
     /// (offset of a rel32 in the code, its literal's index in `pool`, bytes
@@ -172,8 +211,8 @@ pub struct EmitCtx {
     rx_short: Vec<bool>,
     rx_ends: Vec<u32>,
     rx_cum: Vec<u32>,
-    /// `FORGE_RELAX_VERIFY`: per branch ordinal, the forward branch is
-    /// short (the function is emitted again that way and compared).
+    /// `FORGE_RELAX_VERIFY`: per branch ordinal, the branch is short (the
+    /// function is emitted again that way and compared).
     short_br: Vec<bool>,
     /// MSVC C++ EH ([`forge_codegen::wineh`]): the function is the parent
     /// of funclets, or one of them.
@@ -458,8 +497,8 @@ struct Emitter<'a> {
     /// (offset of the call, its length, landing pad label, catch) per
     /// unwind edge.
     call_sites: Vec<(u32, u32, u32, bool)>,
-    /// Forward branches to emit with a rel8, by ordinal (empty: none;
-    /// only for `FORGE_RELAX_VERIFY`).
+    /// The branches to emit with a rel8, by ordinal (empty: the backward
+    /// ones to a near target; else only for `FORGE_RELAX_VERIFY`).
     short_br: &'a [bool],
     /// Ordinal of the next branch to a label.
     br_ord: u32,
@@ -512,6 +551,10 @@ struct Emitter<'a> {
     allow_cold_stubs: bool,
     /// See [`EmitCtx::entry_tests`].
     entry_tests: &'a [u32],
+    /// See [`EmitCtx::join_tests`].
+    join_tests: &'a [(u32, u32)],
+    loop_tops: &'a [bool],
+    decoder_entries: &'a mut [DecoderEntry],
     /// Code range `[start, end)` of the last macro-fusable flag-setting instruction.
     last_fuse_start: u32,
     last_fuse_end: u32,
@@ -674,6 +717,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.live_blocks.extend(
         lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id),
     );
+    if !fast {
+        edge_order::reorder(lc, &ec.forward, &mut ec.live_blocks);
+    }
     let shrink = if !fast {
         shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.live_blocks, darwin)
     } else {
@@ -696,6 +742,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         entry_tests(lc, ec);
     }
     compute_dirty_upper(lc, ec, &frame);
+    ec.decoder_entries.clear();
+    ec.short_loops.clear();
+    ec.join_tests.clear();
+    ec.loop_tops.clear();
+    if !fast && !lc.skip_fetch_padding && !lc.loop_parent.is_empty() && lc.pgo_entry_count != Some(0) {
+        decoder_entries(lc, ec, shrink.as_ref());
+        short_loops(lc, ec, shrink.as_ref());
+        join_tests(lc, ec, shrink.as_ref());
+    }
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
     short_br.clear();
@@ -2007,6 +2062,341 @@ fn entry_tests(lc: &LowerCtx, ec: &mut EmitCtx) {
     }
 }
 
+/// Finds the decoders whose way in is worth a copy of the loop's tests: a
+/// short loop that several longer paths come back into (a UTF-8 decoder,
+/// whose loop is the one-byte case), laid out with two tests at its bottom,
+/// the end of the input then the kind of the next character, and entered by
+/// a jump to the first. Most texts are short: the entry falls into the loop
+/// instead (see [`align_loops`] for where that starts), rather than take a
+/// branch to the end of it and another back.
+///
+/// Both tests are blocks of their own, compares with a few instructions on
+/// integers before the second, and no moves of the allocator in them: their
+/// copies run instead of them. A loop with another way in stays as it is,
+/// the copy would be on one of them only. So does one with a loop in it,
+/// which is where its time goes.
+#[inline(never)]
+fn decoder_entries(lc: &LowerCtx, ec: &mut EmitCtx, shrink: Option<&shrink_wrap::ShrinkWrapPlan>) {
+    /// The most loops of a function whose longer paths are looked for: that
+    /// reads the blocks up to its end.
+    const MOST: usize = 64;
+    /// The most blocks of the short loop.
+    const SHORT: usize = 8;
+    /// The most instructions of the second test, without its branch.
+    const TESTS: usize = 4;
+    /// The most branches of a short loop whose longer paths share their end.
+    const BRANCHES: usize = 3;
+    let order = shrink.map_or(ec.live_blocks.as_slice(), |p| p.post_blocks.as_slice());
+    let edits = &ec.ra_out.edits;
+    let block = |k: usize| order.get(k).map(|&li| &lc.mblocks[li]);
+    let id = |label: u32| ec.forward[label as usize];
+    let mut looked_at = 0;
+    for k in 1..order.len() {
+        if looked_at == MOST {
+            return;
+        }
+        let (from, header) = (block(k - 1).unwrap(), block(k).unwrap());
+        let MInst::Jump { target } = lc.insts[from.end as usize - 1] else { continue };
+        let test = id(target);
+        let loop_id = lc.loop_of.get(header.ir_block as usize).copied().unwrap_or(NONE);
+        let inside = |mb: &crate::lower::MBlock| block_in_loop(lc, mb.ir_block, loop_id);
+        if loop_id == NONE || test == header.id || ec.entry_tests[test as usize] == NONE || inside(from) || header.cold
+            || lc.loop_parent.contains(&loop_id)
+        {
+            continue;
+        }
+        let Some(last) = (k + 1..k + SHORT).find(|&q| block(q).is_some_and(|mb| mb.id == test)) else { continue };
+        let (first, Some(second)) = (block(last).unwrap(), block(last + 1)) else { continue };
+        let short = |label: u32| (k..=last + 1).any(|q| block(q).unwrap().id == label);
+        let MInst::CondBr { taken, not_taken, .. } = lc.insts[first.end as usize - 1] else { continue };
+        let (a, b) = (id(taken), id(not_taken));
+        if !(a == second.id && !short(b) || b == second.id && !short(a)) || !(k..=last + 1).all(|q| inside(block(q).unwrap())) {
+            continue;
+        }
+        // The second test, which closes the loop.
+        let (start, end) = (second.start as usize, second.end as usize);
+        let [tests @ .., MInst::CondBr { taken, not_taken, .. }] = &lc.insts[start..end] else { continue };
+        let (a, b) = (id(*taken), id(*not_taken));
+        let gpr = |op: LoadOp| !matches!(op, LoadOp::F16 | LoadOp::F32 | LoadOp::F64 | LoadOp::V128 | LoadOp::V256 | LoadOp::V512 | LoadOp::Z32x2);
+        let copies = match tests {
+            [first @ .., MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. }] => {
+                (1..TESTS).contains(&first.len()) && first.iter().all(|i| match i {
+                    MInst::Load { op, .. } => gpr(*op),
+                    MInst::Lea { .. } | MInst::Mov { .. } | MInst::Alu { .. } | MInst::AluImm { .. } => true,
+                    _ => false,
+                })
+            }
+            [MInst::CmpMem { .. } | MInst::CmpMemImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }] => true,
+            _ => false,
+        };
+        let edit = edits.partition_point(|e| e.gap < second.start);
+        if !copies || !(a == header.id && !short(b) || b == header.id && !short(a))
+            || edits.get(edit).is_some_and(|e| e.gap < second.end)
+            || ec.dead_inst[start..end].contains(&true)
+        {
+            continue;
+        }
+        let back = |mb: &crate::lower::MBlock| {
+            inside(mb) && match lc.insts[mb.end as usize - 1] {
+                MInst::Jump { target } => short(id(target)),
+                MInst::CondBr { taken, not_taken, .. } => short(id(taken)) || short(id(not_taken)),
+                _ => false,
+            }
+        };
+        // Several paths: more than one jump back, or a branch before it.
+        looked_at += 1;
+        let long = (last + 2..order.len()).map(|q| block(q).unwrap()).filter(|mb| inside(mb) && !mb.cold);
+        let (mut backs, mut branches) = (0, 0);
+        for mb in long {
+            backs += back(mb) as u32;
+            branches += matches!(lc.insts[mb.end as usize - 1], MInst::CondBr { .. }) as u32;
+        }
+        if backs == 0 || backs + branches < 2 {
+            continue;
+        }
+        // The copy is on the only way in.
+        let mut succs = smallvec::SmallVec::new();
+        if order.iter().map(|&li| &lc.mblocks[li]).any(|mb| {
+            mb.id != from.id && !inside(mb) && {
+                term_succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut succs);
+                succs.iter().any(|&l| short(id(l)))
+            }
+        }) {
+            continue;
+        }
+        let falls_in = |q: usize| match lc.insts[block(q - 1).unwrap().end as usize - 1] {
+            MInst::Jump { target } => id(target) == block(q).unwrap().id,
+            MInst::CondBr { taken, not_taken, .. } => [taken, not_taken].map(id).contains(&block(q).unwrap().id),
+            _ => true,
+        };
+        let mut paths = [NONE; 4];
+        let starts = (last + 2..order.len()).filter(|&q| inside(block(q).unwrap()) && !block(q).unwrap().cold && !falls_in(q));
+        for (p, q) in paths.iter_mut().zip(starts) {
+            *p = block(q).unwrap().id;
+        }
+        // Such a loop does not start a line (`align_loops`). With more
+        // branches than the predictor follows, a way in that falls into it
+        // makes each turn wait.
+        let branches = (k..=last + 1).filter(|&q| matches!(lc.insts[block(q).unwrap().end as usize - 1], MInst::CondBr { .. })).count();
+        if paths[0] == NONE && branches > BRANCHES {
+            continue;
+        }
+        ec.decoder_entries.push(DecoderEntry {
+            header: header.id,
+            test,
+            tests: [((first.start, first.end), second.id), ((second.start, second.end), header.id)],
+            end: block(last + 2).unwrap().id,
+            paths,
+            copied: false,
+            fill: turn_ops(lc, ec, &order[k..=last + 1]) + 1 == TURN,
+        });
+    }
+}
+
+/// Finds the blocks where paths of a loop meet to do a short test, such as
+/// the characters of all lengths that a UTF-8 decoder compares with one. If
+/// the branch they take there is one of the loop, the jumps to such a block
+/// are emitted as copies of it: a path that takes the branch then has one
+/// taken branch less, any other path as many as before. A loop that divides
+/// waits for that and gets no copies.
+#[inline(never)]
+fn join_tests(lc: &LowerCtx, ec: &mut EmitCtx, shrink: Option<&shrink_wrap::ShrinkWrapPlan>) {
+    /// The most instructions before the compare.
+    const BEFORE: usize = 4;
+    /// The most copies of one block.
+    const COPIES: u32 = 8;
+    let order = shrink.map_or(ec.live_blocks.as_slice(), |p| p.post_blocks.as_slice());
+    let edits = &ec.ra_out.edits;
+    let id = |label: u32| ec.forward[label as usize];
+    let mut jumps: Vec<u32> = Vec::new();
+    let mut divides: Vec<bool> = Vec::new();
+    for (k, &li) in order.iter().enumerate() {
+        let mb = &lc.mblocks[li];
+        let loop_id = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
+        if loop_id == NONE || mb.cold || mb.sunk {
+            continue;
+        }
+        let (start, end) = (mb.start as usize, mb.end as usize);
+        let [tests @ .., MInst::CondBr { taken, not_taken, .. }] = &lc.insts[start..end] else { continue };
+        let Some(&next) = order.get(k + 1) else { continue };
+        let next = lc.mblocks[next].id;
+        let to = match (id(*taken), id(*not_taken)) {
+            (t, e) if t == next && e != next => e,
+            (t, e) if e == next && t != next => t,
+            _ => continue,
+        };
+        if !short_tests(tests, BEFORE)
+            || edits.get(edits.partition_point(|e| e.gap < mb.start)).is_some_and(|e| e.gap < mb.end)
+            || ec.dead_inst[start..end].contains(&true)
+        {
+            continue;
+        }
+        if jumps.is_empty() {
+            jumps.resize(ec.forward.len(), 0);
+            divides.resize(lc.loop_parent.len(), false);
+            for &li in order {
+                let b = &lc.mblocks[li];
+                if let MInst::Jump { target } = lc.insts[b.end as usize - 1] {
+                    jumps[id(target) as usize] += 1;
+                }
+                let mut l = lc.loop_of.get(b.ir_block as usize).copied().unwrap_or(NONE);
+                if l != NONE && !b.cold && !b.sunk && !divides[l as usize] && lc.insts[b.start as usize..b.end as usize].iter().any(is_division) {
+                    while l != NONE {
+                        divides[l as usize] = true;
+                        l = lc.loop_parent[l as usize];
+                    }
+                }
+            }
+        }
+        if !(1..=COPIES).contains(&jumps[mb.id as usize]) || divides[loop_id as usize] {
+            continue;
+        }
+        let stays = order.iter().map(|&li| &lc.mblocks[li]).any(|b| b.id == to && !b.cold && !b.sunk && block_in_loop(lc, b.ir_block, loop_id));
+        if !stays {
+            continue;
+        }
+        if ec.join_tests.is_empty() {
+            ec.join_tests.resize(ec.forward.len(), (NONE, NONE));
+        }
+        ec.join_tests[mb.id as usize] = (mb.start, mb.end);
+    }
+    if ec.join_tests.is_empty() {
+        return;
+    }
+    ec.loop_tops.resize(ec.forward.len(), false);
+    let mut seen = vec![false; ec.forward.len()];
+    for &li in order {
+        let mb = &lc.mblocks[li];
+        seen[mb.id as usize] = true;
+        let targets = match lc.insts[mb.end as usize - 1] {
+            MInst::Jump { target } => [target; 2],
+            MInst::CondBr { taken, not_taken, .. } => [taken, not_taken],
+            _ => continue,
+        };
+        for t in targets.map(id) {
+            ec.loop_tops[t as usize] |= seen[t as usize];
+        }
+    }
+}
+
+/// Whether `i` is a division or a square root.
+fn is_division(i: &MInst) -> bool {
+    match i {
+        MInst::Div { .. } => true,
+        MInst::VAlu { op, .. }
+        | MInst::VAluMem { op, .. }
+        | MInst::VAluPool { op, .. }
+        | MInst::VAluPoolV { op, .. }
+        | MInst::VUn { op, .. }
+        | MInst::VUnMem { op, .. }
+        | MInst::VexAlu256 { op, .. } => {
+            use crate::inst::sse::*;
+            matches!(*op, DIVSS | DIVSD | DIVPS | DIVPD | SQRTSS | SQRTSD | SQRTPS | SQRTPD)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `tests` is a compare of integers after at most `most` simple
+/// instructions on integers, or a compare with memory.
+fn short_tests(tests: &[MInst], most: usize) -> bool {
+    let gpr = |op: LoadOp| !matches!(op, LoadOp::F16 | LoadOp::F32 | LoadOp::F64 | LoadOp::V128 | LoadOp::V256 | LoadOp::V512 | LoadOp::Z32x2);
+    match tests {
+        [first @ .., MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. }] => {
+            first.len() <= most && first.iter().all(|i| match i {
+                MInst::Load { op, .. } => gpr(*op),
+                MInst::Lea { .. } | MInst::Mov { .. } | MInst::Alu { .. } | MInst::AluImm { .. } => true,
+                _ => false,
+            })
+        }
+        [MInst::CmpMem { .. } | MInst::CmpMemImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }] => true,
+        _ => false,
+    }
+}
+
+/// The operations that Zen 4 and the wide Intel cores dispatch per cycle. A turn
+/// of one less makes groups that start at another operation each time, and
+/// some of these orders keep two operations waiting for the same unit: measured,
+/// 1.2 cycles for a turn of five and 1.0 with a `nop` as the sixth.
+const TURN: usize = 6;
+
+/// The operations of a turn through `blocks`, laid out in this order: a
+/// compare and its branch are one, and a register copy to itself none.
+fn turn_ops(lc: &LowerCtx, ec: &EmitCtx, blocks: &[usize]) -> usize {
+    let edits = &ec.ra_out.edits;
+    let mut ops = 0;
+    for &li in blocks {
+        let mb = &lc.mblocks[li];
+        ops += edits[edits.partition_point(|e| e.gap < mb.start)..].iter().take_while(|e| e.gap < mb.end).count();
+        for i in mb.start as usize..mb.end as usize {
+            let mi = &lc.insts[i];
+            ops += usize::from(!ec.dead_inst[i] && !elided_copy(mi) && !matches!(mi, MInst::Jump { .. } | MInst::CondBr { .. }));
+        }
+    }
+    ops
+}
+
+/// Finds the short loops that longer paths come back into, as in
+/// [`decoder_entries`], but that are laid out behind one of these paths. So
+/// is a decoder with two branches back. No copy is of use there, the loop
+/// only gets its place ([`align_loops`]), if it has more branches than the
+/// predictor follows in a line. The padding is behind a jump, it never runs.
+#[inline(never)]
+fn short_loops(lc: &LowerCtx, ec: &mut EmitCtx, shrink: Option<&shrink_wrap::ShrinkWrapPlan>) {
+    /// The most loops of a function whose longer paths are looked for.
+    const MOST: usize = 64;
+    /// The most blocks of a short loop, and the fewest branches.
+    const BLOCKS: usize = 8;
+    const BRANCHES: usize = 3;
+    let order = shrink.map_or(ec.live_blocks.as_slice(), |p| p.post_blocks.as_slice());
+    let block = |k: usize| &lc.mblocks[order[k]];
+    let of = |end: u32| match lc.insts[end as usize - 1] {
+        MInst::Jump { target } => [ec.forward[target as usize], NONE],
+        MInst::CondBr { taken, not_taken, .. } => [ec.forward[taken as usize], ec.forward[not_taken as usize]],
+        _ => [NONE; 2],
+    };
+    let targets = |mb: &crate::lower::MBlock| of(mb.end);
+    // Whether the code of `mb` may run on into block `next`, maybe behind a
+    // copy of the test it jumps to (`Emitter::entry_test`).
+    let falls_into = |mb: &crate::lower::MBlock, next: u32| match targets(mb) {
+        [NONE, _] => true,
+        [to, NONE] if to != next => ec.entry_tests.get(to as usize).is_some_and(|&i| i != NONE && of(i + 2).contains(&next)),
+        to => to.contains(&next),
+    };
+    let mut looked_at = 0;
+    for k in 1..order.len() {
+        let (from, header) = (block(k - 1), block(k));
+        let loop_id = lc.loop_of.get(header.ir_block as usize).copied().unwrap_or(NONE);
+        let inside = |mb: &crate::lower::MBlock| !mb.cold && lc.loop_of.get(mb.ir_block as usize) == Some(&loop_id);
+        if loop_id == NONE || !inside(from) || !inside(header)
+            || falls_into(from, header.id)
+            || lc.loop_parent.contains(&loop_id)
+            || ec.short_loops.last().is_some_and(|s| s.loop_id == loop_id)
+        {
+            continue;
+        }
+        // Up to the first branch back to its start.
+        let Some(last) = (k..order.len().min(k + BLOCKS)).take_while(|&q| inside(block(q)))
+            .find(|&q| targets(block(q)).contains(&header.id)) else { continue };
+        let short = |label: &u32| (k..=last).any(|q| block(q).id == *label);
+        let blocks = || (k..=last).map(block);
+        if blocks().filter(|mb| targets(mb)[1] != NONE).count() < BRANCHES
+            || targets(block(last)).iter().filter(|t| short(t)).count() != 1
+            || last + 1 == order.len()
+        {
+            continue;
+        }
+        if looked_at == MOST {
+            return;
+        }
+        looked_at += 1;
+        let paths = (0..k).chain(last + 1..order.len()).map(block).filter(|mb| inside(mb) && targets(mb).iter().any(short));
+        if paths.take(2).count() == 2 {
+            ec.short_loops.push(ShortLoop { loop_id, header: header.id, end: block(last + 1).id });
+        }
+    }
+}
+
 /// Emits the function, relaxes its branches, aligns loop headers and aligned
 /// `asm!` blocks, and resolves them.
 fn emit_relaxed(
@@ -2153,6 +2543,9 @@ fn emit_once(
     ec.loop_header_of.resize(total_labels, NONE);
     ec.label_falls_in.clear();
     ec.label_falls_in.resize(total_labels, false);
+    for e in &mut ec.decoder_entries {
+        e.copied = false;
+    }
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         prologue_end: &mut ec.prologue_end,
@@ -2228,6 +2621,9 @@ fn emit_once(
         ftoint_stubs: Vec::new(),
         allow_cold_stubs: true,
         entry_tests: &ec.entry_tests,
+        join_tests: &ec.join_tests,
+        loop_tops: &ec.loop_tops,
+        decoder_entries: &mut ec.decoder_entries,
         last_fuse_start: NONE,
         last_fuse_end: NONE,
         carry_live: true,
@@ -2682,6 +3078,29 @@ fn fold_trivial_jumps(
     total
 }
 
+/// Where the loops that start a line (see [`align_loops`]) are, before any
+/// branch of `cands` is short. One of the short loops that fits in no line,
+/// even with short branches, gets no padding.
+#[cold]
+#[inline(never)]
+fn padded_loops(
+    entries: &[DecoderEntry],
+    short_loops: &mut Vec<ShortLoop>,
+    cands: &[(u32, u32, u32, u32)],
+    at: impl Fn(u32) -> u32,
+    short_tables: bool,
+) -> smallvec::SmallVec<[u32; 2]> {
+    short_loops.retain(|s| {
+        let (start, end) = (at(s.header), at(s.end));
+        let branches = cands.iter().filter(|c| (start..end).contains(&c.0)).count() as u32;
+        end.wrapping_sub(start) <= 64 + 5 * branches
+    });
+    if short_tables {
+        return smallvec::SmallVec::new();
+    }
+    entries.iter().filter(|e| e.copied).map(|e| e.header).chain(short_loops.iter().map(|s| s.header)).map(at).collect()
+}
+
 /// Branch relaxation. Every jump to a label or to the epilogue was emitted
 /// with a rel32 unless it was a backward one within rel8 reach. Those whose
 /// target is within rel8 reach once the others are short become short (to a
@@ -2705,6 +3124,18 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     if cands.is_empty() {
         return;
     }
+    // The branches over the start of a loop that gets a line of its own
+    // (`align_loops`) keep room for the padding.
+    let padded = if ec.decoder_entries.is_empty() && ec.short_loops.is_empty() {
+        smallvec::SmallVec::new()
+    } else {
+        let at = |label: u32| ec.label_off[ec.forward[label as usize] as usize];
+        padded_loops(&ec.decoder_entries, &mut ec.short_loops, cands, at, ec.short_tables)
+    };
+    let padded = &padded[..];
+    let room = |start: u32, target: u32| {
+        63 * padded.iter().filter(|&&h| (start < h) != (target < h)).count() as i64
+    };
     let (short, ends, cum) = (&mut ec.rx_short, &mut ec.rx_ends, &mut ec.rx_cum);
     short.clear();
     short.resize(cands.len(), false);
@@ -2727,7 +3158,8 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
             // Forward: from the end of the long form (the target moves
             // down with it). Backward: from the end of the short form.
             let from = if target >= end { end - before } else { start - before + 2 };
-            if (-128..=127).contains(&(t - from as i64)) {
+            let room = room(start, target);
+            if (-128 + room..=127 - room).contains(&(t - from as i64)) {
                 short[i] = true;
                 changed = true;
             }
@@ -2853,10 +3285,131 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
     false
 }
 
+/// Where in a 64-byte line to start a short loop that several longer paths
+/// jump back to, such as a decoder whose one-byte case is the loop itself: bit
+/// `p` is set when `p` bytes into the line will do, no bit without such paths
+/// or such a place. `t..je` is the short loop, closed by the conditional jump
+/// at `js..je` (with its test). The other paths of `loop_id` come before
+/// `until`.
+///
+/// The short loop fits in the line. Among those starts, the best ones have the
+/// longer paths touch the fewest lines: each path runs from the place they all
+/// jump back to until the last branch into its end, then from there to its jump
+/// back, and every line of both is one more fetch in the turn. A branch back
+/// of the short loop that crosses 32 bytes counts as a line, see
+/// [`jcc_hazard`]. The first start wins a tie: with a mix of characters, the
+/// branch predictor of Zen 4 does best where the loop starts the line.
+fn return_paths_phases(lc: &LowerCtx, ec: &EmitCtx, loop_id: u32, (t, js, je): (u32, u32, u32), until: u32) -> u64 {
+    let from = ec.fixups.partition_point(|fx| fx.at < t);
+    let to = ec.fixups.partition_point(|fx| fx.at < until);
+    // First bytes of the ends with the last branch to each, last bytes of the
+    // jumps back.
+    let mut ends: smallvec::SmallVec<[(u32, u32); 4]> = smallvec::SmallVec::new();
+    let mut backs: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+    let mut join = NONE;
+    for fx in ec.fixups.get(from..to).unwrap_or_default() {
+        if fx.jt_base != NONE || fx.label == NONE || !block_in_loop(lc, fx.src_block, loop_id) {
+            continue;
+        }
+        let target = ec.label_off[ec.forward[fx.label as usize] as usize];
+        let last = if fx.kind == FixKind::Rel8 { fx.at } else { fx.at + 3 };
+        if last >= je && (t..je).contains(&target) {
+            join = join.min(target);
+            backs.push(last);
+        } else if target > last && (je..until).contains(&target) {
+            match ends.iter_mut().find(|e| e.0 == target) {
+                Some(e) => e.1 = last,
+                None => ends.push((target, last)),
+            }
+        }
+    }
+    let Some(&last) = backs.last() else { return 0 };
+    ends.retain(|e| e.0 < last);
+    let calls = |x: u32| ec.call_offs.partition_point(|&at| at < x);
+    if ends.len() < 2 || calls(t) != calls(last) {
+        return 0;
+    }
+    let lines = |from: u32, last: u32, phase: u32| ((last - t + phase) >> 6) - ((from - t + phase) >> 6) + 1;
+    let mut best = (u32::MAX, 0u64);
+    for phase in 0..64 {
+        if lines(t, je - 1, phase) != 1 {
+            continue;
+        }
+        let turns = ends.iter().map(|&(end, branch)| {
+            let back = backs[backs.partition_point(|&b| b < end)];
+            lines(join, branch, phase) + lines(end, back, phase)
+        });
+        let cost = turns.sum::<u32>() + u32::from(jcc_hazard(js - t + phase, je - t + phase));
+        if cost < best.0 {
+            best = (cost, 1 << phase);
+        }
+    }
+    best.1
+}
+
+/// Adds the function ends that the loops of `merged` leave to: `(start, start
+/// of the loop, length)`. Such an end takes few bytes and runs once per call,
+/// often behind the mispredicted last branch of the loop: in two lines, it is
+/// one more fetch before the caller goes on. Only an end that no code falls
+/// into counts, the padding before it never runs.
+fn returns_behind_loops(lc: &LowerCtx, ec: &EmitCtx, merged: &[(u32, u32)], loop_ids: &[u32], out: &mut smallvec::SmallVec<[(u32, u32, u32); 4]>) {
+    const LONGEST: usize = 16;
+    const MOST: usize = 8;
+    let most = out.len() + MOST;
+    let mut labels: Vec<u32> = Vec::new();
+    for (i, fx) in ec.fixups.iter().enumerate() {
+        if fx.jt_base != NONE || fx.label == NONE || fx.src_block == NONE {
+            continue;
+        }
+        let loop_id = lc.loop_of.get(fx.src_block as usize).copied().unwrap_or(NONE);
+        let start = ec.label_off[ec.forward[fx.label as usize] as usize];
+        if loop_id == NONE || start == NONE || start <= fx.at || out.iter().any(|e| e.0 == start) {
+            continue;
+        }
+        let code = &ec.code[start as usize..];
+        if !code[..code.len().min(LONGEST)].contains(&0xc3) {
+            continue;
+        }
+        let before = ec.fixups[i + ec.fixups[i..].partition_point(|fx| fx.at < start) - 1];
+        let behind_jump = match before.kind {
+            FixKind::Rel8 => before.at + 1 == start && ec.code[before.at as usize - 1] == 0xeb,
+            FixKind::Jmp32 => before.at + 4 == start,
+            _ => false,
+        };
+        if !behind_jump && ec.code[start as usize - 1] != 0xc3 {
+            continue;
+        }
+        if labels.is_empty() {
+            labels = ec.label_off.iter().copied().filter(|&at| at != NONE).collect();
+            labels.sort_unstable();
+        }
+        let end = labels.get(labels.partition_point(|&at| at <= start)).copied().unwrap_or(ec.code.len() as u32);
+        let len = end - start;
+        if len as usize > LONGEST || ec.code[end as usize - 1] != 0xc3 {
+            continue;
+        }
+        if let Some(k) = loop_ids.iter().position(|&l| l == loop_id) && merged[k].0 < start {
+            out.push((start, merged[k].0, len));
+            if out.len() == most {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether a conditional jump (with its test) at `start..end` crosses or ends
+/// on a 32-byte boundary (Intel JCC erratum / Zen 2-3 macro-fusion and Op
+/// Cache split).
+fn jcc_hazard(start: u32, end: u32) -> bool {
+    end & 31 == 0 || start >> 5 != (end - 1) >> 5
+}
+
 /// Aligns genuine non-cold loop headers after branch relaxation: tight loops
 /// (<= 32B) without calls to 32 bytes so the entire loop fits in a single
-/// fetch/op-cache window, and other loops to 16 bytes. Returns the largest
-/// alignment actually applied (0, 16, or 32) so the function alignment
+/// fetch/op-cache window, and other loops to 16 bytes. A short loop with
+/// another path jumping back into its body can use a full 64-byte line, and
+/// with several paths start further into it (see [`return_paths_phases`]).
+/// Returns the largest alignment actually applied so the function alignment
 /// preserves those offsets at runtime. Skipped for `skip_fetch_padding`
 /// builds (size-optimized or link-isolated cold) and PGO-unexecuted
 /// functions.
@@ -2880,6 +3433,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         /// `[fuse_start, jcc_end)` range of a conditional backedge targeting `target`.
         jcc_span: Option<(u32, u32)>,
         nested_fallthrough: bool,
+        loop_id: u32,
     }
     let mut headers: Vec<LoopHeader> = Vec::new();
     for fx in &ec.fixups {
@@ -2887,7 +3441,8 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             continue;
         }
         let lbl = ec.forward[fx.label as usize];
-        let loop_id = ec.loop_header_of[lbl as usize];
+        let short_loop = ec.short_loops.iter().find(|s| s.header == lbl);
+        let loop_id = short_loop.map_or(ec.loop_header_of[lbl as usize], |s| s.loop_id);
         if loop_id == NONE || !block_in_loop(lc, fx.src_block, loop_id) || !pgo_hot_loop(loop_id) {
             continue;
         }
@@ -2905,7 +3460,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let nested_fallthrough =
             lc.loop_parent.get(loop_id as usize).copied().unwrap_or(NONE) != NONE
                 && ec.label_falls_in.get(lbl as usize).copied().unwrap_or(false);
-        headers.push(LoopHeader { target, end, jcc_span, nested_fallthrough });
+        headers.push(LoopHeader { target, end, jcc_span, nested_fallthrough, loop_id });
     }
     if headers.is_empty() {
         return 0;
@@ -2914,6 +3469,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(headers.len());
     let mut jcc_backedges: Vec<Option<(u32, u32)>> = Vec::with_capacity(headers.len());
     let mut header_falls_in: Vec<bool> = Vec::with_capacity(headers.len());
+    let mut loop_ids: Vec<u32> = Vec::with_capacity(headers.len());
     for h in headers {
         if let Some(last) = merged.last_mut() && last.0 == h.target {
             last.1 = last.1.max(h.end);
@@ -2927,7 +3483,35 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             merged.push((h.target, h.end));
             jcc_backedges.push(h.jcc_span);
             header_falls_in.push(h.nested_fallthrough);
+            loop_ids.push(h.loop_id);
         }
+    }
+
+    // A longer path of a decoder does not start at the end of a line: the
+    // fetch behind a branch, often a mispredicted one, would only get a few
+    // bytes. The padding is behind a jump and never runs; it is left out
+    // where a short branch would no longer reach over it. Such a path is in
+    // `merged` with the start of its loop, and in `loop_ids` as `NONE`.
+    const PATH_ROOM: u32 = 32;
+    let at = |label: u32| ec.label_off[ec.forward[label as usize] as usize];
+    let mut starts: smallvec::SmallVec<[(u32, u32, u32); 4]> = ec.decoder_entries.iter().filter(|e| e.copied && !ec.short_tables)
+        .flat_map(|e| e.paths.into_iter().filter(|&path| path != NONE).map(|path| (at(path), at(e.header), PATH_ROOM)))
+        .filter(|&(path, header, _)| path != NONE && path > header && header >= min_off)
+        .collect();
+    if !ec.short_tables {
+        returns_behind_loops(lc, ec, &merged, &loop_ids, &mut starts);
+    }
+    let mut rooms = vec![0u32; merged.len()];
+    for (at, header, room) in starts {
+        let k = merged.partition_point(|m| m.0 < at);
+        if k == 0 || merged.get(k).is_some_and(|m| m.0 == at) {
+            continue;
+        }
+        merged.insert(k, (at, header));
+        jcc_backedges.insert(k, None);
+        header_falls_in.insert(k, false);
+        loop_ids.insert(k, NONE);
+        rooms.insert(k, room);
     }
 
     // Only `Rel8` branches that actually span at least one candidate header
@@ -2938,6 +3522,12 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         slack: u16,
     }
     let mut rel8s: Vec<Rel8Span> = Vec::new();
+    #[derive(Clone, Copy, Default)]
+    struct Entries {
+        skips_padding: bool,
+        side_entry: bool,
+    }
+    let mut entries = vec![Entries::default(); merged.len()];
     for fx in &ec.fixups {
         if fx.kind != FixKind::Rel8 {
             continue;
@@ -2954,7 +3544,22 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let hi = fx.at.max(tgt);
         let c0 = merged.partition_point(|&(p, _)| p <= lo);
         let c1 = merged.partition_point(|&(p, _)| p <= hi);
+        // Check the final code after fold_trivial_jumps. A surviving
+        // short jump immediately before the header skips all added NOPs.
+        if fx.at < tgt && c0 < c1 && merged[c0].0 == fx.at + 1 && tgt < merged[c0].1
+            && fx.at != 0 && ec.code[fx.at as usize - 1] == 0xeb
+        {
+            entries[c0].skips_padding = true;
+        }
+        // A later hot path rejoins inside the short loop. Its return
+        // jump does not span the header and so consumes no padding slack.
         if c0 == c1 {
+            if c0 != 0 && fx.src_block != NONE && fx.at > tgt && ec.code[fx.at as usize - 1] == 0xeb {
+                let (t, end) = merged[c0 - 1];
+                if t < tgt && tgt < end && end <= fx.at {
+                    entries[c0 - 1].side_entry = true;
+                }
+            }
             continue;
         }
         let orig = tgt as i64 - (fx.at as i64 + 1);
@@ -2975,8 +3580,59 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     let mut want: Vec<u32> = Vec::with_capacity(n);
     let mut phase: Vec<u32> = vec![0u32; n];
     let mut jcc_pinned: Vec<bool> = vec![false; n];
+    // Where a header aligned to 64 bytes may start in its line, one bit each.
+    let mut lines: Vec<u64> = vec![1u64; n];
     for (i, &(t, end)) in merged.iter().enumerate() {
-        if end - t <= 32 && !calls_in(t, end) {
+        if loop_ids[i] == NONE {
+            // Of use only behind a loop that has its place in a line.
+            let header = merged.binary_search_by_key(&end, |m| m.0);
+            want.push(header.is_ok_and(|h| want.get(h) == Some(&64)) as u32);
+            continue;
+        }
+        // A decoder that its entry falls into starts a line: the fetch, the
+        // decoded operations and the branches of the loop are then the same
+        // ones on the way in and on each turn. The padding runs once. Paths
+        // that share their end keep it in one line instead, just below.
+        let entered = ec.decoder_entries.iter().find(|e| e.copied && at(e.header) == t);
+        // So does a short loop behind a longer path.
+        let behind = ec.short_loops.iter().find(|s| at(s.header) == t);
+        if !ec.short_tables && let Some(end) = entered.filter(|e| e.paths[0] != NONE).map(|e| e.end).or(behind.map(|s| s.end)) {
+            // The first bytes of the line that keep the branch back whole and
+            // the loop in as few lines as it fits in, one or two.
+            let len = at(end).wrapping_sub(t);
+            let whole = |p: u32| jcc_backedges[i].is_none_or(|(js, je)| js < t || !jcc_hazard(js - t + p, je - t + p));
+            let start = (0..64).take_while(|&p| len <= 128 && len + p <= len.next_multiple_of(64)).find(|&p| whole(p));
+            if let Some(start) = start && !calls_in(t, t + len) {
+                lines[i] = 1 << start;
+                want.push(64);
+                continue;
+            }
+        }
+        if behind.is_some() {
+            want.push(0);
+            continue;
+        }
+        // (Half-width jump tables count on at most 31 bytes, see below.)
+        if (entries[i].skips_padding || entered.is_some()) && !ec.short_tables && let Some((js, je)) = jcc_backedges[i] {
+            let next = (i + 1..n).find(|&k| loop_ids[k] != NONE);
+            let until = next.map_or(ec.code.len() as u32, |k| merged[k].0);
+            let starts = return_paths_phases(lc, ec, loop_ids[i], (t, js, je), until);
+            if starts != 0 {
+                lines[i] = starts;
+                phase[i] = starts.trailing_zeros();
+                want.push(64);
+                continue;
+            }
+        }
+        // Keep the conditional path and its alternate entry in one line.
+        // Half-width jump tables reserve at most 31 bytes per header in
+        // emit_relaxed. Keep that bound, the fallthrough cap and JCC phase.
+        if entries[i].skips_padding && entries[i].side_entry && !ec.short_tables && !header_falls_in[i] && end - t <= 64 && !calls_in(t, end)
+            && let Some((js, je)) = jcc_backedges[i]
+            && je == end && (je - t) & 31 != 0 && (js - t) >> 5 == (je - t - 1) >> 5
+        {
+            want.push(64);
+        } else if end - t <= 32 && !calls_in(t, end) {
             want.push(32);
         } else {
             let mut w = 16;
@@ -2990,14 +3646,8 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
                 && js >= t
                 && je > js
             {
-                let (rs, re) = (js - t, je - t);
-                let hazard = |r: u32| -> bool {
-                    let a = rs + r;
-                    let b = re + r;
-                    (b & 31) == 0 || (a >> 5) != ((b - 1) >> 5)
-                };
-                let haz0 = hazard(0);
-                let haz16 = hazard(16);
+                let haz0 = jcc_hazard(js - t, je - t);
+                let haz16 = jcc_hazard(js - t + 16, je - t + 16);
                 if haz0 != haz16 {
                     w = 32;
                     phase[i] = if haz0 { 16 } else { 0 };
@@ -3020,6 +3670,11 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             let t = merged[i].0 + total;
             let mut pad = if w == 0 || t == 0 {
                 0
+            } else if w == 1 {
+                let rest = t.wrapping_neg() & 63;
+                if rest < rooms[i] { rest } else { 0 }
+            } else if w == 64 {
+                lines[i].rotate_right(t).trailing_zeros()
             } else {
                 let rem = t & (w - 1);
                 let target_rem = phase[i] & (w - 1);
@@ -3071,8 +3726,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             if (c0..c1).any(|c| downgraded[c]) {
                 continue;
             }
-            if let Some(best) = (c0..c1).filter(|&c| pads[c] > 0 && want[c] > 0).max_by_key(|&c| (pads[c], want[c])) {
-                want[best] = if want[best] == 32 { 16 } else { 0 };
+            // The path of a decoder gives way first.
+            if let Some(best) = (c0..c1).filter(|&c| pads[c] > 0 && want[c] > 0).max_by_key(|&c| (want[c] == 1, pads[c], want[c])) {
+                want[best] = match want[best] { 64 => 32, 32 => 16, _ => 0 };
                 downgraded[best] = true;
                 changed = true;
             }
@@ -5150,7 +5806,10 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse_for(lc.avx) {
-                if mi.reuse_commutes() { INST_REUSE_HINT_FLAG | INST_REUSE_COMMUTES_FLAG } else { INST_REUSE_HINT_FLAG }
+                let commutes = if mi.reuse_commutes() { INST_REUSE_COMMUTES_FLAG } else { 0 };
+                // The emitter makes these a `lea`.
+                let free = if matches!(mi, MInst::AluImm { op: AluOp::Add, sz: Sz::L | Sz::Q, flags: false, .. }) { INST_REUSE_FREE_FLAG } else { 0 };
+                INST_REUSE_HINT_FLAG | commutes | free
             } else if matches!(mi, MInst::Invoke { .. }) {
                 INST_UNWINDS_FLAG
             } else {
@@ -5348,6 +6007,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             });
         }
     }
+    // An over-aligned slot or outgoing argument realigns rsp (never on Win64:
+    // its slots were capped to 16 bytes above, and `finish` rejects the rest).
+    let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
+    let realign = if max_align > 16 { max_align } else { 0 };
     // Items: (accesses, size, align, spill group start or slot / slot group).
     enum It {
         Spill(usize, usize),
@@ -5364,12 +6027,24 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             c += ucount[u];
         }
         u += 1;
-        // Vector spill slots (16B, 32B or 64B) sit on 16-byte stack alignment
-        // (never >16B so Win64 frames are never realigned; spills use unaligned vmovups).
+        // Vector spill slots (16B, 32B or 64B) sit on 16-byte stack alignment,
+        // or on their own size in a frame whose rsp is aligned for something
+        // else: most would cross a 32-byte boundary, and half of those a cache
+        // line, when an odd number of 16-byte pieces comes before them. They
+        // never ask for the alignment themselves (Win64 frames are not
+        // realigned), so spills use unaligned vmovups.
         // A 64-byte slot also starts at a multiple of 64 from rsp: its
         // `EVEX` displacement then fits one byte (`disp8*64`) up to 8 KiB.
         // That is an offset, not an alignment of rsp, which stays 16 bytes.
-        let align = if lc.zmm && u - start >= 8 { 64 } else if u - start >= 2 { 16 } else { 8 };
+        let units = u - start;
+        debug_assert!(units == 1 || units == vec_units, "a spill group is one scalar or one vector");
+        let align = if lc.zmm && units >= 8 {
+            64
+        } else if units >= 2 {
+            (8 * vec_units as u32).min(realign.max(16))
+        } else {
+            8
+        };
         items.push((c, 8 * (u - start) as u32, align, It::Spill(start, u)));
     }
     // The stack-protector canary is placed above everything else (below).
@@ -5423,8 +6098,6 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         }
     }
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
-    let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
-    let realign = if max_align > 16 { max_align } else { 0 };
     // A function the frame-pointer policy lets go without its frame record
     // (a leaf by default, any function under rustc's `may-omit`) needs none
     // on ELF, where the CFI describes rsp-based frames: it pushes what it
@@ -7308,7 +7981,12 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
         ok
     };
 
+    // What the last walk over each block started from (the registers live
+    // out of it) and found: those live into it. It holds within a round: the
+    // walk that ends one also folds edits and rewrites instructions.
+    let mut walked: Vec<Option<(u32, u32)>> = vec![None; lc.mblocks.len()];
     for _round in 0..4 {
+        walked.fill(None);
         live_in.fill(0);
         // Converge physical-register live-in bitmasks across all emitted blocks.
         loop {
@@ -7331,16 +8009,20 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                 } else if let Some(&next_li) = live_blocks.get(pos + 1) {
                     live |= live_in[next_li];
                 }
+                let live_out = live;
+                if let Some((out, entry)) = walked[li]
+                    && out == live_out
+                {
+                    changed |= entry != live_in[li];
+                    live_in[li] = entry;
+                    continue;
+                }
                 let mut ek = edits.partition_point(|e| e.gap < mb.end);
                 for i in (mb.start..mb.end).rev() {
                     if !ec.dead_inst[i as usize] {
                         let mut mi = lc.insts[i as usize];
                         if let Some(clob) = mi.clobbers(&lc.call_infos) {
-                            for p in clob.iter() {
-                                if is_ra_preg(p) {
-                                    live &= !(1u32 << p.0);
-                                }
-                            }
+                            live &= !ra_pregs(clob);
                         }
                         let mut uses_mask = 0u32;
                         let mut defs_mask = 0u32;
@@ -7374,10 +8056,9 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                         }
                     }
                 }
-                if live != live_in[li] {
-                    live_in[li] = live;
-                    changed = true;
-                }
+                walked[li] = Some((live_out, live));
+                changed |= live != live_in[li];
+                live_in[li] = live;
             }
             if !changed || forward_only {
                 break;
@@ -8583,6 +9264,22 @@ fn emit_body(
             }
         }
     }
+    // The blocks whose tests a jump may be emitted as a copy of (`decoder_entry`,
+    // `join_test`) as well, copied or not: the copy gets to their successors
+    // without what their own code leaves in registers and flags.
+    for (id, _) in em.join_tests.iter().enumerate().filter(|(_, t)| t.0 != NONE) {
+        if let Some(slot) = entry_test_used.get_mut(id) {
+            *slot = true;
+        }
+    }
+    for e in em.decoder_entries.iter() {
+        // The second test is the successor of the first in the copy.
+        for id in [e.test, e.tests[0].1] {
+            if let Some(slot) = entry_test_used.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
+    }
     // Compute incoming edge counts and sole predecessor per block ID for
     // unique-predecessor state continuity (`wave9_bt_hoist_fallthrough_const.lean` §3).
     let mut pred_count = vec![0u8; num_ids];
@@ -8727,7 +9424,11 @@ fn emit_body(
                 && dirty_upper_in.get(mb.id as usize).copied().unwrap_or(false)
                 && !lc.call_infos[info as usize].keeps_ymm;
             let target = if emit_vzero { em.epilogue_vzero_at } else { em.epilogue_at };
-            if target != NONE {
+            // Keep a one-byte final return after a loop. Sharing an early
+            // return turns the exit into a backward branch over the header,
+            // limiting the padding available to the loop.
+            let own = !emit_vzero && em.epilogue_len == 1 && pos + 1 == post_live.len() && !lc.skip_fetch_padding && !lc.loop_parent.is_empty();
+            if target != NONE && !own {
                 label_off[mb.id as usize] = target;
                 em.bound[mb.id as usize] = target;
                 continue;
@@ -8738,6 +9439,9 @@ fn emit_body(
         let block_start = em.bind_block(mb.id, label_off);
         em.last_spill = None;
         em.dirty_upper = track_dirty && dirty_upper_in.get(mb.id as usize).copied().unwrap_or(false);
+        if em.decoder_entries.iter().any(|e| e.header == mb.id && e.fill) {
+            em.b(0x90);
+        }
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
             let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
             while l != NONE {
@@ -9137,7 +9841,9 @@ fn emit_body(
         if !entry_test_used.get(mb.id as usize).copied().unwrap_or(false)
             && (matches!(last, MInst::CondBr { .. } | MInst::Jump { .. }) || !is_terminator_inst(*last))
         {
-            let jump_inlined_test = matches!(*last, MInst::Jump { target } if em.entry_test(forward[target as usize], next, forward).is_some());
+            // Such a jump may be a copy of the tests of its target.
+            let jump_inlined_test =
+                matches!(*last, MInst::Jump { target } if entry_test_used.get(forward[target as usize] as usize).copied().unwrap_or(false));
             if !jump_inlined_test && let Some(slot) = out_state.get_mut(mb.id as usize) {
                 *slot = Some(BlockExitState {
                     xscratch_mask: em.xscratch_mask,
@@ -13199,22 +13905,20 @@ impl Emitter<'_> {
         }
         self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind, fuse_len });
     }
-    /// The ordinal of the branch being emitted (NONE when it is a
-    /// backward one), and whether it is a forward branch to emit short.
-    fn branch_ord(&mut self, bound: u32) -> (u32, bool) {
+    /// The ordinal of the branch being emitted, and whether it is short: when
+    /// its target is bound, at offset `t`, and near (relaxation makes the
+    /// others short when they can be).
+    fn branch_ord(&mut self, t: u32) -> (u32, bool) {
         let ord = self.br_ord;
         self.br_ord += 1;
-        if bound != NONE {
-            return (NONE, false);
-        }
-        (ord, self.short_br.get(ord as usize).copied().unwrap_or(false))
-    }
-    /// `jmp` to a label, or to the offset `target` when `label` is NONE:
-    /// short when the target is bound and near (relaxation makes the
-    /// others short when they can be).
-    fn jmp_to(&mut self, label: u32, target: u32, t: u32, ord: u32, short: bool) {
         let near = t != NONE && t as i64 - (self.pos() as i64 + 2) >= -128;
-        if near || short {
+        (ord, self.short_br.get(ord as usize).copied().unwrap_or(near))
+    }
+    /// `jmp` to a label, or to the offset `target` when `label` is NONE. `t`
+    /// is where that is, if it is bound.
+    fn jmp_to(&mut self, label: u32, target: u32, t: u32) {
+        let (ord, short) = self.branch_ord(t);
+        if short {
             self.b(0xEB);
             self.branch_field(label, target, ord, FixKind::Rel8);
         } else {
@@ -13233,8 +13937,7 @@ impl Emitter<'_> {
         let dst = forward[label as usize];
         let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
-        let (ord, short) = self.branch_ord(eff);
-        self.jmp_to(dst, NONE, eff, ord, short);
+        self.jmp_to(dst, NONE, eff);
     }
     fn jcc_label(&mut self, cc: Cc, label: u32, forward: &[u32]) {
         match cc {
@@ -13266,8 +13969,7 @@ impl Emitter<'_> {
         } else {
             0
         };
-        let near = eff != NONE && eff as i64 - (jcc_pos as i64 + 2) >= -128;
-        if near || short {
+        if short {
             self.b(0x70 + cc.enc());
             self.branch_field_fused(dst, NONE, ord, FixKind::Rel8, fuse_len);
         } else {
@@ -13325,6 +14027,28 @@ impl Emitter<'_> {
         (t != e && (t == next || e == next)).then_some((self.insts[i as usize], cc, taken, not_taken))
     }
 
+    /// The decoder (see [`decoder_entries`]) that the code before block
+    /// `next` enters with a jump to block `label`.
+    fn decoder_entry(&self, label: u32, next: u32) -> Option<usize> {
+        if self.in_pre_prologue {
+            return None;
+        }
+        self.decoder_entries.iter().position(|e| e.test == label && e.header == next)
+    }
+
+    /// The block `label` (see [`join_tests`]) to emit in place of a jump to it
+    /// from its loop. Not where the copy falls into a loop: the jump goes over
+    /// its padding.
+    fn join_test(&self, label: u32, next: u32, forward: &[u32]) -> Option<(u32, u32)> {
+        if self.in_pre_prologue || self.cold || self.cur_src_block == NONE {
+            return None;
+        }
+        let (start, end) = self.join_tests.get(label as usize).copied().filter(|t| t.0 != NONE)?;
+        let MInst::CondBr { taken, not_taken, .. } = self.insts[end as usize - 1] else { return None };
+        let falls = [taken, not_taken].iter().any(|&t| forward[t as usize] == next);
+        (!falls || !self.loop_tops[next as usize]).then_some((start, end))
+    }
+
     fn emit_cond_br(&mut self, cc: Cc, taken: u32, not_taken: u32, next: u32, forward: &[u32]) {
         let (t, e) = (forward[taken as usize], forward[not_taken as usize]);
         if t == e {
@@ -13376,7 +14100,7 @@ impl Emitter<'_> {
                 self.row(stub.loc);
             }
             self.emit_u64tof_slow_path(stub.fsz, stub.d, stub.n, stub.need_xor);
-            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off);
         }
     }
 
@@ -13432,7 +14156,7 @@ impl Emitter<'_> {
             self.movaps(stub.d, stub.a);
             self.sse(sub, stub.d, self.frame.xscratch);
             self.bind8(done);
-            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off);
         }
     }
 
@@ -13451,7 +14175,7 @@ impl Emitter<'_> {
             }
             self.xscratch_mask = None;
             self.f_to_int_slow(stub.signed, stub.isz, stub.fsz, stub.d, stub.n);
-            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off);
         }
     }
 
@@ -15399,11 +16123,11 @@ impl Emitter<'_> {
                     let min = if self.cold { 5 } else { SHARED_EPILOGUE_MIN };
                     if emit_vzero {
                         if self.epilogue_vzero_at != NONE && self.epilogue_vzero_len >= min {
-                            self.jmp_to(NONE, self.epilogue_vzero_at, self.epilogue_vzero_at, NONE, false);
+                            self.jmp_to(NONE, self.epilogue_vzero_at, self.epilogue_vzero_at);
                         } else if self.epilogue_at != NONE && self.epilogue_len >= min {
                             let start = self.pos();
                             enc::vzeroupper(self.code);
-                            self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
+                            self.jmp_to(NONE, self.epilogue_at, self.epilogue_at);
                             if self.epilogue_vzero_at == NONE {
                                 self.epilogue_vzero_at = start;
                                 self.epilogue_vzero_len = self.epilogue_len + 3;
@@ -15426,7 +16150,7 @@ impl Emitter<'_> {
                             }
                         }
                     } else if self.epilogue_at != NONE && self.epilogue_len >= min {
-                        self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
+                        self.jmp_to(NONE, self.epilogue_at, self.epilogue_at);
                     } else {
                         let start = self.pos();
                         self.epilogue(EpilogueKind::Ret);
@@ -15500,6 +16224,31 @@ impl Emitter<'_> {
                     self.emit_inst(&test, NONE, forward, jt, false)?;
                     self.emit_cond_br(cc, taken, not_taken, next, forward);
                     self.last_flags = None;
+                } else if let Some(k) = self.decoder_entry(forward[target as usize], next) {
+                    self.decoder_entries[k].copied = true;
+                    for ((start, end), next) in self.decoder_entries[k].tests {
+                        for i in start..end {
+                            // The state the block was entered with does not follow
+                            // what the copies write.
+                            self.reset_gpr_state();
+                            self.scratch_busy = false;
+                            self.xscratch_busy = false;
+                            let inst = self.insts[i as usize];
+                            // Only the branch at the end reads flags.
+                            self.emit_inst(&inst, next, forward, jt, i + 2 == end)?;
+                        }
+                    }
+                    self.reset_gpr_state();
+                } else if let Some((start, end)) = self.join_test(forward[target as usize], next, forward) {
+                    for i in start..end {
+                        self.reset_gpr_state();
+                        self.scratch_busy = false;
+                        self.xscratch_busy = false;
+                        let inst = self.insts[i as usize];
+                        // Only the branch at the end reads flags.
+                        self.emit_inst(&inst, next, forward, jt, i + 2 == end)?;
+                    }
+                    self.reset_gpr_state();
                 } else {
                     self.jmp_label(target, forward);
                 }
@@ -16304,6 +17053,9 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         ftoint_stubs: Vec::new(),
         allow_cold_stubs: false,
         entry_tests: &[],
+        join_tests: &[],
+        loop_tops: &[],
+        decoder_entries: &mut [],
         last_fuse_start: NONE,
         last_fuse_end: NONE,
         carry_live: true,
@@ -16333,6 +17085,213 @@ mod tests {
             ..Default::default()
         };
         encode_inst_with(mi, false, features, true).unwrap()
+    }
+
+    /// On random code, dropping the dead definitions, with the copies folded on
+    /// the way, changes nothing that can be observed: what calls and `ret` read
+    /// and every memory access stay the same. And a walk of every block with
+    /// sets of live registers computed anew finds no dead definition left.
+    #[test]
+    fn dead_definitions_are_unobservable_and_complete() {
+        use crate::regs::{RBX, RCX, RDX, caller_saved};
+        use forge_codegen::{Edit, PRegSet};
+        /// The registers live into `insts`, `live` those after them. `mark`:
+        /// what defines a dead register goes, and reads nothing.
+        fn walk(lc: &LowerCtx, edits: &[Edit], insts: std::ops::Range<u32>, mut live: u32, dead: &mut [bool], mark: bool) -> u32 {
+            let bit = |p: PReg| if is_ra_preg(p) { 1u32 << p.0 } else { 0 };
+            for i in insts.rev() {
+                let mut mi = lc.insts[i as usize];
+                dead[i as usize] |= mark && dead_def_reg(mi).is_some_and(|p| live & bit(p) == 0);
+                if !dead[i as usize] {
+                    let (mut reads, mut writes) = (0, 0);
+                    mi.visit_operands(&lc.call_infos, &mut |r, k| {
+                        *(if k == OperandKind::Use { &mut reads } else { &mut writes }) |= bit(r.to_preg());
+                    });
+                    if let Some(clobbers) = mi.clobbers(&lc.call_infos) {
+                        clobbers.iter().for_each(|p| writes |= bit(p));
+                    }
+                    live = live & !writes | reads;
+                }
+                for e in edits.iter().rev().filter(|e| e.gap == i) {
+                    if let Loc::Reg(p) = e.to {
+                        live &= !bit(p);
+                    }
+                    if let Loc::Reg(p) = e.from {
+                        live |= bit(p);
+                    }
+                }
+            }
+            live
+        }
+        /// What a run of up to 40 blocks lets out, branches going either way.
+        /// `seq` lists the blocks in emission order.
+        fn run(lc: &LowerCtx, edits: &[Edit], dead: &[bool], seq: &[usize], forward: &[u32], mut coin: u64) -> Vec<(u32, u64, u64)> {
+            let mut regs = [0u64; 64];
+            for (k, r) in regs.iter_mut().enumerate() {
+                *r = 1000 * (k as u64 + 1);
+            }
+            let (mut slot, mut out, mut at) = (77u64, Vec::new(), seq[0]);
+            for _ in 0..40 {
+                let mb = &lc.mblocks[at];
+                if mb.start == mb.end {
+                    // Only a point the program never reaches has no code.
+                    return out;
+                }
+                let mut next = None;
+                for i in mb.start..mb.end {
+                    for e in edits.iter().filter(|e| e.gap == i) {
+                        let v = match e.from {
+                            Loc::Reg(p) => regs[p.0 as usize],
+                            Loc::Stack(0) => slot,
+                            l => unreachable!("{l:?}"),
+                        };
+                        match e.to {
+                            Loc::Reg(p) => regs[p.0 as usize] = v,
+                            Loc::Stack(0) => slot = v,
+                            l => unreachable!("{l:?}"),
+                        }
+                    }
+                    if dead[i as usize] {
+                        continue;
+                    }
+                    let id = |r: Reg| r.to_preg().0 as usize;
+                    let addr = |regs: &[u64; 64], m: AMode| match m {
+                        AMode::Base { base, disp } => regs[id(base)].wrapping_add(disp as u64),
+                        m => unreachable!("{m:?}"),
+                    };
+                    match lc.insts[i as usize] {
+                        MInst::MovImm { rd, value, .. } => regs[id(rd)] = value,
+                        MInst::Mov { rd, rm } => regs[id(rd)] = regs[id(rm)],
+                        MInst::Lea { sz: Sz::Q, rd, mem } => regs[id(rd)] = addr(&regs, mem),
+                        MInst::AluMemReg { sz: Sz::Q, op: AluOp::Add, mem, rs } => out.push((0, addr(&regs, mem), regs[id(rs)])),
+                        MInst::AluMemImm { sz: Sz::Q, op: AluOp::Add, mem, imm, .. } => out.push((0, addr(&regs, mem), imm as u64)),
+                        MInst::Call { info, .. } => {
+                            out.push((1, regs[RCX.0 as usize], 0));
+                            // Every register it clobbers holds something new.
+                            for p in lc.call_infos[info as usize].clobbers.iter().filter(|&p| is_ra_preg(p)) {
+                                regs[p.0 as usize] = (out.len() as u64) << 32 | u64::from(p.0);
+                            }
+                        }
+                        MInst::Ret { .. } => {
+                            out.push((2, regs[RAX.0 as usize], 0));
+                            return out;
+                        }
+                        MInst::Jump { target } => next = Some(target),
+                        MInst::CondBr { taken, not_taken, .. } => {
+                            next = Some(if coin & 1 == 0 { taken } else { not_taken });
+                            coin = coin.rotate_right(1);
+                        }
+                        mi => unreachable!("{mi:?}"),
+                    }
+                }
+                at = match next {
+                    Some(t) => forward[t as usize] as usize,
+                    None => match seq.iter().skip_while(|&&li| li != at).nth(1) {
+                        Some(&li) => li,
+                        None => return out,
+                    },
+                };
+            }
+            out
+        }
+
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut removed, mut folded, mut left) = (0, 0, 0);
+        for case in 0..4000 {
+            // Half of the functions only branch to later blocks.
+            let (n, ahead) = (1 + below(7), case % 2 == 0);
+            let mut lc = LowerCtx::default();
+            lc.num_mblock_ids = n as u32;
+            let mut ec = EmitCtx { tails_from: NONE, ..Default::default() };
+            // 0: what `ret` returns; 1: a call.
+            lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(RAX), ..Default::default() });
+            lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(RCX), clobbers: caller_saved(), ..Default::default() });
+            for id in 0..n {
+                let start = lc.insts.len() as u32;
+                for _ in 0..below(6) {
+                    let [rd, rn] = [0; 2].map(|_| Reg::preg([RAX, RCX, RDX, RBX][below(4)]));
+                    let mem = AMode::Base { base: rn, disp: 8 };
+                    lc.insts.push(match below(12) {
+                        0 | 1 => MInst::MovImm { sz: Sz::Q, rd, value: 7 },
+                        2..=6 => MInst::Mov { rd, rm: rn },
+                        7..=9 => MInst::Lea { sz: Sz::Q, rd, mem },
+                        10 => MInst::AluMemReg { sz: Sz::Q, op: AluOp::Add, mem, rs: rd },
+                        _ => MInst::Call { target: RelocTarget::LibCall(forge_codegen::LibCall::Memcpy), info: 1 },
+                    });
+                }
+                let [taken, not_taken] = [0; 2].map(|_| if ahead { (id + 1 + below(2)).min(n - 1) } else { below(n) } as u32);
+                match below(7) {
+                    _ if ahead && id + 1 == n => lc.insts.push(MInst::Ret { info: 0 }),
+                    0 | 1 => lc.insts.push(MInst::Jump { target: taken }),
+                    2..=4 => lc.insts.push(MInst::CondBr { cc: Cc::E, taken, not_taken }),
+                    5 => lc.insts.push(MInst::Ret { info: 0 }),
+                    // Falls into the next block.
+                    _ => {}
+                }
+                let end = lc.insts.len() as u32;
+                lc.mblocks.push(MBlock { id: id as u32, start, end, ..Default::default() });
+                for gap in (start..end).filter(|_| below(6) == 0).collect::<Vec<_>>() {
+                    let [from, to] = [0; 2].map(|_| [Loc::Reg(RAX), Loc::Reg(RCX), Loc::Reg(RDX), Loc::Reg(RBX), Loc::Stack(0)][below(5)]);
+                    ec.ra_out.edits.push(Edit { gap, from, to, class: RegClass::Int });
+                }
+            }
+            lc.emit_seq = (0..n as u32).collect();
+            for k in (2..n).rev().filter(|_| !ahead) {
+                lc.emit_seq.swap(k, 1 + below(k));
+            }
+            compute_forwarding(&lc, &mut ec);
+            let old = (lc.insts.clone(), ec.ra_out.edits.clone());
+            compute_dead_insts(&mut lc, &mut ec);
+            folded += usize::from(old.1.len() != ec.ra_out.edits.len() || format!("{:?}", old.0) != format!("{:?}", lc.insts));
+            removed += ec.dead_inst.iter().filter(|&&d| d).count();
+
+            let edits = &ec.ra_out.edits;
+            let seq: Vec<usize> = lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[li] == li as u32).collect();
+            let range = |li: usize| lc.mblocks[li].start..lc.mblocks[li].end;
+            let live_out = |k: usize, live_in: &[u32]| {
+                let to = |t: u32| if seq.contains(&(ec.forward[t as usize] as usize)) { live_in[ec.forward[t as usize] as usize] } else { 0 };
+                match range(seq[k]).last().map(|i| lc.insts[i as usize]) {
+                    None | Some(MInst::Ret { .. }) => 0,
+                    Some(MInst::Jump { target }) => to(target),
+                    Some(MInst::CondBr { taken, not_taken, .. }) => to(taken) | to(not_taken),
+                    Some(_) => seq.get(k + 1).map_or(0, |&li| live_in[li]),
+                }
+            };
+            let mut live_in = vec![0; n];
+            loop {
+                let before = live_in.clone();
+                for (k, &li) in seq.iter().enumerate() {
+                    live_in[li] = walk(&lc, edits, range(li), live_out(k, &live_in), &mut ec.dead_inst.clone(), false);
+                }
+                if live_in == before {
+                    break;
+                }
+            }
+            let mut dead = ec.dead_inst.clone();
+            for (k, &li) in seq.iter().enumerate() {
+                walk(&lc, edits, range(li), live_out(k, &live_in), &mut dead, true);
+            }
+            left += usize::from(dead != ec.dead_inst);
+
+            let new = std::mem::replace(&mut lc.insts, old.0);
+            let coins = [0, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa, 0x9e37_79b9_7f4a_7c15, 0x0123_4567_89ab_cdef];
+            let none = vec![false; new.len()];
+            let before = coins.map(|c| run(&lc, &old.1, &none, &seq, &ec.forward, c));
+            let old_insts = std::mem::replace(&mut lc.insts, new);
+            let after = coins.map(|c| run(&lc, edits, &ec.dead_inst, &seq, &ec.forward, c));
+            assert_eq!(
+                before, after,
+                "case {case}\n{old_insts:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{edits:?}",
+                old.1, lc.insts, ec.dead_inst, lc.mblocks, lc.emit_seq
+            );
+        }
+        assert!(removed > 4000 && folded > 1000, "{removed} {folded}");
+        // Only the limit on the rounds may leave one.
+        assert!(left <= 40, "{left}");
     }
 
     /// `op rd, rn, rm` (`op rd, rm` without a `vvvv` operand).
@@ -17974,6 +18933,69 @@ mod tests {
         assert_eq!(fr.locals, 72);
     }
 
+    /// The offsets from rsp of a frame with `scalars` 8-byte spills, then two
+    /// vector spills, and a 32-byte slot aligned to `slot_align`.
+    #[test]
+    fn vector_spills_use_the_alignment_of_a_realigned_frame() {
+        use forge_codegen::Edit;
+        let layout = |env: &RegEnv, setup: &dyn Fn(&mut LowerCtx), slot_align: u32, scalars: u32| {
+            let mut lc = LowerCtx::default();
+            lc.has_calls = true;
+            lc.zmm = env.vector_units == 8;
+            lc.ymm = env.vector_units == 4;
+            setup(&mut lc);
+            let mut f = Function::new("spills", forge_ir::Signature::new(&[], &[]));
+            f.create_stack_slot(32, slot_align);
+            let mut ec = EmitCtx::default();
+            let first = scalars.next_multiple_of(2);
+            ec.ra_out.num_spill_slots = first + 2 * env.vector_units;
+            let edit = |s, class| Edit { gap: 0, from: Loc::Stack(s), to: Loc::Scratch, class };
+            ec.ra_out.edits = (0..scalars).map(|s| edit(s, RegClass::Int)).collect();
+            ec.ra_out.edits.extend((0..2).map(|v| edit(first + v * env.vector_units, RegClass::Vector)));
+            let frame = layout_frame(&lc, &mut ec, env, &f, &Default::default(), false).unwrap();
+            let at = |v: u32| frame.spill_off[(first + v * env.vector_units) as usize];
+            // The units of a vector stay together, and nothing overlaps.
+            let size = 8 * u64::from(env.vector_units);
+            let mut used: Vec<(u64, u64)> = (0..scalars).map(|s| (frame.spill_off[s as usize], 8)).collect();
+            used.extend([(at(0), size), (at(1), size), (ec.slot_off[0], 32)]);
+            used.sort_unstable();
+            assert!(used.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{used:?}");
+            assert!(used.iter().all(|&(o, n)| o + n <= frame.locals), "{used:?} in {}", frame.locals);
+            for v in 0..2 {
+                let base = first + v * env.vector_units;
+                assert!((0..env.vector_units).all(|k| frame.spill_off[(base + k) as usize] == at(v) + 8 * u64::from(k)));
+            }
+            (frame.realign, [at(0), at(1)], ec.slot_off[0], frame.locals)
+        };
+        let plain: &dyn Fn(&mut LowerCtx) = &|_| {};
+        let ymm = crate::regs::avx_reg_env();
+        for scalars in 0..=16u32 {
+            for align in [32, 64, 4096] {
+                let (realign, at, slot, _) = layout(&ymm, plain, align, scalars);
+                assert_eq!(realign, align);
+                assert_eq!(slot % u64::from(align), 0);
+                assert!(at.iter().all(|o| o % 32 == 0), "{scalars} scalars, slot align {align}: {at:?}");
+            }
+            // Overaligned outgoing arguments align rsp just the same.
+            let (realign, at, ..) = layout(&ymm, &|lc| lc.outgoing_align = 32, 16, scalars);
+            assert_eq!(realign, 32);
+            assert!(at.iter().all(|o| o % 32 == 0), "{scalars} scalars: {at:?}");
+        }
+        // The most aligned items come first, so the vectors need no padding.
+        // Without the alignment of rsp they only keep 16 bytes, Win64 included.
+        assert_eq!(layout(&ymm, plain, 32, 6).1, [0, 32]);
+        assert_eq!(layout(&ymm, plain, 16, 6).1, [32, 64]);
+        let win64 = |scalars| layout(&crate::regs::win64_avx_reg_env(), &|lc| lc.win64 = true, 32, scalars);
+        assert!((0..=16).all(|n| win64(n).0 == 0));
+        assert!((0..=16).any(|n| win64(n).1.map(|o| o % 32) == [16, 16]));
+        // A 16-byte vector needs no more than 16 bytes, and a 64-byte one
+        // keeps the offsets its displacements are encoded with.
+        let xmm = |align| layout(&reg_env(), plain, align, 5).1.map(|o| o % 16);
+        assert_eq!((xmm(16), xmm(32)), ([0, 0], [0, 0]));
+        let zmm = |align| layout(&crate::regs::avx512_reg_env(), plain, align, 5).1.map(|o| o % 64);
+        assert_eq!((zmm(16), zmm(32), zmm(64)), ([0, 0], [0, 0], [0, 0]));
+    }
+
     #[test]
     fn huge_stack_slot_places_small_slots_in_rsp_window_and_rejects_unreachable() {
         let mut f = Function::new("huge_stack_x86", forge_ir::Signature::new(&[], &[forge_ir::Type::I8]));
@@ -18035,6 +19057,175 @@ mod tests {
         resolve(&mut ec).unwrap();
         assert_eq!(align, 32);
         assert_eq!(ec.label_off[0] % 32, 16, "header should pick clean 16 mod 32 parity");
+    }
+
+    #[test]
+    fn short_loop_with_a_second_return_path_respects_branch_and_table_ranges() {
+        // A conditional backedge to h and a later short jump into its body.
+        // The exit before h can constrain padding independently of either.
+        let run = |h: u32, span: u32, exit: bool, table: bool, side: bool, jump_in: bool| {
+            let mut lc = LowerCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            let mut ec = EmitCtx {
+                short_tables: table,
+                forward: vec![0, 1, 2],
+                loop_header_of: vec![0, NONE, NONE],
+                label_falls_in: vec![false, true, false],
+                label_off: vec![h, h + 3, 10],
+                code: vec![0x90; if table { 32_737 } else { (h + span + 20) as usize }],
+                ..Default::default()
+            };
+            let mut branch = |at: u32, label, opcode, fuse_len| {
+                ec.code[at as usize - 1] = opcode;
+                ec.code[at as usize] = 0;
+                ec.fixups.push(Fixup { at, label, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len });
+            };
+            if jump_in {
+                branch(h - 1, 1, 0xeb, 0);
+            }
+            if exit {
+                branch(h + 12, 2, 0x74, 0);
+            }
+            branch(h + span - 1, 0, 0x75, 3);
+            if side {
+                branch(h + span + 19, 1, 0xeb, 0);
+            }
+            let align = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            if exit {
+                assert_eq!(ec.code[ec.label_off[0] as usize + 12] as i8, -115);
+            }
+            if table {
+                // A first table at 32768 can just reach code offset 0.
+                let base = ec.code.len().next_multiple_of(4);
+                assert!(i16::try_from(-(base as i32)).is_ok());
+            }
+            (align, ec.label_off[0])
+        };
+        assert_eq!(run(2, 20, false, false, true, true), (64, 64));
+        assert_eq!(run(2, 42, false, false, true, true), (64, 64));
+        assert_eq!(run(2, 20, false, false, false, true), (32, 32));
+        // Even an outer loop must not execute extra NOPs on entry. The
+        // label metadata may predate the removal of a jump to the next block.
+        assert_eq!(run(2, 20, false, false, true, false), (32, 32));
+        assert_eq!(run(65, 20, false, true, true, true), (32, 96));
+        // A -115 displacement leaves 13 bytes. Both 64 and 32 need 16.
+        assert_eq!(run(112, 20, true, false, true, true), (16, 112));
+        // The fused comparison would cross a 32-byte boundary at phase 0.
+        assert_eq!(run(2, 34, false, false, true, true), (32, 16));
+    }
+
+    /// Padding goes before the end of a function only where it never runs, and
+    /// only if the end is short enough for one line.
+    #[test]
+    fn only_a_short_return_that_nothing_falls_into_is_kept_in_one_line() {
+        let ends = |before: [u8; 2], jumps: bool, len: u32, last: u8, inside: bool| {
+            let mut lc = LowerCtx::default();
+            let mut ec = EmitCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0, NONE];
+            ec.forward = vec![0, 1, 2];
+            ec.label_off = vec![4, 60, 60 + len];
+            ec.code = vec![0x90; 90];
+            ec.code[58..60].copy_from_slice(&before);
+            // (As in `add ebx, eax`.)
+            ec.code[61] = 0xc3;
+            ec.code[59 + len as usize] = last;
+            let branch = |at: u32, label: u32, src_block: u32| Fixup { at, label, target: NONE, jt_base: NONE, ord: NONE, src_block, kind: FixKind::Rel8, fuse_len: 0 };
+            ec.fixups = vec![branch(11, 1, u32::from(!inside)), branch(31, 0, 0)];
+            if jumps {
+                ec.fixups.push(branch(59, 0, 0));
+            }
+            let mut out = smallvec::SmallVec::new();
+            returns_behind_loops(&lc, &ec, &[(4, 32)], &[0], &mut out);
+            out.to_vec()
+        };
+        assert_eq!(ends([0xeb, 0], true, 5, 0xc3, true), [(60, 4, 5)]);
+        assert_eq!(ends([0xeb, 0], true, 16, 0xc3, true), [(60, 4, 16)]);
+        assert_eq!(ends([0x5b, 0xc3], false, 5, 0xc3, true), [(60, 4, 5)]);
+        // A conditional branch or another instruction before it.
+        assert!(ends([0x74, 0], true, 5, 0xc3, true).is_empty());
+        assert!(ends([0x31, 0xc0], false, 5, 0xc3, true).is_empty());
+        // Too long, no return, not a way out of the loop.
+        assert!(ends([0xeb, 0], true, 17, 0xc3, true).is_empty());
+        assert!(ends([0xeb, 0], true, 5, 0x90, true).is_empty());
+        assert!(ends([0xeb, 0], true, 5, 0xc3, false).is_empty());
+    }
+
+    #[test]
+    fn short_loop_with_longer_paths_starts_where_they_touch_the_fewest_lines() {
+        // A loop at `h`, entered by a jump over its padding or fallen into.
+        // Its branches: opcode, last byte, target (both from the header).
+        let run = |h: u32, jumped_over: bool, branches: &[(u8, i32, i32)], call: Option<u32>, table: bool| {
+            let mut lc = LowerCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            let mut ec = EmitCtx { short_tables: table, code: vec![0x90; h as usize + 200], ..Default::default() };
+            ec.call_offs.extend(call.map(|at| h + at));
+            let mut branch = |opcode: u8, last: i32, target: i32| {
+                let (at, target) = (h.wrapping_add_signed(last), h.wrapping_add_signed(target));
+                let label = ec.label_off.iter().position(|&l| l == target).unwrap_or_else(|| {
+                    ec.label_off.push(target);
+                    ec.label_off.len() - 1
+                }) as u32;
+                ec.code[at as usize - 1] = opcode;
+                ec.fixups.push(Fixup { at, label, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
+            };
+            if jumped_over {
+                branch(0xeb, -1, 3);
+            }
+            for &(opcode, last, target) in branches {
+                branch(opcode, last, target);
+            }
+            let labels = ec.label_off.len();
+            let header = ec.label_off.iter().position(|&l| l == h).unwrap();
+            ec.forward = (0..labels as u32).collect();
+            ec.label_falls_in = vec![false; labels];
+            ec.loop_header_of = vec![NONE; labels];
+            ec.loop_header_of[header] = 0;
+            let align = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            (align, ec.label_off[header])
+        };
+        // Three jumps back to 3, after two tests. 3..=40 and 77..=91 are a line
+        // each, and so are 3..=61 and 92..=120.
+        let decoder = [(0x79, 21, 0), (0x72, 40, 77), (0x73, 61, 92), (0xeb, 76, 3), (0xeb, 91, 3), (0xeb, 120, 3)];
+        assert_eq!(run(10, true, &decoder, None, false), (64, 64));
+        // Where the short loop would end on a 32-byte boundary, two bytes
+        // further cost no line.
+        let mut longer = decoder;
+        longer[0] = (0x79, 31, 0);
+        assert_eq!(run(10, true, &longer, None, false), (64, 64 + 2));
+        // They do here: the last end is up to 127.
+        longer[5] = (0xeb, 127, 3);
+        assert_eq!(run(10, true, &longer, None, false), (64, 64));
+        // One jump back, two ends that run into it. 102..=131 is in one line
+        // from 26 on, and nothing else gets more of them.
+        let one_back = [(0x79, 33, 0), (0x7d, 55, 113), (0x7d, 75, 102), (0xeb, 131, 8)];
+        assert_eq!(run(10, true, &one_back, None, false), (64, 26));
+        assert_eq!(run(40, true, &one_back, None, false), (64, 64 + 26));
+        // The turn goes up to the last branch into an end.
+        let mut twice = one_back.to_vec();
+        twice.insert(1, (0x7d, 45, 102));
+        assert_eq!(run(10, true, &twice, None, false), (64, 26));
+        // A short loop that would not fit in the line there keeps it whole.
+        let mut wider = one_back;
+        wider[0] = (0x79, 39, 0);
+        assert_eq!(run(10, true, &wider, None, false), (64, 64));
+        // The jumps may also go back to the header itself.
+        let to_header = [(0x79, 43, 0), (0x72, 64, 102), (0x73, 86, 117), (0xeb, 101, 0), (0xeb, 116, 0), (0xeb, 126, 0)];
+        assert_eq!(run(10, true, &to_header, None, false), (64, 64));
+        // The other rules hold for a single longer path, for a call in one of
+        // the paths, for padding that runs, and with half-width jump tables.
+        assert_eq!(run(10, true, &[(0x79, 22, 0), (0x7d, 44, 105), (0xeb, 119, 3)], None, false), (64, 64));
+        assert_eq!(run(10, true, &decoder, Some(100), false), (64, 64));
+        assert_eq!(run(10, false, &decoder, None, false), (32, 32));
+        assert_eq!(run(10, true, &decoder, None, true), (32, 32));
+        // A short branch over the header with 30 bytes to spare.
+        let mut near = vec![(0x79, 21, 0), (0x74, 30, -67)];
+        near.extend_from_slice(&decoder[1..]);
+        assert_eq!(run(80, true, &near, None, false), (32, 64 + 32));
     }
 
     #[test]
@@ -19540,6 +20731,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -19721,6 +20915,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -19893,6 +21090,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -20198,6 +21398,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -20365,6 +21568,9 @@ block0:
                 ftoint_stubs: Vec::new(),
                 allow_cold_stubs: false,
                 entry_tests: &[],
+                join_tests: &[],
+                loop_tops: &[],
+                decoder_entries: &mut [],
                 last_fuse_start: NONE,
                 last_fuse_end: NONE,
                 carry_live: true,
@@ -20497,6 +21703,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -20804,6 +22013,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -21035,6 +22247,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,
@@ -21328,6 +22543,9 @@ block0:
             ftoint_stubs: Vec::new(),
             allow_cold_stubs: false,
             entry_tests: &[],
+            join_tests: &[],
+            loop_tops: &[],
+            decoder_entries: &mut [],
             last_fuse_start: NONE,
             last_fuse_end: NONE,
             carry_live: true,

@@ -834,6 +834,125 @@ fn sync_block_weight(f: &Function, li: &forge_ir::analysis::LoopInfo, b: Block) 
     if f.blocks[b.index()].cold { (w >> 3).max(1) } else { w }
 }
 
+/// A single writing call can be much colder than its enclosing loop. Recognize
+/// a counter reaching a limit, with both operands read from the same private
+/// aggregate. The bypass and the call must rejoin at the increment. Equality
+/// alone (e.g. testing a flag) is not evidence of an infrequent update.
+fn profitable_growth_sync(
+    f: &Function,
+    analyses: &Analyses,
+    su: &SlotUses,
+    fields: &[Field],
+    map: &AccessFields,
+) -> bool {
+    let [sync] = su.syncs.as_slice() else { return false };
+    let cfg = &analyses.cfg;
+    let li = analyses.li();
+    let side = sync.block;
+    let [guard] = *cfg.preds(side) else { return false };
+    let Some(lp) = li.block_loop[side.index()] else { return false };
+    let in_loop = |b: Block| li.block_loop[b.index()] == Some(lp);
+    let header = li.loops[lp as usize].header;
+    if !su.escapes.is_empty() || !matches!(f.inst(sync.inst), InstData::Call { .. })
+        || !in_loop(guard) || side == header
+        || f.block_insts(side).len() > 8
+        || map.len() != su.accesses.len()
+        || map.iter().any(|&(idx, field, _)| {
+            let ty = su.accesses[idx].ty;
+            !matches!(ty, Type::I32 | Type::I64) || fields[field].ty != ty
+        })
+    {
+        return false;
+    }
+    let Some(InstData::Brif { cond, then_dest, else_dest }) = f.terminator(guard).map(|i| f.inst(i)) else { return false };
+    let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(*cond)) else { return false };
+    let bypass = match cc {
+        IntCC::Eq if then_dest.block == side => else_dest,
+        IntCC::Ne if else_dest.block == side => then_dest,
+        _ => return false,
+    };
+    let join = bypass.block;
+    if !in_loop(join) || join == header || cfg.preds(join).len() != 2
+        || !matches!(f.terminator(side).map(|i| f.inst(i)), Some(InstData::Jump { dest }) if dest.block == join)
+    {
+        return false;
+    }
+    let load_offset = |b, v| {
+        let inst = f.value_inst(f.resolve(v))?;
+        su.accesses.iter().find(|a| a.block == b && !a.store && a.inst == inst).map(|a| a.off)
+    };
+    let (Some(a), Some(b)) = (load_offset(guard, x), load_offset(guard, y)) else { return false };
+    if a == b {
+        return false;
+    }
+    // Only the counter is written directly in this loop. In particular a
+    // freshly reset limit could make the equality true on every iteration.
+    let mut stores = su.accesses.iter().filter(|a| {
+        a.store && (in_loop(a.block) || (li.loop_depth(a.block) > li.loop_depth(side) && analyses.dt().dominates(header, a.block)))
+    });
+    let Some(store) = stores.next() else { return false };
+    if stores.next().is_some() || store.block != join || (store.off != a && store.off != b) {
+        return false;
+    }
+    let InstData::Store { value, .. } = *f.inst(store.inst) else { return false };
+    let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [u, v] }) = f.value_inst_data(f.resolve(value)) else { return false };
+    let count = match (iconst_of(f, u), iconst_of(f, v)) {
+        (Some((_, 1)), None) => v,
+        (None, Some((_, 1))) => u,
+        _ => return false,
+    };
+    // After forwarding, the fast edge can pass the old count directly
+    // while the call edge passes a reload.
+    let incoming = f.block_params(join).iter().position(|&p| p == f.resolve(count))
+        .and_then(|k| load_offset(guard, f.list(bypass.args)[k]));
+    if incoming.or_else(|| load_offset(join, count)) != Some(store.off) {
+        return false;
+    }
+    // Charge half a sync per turn, even for an explicitly cold arm. Count
+    // only hot accesses in this loop, excluding the call arm and setup.
+    // Require a hot read of every field and the increment store. Repeated
+    // loads of the same field cannot pay for syncing unused fields.
+    let mut read = 0u32;
+    for &(idx, field, _) in map {
+        let a = su.accesses[idx];
+        if !a.store && in_loop(a.block) && !f.blocks[a.block.index()].cold
+            && (a.block == guard || analyses.dt().dominates(join, a.block))
+        {
+            read |= 1 << field;
+        }
+    }
+    if f.blocks[join.index()].cold || read.count_ones() as usize != fields.len() {
+        return false;
+    }
+
+    // Leave ordinary loops to promote. Only pay for the wider sync if
+    // promote::memory_insts would reject the enclosing loop (e.g. an
+    // unrelated atomic access). Even an unrelated callback can force
+    // spills of all four live values on every outer iteration.
+    let mut outer = &li.loops[lp as usize];
+    while let Some(parent) = outer.parent {
+        outer = &li.loops[parent as usize];
+    }
+    let mut budget = 256usize;
+    let mut blocked = false;
+    for &block in &outer.blocks {
+        let insts = f.block_insts(block);
+        if insts.len() > budget {
+            return false;
+        }
+        budget -= insts.len();
+        for &i in insts {
+            match f.inst(i) {
+                InstData::Call { .. } if i == sync.inst => {}
+                InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. } => return false,
+                InstData::Load { .. } | InstData::Store { .. } | InstData::MemOp { .. } | InstData::Lifetime { .. } => {}
+                d => blocked |= d.reads_memory() || d.writes_memory(),
+            }
+        }
+    }
+    blocked
+}
+
 /// Checks each synced slot against the field-count, static sync-op, and
 /// loop-depth-weighted profitability caps. Unprofitable slots demote their
 /// `syncs` into `escapes` and fall back to standard escaped-region handling.
@@ -907,7 +1026,8 @@ fn filter_unprofitable_syncs(
             demoted.push(si);
             continue;
         }
-        let li = loops.get_or_insert_with(|| crate::util::analyses_loops(f)).li();
+        let analyses = loops.get_or_insert_with(|| crate::util::analyses_loops(f));
+        let li = analyses.li();
         let mut acc_weight = 0u64;
         for &(idx, _, _) in &map {
             acc_weight = acc_weight.saturating_add(sync_block_weight(f, li, su.accesses[idx].block));
@@ -917,7 +1037,11 @@ fn filter_unprofitable_syncs(
             let ops = if sync.readonly { nfields } else { 2 * nfields } as u64;
             sync_weight = sync_weight.saturating_add(ops.saturating_mul(sync_block_weight(f, li, sync.block)));
         }
-        if sync_weight >= acc_weight {
+        // The weights charge a call in a loop for every turn. A wider
+        // aggregate that only grows now and then may still pay.
+        if sync_weight >= acc_weight
+            && !(rw_syncs > 0 && nfields > 2 && profitable_growth_sync(f, analyses, su, &fields, &map))
+        {
             demote_syncs_to_escapes(su);
             demoted.push(si);
         }
@@ -2884,18 +3008,27 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
     let mut plans: Vec<Plan> = Vec::new();
     let mut uses: Option<Vec<u32>> = None;
     let mut store_of: Option<std::collections::HashMap<Value, Inst>> = None;
+    // Whether an access asked for the loops.
+    let mut loops = false;
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 || su.accesses.len() < 2 {
             continue;
         }
+        // Only narrower accesses cut a copy: most slots have none.
+        let narrowest = su.accesses.iter().map(|a| a.ty.bytes()).min();
+        let has_f32 = su.accesses.iter().any(|a| a.ty == Type::F32);
         for a in &su.accesses {
             if !matches!(a.ty, Type::I16 | Type::I32 | Type::I64) {
                 continue;
             }
-            let f32_halves = f32_half_types(su, a);
+            let f32_halves = if has_f32 { f32_half_types(su, a) } else { None };
             let cuts = if f32_halves.is_some() {
                 SmallVec::from_slice(&[0, 4, 8])
             } else {
+                loops = true;
+                if Some(a.ty.bytes()) <= narrowest {
+                    continue;
+                }
                 let li = ana.get_or_insert_with(|| analyses_loops(f)).li();
                 if li.loops.is_empty() {
                     continue;
@@ -2960,6 +3093,13 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
                 None => plans.push((pair.0, pair.1, cuts, f32_halves)),
             }
         }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    // `has_loop_wide` below reads them, asked for by any access.
+    if loops && !ana.get_or_insert_with(|| analyses_loops(f)).li().loops.is_empty() {
+        iblock.get_or_insert_with(|| inst_blocks(f));
     }
     // Pieces per plan; a copy that stays whole is dropped.
     let mut todo: Vec<(Inst, Inst, Pieces)> = Vec::new();
@@ -6705,6 +6845,164 @@ block0(x: i8):
         (before, after, id)
     }
 
+    // Publish progress separately. The atomic must stay in the loop, but
+    // it cannot observe the private descriptor.
+    const GROW_LOOP: &str = r#"
+func @resize(i64) local noinline {
+block0(p: i64):
+  old = load.i64 notrap p
+  new = iadd old, old
+  store notrap new, p
+  h = load.i64 notrap p+16
+  buf = load.i64 notrap p+8
+  moved = iadd buf, old
+  store notrap moved, p+8
+  start = iadd h, old
+  store notrap start, p+16
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  progress = stack_addr ss1
+  z = iconst.i64 0
+  one = iconst.i64 1
+  store notrap one, p
+  store notrap z, p+8
+  store notrap z, p+16
+  store notrap z, p+24
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block5
+block2:
+  atomic_store relaxed i, progress
+  cap = load.i64 notrap p
+  len = load.i64 notrap p+24
+  full = icmp eq len, cap
+  brif full, block3, block4
+block3:
+  call @resize(p)
+  jump block4
+block4:
+  size = load.i64 notrap p
+  base = load.i64 notrap p+8
+  head = load.i64 notrap p+16
+  count = load.i64 notrap p+24
+  tail = iadd head, count
+  wrap = icmp uge tail, size
+  sub = isub tail, size
+  index = select wrap, sub, tail
+  addr = iadd base, index
+  sum = iadd acc, addr
+  next = iadd count, one
+  store notrap next, p+24
+  ni = iadd i, one
+  jump block1(ni, sum)
+block5:
+  return acc
+}
+"#;
+
+    #[test]
+    fn nocapture_growth_sync() {
+        let three = GROW_LOOP.replace("  store notrap z, p+16\n", "").replace("head = load.i64 notrap p+16", "head = iconst.i64 0")
+            .replace("  h = load.i64 notrap p+16\n", "").replace("  start = iadd h, old\n  store notrap start, p+16\n", "")
+            .replace("icmp eq len, cap\n  brif full, block3, block4", "icmp ne cap, len\n  brif full, block4, block3");
+        let forwarded = GROW_LOOP.replace("block3, block4", "block3, block4(len)")
+            .replace("  jump block4\nblock4:", "  fresh = load.i64 notrap p+24\n  jump block4(fresh)\nblock4(count: i64):")
+            .replace("  count = load.i64 notrap p+24\n", "");
+        for (src, fields, aligned) in [
+            (GROW_LOOP.to_owned(), 4, true),
+            (three, 3, true),
+            (forwarded, 4, true),
+            (GROW_LOOP.replace("align 8", "align 1"), 4, false),
+        ] {
+            let (before, after, id) = run_sroa_with_attrs(&src);
+            verify::verify_module(&before).unwrap();
+            for n in [0, 1, 2, 3, 17, 64] {
+                let args = [Val::i64(n)];
+                let expected = run_outcome(&before, id, &args, 10_000);
+                assert!(expected.result.is_ok());
+                assert_eq!(expected, run_outcome(&after, id, &args, 10_000));
+            }
+            let f = after.body(id).unwrap();
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::AtomicStore { .. })), 1, "{f}");
+            let mut counts = (0, 0);
+            for &b in &f.layout {
+                let insts = f.block_insts(b);
+                let call = insts.iter().position(|&i| matches!(f.inst(i), InstData::Call { .. }));
+                for (pos, &i) in insts.iter().enumerate() {
+                    let flags = match *f.inst(i) {
+                        InstData::Store { flags, .. } => {
+                            assert!(call.is_some_and(|c| pos < c), "{f}");
+                            counts.0 += 1;
+                            flags
+                        }
+                        InstData::Load { flags, .. } => {
+                            assert!(call.is_some_and(|c| pos > c), "{f}");
+                            counts.1 += 1;
+                            flags
+                        }
+                        _ => continue,
+                    };
+                    assert_eq!(flags.contains(MemFlags::ALIGNED), aligned);
+                }
+            }
+            assert_eq!(counts, (fields, fields), "{f}");
+        }
+    }
+
+    #[test]
+    fn nocapture_growth_rejects_hot_escaping_and_unprofitable_syncs() {
+        let call = "  call @resize(p)";
+        let sparse = GROW_LOOP.replace("size = load.i64 notrap p", "size = iconst.i64 1")
+            .replace("base = load.i64 notrap p+8", "base = iconst.i64 0")
+            .replace("head = load.i64 notrap p+16", "head = iconst.i64 0");
+        for src in [
+            GROW_LOOP.replace("icmp eq len, cap", "icmp ne len, cap"),
+            GROW_LOOP.replace("icmp eq len, cap", "icmp eq len, z"),
+            GROW_LOOP.replace("  brif full, block3, block4", "  jump block3"),
+            GROW_LOOP.replace(call, &format!("{call}\n{call}")),
+            GROW_LOOP.replace("count, one", "count, z"),
+            GROW_LOOP.replace("slot 32", "slot 40").replace("  ni =", "  extra = load.i64 notrap p+32\n  ni ="),
+            GROW_LOOP.replace("cap = load.i64 notrap", "cap = load.i64 volatile"),
+            GROW_LOOP.replace("  jump block4", "  invoke block4, catch block6")
+                .replace("  return acc", "  return acc\nblock6: cold\n  ex = landingpad\n  return ex"),
+            format!("decl @capture(i64) import\n{}", GROW_LOOP.replace(call, "  call @capture(p)")),
+            format!("decl @visit(i64) import\n{}", GROW_LOOP.replace("  cap =", "  call @visit(i)\n  cap =")),
+            GROW_LOOP.replace("  atomic_store relaxed i, progress\n", ""),
+            sparse,
+        ] {
+            let (before, after, id) = run_sroa_with_attrs(&src);
+            verify::verify_module(&before).unwrap();
+            let f = after.body(id).unwrap();
+            let mut outside_loads = 0;
+            for &b in &f.layout {
+                let insts = f.block_insts(b);
+                if insts.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. })) {
+                    assert!(!insts.iter().any(|&i| matches!(f.inst(i), InstData::Store { .. })), "{src}\n{f}");
+                } else {
+                    outside_loads += insts.iter().filter(|&&i| matches!(f.inst(i), InstData::Load { .. })).count();
+                }
+            }
+            assert!(outside_loads >= 2, "{src}\n{f}");
+        }
+        // One more direct store pays for the four fields by the weights alone
+        // (`MAX_RW_SYNC_FIELDS`), whatever the growth check says.
+        let paid = GROW_LOOP.replace("  ni =", "  store notrap next, p\n  ni =");
+        let (before, after, id) = run_sroa_with_attrs(&paid);
+        for n in [0, 1, 2, 17] {
+            let args = [Val::i64(n)];
+            assert_eq!(run_outcome(&before, id, &args, 10_000), run_outcome(&after, id, &args, 10_000));
+        }
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 4, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 4, "{f}");
+    }
+
     #[test]
     fn nocapture_sync_cap_skips_unprofitable_writing_loops_and_sret() {
         // 1. Multi-field [u64; 4] writing nocapture call in a loop where the
@@ -6970,6 +7268,47 @@ block3:
         let loop_body = Block::new(2);
         let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
         assert_eq!(loop_mem, 0, "demoted sync at exit must still promote the preceding hot loop:\n{f}");
+    }
+
+    /// A copy of two `f32` stays whole for a loop that reads it whole, even
+    /// when no access is wide enough to be cut.
+    #[test]
+    fn splits_f32_backed_i64_copy_unless_a_loop_reads_it_whole() {
+        let src = r#"
+func @f(f32, f32, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(x: f32, y: f32, n: i64):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  store x, p
+  store y, p+4
+  w = load.i64 p
+  store w, q
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  v = load.i64 q
+  sum = iadd acc, v
+  one = iconst.i64 1
+  next = iadd i, one
+  more = icmp ult next, n
+  brif more, block1(next, sum), block2
+block2:
+  return sum
+}
+"#;
+        for (end, splits) in [("brif more, block1(next, sum), block2", false), ("jump block2", true)] {
+            let src = src.replace("brif more, block1(next, sum), block2", end);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            let ana = crate::util::analyses_rpo(f);
+            let mut an = analyze(f, ana.rpo(), Vec::new(), None);
+            let regions = restrict(f, &ana.cfg, ana.rpo()[0], &mut an, &mut None);
+            assert_eq!(split_wide_copies(f, &an, &regions), splits, "{f}");
+            forge_ir::verify::verify_module(&m).unwrap();
+        }
     }
 
     #[test]

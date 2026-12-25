@@ -317,8 +317,8 @@ The download is corrupt or has been tampered with. Nothing was installed."
         rm -f "$FORGE_HOME/manifest.json"
     fi
 
-    # Install the primary rustc toolchain the backend needs (stable 1.100.1 on
-    # multi-toolchain releases; other bundled toolchains such as 1.99.1 and
+    # Install the primary rustc toolchain the backend needs (stable 1.101.0 on
+    # multi-toolchain releases; other bundled toolchains such as 1.100.1, 1.99.1 and
     # nightly are picked up automatically when present).
     TOOLCHAIN=$(sed -n 's/.*"rustc_toolchain": *"\([^"]*\)".*/\1/p' "$FORGE_HOME/manifest.json" 2>/dev/null || true)
     if [ -n "$TOOLCHAIN" ]; then

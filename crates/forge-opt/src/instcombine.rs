@@ -47,8 +47,14 @@ struct Cx<'a> {
     dom_bounds: &'a [(Value, u128)],
     /// Block containing the instruction currently being simplified.
     cur_block: Block,
-    /// Defining block of each instruction (`Block::INVALID` when absent).
+    /// The instructions of `cur_block` before the walk.
+    old: &'a [Inst],
+    /// Block of the instructions made by the walk and of those that were in
+    /// a block [`Self::same_block`] filled in (`Block::INVALID` or absent for
+    /// the others).
     inst_block: &'a mut Vec<Block>,
+    /// The last block filled in.
+    filled: &'a mut Block,
     /// Edges of the function (`None` for a single block, which has no loop).
     cfg: Option<&'a forge_ir::analysis::Cfg>,
     /// Terminator of `cur_block`, whose instructions are detached while it
@@ -79,10 +85,19 @@ impl Cx<'_> {
         }
         self.inst_block[idx] = self.cur_block;
     }
-    fn same_block(&self, v: Value) -> bool {
-        self.f
-            .value_inst(self.f.resolve(v))
-            .is_some_and(|i| self.inst_block.get(i.index()).copied() == Some(self.cur_block))
+    /// Few blocks have a sum that asks: a block is only filled in then.
+    fn same_block(&mut self, v: Value) -> bool {
+        let Some(i) = self.f.value_inst(self.f.resolve(v)) else { return false };
+        if *self.filled != self.cur_block {
+            *self.filled = self.cur_block;
+            if self.inst_block.len() < self.f.insts.len() {
+                self.inst_block.resize(self.f.insts.len(), Block::INVALID);
+            }
+            for &i in self.old {
+                self.inst_block[i.index()] = self.cur_block;
+            }
+        }
+        self.inst_block.get(i.index()).copied() == Some(self.cur_block)
     }
     /// Whether `v` is computed from a block parameter `p` to which some edge
     /// passes a value computed from the result of `inst`. `inst` is then a
@@ -165,16 +180,17 @@ impl Cx<'_> {
     }
     /// `(x, k, bits of k)` when `v` is a sum `x + k` with one constant operand
     /// that only the current instruction, in the same block, uses.
-    fn single_use_add_const(&self, v: Value) -> Option<(Value, Value, u128)> {
-        if !self.single_use(v) || !self.same_block(v) {
+    fn single_use_add_const(&mut self, v: Value) -> Option<(Value, Value, u128)> {
+        if !self.single_use(v) {
             return None;
         }
         let Some(InstData::Binary { op: BinaryOp::Iadd, args: [l, r] }) = self.def(v) else { return None };
-        match (self.ic(l), self.ic(r)) {
-            (None, Some(k)) => Some((l, r, k)),
-            (Some(k), None) => Some((r, l, k)),
-            _ => None,
-        }
+        let sum = match (self.ic(l), self.ic(r)) {
+            (None, Some(k)) => (l, r, k),
+            (Some(k), None) => (r, l, k),
+            _ => return None,
+        };
+        self.same_block(v).then_some(sum)
     }
 }
 
@@ -223,66 +239,60 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // First, so that the folds below see the value behind a redundant mask.
     let stripped = crate::boolmask::strip(f);
-    let changed = combine_inner(f, cx.decls, true) | stripped;
+    let mut chains = false;
+    let changed = combine_inner(f, cx.decls, true, &mut chains) | stripped;
+    if !cx.decls.x86_64 || f.opt_size != OptSize::None {
+        return changed;
+    }
+    debug_assert!(chains || !f.layout_insts().any(|(_, i)| affine_chain(f, i).is_some()));
     // The combiner conservatively accumulates counts as it rewrites. Recheck
     // affine multiply chains against the resulting live layout, where dead
     // operands no longer make single-use values look shared.
-    let affine = cx.decls.x86_64 && f.opt_size == OptSize::None && fold_affine_multiply_chains(f);
+    let affine = chains && fold_affine_multiply_chains(f);
     changed | affine
+}
+
+fn is_imul(d: &InstData) -> bool {
+    matches!(d, InstData::Binary { op: BinaryOp::Imul, .. })
+}
+
+/// `((value * m) + d) * k` computed by `inst`, both multiplications costly.
+struct AffineChain {
+    ty: Type,
+    sum: Value,
+    product: Value,
+    value: Value,
+    m: u128,
+    d: u128,
+    k: u128,
+}
+
+fn affine_chain(f: &Function, inst: Inst) -> Option<AffineChain> {
+    // `(x, k)` when `data` is `x op k` or `k op x`.
+    let by_const = |data: Option<&InstData>, op: BinaryOp| match data {
+        Some(&InstData::Binary { op: o, args: [a, b] }) if o == op => match iconst_of(f, b) {
+            Some((_, k)) => Some((a, k)),
+            None => iconst_of(f, a).map(|(_, k)| (b, k)),
+        },
+        _ => None,
+    };
+    let (sum, k) = by_const(Some(f.inst(inst)), BinaryOp::Imul)?;
+    let ty = f.value_type(sum);
+    let costly = |k: u128| sext(ty, k).unsigned_abs() >= 16 && !k.is_power_of_two();
+    if !matches!(ty, Type::I32 | Type::I64) || !costly(k) {
+        return None;
+    }
+    let (product, d) = by_const(f.value_inst_data(sum), BinaryOp::Iadd)?;
+    let (value, m) = by_const(f.value_inst_data(product), BinaryOp::Imul)?;
+    costly(m).then_some(AffineChain { ty, sum, product, value, m, d, k })
 }
 
 fn fold_affine_multiply_chains(f: &mut Function) -> bool {
     use BinaryOp::{Iadd, Imul};
-    let const_pair = |f: &Function, a: Value, b: Value| {
-        if let Some((_, k)) = iconst_of(f, b) {
-            Some((a, k))
-        } else {
-            iconst_of(f, a).map(|(_, k)| (b, k))
-        }
-    };
     let mut counts = None;
     let mut plans = Vec::new();
     for (block, inst) in f.layout_insts() {
-        let InstData::Binary {
-            op: Imul,
-            args: [a, b],
-        } = *f.inst(inst)
-        else {
-            continue;
-        };
-        let ty = f.value_type(a);
-        if !matches!(ty, Type::I32 | Type::I64) {
-            continue;
-        }
-        let Some((sum, k)) = const_pair(f, a, b) else {
-            continue;
-        };
-        if sext(ty, k).unsigned_abs() < 16 || k.is_power_of_two() {
-            continue;
-        }
-        let Some(&InstData::Binary {
-            op: Iadd,
-            args: [a, b],
-        }) = f.value_inst_data(sum)
-        else {
-            continue;
-        };
-        let Some((product, d)) = const_pair(f, a, b) else {
-            continue;
-        };
-        let Some(&InstData::Binary {
-            op: Imul,
-            args: [a, b],
-        }) = f.value_inst_data(product)
-        else {
-            continue;
-        };
-        let Some((value, m)) = const_pair(f, a, b) else {
-            continue;
-        };
-        if sext(ty, m).unsigned_abs() < 16 || m.is_power_of_two() {
-            continue;
-        }
+        let Some(AffineChain { ty, sum, product, value, m, d, k }) = affine_chain(f, inst) else { continue };
         let uses = counts.get_or_insert_with(|| f.use_counts());
         let single_here = |v: Value| {
             let v = f.resolve(v);
@@ -550,6 +560,8 @@ struct CombineScratch {
     memcmp_sign: Vec<Inst>,
     memcmp_calls: Vec<(Value, Inst, bool)>,
     known_umax: Vec<u128>,
+    /// The multiplications of the layout, and some that are not in it.
+    muls: Vec<Inst>,
 }
 
 thread_local! {
@@ -557,10 +569,11 @@ thread_local! {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
-    combine_inner(f, decls, false)
+    combine_inner(f, decls, false, &mut false)
 }
 
-fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bool {
+/// `chains` is set when `f` is left with an [`affine_chain`].
+fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool, chains: &mut bool) -> bool {
     let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // A call of `memcmp`, told by the callee's declaration rather than a
     // lookup by name: the function cache keys a body by what it names.
@@ -605,7 +618,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         sc.uses.clear();
         sc.uses.resize(f.values.len(), 0);
         sc.inst_block.clear();
-        sc.inst_block.resize(f.insts.len(), Block::INVALID);
+        sc.muls.clear();
         sc.memcmp_eq.clear();
         sc.memcmp_sign.clear();
         sc.memcmp_calls.clear();
@@ -632,7 +645,6 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                 *has_non_entry_int_param = f.block_params(b).iter().any(|&p| f.value_type(p).is_int());
             }
             for &i in f.block_insts(b) {
-                sc.inst_block[i.index()] = b;
                 match *f.inst(i) {
                     InstData::Iconst { .. }
                     | InstData::Fconst { .. }
@@ -665,6 +677,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Binary { op, args: [a, b2] } => {
                         if check_pre && op == BinaryOp::Ishl {
                             has_shift.set(true);
+                        }
+                        if op == BinaryOp::Imul {
+                            sc.muls.push(i);
                         }
                         if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
                             *has_rem = true;
@@ -847,8 +862,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let mut alias_bloom = 0u64;
     let dom_bounds = if order.len() > 1 { DomUpperBounds::compute(f, order, ana.as_ref().unwrap()) } else { None };
     let mut cur_bounds: SmallVec<[(Value, u128); 8]> = SmallVec::new();
-    let CombineScratch { mut out, mut uses, mut inst_block, memcmp_eq, memcmp_sign, memcmp_calls, mut known_umax } = sc;
+    let CombineScratch { mut out, mut uses, mut inst_block, memcmp_eq, memcmp_sign, memcmp_calls, mut known_umax, mut muls } = sc;
     known_umax.clear();
+    let mut filled = Block::INVALID;
+    let made_from = f.insts.len();
     for &b in order {
         cur_bounds.clear();
         if let Some(db) = &dom_bounds {
@@ -926,7 +943,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         known_umax: &mut known_umax,
                         dom_bounds: &cur_bounds,
                         cur_block: b,
+                        old: &old,
                         inst_block: &mut inst_block,
+                        filled: &mut filled,
                         cfg: ana.as_deref().map(|a| &a.cfg),
                         cur_term,
                     };
@@ -970,6 +989,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         if d.is_terminator() {
                             crate::util::pipe_fast_mark_cfg_dirty();
                         }
+                        if is_imul(&d) {
+                            muls.push(inst);
+                        }
                         // Edges taken from one table entry get a list each.
                         f.insts[inst.index()] = f.privatize_edges(d);
                         count_new_uses(f, &mut uses, inst);
@@ -1000,6 +1022,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             f.blocks[b.index()].insts = old;
         }
     }
+    muls.extend((made_from..f.insts.len()).map(Inst::new).filter(|&i| is_imul(f.inst(i))));
+    *chains = muls.iter().any(|&i| affine_chain(f, i).is_some());
     if out.capacity() > 1 << 16 {
         // Drop oversized scratch capacity instead of retaining it in TLS.
         #[allow(clippy::new_instead_of_clear)]
@@ -1013,9 +1037,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         && memcmp_sign.capacity() <= 1 << 16
         && memcmp_calls.capacity() <= 1 << 16
         && known_umax.capacity() <= 1 << 16
+        && muls.capacity() <= 1 << 16
     {
         let _ = COMBINE_SCRATCH.try_with(|s| {
-            *s.borrow_mut() = CombineScratch { out, uses, inst_block, memcmp_eq, memcmp_sign, memcmp_calls, known_umax };
+            *s.borrow_mut() = CombineScratch { out, uses, inst_block, memcmp_eq, memcmp_sign, memcmp_calls, known_umax, muls };
         });
     }
     changed
@@ -12035,6 +12060,105 @@ block0(sym: i64, len: i64, idx: i64):
                     check_refines(&run_outcome(&orig, chain_id, &args, 100), &run_outcome(&m, chain_id, &args, 100)).unwrap();
                 }
             }
+        }
+    }
+
+    /// `((x * m) + d) * k` is folded wherever the walk leaves one: as it was
+    /// written, or once it has rewritten or made one of its instructions.
+    #[test]
+    fn affine_multiply_chains_are_seen_however_they_appear() {
+        for (body, folds) in [
+            ("a = imul x, m\n  b = iadd a, d\n  c = imul b, k", true),
+            ("a = imul m, x\n  b = iadd d, a\n  c = imul k, b", true),
+            // `(x * 3) * 7` becomes `x * 21`, a new constant.
+            ("three = iconst.i64 3\n  seven = iconst.i64 7\n  a0 = imul x, three\n  a = imul a0, seven\n  b = iadd a, d\n  c = imul b, k", true),
+            ("a = imul x, m\n  b = isub a, d\n  c = imul b, k", true),
+            // The sum comes first through a value folded in the walk.
+            ("zero = iconst.i64 0\n  a0 = imul x, m\n  a = iadd a0, zero\n  b = iadd a, d\n  c0 = imul b, k\n  c = bor c0, zero", true),
+            // The walk makes the second multiplication, for the quotient.
+            ("low = iconst.i64 255\n  x0 = band x, low\n  a = imul x0, m\n  b = iadd a, d\n  by = iconst.i64 1000\n  c = udiv b, by", true),
+            ("a = imul x, m\n  b = iadd a, y\n  c = imul b, k", false),
+            ("ten = iconst.i64 10\n  a = imul x, ten\n  b = iadd a, d\n  c = imul b, k", false),
+        ] {
+            let src = format!(
+                "func @f(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  m = iconst.i64 1000003
+  d = iconst.i64 77
+  k = iconst.i64 16777619
+  {body}
+  return c
+}}
+"
+            );
+            let before = parse_module(&src).unwrap();
+            verify_module(&before).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_pass("instcombine", f, &cx);
+            crate::run_pass("dce", f, &cx);
+            let muls = f.layout_insts().filter(|&(_, i)| is_imul(f.inst(i))).count();
+            assert_eq!(muls, if folds { 1 } else { 2 }, "{src}\n{f}");
+            verify_module(&m).unwrap();
+            for x in [0u64, 1, 12345, u64::MAX, 1 << 63] {
+                let args = [Val::u64(x), Val::u64(x ^ 0x55)];
+                forge_interp::check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    /// The blocks of sums are only looked up when one asks: each block of a
+    /// function gets its own answer, in whatever order they ask.
+    #[test]
+    fn add_const_reassoc_tells_the_blocks_of_one_function_apart() {
+        let src = "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  k = iconst.i64 40
+  far1 = iadd x, k
+  far2 = iadd x, k
+  near0 = iadd y, k
+  r0 = iadd near0, x
+  c = icmp ult r0, y
+  brif c, block1, block2
+block1:
+  near1 = iadd r0, k
+  s1 = imul near1, y
+  t1 = iadd far1, s1
+  near1b = iadd y, k
+  r1 = iadd near1b, t1
+  return r1
+block2:
+  t2 = iadd far2, y
+  return t2
+}
+";
+        let before = parse_module(src).unwrap();
+        verify_module(&before).unwrap();
+        let mut m = before.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::run_pass("instcombine", f, &cx));
+        let adds_const = |v: Value| {
+            matches!(f.value_inst_data(v), Some(&InstData::Binary { op: BinaryOp::Iadd, args: [_, k] }) if f.iconst_value(f.resolve(k)).is_some())
+        };
+        let returned = |b: usize| match *f.inst(f.terminator(f.layout[b]).unwrap()) {
+            InstData::Return { args } => f.list(args)[0],
+            _ => unreachable!(),
+        };
+        // `(y + 40) + ..` of block1 is a sum of its own block; `far2` is not.
+        assert!(adds_const(returned(1)), "{f}");
+        assert!(!adds_const(returned(2)), "{f}");
+        let InstData::Brif { cond, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { unreachable!() };
+        let Some(&InstData::Icmp { args: [r0, _], .. }) = f.value_inst_data(cond) else { unreachable!("{f}") };
+        assert!(adds_const(r0), "{f}");
+        verify_module(&m).unwrap();
+        for (x, y) in [(0u64, 0u64), (7, 1000), (u64::MAX - 20, 9), (1 << 63, u64::MAX)] {
+            let args = [Val::u64(x), Val::u64(y)];
+            forge_interp::check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
     }
 

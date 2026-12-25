@@ -16,7 +16,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::alias::{AliasInfo, Base, Loc, loc};
+use crate::alias::{AliasInfo, Base, Loc, SharedAlias, loc};
 use crate::util::*;
 
 /// Stack slot that `v` derives from via `StackAddr` and constant `iadd`/`isub`
@@ -62,6 +62,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut exit_slots = BitSet::new(f.slots.len());
     let mut entry_read_after = BitSet::new(if has_slots { f.slots.len() } else { 0 });
     let mut later: SmallVec<[Loc; 32]> = SmallVec::new();
+    // The stores `remove_checked_store_backs` may delete: `None` once there
+    // are too many to look at, or when the scan ends before it sees them all.
+    let mut const_stores: Option<SmallVec<[Inst; MAX_CONST_STORES]>> = Some(SmallVec::new());
     let materialize_first = |f: &Function, first_write: &mut Option<Inst>, later: &mut SmallVec<[Loc; 32]>| {
         if let Some(prev) = first_write.take() {
             let pl = match *f.inst(prev) {
@@ -78,6 +81,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     };
     'scan: for &b in &f.layout {
         let insts = f.block_insts(b);
+        // What comes before the first write of the block says nothing about
+        // any write: a read, a call or a lifetime only matters to the writes
+        // above it.
+        let writes = |&i: &Inst| matches!(f.inst(i), InstData::Store { .. } | InstData::MemOp { .. });
+        let Some(top) = insts.iter().position(writes) else { continue };
         let is_entry = has_slots && Some(b) == entry;
         let exits = has_slots
             && matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
@@ -88,13 +96,23 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // The block's last write, which nothing after it can overwrite: its
         // location is only worked out once an earlier write or read needs it.
         let mut first_write: Option<Inst> = None;
-        for &i in insts.iter().rev() {
+        for &i in insts[top..].iter().rev() {
             if Some(i) == invoking {
                 later.clear();
                 first_write = None;
             }
             let l = match *f.inst(i) {
                 InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    if flags.contains(MemFlags::NOTRAP)
+                        && let Some(stores) = &mut const_stores
+                        && iconst_of(f, value).is_some()
+                    {
+                        if stores.len() < MAX_CONST_STORES {
+                            stores.push(i);
+                        } else {
+                            const_stores = None;
+                        }
+                    }
                     let mut cached_l: Option<Loc> = None;
                     if !may_half || !may_storeback || (!may_byte_merge && !cx.decls.ptr_32) {
                         let mut v = if resolved { value } else { f.resolve(value) };
@@ -139,6 +157,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                     if need_full {
                         if may_half && may_storeback && (may_byte_merge || cx.decls.ptr_32) {
+                            const_stores = None;
                             break 'scan;
                         }
                         continue;
@@ -258,7 +277,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } => {
                     if !need_full {
-                        if cx.attrs.is_none() || cx.call_may_unwind(f, i) {
+                        if (!later.is_empty() || first_write.is_some()) && (cx.attrs.is_none() || cx.call_may_unwind(f, i)) {
                             if !has_slots {
                                 later.clear();
                                 first_write = None;
@@ -312,7 +331,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if may_byte_merge {
         merged |= merge_shifted_byte_stores(f, cx);
     }
-    merged |= remove_checked_store_backs(f);
+    if const_stores.as_ref().is_none_or(|s| !s.is_empty()) {
+        merged |= remove_checked_store_backs(f, const_stores.as_deref());
+    }
     if may_storeback {
         merged |= remove_store_backs(f, cx, !merged);
     }
@@ -322,58 +343,38 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         exit_slots.clear();
         need_full = f.layout.iter().any(|&b| may_need_full_dse(f, b, &mut written_slots));
     }
+    let mut slots = None;
     if !need_full {
         if written_slots.is_empty() && exit_slots.is_empty() {
             return merged;
         }
         // Only writes to globally unread, non-escaping slots (or private slots at exits) could be dead.
-        if let Some(alias) = AliasInfo::try_shared(f, !merged) {
-            let multi_priv = f.layout.len() >= 2
-                && f.slots.len() <= 512
-                && written_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
-            if !multi_priv {
-                let exit_hit = !exit_slots.is_empty()
-                    && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
-                    && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
-                if !exit_hit {
-                    if written_slots.iter().all(|s| alias.escaped.contains(s)) {
-                        return merged;
-                    }
-                    let read = read_slots(f, &alias.slot_of);
-                    if written_slots.iter().all(|s| alias.escaped.contains(s) || read.contains(s)) {
-                        return merged;
-                    }
+        let alias = AliasInfo::try_shared(f, !merged).unwrap_or_else(|| AliasInfo::slots_captured(f, cx));
+        let multi_priv = f.layout.len() >= 2
+            && f.slots.len() <= 512
+            && written_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
+        if !multi_priv {
+            let exit_hit = !exit_slots.is_empty()
+                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
+                && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
+            if !exit_hit {
+                if written_slots.iter().all(|s| alias.escaped.contains(s)) {
+                    return merged;
                 }
-            }
-        } else {
-            // The slot walk alone: a slot outside `captured` is private as in
-            // the branch above, also when `nocapture` calls get its address.
-            // At exits every slot may be private, and a read is only seen
-            // through an address `slot_of` knows.
-            let (escaped, captured, slot_of) = AliasInfo::slots_captured(f, cx);
-            let multi_priv = f.layout.len() >= 2
-                && f.slots.len() <= 512
-                && written_slots.iter().any(|s| !captured.contains(s));
-            if !multi_priv {
-                let exit_hit = !exit_slots.is_empty()
-                    && may_have_dead_exit_write(f, cx, |_| true, |v| match slot_of.get(f.resolve(v).index()) {
-                        Some(&s) if s.is_valid() => Ok(Some(s)),
-                        _ => Ok(None),
-                    });
-                if !exit_hit {
-                    if written_slots.iter().all(|s| escaped.contains(s)) {
-                        return merged;
-                    }
-                    let read = read_slots(f, &slot_of);
-                    if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
-                        return merged;
-                    }
+                let read = read_slots(f, &alias.slot_of);
+                if written_slots.iter().all(|s| alias.escaped.contains(s) || read.contains(s)) {
+                    return merged;
                 }
             }
         }
+        slots = Some(alias);
     }
-    dse(f, cx, !merged, need_full) | merged
+    dse(f, cx, !merged, slots) | merged
 }
+
+/// How many stores of constants [`run`] hands to [`remove_checked_store_backs`]:
+/// each check of a loaded integer is compared with all of them.
+const MAX_CONST_STORES: usize = 16;
 
 /// Below an equality check on a loaded integer, storing that same constant
 /// back to the same location is redundant if no intervening operation can
@@ -381,7 +382,18 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// checked tagged slot need not rewrite its tag. Follow only single-entry
 /// edges, with a small traversal budget; a join or possible clobber ends the
 /// fact. Never remove an access that can trap or is volatile.
-fn remove_checked_store_backs(f: &mut Function) -> bool {
+///
+/// `stores`: every store of a constant that may go, when the caller knows
+/// them. A check of another constant or of another place is then no fact.
+fn remove_checked_store_backs(f: &mut Function, stores: Option<&[Inst]>) -> bool {
+    let written_back = |l: &Loc, k: (Type, u128)| {
+        stores.is_none_or(|s| {
+            s.iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Store { addr, offset, value, .. }
+                    if iconst_of(f, value) == Some(k) && loc(f, addr, i64::from(offset), k.0.bytes() as u64) == *l)
+            })
+        })
+    };
     let mut facts = Vec::new();
     for &b in &f.layout {
         let Some(term) = f.terminator(b) else { continue };
@@ -408,7 +420,7 @@ fn remove_checked_store_backs(f: &mut Function) -> bool {
             continue;
         }
         let l = loc(f, addr, i64::from(offset), ty.bytes() as u64);
-        if l.base == Base::Unknown || !f.block_insts(b).contains(&li) {
+        if l.base == Base::Unknown || !written_back(&l, k) || !f.block_insts(b).contains(&li) {
             continue;
         }
         facts.push((b, li, dest, l, k));
@@ -1059,10 +1071,13 @@ fn merge_shifted_byte_stores(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 /// `untouched`: the pass has not changed the function so far.
-/// `need_intra`: the pre-scan found a potential intra-block overwrite (or cap).
-fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> bool {
+/// `slots`: what the pre-scan knows of the slots, unless it found a potential
+/// intra-block overwrite (or cap). The other alias facts then only matter to
+/// a block with a dead write, and few functions have one.
+fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, slots: Option<SharedAlias>) -> bool {
+    let need_intra = slots.is_none();
     let ana = crate::util::analyses_rpo(f);
-    let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
+    let alias = slots.unwrap_or_else(|| AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched));
     let nslots = f.slots.len();
     let local_slot = |l: &Loc| match l.base {
         Base::Slot(s) if !alias.escaped.contains(s.index()) => Some(s),
@@ -1271,6 +1286,22 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
     };
     let do_liveness = !live_out_words.is_empty();
     let skip_clean_blocks = !need_intra && do_liveness && ana.rpo().len() == f.layout.len();
+    let clean = |b: Block| {
+        let base = b.index() * words;
+        skip_clean_blocks
+            && !must_visit.contains(b.index())
+            && (0..words).all(|w| (needs_live_out_w[base + w] & !live_out_words[base + w]) == 0)
+    };
+    if f.layout.iter().all(|&b| clean(b)) {
+        return false;
+    }
+    let all_facts;
+    let alias: &AliasInfo = if need_intra {
+        &alias
+    } else {
+        all_facts = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
+        &all_facts
+    };
     drop(ana);
 
     let mut changed = false;
@@ -1278,12 +1309,8 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
     let mut read_after = BitSet::new(nslots);
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        if skip_clean_blocks && !must_visit.contains(b.index()) {
-            let base = b.index() * words;
-            let has_dead_priv = (0..words).any(|w| (needs_live_out_w[base + w] & !live_out_words[base + w]) != 0);
-            if !has_dead_priv {
-                continue;
-            }
+        if clean(b) {
+            continue;
         }
         killed.clear();
         let insts = f.block_insts(b);
@@ -1339,7 +1366,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
                 InstData::Load { ty, addr, offset, .. } => {
                     let l = loc(f, addr, offset as i64, ty.bytes() as u64);
                     killed.retain(|k| !alias.may_alias_at(b, i, k, &l));
-                    mark_read(f, &alias, &l, &mut read_after, nslots);
+                    mark_read(f, alias, &l, &mut read_after, nslots);
                 }
                 InstData::MemOp { kind, args: [dst, src, len] } => {
                     // Backward scan: the write (dst) happens after the read (src).
@@ -1364,19 +1391,19 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
                     if kind != MemOpKind::Set {
                         let ls = loc(f, src, 0, size);
                         killed.retain(|k| !alias.may_alias_at(b, i, k, &ls));
-                        mark_read(f, &alias, &ls, &mut read_after, nslots);
+                        mark_read(f, alias, &ls, &mut read_after, nslots);
                     }
                 }
                 InstData::AtomicLoad { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
-                    mark_read(f, &alias, &l, &mut read_after, nslots);
+                    mark_read(f, alias, &l, &mut read_after, nslots);
                     // Even a non-escaping slot can be read atomically. A
                     // later overwrite cannot kill the value this load sees.
                     killed.retain(|k| alias.is_local(k.base) && !alias.may_alias_at(b, i, k, &l));
                 }
                 InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
-                    mark_read(f, &alias, &l, &mut read_after, nslots);
+                    mark_read(f, alias, &l, &mut read_after, nslots);
                     killed.retain(|k| alias.is_local(k.base) && !alias.may_alias_at(b, i, k, &l));
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
@@ -2392,11 +2419,221 @@ block4:
 "#);
             let mut m = forge_ir::parse::parse_module(&src).unwrap();
             let f = m.bodies.iter_mut().flatten().next().unwrap();
-            remove_checked_store_backs(f);
+            remove_checked_store_backs(f, None);
             forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
             let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
             assert_eq!(stores, expected, "{src}\n{f}");
         }
     }
 
+    /// Stores through the first parameter of `@f` that [`run`] leaves.
+    fn stores_left_through_first_param(src: &str) -> usize {
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        run(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let p = f.block_params(f.layout[0])[0];
+        f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { addr, .. } if f.resolve(addr) == p)).count()
+    }
+
+    /// The scan of [`run`] hands over the stores of constants it saw, up to
+    /// [`MAX_CONST_STORES`]: with more, or when it stopped early, every check
+    /// is followed.
+    #[test]
+    fn checked_storeback_goes_whatever_else_the_function_stores() {
+        for others in [0, 1, MAX_CONST_STORES - 1, MAX_CONST_STORES, 3 * MAX_CONST_STORES] {
+            let fill: String = (0..others).map(|n| format!("  store notrap v3, v1+{}\n", 8 * n)).collect();
+            for (above, below) in [(fill.as_str(), ""), ("", fill.as_str())] {
+                for (written, at, left) in [("v2", "v0", 0), ("v3", "v0", 1), ("v2", "v0+8", 1)] {
+                    let src = format!(
+                        "func @f(i64, i64) export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 2
+  v3 = iconst.i64 3
+{above}  v4 = load.i64 v0
+  v5 = icmp eq v4, v2
+  brif v5, block1, block2
+block1:
+  store notrap {written}, {at}
+  jump block2
+block2:
+{below}  return
+}}
+"
+                    );
+                    assert_eq!(stores_left_through_first_param(&src), left, "{src}");
+                }
+            }
+        }
+        // Two halves, a value stored back and a dead store end the scan in
+        // the first block, before the store of a constant in the second one.
+        let src = "func @f(i64, i64, v128) export {
+block0(v0: i64, v1: i64, v2: v128):
+  v3 = iconst.i64 2
+  store v3, v1+64
+  v4 = extractlane.i64x2 v2, 0
+  v5 = extractlane.i64x2 v2, 1
+  store v4, v1
+  store v5, v1+8
+  v6 = load.i64 v1+16
+  store v6, v1+16
+  store v1, v1+24
+  store v0, v1+24
+  v7 = load.i64 v0
+  v8 = icmp eq v7, v3
+  brif v8, block1, block2
+block1:
+  store notrap v3, v0
+  jump block2
+block2:
+  return
+}
+";
+        assert_eq!(stores_left_through_first_param(src), 0);
+    }
+
+    /// On random functions, the slot facts alone lead [`dse`] to the blocks
+    /// all the facts lead it to, and [`run`] removes what a walk of every
+    /// block does, with the facts of a preceding pass at hand or not.
+    #[test]
+    fn slot_facts_alone_miss_no_dead_store() {
+        use forge_interp::progen::Rng;
+        let mut removed = [0; 3];
+        for seed in 0..3000 {
+            let mut r = Rng::new(seed);
+            let blocks = 1 + r.below(6);
+            // Reads of a slot after its lifetime: `run` may keep the stores.
+            let dead_reads = r.chance(1, 3);
+            let mut src = String::from(
+                "decl @keep(i64) import
+func @peek(i64) -> i64 local {
+block0(p: i64):
+  v = load.i64 p
+  return v
+}
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(x: i64, y: i64):
+  s0 = stack_addr ss0
+  s1 = stack_addr ss1
+  n = iconst.i64 16
+  byte = iconst.i8 1
+  at = iadd s0, x
+",
+            );
+            for b in 0..blocks {
+                if b > 0 {
+                    src += &format!("block{b}(q{b}: i64):\n");
+                }
+                let any = format!("q{b}");
+                let slots = ["s0", "s1", "s0", "s1", "s0", "s1", "y", "at", if b > 0 { &any } else { "s1" }];
+                for k in 0..r.below(5) {
+                    let (p, q) = (*r.pick(&slots), *r.pick(&slots));
+                    let (off, slot) = (8 * r.below(2), r.below(2));
+                    src += &match r.below(16) {
+                        0..=6 => format!("  store x, {p}+{off}\n"),
+                        7 | 8 => format!("  l{b}_{k} = load.i64 {p}+{off}\n"),
+                        9 | 10 => format!("  memcpy {p}, {q}, n\n"),
+                        11 => format!("  memset {p}, byte, n\n"),
+                        12 | 13 => format!("  c{b}_{k} = call @peek({p})\n"),
+                        14 if r.chance(1, 4) => format!("  call @keep({p})\n"),
+                        15 if dead_reads => format!("  lifetime_end ss{slot}\n"),
+                        _ => format!("  store y, {q}+{off}\n"),
+                    };
+                }
+                let mut dest = || format!("block{}({})", 1 + r.below(blocks.max(2) - 1), *r.pick(&slots));
+                src += &match if b + 1 == blocks { 0 } else { (seed + b) % 7 } {
+                    0 => "  lifetime_end ss0\n  return x\n".to_string(),
+                    1 => "  trap\n".to_string(),
+                    2 | 3 => format!("  jump {}\n", dest()),
+                    _ => format!("  brif x, {}, {}\n", dest(), dest()),
+                };
+            }
+            src += "}\n";
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+            let attrs = r.chance(3, 4).then_some(crate::fnattr::AttrView { table: &table, hidden: None });
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs };
+            let f = m.bodies[m.decls.func_by_name("f").unwrap().index()].as_mut().unwrap();
+            let [with_slots, with_all] = [false, true].map(|all| {
+                let mut f = f.clone();
+                let facts = if all {
+                    AliasInfo::shared_recycled(&f, analyses_rpo(&f).rpo(), &cx, false)
+                } else {
+                    AliasInfo::slots_captured(&f, &cx)
+                };
+                removed[2] += usize::from(dse(&mut f, &cx, false, Some(facts)));
+                f.to_string()
+            });
+            assert_eq!(with_slots, with_all, "seed {seed}:\n{src}");
+            if dead_reads {
+                continue;
+            }
+            let mut every_block = f.clone();
+            merge_half_stores(&mut every_block);
+            remove_checked_store_backs(&mut every_block, None);
+            remove_store_backs(&mut every_block, &cx, false);
+            dse(&mut every_block, &cx, false, None);
+            let shared = seed % 2 == 0;
+            crate::alias::share(true);
+            if shared {
+                AliasInfo::shared_recycled(f, analyses_rpo(f).rpo(), &cx, true);
+            }
+            let changed = run(f, &cx);
+            crate::alias::share(false);
+            assert_eq!(f.to_string(), every_block.to_string(), "seed {seed}, shared {shared}:\n{src}");
+            removed[usize::from(shared)] += usize::from(changed);
+        }
+        assert!(removed.iter().all(|&n| n > 300), "{removed:?}");
+    }
+
+    /// On random chains of checks, [`run`] removes every store that following
+    /// all the checks finds.
+    #[test]
+    fn recorded_stores_miss_no_checked_storeback() {
+        use forge_interp::progen::Rng;
+        let mut found = 0;
+        for seed in 0..2000 {
+            let mut r = Rng::new(seed);
+            let blocks = 3 + r.below(8);
+            let mut src = String::from("func @f(i64, i64) export {\n");
+            let mut next = 0;
+            for b in 0..blocks {
+                src += &if b == 0 { "block0(p: i64, q: i64):\n".to_string() } else { format!("block{b}:\n") };
+                for _ in 0..r.below(3) {
+                    let (k, at) = (r.below(2), ["p", "p", "p+8", "p+8", "q", "p+4"][r.below(6) as usize]);
+                    src += &format!("  k{next} = iconst.i64 {k}\n  store {}k{next}, {at}\n", if r.chance(7, 8) { "notrap " } else { "" });
+                    next += 1;
+                }
+                if b + 1 == blocks {
+                    src += "  return\n";
+                } else if r.chance(3, 4) {
+                    let (t, e) = (b + 1 + r.below(blocks - b - 1), b + 1 + r.below(blocks - b - 1));
+                    let (cc, k, at) = (["eq", "ne", "eq", "ult"][r.below(4) as usize], r.below(2), ["p", "p+8"][r.below(2) as usize]);
+                    let args = if r.chance(1, 2) { format!("k{next}, l{next}") } else { format!("l{next}, k{next}") };
+                    src += &format!("  l{next} = load.i64 {at}\n  k{next} = iconst.i64 {k}\n  c{next} = icmp {cc} {args}\n");
+                    src += &format!("  brif c{next}, block{t}, block{e}\n");
+                    next += 1;
+                } else {
+                    src += &format!("  jump block{}\n", b + 1);
+                }
+            }
+            src += "}\n";
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let mut every_check = f.clone();
+            remove_checked_store_backs(&mut every_check, None);
+            let left: rustc_hash::FxHashSet<Inst> = every_check.layout_insts().map(|(_, i)| i).collect();
+            let gone: Vec<Inst> = f.layout_insts().map(|(_, i)| i).filter(|i| !left.contains(i)).collect();
+            found += gone.len();
+            run(f, &cx);
+            assert!(!f.layout_insts().any(|(_, i)| gone.contains(&i)), "{src}\n{f}");
+        }
+        assert!(found > 100, "{found} stores");
+    }
 }

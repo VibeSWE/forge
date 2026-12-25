@@ -97,9 +97,7 @@ fn uses_defs(mi: MInst, infos: &[CallInfo]) -> (u64, u64) {
         }
     });
     if let Some(c) = mi.clobbers(infos) {
-        for p in c.iter() {
-            defs |= bit(p);
-        }
+        defs |= u64::from(ra_pregs(c));
     }
     (uses, defs)
 }

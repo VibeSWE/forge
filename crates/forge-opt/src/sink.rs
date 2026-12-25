@@ -492,17 +492,22 @@ pub(crate) fn sink_probe_bounds(f: &mut Function, cx: &PassCtx) -> bool {
     if !li.loops.iter().any(|l| l.parent.is_some()) {
         return false;
     }
+    let is_bound = |f: &Function, b: Block, i: Inst| {
+        matches!(*f.inst(i), InstData::Load { ty: Type::I32, flags, addr, .. }
+            if flags.contains(MemFlags::READONLY) && flags.contains(MemFlags::NOTRAP)
+                && !flags.contains(MemFlags::VOLATILE) && li.block_loop[b.index()].is_none()
+                && f.block_params(entry).contains(&f.resolve(addr)))
+    };
+    if !f.layout_insts().any(|(b, i)| is_bound(f, b, i)) {
+        return false;
+    }
     let mut users = vec![SmallVec::<[(Block, Inst); 2]>::new(); f.values.len()];
     for (b, i) in f.layout_insts() {
         f.for_each_arg(i, |v| users[f.resolve(v).index()].push((b, i)));
     }
     let mut moves = Vec::new();
     for (b, i) in f.layout_insts() {
-        let InstData::Load { ty: Type::I32, flags, addr, .. } = *f.inst(i) else { continue };
-        if !flags.contains(MemFlags::READONLY) || !flags.contains(MemFlags::NOTRAP)
-            || flags.contains(MemFlags::VOLATILE) || li.block_loop[b.index()].is_some()
-            || !f.block_params(entry).contains(&f.resolve(addr))
-        {
+        if !is_bound(f, b, i) {
             continue;
         }
         let bound_users = &users[f.first_result(i).index()];
@@ -558,6 +563,48 @@ pub(crate) fn sink_probe_bounds(f: &mut Function, cx: &PassCtx) -> bool {
     !moves.is_empty()
 }
 
+/// The constants an immediate holds that a warm block makes and compares with,
+/// and that a cold block also reads, in layout order.
+fn constants_compared_and_read_cold(f: &Function) -> Vec<(Block, Inst, Value)> {
+    let mut found = Vec::new();
+    let mut cold_reads: Option<BitSet> = None;
+    for &b in f.layout.iter().filter(|b| f.blocks[b.index()].cold) {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if matches!(f.value_inst_data(v), Some(InstData::Iconst { .. })) {
+                    cold_reads.get_or_insert_with(|| BitSet::new(f.values.len())).insert(v.index());
+                }
+            });
+        }
+    }
+    let Some(cold_reads) = cold_reads else { return found };
+    let mut compared = BitSet::new(f.values.len());
+    let mut here: SmallVec<[(Inst, Value); 8]> = SmallVec::new();
+    for &b in f.layout.iter().filter(|b| !f.blocks[b.index()].cold) {
+        here.clear();
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Iconst { ty, imm }
+                    if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+                        && (ty != Type::I64 || imm == imm as i32 as i64)
+                        && cold_reads.contains(f.first_result(i).index()) =>
+                {
+                    here.push((i, f.first_result(i)));
+                }
+                InstData::Icmp { args, .. } if !here.is_empty() => {
+                    for a in args {
+                        compared.insert(f.resolve(a).index());
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.extend(here.iter().filter(|c| compared.contains(c.1.index())).map(|&(i, v)| (b, i, v)));
+    }
+    found
+}
+
 /// A tag constant can feed an immediate-only comparison on the hot path
 /// and a cold panic diagnostic. Keeping that SSA value live for the panic
 /// otherwise makes x86 materialize it in a GPR on every successful iteration.
@@ -565,30 +612,23 @@ pub(crate) fn sink_probe_bounds(f: &mut Function, cx: &PassCtx) -> bool {
 /// use undisturbed. Run after block placement has marked the cold region.
 pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
     if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64 || f.opt_size.level() != 0
-        || !f.layout.iter().any(|&b| f.blocks[b.index()].cold)
     {
         return false;
     }
-    let mut candidates = Vec::new();
-    for (b, i) in f.layout_insts() {
-        if f.blocks[b.index()].cold { continue; }
-        let InstData::Iconst { ty, imm } = *f.inst(i) else { continue; };
-        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) || (ty == Type::I64 && imm != imm as i32 as i64) {
-            continue;
-        }
-        candidates.push((b,i,f.first_result(i)));
-    }
+    let candidates = constants_compared_and_read_cold(f);
     if candidates.is_empty() { return false; }
-    let mut uses = vec![SmallVec::<[(Block,Inst);2]>::new(); f.values.len()];
+    let mut nth = vec![usize::MAX; f.values.len()];
+    for (k,c) in candidates.iter().enumerate() { nth[c.2.index()]=k; }
+    let mut uses = vec![SmallVec::<[(Block,Inst);2]>::new(); candidates.len()];
     for (b,i) in f.layout_insts() {
-        f.for_each_arg(i, |v| uses[f.resolve(v).index()].push((b,i)));
+        f.for_each_arg(i, |v| if let Some(u)=uses.get_mut(nth[f.resolve(v).index()]) {u.push((b,i))});
     }
     let mut plans = Vec::new();
-    for (b,i,v) in candidates {
+    for ((b,i,v),uses) in candidates.into_iter().zip(&uses) {
         let mut has_cmp=false;
         let mut cold=SmallVec::<[Block;4]>::new();
         let mut ok=true;
-        for &(ub,u) in &uses[v.index()] {
+        for &(ub,u) in uses {
             if f.blocks[ub.index()].cold {
                 if !cold.contains(&ub) {
                     if cold.len()==4 {ok=false;break;}
@@ -598,14 +638,14 @@ pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
                 has_cmp=true;
             } else {ok=false;break;}
         }
-        if ok && has_cmp && !cold.is_empty() {plans.push((i,v,cold));}
+        if ok && has_cmp && !cold.is_empty() {plans.push((i,v,cold,uses));}
     }
-    for (i,v,cold) in &plans {
+    for (i,v,cold,uses) in &plans {
         for &b in cold {
             let (ci,cv)=make1(f,*f.inst(*i),f.value_type(*v));
             f.copy_loc(*i,ci);
             let mut changed=SmallVec::<[Inst;4]>::new();
-            for &(ub,u) in &uses[v.index()] {
+            for &(ub,u) in *uses {
                 if ub!=b || changed.contains(&u) {continue;}
                 changed.push(u);
                 if f.inst(u).is_terminator() || f.inst(u).is_call() {
@@ -713,6 +753,12 @@ block4(c: i64): cold
             ("k = iconst.i64 278","k = iconst.i64 4294967296",false),
             ("block3: cold","block3:",false),
             ("return x","return k",false),
+            ("icmp eq x, k","icmp eq k, x",true),
+            ("jump block4(k)","s = bxor x, k\n  jump block4(s)",true),
+            // Nothing cold reads it, or the compare is in another block.
+            ("jump block4(k)","jump block4(x)",false),
+            ("eq = icmp eq x, k\n  brif eq, block1, block2\nblock1:\n  brif rare,",
+                "brif rare, block1, block2\nblock1:\n  eq = icmp eq x, k\n  brif eq,",false),
         ] {
             let before=parse_module(&src.replace(from,to)).unwrap();
             verify_module(&before).unwrap();

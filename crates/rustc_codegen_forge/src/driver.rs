@@ -34,7 +34,7 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, Visibility};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OptLevel, OutputType};
-#[cfg(forge_rustc_1_102)]
+#[cfg(forge_rustc_1_101)]
 use rustc_session::BorrowedIncrCompSession;
 use rustc_session::Session;
 use rustc_span::Symbol;
@@ -4191,7 +4191,7 @@ impl WriteBackendMethods for ForgeDriver {
             .unwrap_or_else(|err| dcx.fatal(err))
     }
 
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_rustc_1_101)]
     fn run_thin_lto(
         cgcx: &CodegenContext,
         prof: &SelfProfilerRef,
@@ -4204,7 +4204,7 @@ impl WriteBackendMethods for ForgeDriver {
         run_thin_lto_impl(cgcx, prof, dcx, modules)
     }
 
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_rustc_1_101))]
     fn run_thin_lto(
         cgcx: &CodegenContext,
         prof: &SelfProfilerRef,

@@ -88,13 +88,13 @@ fn cast_target_to_params(cast: &CastTarget) -> SmallVec<[(Size, Type); 4]> {
 pub(crate) fn arg_param_count(mode: &PassMode) -> usize {
     match mode {
         PassMode::Ignore => 0,
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::Direct(_) | PassMode::Indirect { .. } => 1,
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::Pair(..) | PassMode::IndirectUnsized { .. } => 2,
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Direct(_) | PassMode::Indirect { meta_attrs: None, .. } => 1,
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Pair(..) | PassMode::Indirect { meta_attrs: Some(_), .. } => 2,
         #[cfg(forge_rustc_1_100)]
         PassMode::Cast { cast, pad_i32_count } => *pad_i32_count as usize + cast_target_to_params(cast).len(),
@@ -417,7 +417,7 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             v.extend(cast_target_to_params(cast).into_iter().map(|(_, t)| AbiParam::new(t)));
             v
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => {
             let ptr = ptr_ty(tcx);
             smallvec![AbiParam::new(ptr), AbiParam::new(ptr)]
@@ -462,7 +462,7 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             };
             smallvec![AbiParam { ty: ptr, ext: ext_of(attrs), purpose }]
         }
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::IndirectUnsized { .. } => {
             let ptr = ptr_ty(tcx);
             smallvec![AbiParam::new(ptr), AbiParam::new(ptr)]
@@ -472,10 +472,10 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
 
 fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Option<AbiParam>, Vec<AbiParam>) {
     match ret.mode {
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => bug(format_args!("unsized return value")),
         PassMode::Indirect { .. } => (Some(AbiParam::sret_for(ptr_ty(tcx))), vec![]),
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return value")),
         _ => (None, arg_abi_params(tcx, ret).into_vec()),
     }
@@ -515,15 +515,15 @@ impl PointerFacts {
 fn mode_facts(mode: &PassMode) -> SmallVec<[PointerFacts; 2]> {
     match mode {
         PassMode::Ignore => smallvec![],
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::Direct(attrs) | PassMode::Indirect { attrs, .. } => smallvec![PointerFacts::new(attrs)],
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::Pair(a, b) | PassMode::IndirectUnsized { attrs: a, meta_attrs: b } => {
             smallvec![PointerFacts::new(a), PointerFacts::new(b)]
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Direct(attrs) | PassMode::Indirect { attrs, meta_attrs: None, .. } => smallvec![PointerFacts::new(attrs)],
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Pair(a, b) | PassMode::Indirect { attrs: a, meta_attrs: Some(b), .. } => {
             smallvec![PointerFacts::new(a), PointerFacts::new(b)]
         }
@@ -702,12 +702,12 @@ fn pointer_facts_follow_rustc_lane_by_lane() {
         // Each lane of a pair has its own.
         assert_eq!(mode_facts(&PassMode::Pair(int, a))[..], [none, facts]);
         assert_eq!(mode_facts(&PassMode::Pair(a, unique))[..], [facts, fu]);
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         let (unsized_indirect, indirect) = (
             PassMode::IndirectUnsized { attrs: a, meta_attrs: shared },
             PassMode::Indirect { attrs: a, address_space: None, mode: IndirectMode::Pointer },
         );
-        #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+        #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
         let (unsized_indirect, indirect) = (
             PassMode::Indirect { attrs: a, meta_attrs: Some(shared), address_space: None, mode: IndirectMode::Pointer },
             PassMode::Indirect { attrs: a, meta_attrs: None, address_space: None, mode: IndirectMode::Pointer },
@@ -895,10 +895,10 @@ fn cvalue_for_param<'tcx>(
         PassMode::Cast { ref cast, pad_i32 } => {
             from_casted_value(fx, &vals[usize::from(pad_i32)..], arg_abi.layout, &cast_target_to_params(cast))
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => CValue::by_ref_unsized(Pointer::new(vals[0]), vals[1], arg_abi.layout),
         PassMode::Indirect { .. } => CValue::by_ref(Pointer::new_aligned(vals[0], crate::layout_align(arg_abi.layout)), arg_abi.layout),
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::IndirectUnsized { .. } => CValue::by_ref_unsized(Pointer::new(vals[0]), vals[1], arg_abi.layout),
     })
 }
@@ -1324,7 +1324,7 @@ fn adjust_arg_for_abi<'tcx>(
             let (ptr, _) = arg.force_stack(fx);
             smallvec![ptr.get_addr(fx)]
         }
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
             if is_owned {
                 match arg.force_stack(fx) {
@@ -1338,7 +1338,7 @@ fn adjust_arg_for_abi<'tcx>(
                 smallvec![place.to_ptr().get_addr(fx)]
             }
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Indirect { .. } => {
             if is_owned {
                 match arg.force_stack(fx) {
@@ -1450,7 +1450,7 @@ fn with_call_return_arg<'tcx>(
                 ret_place.write_cvalue(fx, v);
             }
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => bug(format_args!("unsized return")),
         PassMode::Indirect { .. } => {
             if let Some(tmp) = tmp_place {
@@ -1458,7 +1458,7 @@ fn with_call_return_arg<'tcx>(
                 ret_place.write_cvalue(fx, v);
             }
         }
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
     }
 }
@@ -1839,10 +1839,10 @@ pub(crate) fn codegen_drop<'tcx>(
 pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
     let fn_abi = fx.fn_abi;
     match fn_abi.ret.mode {
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => bug(format_args!("unsized return")),
         PassMode::Ignore | PassMode::Indirect { .. } => fx.bcx.ret(&[]),
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
         PassMode::Direct(_) => {
             let place = fx.get_local_place(RETURN_PLACE);

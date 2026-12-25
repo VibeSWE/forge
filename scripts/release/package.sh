@@ -1,7 +1,7 @@
 #!/bin/sh
 # Packs one release archive: forge-$TAG-$TARGET.tar.gz with
 #   bin/forge (bin/forge.exe on Windows)
-#   backend/<plugin>                       (primary stable 1.100.1 when STABLE_PLUGIN_DIR is set)
+#   backend/<plugin>                       (primary stable 1.101.0 when STABLE_PLUGIN_DIR is set)
 #   backend/<extra-toolchain>/<plugin>     (each TOOLCHAIN=DIR entry in EXTRA_PLUGINS)
 #   backend/<nightly-toolchain>/<plugin>   (nightly, when STABLE_PLUGIN_DIR is set)
 #   where <plugin> is librustc_codegen_forge.{dylib,so} or rustc_codegen_forge.dll
@@ -10,7 +10,7 @@
 #
 #   TAG=v0.1.6 CHANNEL=stable TARGET=aarch64-apple-darwin \
 #   TARGET_DIR=target-release/release STABLE_PLUGIN_DIR=target-release-stable/release \
-#   EXTRA_PLUGINS="1.99.1=target-release-1.99.1/release" \
+#   EXTRA_PLUGINS="1.100.1=target-release-1.100.1/release 1.99.1=target-release-1.99.1/release" \
 #   OUT_DIR=dist scripts/release/package.sh
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -19,7 +19,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 CHANNEL=${CHANNEL:-stable}
 TARGET_DIR=${TARGET_DIR:-$ROOT/target/release}
 STABLE_PLUGIN_DIR=${STABLE_PLUGIN_DIR:-}
-STABLE_TOOLCHAIN=${STABLE_TOOLCHAIN:-1.100.1}
+STABLE_TOOLCHAIN=${STABLE_TOOLCHAIN:-1.101.0}
 EXTRA_PLUGINS=${EXTRA_PLUGINS:-}
 OUT_DIR=${OUT_DIR:-$ROOT/dist}
 GIT_SHA=${GIT_SHA:-$(git -C "$ROOT" rev-parse HEAD)}

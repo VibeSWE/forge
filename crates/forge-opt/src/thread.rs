@@ -2669,6 +2669,79 @@ pub fn hot_mask_pairs(f: &mut Function, cx: &PassCtx) -> bool {
     true
 }
 
+/// The values through which another terminator can decide a test of `cond`:
+/// all that [`EdgeTest::under`], [`EdgeTest::under_eq_const`] and
+/// [`mask_test`] compare with the values of that terminator.
+fn tested_values(f: &Function, cond: Value) -> SmallVec<[Value; 4]> {
+    let cond = f.resolve(cond);
+    let mut out = SmallVec::new();
+    out.push(cond);
+    let test = match f.value_inst_data(cond) {
+        Some(&InstData::Icmp { cc, args: [x, y] }) => EdgeTest::compare(f, cc, f.resolve(x), f.resolve(y)),
+        _ => EdgeTest::Constant(IntCC::Ne, cond, 0),
+    };
+    match test {
+        // Both operands have to match, in either order.
+        EdgeTest::Pair(_, a, _) => out.push(a),
+        EdgeTest::Constant(_, v, _) => for_each_range_value(f, v, &mut |x| out.push(x)),
+        EdgeTest::Range(v, ..) => for_each_range_value(f, v, &mut |x| out.push(x)),
+    }
+    out.extend(mask_test(f, cond).map(|(x, ..)| x));
+    out
+}
+
+/// `v` and the values it zero-extends: a range of one of them is a range of
+/// the others ([`adapt_range_for`]).
+fn for_each_range_value(f: &Function, mut v: Value, visit: &mut impl FnMut(Value)) {
+    visit(v);
+    for _ in 0..4 {
+        let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(v) else { break };
+        v = f.resolve(arg);
+        visit(v);
+    }
+}
+
+/// Drops the queries no other block's terminator can decide: none of them
+/// reads a value the test depends on. Most functions keep no query, and
+/// need no dominator tree.
+fn keep_guarded<T>(f: &Function, queries: &mut Vec<T>, test: impl Fn(&T) -> (Block, Value)) {
+    const MANY: u32 = u32::MAX;
+    // The one block (plus one) whose terminator reads each value.
+    let mut guards = vec![0u32; f.values.len()];
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        let mut guard = |v: Value| {
+            let g = &mut guards[f.resolve(v).index()];
+            let id = b.index() as u32 + 1;
+            *g = if *g == 0 || *g == id { id } else { MANY };
+        };
+        match *f.inst(t) {
+            InstData::Brif { cond, .. } => {
+                guard(cond);
+                if let Some(&InstData::Icmp { args, .. }) = f.value_inst_data(f.resolve(cond)) {
+                    for v in args.map(|v| f.resolve(v)) {
+                        for_each_range_value(f, v, &mut guard);
+                        // A range of `x - k` is one of `x` (`range_facts_from_brif`).
+                        if let Some((base, ..)) = shifted_base(f, v) {
+                            for_each_range_value(f, base, &mut guard);
+                        }
+                    }
+                }
+                if let Some((x, ..)) = mask_test(f, cond) {
+                    guard(x);
+                }
+            }
+            InstData::Switch { arg, .. } => guard(arg),
+            _ => {}
+        }
+    }
+    // An edge into a dominator of a block never leaves that block.
+    queries.retain(|q| {
+        let (b, cond) = test(q);
+        tested_values(f, cond).iter().any(|v| ![0, b.index() as u32 + 1].contains(&guards[v.index()]))
+    });
+}
+
 /// Fold an in-place branch or select after late transforms have exposed a redundant
 /// path test. Unlike jump threading, the block may have side effects and
 /// local definitions: only the predicate user is replaced, so side effects still execute.
@@ -2699,6 +2772,8 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     if !has_guard || queries.is_empty() { return false; }
+    keep_guarded(f, &mut queries, |&(b, _, cond, _)| (b, cond));
+    if queries.is_empty() { return false; }
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut edits = Vec::new();
@@ -4330,6 +4405,145 @@ block4:
                 let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
                 check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
+        }
+    }
+
+    /// Every way a terminator above can decide a test, with the test in a
+    /// block of its own branch: the queries with no such terminator are
+    /// dropped before the dominator tree is built.
+    #[test]
+    fn late_path_tests_follow_every_value_a_test_depends_on() {
+        let branch = |test: &str| format!("{test}\n  brif g, block1, block4");
+        for (guard, query, folds) in [
+            // The condition itself, and the operands in both orders.
+            (branch("g = icmp ult x, y"), "q = icmp ult x, y", true),
+            (branch("g = icmp ult x, y"), "q = icmp ugt y, x", true),
+            (branch("g = icmp ult x, y"), "q = icmp uge x, y", true),
+            (branch("g = icmp ult x, y"), "", true),
+            // A constant on either side, and the value as its own test.
+            (branch("k = iconst.i32 5\n  g = icmp ult x, k"), "k1 = iconst.i32 9\n  q = icmp ugt k1, x", true),
+            (branch("k = iconst.i32 5\n  g = icmp ugt k, x"), "k1 = iconst.i32 9\n  q = icmp ult x, k1", true),
+            (branch("g = bor x, y"), "k1 = iconst.i32 0\n  q = icmp eq g, k1", true),
+            // A narrow value known, its zero extension tested.
+            (branch("k = iconst.i32 5\n  g = icmp ult x, k"), "w = uext.i64 x\n  k1 = iconst.i64 9\n  q = icmp ult w, k1", true),
+            ("switch x, block4 [3: block1, 4: block1]".to_string(), "w = uext.i64 x\n  k1 = iconst.i64 9\n  q = icmp ult w, k1", true),
+            ("switch x, block4 [3: block1, 4: block1]".to_string(), "k1 = iconst.i32 9\n  q = icmp ult x, k1", true),
+            // Masks of the same word.
+            (branch("k = iconst.i32 7\n  g = band k, x"), "k1 = iconst.i32 15\n  q = band x, k1", true),
+            (branch("k = iconst.i32 7\n  m = band x, k\n  z = iconst.i32 0\n  g = icmp ne m, z"), "k1 = iconst.i32 15\n  q = band x, k1", true),
+            // Another value, or a test that says nothing.
+            (branch("g = icmp ult x, y"), "k1 = iconst.i32 9\n  q = icmp ult z0, k1", false),
+            (branch("k = iconst.i32 9\n  g = icmp ult x, k"), "k1 = iconst.i32 5\n  q = icmp ult x, k1", false),
+            (branch("k = iconst.i32 7\n  g = band x, k"), "k1 = iconst.i32 7\n  q = band y, k1", false),
+        ] {
+            let q = if query.is_empty() { "g" } else { "q" };
+            // The block that tests again may test the same value in its own
+            // branch, as another block does: neither is above the query.
+            for own in ["jump block2".to_string(), format!("brif {q}, block2, block4")] {
+                for other in ["jump block4", "brif q3, block3, block4"] {
+                    let src = format!(
+                        "func @f(i32, i32, i32) -> i32 export {{
+block0(x: i32, y: i32, z0: i32):
+  {guard}
+block1:
+  {query}
+  a = iadd y, z0
+  b = isub y, z0
+  r = select {q}, a, b
+  {own}
+block2:
+  return r
+block3:
+  return z0
+block4:
+  k3 = iconst.i32 77
+  q3 = icmp eq x, k3
+  jump block5
+block5:
+  c3 = iadd x, y
+  {}
+block6:
+  return c3
+}}
+",
+                        other.replace("block4", "block6")
+                    );
+                    let before = parse_module(&src).unwrap();
+                    verify_module(&before).unwrap();
+                    let mut m = before.clone();
+                    m.decls.x86_64 = true;
+                    let id = m.decls.func_by_name("f").unwrap();
+                    let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+                    let f = m.bodies[id.index()].as_mut().unwrap();
+                    late_path_tests(f, &cx);
+                    let left = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).count();
+                    assert_eq!(left, usize::from(!folds), "{src}\n{f}");
+                    verify_module(&m).unwrap();
+                    for x in [0u32, 1, 3, 4, 5, 8, 9, 16, 77, u32::MAX] {
+                        for y in [0u32, 4, 5, u32::MAX] {
+                            let args = [Val::i32(x as i32), Val::i32(y as i32), Val::i32(6)];
+                            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queries_that_only_their_own_block_could_decide_are_dropped() {
+        let m = parse_module(
+            "func @f(i32, i32) -> i32 export {
+block0(x: i32, y: i32):
+  k = iconst.i32 5
+  g = icmp ult x, k
+  brif g, block1, block2
+block1:
+  q = icmp eq y, k
+  brif q, block2, block3
+block2:
+  r = icmp ugt x, k
+  brif r, block3, block4
+block3:
+  return x
+block4:
+  return y
+}
+",
+        )
+        .unwrap();
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let cond = |b: usize| match *f.inst(f.terminator(f.layout[b]).unwrap()) {
+            InstData::Brif { cond, .. } => (f.layout[b], cond),
+            _ => unreachable!(),
+        };
+        // `y` is only tested in block1; `x` in block0 and block2.
+        let mut queries = vec![cond(0), cond(1), cond(2)];
+        keep_guarded(f, &mut queries, |&q| q);
+        assert_eq!(queries, [cond(0), cond(2)]);
+    }
+
+    /// The range that a test of `x - k`, or of a zero-extended `x`, leaves
+    /// for `x` decides later tests of `x`: those queries stay.
+    #[test]
+    fn queries_that_a_shifted_or_widened_range_decides_stay() {
+        for (guard, query) in [
+            ("k = iconst.i32 10\n  s = isub x, k\n  c = iconst.i32 5\n  g = icmp ult s, c", "c2 = iconst.i32 20\n  q = icmp ult x, c2"),
+            ("w = uext.i64 x\n  c = iconst.i64 15\n  g = icmp ult w, c", "c2 = iconst.i32 20\n  q = icmp ult x, c2"),
+            ("c = iconst.i32 15\n  g = icmp ult x, c", "w = uext.i64 x\n  c2 = iconst.i64 20\n  q = icmp ult w, c2"),
+        ] {
+            let src = format!(
+                "func @f(i32) -> i32 export {{\nblock0(x: i32):\n  {guard}\n  brif g, block1, block3\nblock1:\n  {query}\n  brif q, block2, block3\nblock2:\n  one = iconst.i32 1\n  return one\nblock3:\n  return x\n}}\n"
+            );
+            let m = parse_module(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let f = m.bodies.iter().flatten().next().unwrap();
+            let InstData::Brif { cond, .. } = *f.inst(f.terminator(f.layout[1]).unwrap()) else { unreachable!() };
+            let mut queries = vec![(f.layout[1], cond)];
+            keep_guarded(f, &mut queries, |&q| q);
+            assert_eq!(queries.len(), 1, "{src}");
+            let InstData::Brif { cond: g, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { unreachable!() };
+            let InstData::Icmp { cc, args: [a, b] } = *f.inst(f.value_inst(cond).unwrap()) else { unreachable!() };
+            assert_eq!(EdgeTest::compare(f, cc, a, b).under(f, g, true), Some(true), "{src}");
         }
     }
 

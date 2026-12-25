@@ -336,7 +336,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "forge"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-aarch64",
  "forge-codegen",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "forge-aarch64"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-codegen",
  "forge-ir",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "forge-codegen"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-interp",
  "forge-ir",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "forge-interp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-ir",
  "rustc-hash",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "forge-ir"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bincode",
  "blake3",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "forge-object"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-codegen",
  "forge-ir",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "forge-opt"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-interp",
  "forge-ir",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "forge-tool"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "forge-wasm"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-codegen",
  "forge-ir",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "forge-x86_64"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "forge-codegen",
  "forge-ir",
@@ -1365,7 +1365,7 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc_codegen_forge"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "ar_archive_writer",
  "blake3",
