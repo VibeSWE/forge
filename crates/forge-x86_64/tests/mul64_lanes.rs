@@ -6,6 +6,8 @@
 //! must equal `wrapping_mul` (on x86-64 Linux / macOS a failure to build or
 //! run fails the test).
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -103,7 +105,7 @@ fn run(name: &str, funcs: &Runs) {
     for (i, (f, cases)) in funcs.iter().enumerate() {
         assert!(f.relocs.is_empty(), "relocations are not linked here");
         let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
-        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f).iter().map(|b| b.to_string()).collect();
         writeln!(asm, ".globl {sym}\n.p2align 5\n{sym}: .byte {}", bytes.join(",")).unwrap();
         writeln!(c, "uint64_t f{i}(uint64_t, uint64_t);\nstatic const uint64_t t{i}[][3] = {{").unwrap();
         for (x, y, r) in cases {

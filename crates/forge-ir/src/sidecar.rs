@@ -137,7 +137,7 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 
 /// Like [`decode`], also returning the byte offset where the decoded body
 /// begins (immediately after the header and symbol name lines).
-pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
+pub fn decode_split(mut data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
     let binary = data.starts_with(b"forge-lto 3 ")
         || data.starts_with(b"forge-lto 7 ")
         || data.starts_with(b"forge-lto 8 ")
@@ -159,11 +159,11 @@ pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
             return Err(invalid());
         }
     }
-    if let Some(raw) = data[i..].strip_prefix(RAW) {
-        let mut out = Vec::with_capacity(i + raw.len());
-        out.extend_from_slice(&data[..i]);
-        out.extend_from_slice(raw);
-        return Ok((out, i));
+    if data[i..].starts_with(RAW) {
+        // Large sidecars are stored raw. Strip the marker in place to avoid
+        // allocating a second copy of the entire index and body blob.
+        data.drain(i..i + RAW.len());
+        return Ok((data, i));
     }
     if let Some(blocks) = data[i..].strip_prefix(CHUNKED) {
         return Ok((read_chunks(&data[..i], blocks)?, i));
@@ -258,6 +258,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     }
     if module.decls.no_builtins {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support no_builtins"));
+    }
+    if module.decls.unordered_float_zeros {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support unordered_float_zeros"));
     }
     if module.decls.wasm_simd() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_simd"));
@@ -588,8 +591,8 @@ fn write_wire_index_to<'a, const COUNT: bool>(
     write_wire_entries_to(w, count, entries);
 }
 
-fn read_wire_index(bytes: &[u8]) -> io::Result<BinIndex> {
-    let mut r = crate::wire::Reader::new(bytes);
+fn read_wire_index(bytes: &[u8], budget: usize) -> io::Result<BinIndex> {
+    let mut r = crate::wire::Reader::with_budget(bytes, budget);
     let decls = crate::wire::read_module_decls(&mut r)?;
     let (n, mut funcs) = r.vec(5)?;
     let mut prev_id = 0u32;
@@ -760,12 +763,23 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+// A normal ABI parameter can take one byte on the wire and 16 in memory.
+// Scale only with the checked index slice, never a claimed size or body bytes.
+fn wire_index_budget(index_len: usize, base: usize) -> usize {
+    let ceiling = usize::try_from(8_u64 << 30).unwrap_or(isize::MAX as usize);
+    index_len.saturating_mul(16).max(base).min(ceiling)
+}
+
 /// Decode and validate a `forge-lto 9` (or 7, 8) index before any bodies are deserialized.
 pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
+    decode_wire_index_with_base(payload, crate::wire::MAX_DECODE_BYTES)
+}
+
+fn decode_wire_index_with_base(payload: &[u8], base: usize) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
     let index_len = u32::from_le_bytes(*len_bytes) as usize;
     let (index_slice, bodies) = rest.split_at_checked(index_len).ok_or_else(invalid)?;
-    let index = read_wire_index(index_slice)?;
+    let index = read_wire_index(index_slice, wire_index_budget(index_slice.len(), base))?;
     validate_wire_index(&index, bodies.len())?;
     Ok((index, bodies))
 }
@@ -1154,6 +1168,50 @@ block0:
         let pruned = decode_binary_module(&pruned_payload).unwrap();
         assert!(pruned.body(pruned.decls.func_by_name("live").unwrap()).is_some());
         assert!(pruned.body(pruned.decls.func_by_name("dead").unwrap()).is_none());
+    }
+
+    #[test]
+    fn wire_index_budget_grows_with_the_encoded_index() {
+        let mut module = Module::new();
+        let name = "imported_function";
+        module.declare_func(name, crate::Signature::default(), crate::Linkage::Import);
+        let payload = encode_wire_module(&module).unwrap();
+
+        // A fixed budget fits the table, but not the name allocated next.
+        let base = std::mem::size_of::<crate::FuncDecl>();
+        let err = read_wire_index(&payload[4..], base).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(&format!(
+            "decode budget exceeded: {} bytes required, limit {base} bytes",
+            base + name.len()
+        )));
+
+        let (index, bodies) = decode_wire_index_with_base(&payload, base).unwrap();
+        assert_eq!(index.decls.funcs[0].name, name);
+        assert!(bodies.is_empty());
+    }
+
+    #[test]
+    fn wire_index_budget_is_bounded_even_if_scaling_overflows() {
+        let base = crate::wire::MAX_DECODE_BYTES;
+        assert_eq!(wire_index_budget(1, base), base);
+        assert!(wire_index_budget(434_979_350, base) > base);
+        assert_eq!(
+            wire_index_budget(usize::MAX, base) as u64,
+            (8_u64 << 30).min(isize::MAX as u64)
+        );
+    }
+
+    #[test]
+    fn wire_index_rejects_impossible_lengths_before_reserving() {
+        // This count fits the allocation budget but lacks the minimum six
+        // bytes per declaration. Reject it before returning a vector.
+        let mut payload = 5_u32.to_le_bytes().to_vec();
+        crate::wire::Writer::new(&mut payload).varu32(1_000_000);
+        let mut reader = crate::wire::Reader::new(&payload[4..]);
+        assert!(reader.vec::<crate::FuncDecl>(6).is_err());
+        assert!(decode_wire_index(&payload).is_err());
+        assert!(decode_wire_index(&u32::MAX.to_le_bytes()).is_err());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! functions run (under Rosetta on an Apple host) where that is possible;
 //! their shape is checked everywhere.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -43,7 +45,7 @@ fn run(name: &str, funcs: &Runs) {
     let mut main = String::from("int main(void) {\n int bad = 0;\n");
     for (i, (f, cases)) in funcs.iter().enumerate() {
         let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
-        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f).iter().map(|b| b.to_string()).collect();
         writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
         writeln!(c, "uint64_t f{i}(uint64_t);\nstatic const uint64_t t{i}[][2] = {{").unwrap();
         for (x, y) in cases {
@@ -206,10 +208,10 @@ fn ranges_and_jump_tables() {
 }
 
 #[test]
-fn literal_pool_can_push_a_jump_table_out_of_reach() {
+fn literals_do_not_push_a_jump_table_out_of_reach() {
     let cases: Vec<_> = (0..32).map(|k| (k, (k % 5) as usize)).collect();
-    // The adds alone fit in 32 KiB; the constants between the code and
-    // the table put the first arms outside the signed 16-bit range.
+    // The adds fit in 32 KiB, with the literals they would not: only code
+    // is between the arms and the table, in reach of 16-bit offsets.
     let mut body = String::from(" t0 = bitcast.f64 y\n");
     for i in 1..=2150 {
         writeln!(body, " c{i} = fconst.f64 {:#x}\n t{i} = fadd t{}, c{i}", (i as f64 + 0.25).to_bits(), i - 1).unwrap();
@@ -217,7 +219,8 @@ fn literal_pool_can_push_a_jump_table_out_of_reach() {
     body += " v = bitcast.i64 t2150\n z1 = bxor v, v";
     let ir = dispatch_ir(64, &cases, 5, false).replace(" z1 = bxor y, y", &body);
     let f = compile(&ir);
-    assert!(f.code.len() > i16::MAX as usize && has_jump_table(&f));
+    assert!(f.code.len() < i16::MAX as usize && common::image(&f).len() > i16::MAX as usize);
+    assert!(has_jump_table(&f) && has(&f.code, &[0x0f, 0xbf]));
     run("table_after_literals", &vec![(f, vec![(0, 100), (4, 500), (31, 200), (32, 600)])]);
 }
 
@@ -299,8 +302,8 @@ fn push_masked(all: &mut Runs, f: &CompiledFunction, runs: Vec<(u64, u64)>, mask
     code.resize(code.len().next_multiple_of(16), 0xcc);
     let rel = code.len() as i32 - 9;
     code[5..9].copy_from_slice(&rel.to_le_bytes());
-    code.extend_from_slice(&f.code);
-    all.push((CompiledFunction { code, ..f.clone() }, runs));
+    code.extend_from_slice(&common::image(f));
+    all.push((CompiledFunction { code, constants: Vec::new(), ..f.clone() }, runs));
 }
 
 #[test]
@@ -356,13 +359,14 @@ fn holes_take_the_default_value() {
     let v = Values { bits: 8, ret: 8, cases, default: 0, direct: false, join: true };
     let f = v.check(&mut all);
     assert!(has_bt(&f), "{:02x?}", f.code);
-    // Eight 64-bit elements: the array is aligned and follows the code.
+    // Eight 64-bit elements: an aligned array outside the code.
     let cases: Vec<_> = (0..8u64).map(|k| (k, 0x0123_4567_89ab_cdef_i64.wrapping_mul(k as i64 | 1))).collect();
     let v = Values { bits: 32, ret: 64, cases: cases.clone(), default: 7, direct: false, join: true };
     let f = v.check(&mut all);
     if !has_jump_table(&f) {
-        assert_eq!((f.code.len() % 8, f.align), (0, 16));
-        assert_eq!(f.code[f.code.len() - 64..][..8], cases[0].1.to_le_bytes());
+        let [table] = &f.constants[..] else { panic!("{:?}", f.constants) };
+        let values: Vec<u8> = cases.iter().flat_map(|c| c.1.to_le_bytes()).collect();
+        assert_eq!((&table.bytes, table.align, table.refs.len()), (&values, 8, 1));
     }
     run("holes_take_the_default_value", &all);
 }
@@ -413,7 +417,8 @@ fn several_join_arguments() {
     let twice = (1..=8).fold(ir, |ir, i| ir.replace(&format!("b{i} = iconst.i32 {}\n", i * 29 % 211), &format!("b{i} = iconst.i32 {}\n", i * 13 % 101)));
     let g = compile(&twice);
     let array: Vec<u8> = (1..=8).map(|i| (i * 13 % 101) as u8).collect();
-    assert_eq!(g.code.windows(8).filter(|w| *w == &array[..]).count(), 1);
+    let [table] = &g.constants[..] else { panic!("{:?}", g.constants) };
+    assert_eq!((&table.bytes, table.refs.len()), (&array, 2));
 }
 
 /// Counts `cmp r32/r64, imm8` instructions (`0x83 /7 imm8`) comparing against `imm`.

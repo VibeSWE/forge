@@ -7,6 +7,10 @@
 //! dependency, an environment variable), each as a digest of what was
 //! hashed. Only settings show their value (`-C opt-level`, `--target`, a
 //! feature); paths, linker arguments and environment variables never do.
+//! rustc's own item also carries a digest of its `rustc -vV` output, which
+//! is not a key input, and whether the key holds the contents of rustc's
+//! installation or its path: this tells other files or a new path from a new
+//! version.
 //! Without the option, no key is hashed again and no record is written.
 //!
 //! Such a build also compares each unit it compiles with the stored units
@@ -23,6 +27,7 @@ use std::fmt::Write as _;
 use std::time::SystemTime;
 
 use crate::store::{esc, unesc};
+use crate::wrapper::{BACKEND_REUSE_EVENT, IMPURE_EVENT, PACK_EVENT, PACK_RESTORED, PACK_SKIPPED, PACK_STORED};
 
 /// At most this many records of one package are compared: the newest.
 pub(crate) const MAX_RECORDS: usize = 256;
@@ -70,7 +75,9 @@ pub(crate) struct Item {
     pub key: String,
     /// What was hashed for it.
     pub digest: String,
-    /// The value, for settings only.
+    /// The value, for settings only. For rustc, a digest of its `rustc -vV`
+    /// output and the kind of its identity ([`rustc_change`]), empty when not
+    /// known.
     pub shown: String,
 }
 
@@ -144,6 +151,35 @@ pub(crate) struct Change {
     pub what: Vec<String>,
 }
 
+/// The dimension and name of rustc's item.
+pub(crate) const RUSTC: (&str, &str) = ("toolchain", "rustc");
+
+/// Ends what is shown of a rustc whose identity is what its installation
+/// contains (`toolchain_id`), not its path.
+const BY_CONTENTS: &str = " contents";
+
+/// What to show of such a rustc, given the digest of its `rustc -vV` output.
+pub(crate) fn by_contents(version_digest: &str) -> String {
+    if version_digest.is_empty() { String::new() } else { format!("{version_digest}{BY_CONTENTS}") }
+}
+
+/// What to say of two rustcs with different identities, given digests of what
+/// `rustc -vV` printed. Each identity is that output with either the contents
+/// of the installation or rustc's path (and whether it is a toolchain's own
+/// binary or a launcher). Equal digests leave that second part, but do not
+/// prove that the compilers are the same. One of each kind can be the same
+/// rustc: with a component more, or another library loaded into it. A record
+/// from before these digests has none.
+fn rustc_change(now: &[&str], stored: &[&str]) -> &'static str {
+    let (&[now], &[stored]) = (now, stored) else { return "rustc changed" };
+    match (now.strip_suffix(BY_CONTENTS), stored.strip_suffix(BY_CONTENTS)) {
+        (a, b) if a.unwrap_or(now) != b.unwrap_or(stored) => "rustc changed",
+        (Some(_), Some(_)) => "files of rustc's installation changed (`rustc -vV` output is the same)",
+        (None, None) => "rustc path or launcher changed (`rustc -vV` output is the same)",
+        _ => "rustc's installation, path or environment may have changed (`rustc -vV` output is the same)",
+    }
+}
+
 /// How `now` differs from `stored`, by dimension, in the order of `now`'s
 /// key. Items with the same key (`-C link-arg`s, `--crate-type`s) count
 /// as one.
@@ -179,6 +215,7 @@ pub(crate) fn diff(now: &KeyRecord, stored: &KeyRecord) -> Vec<Change> {
         match b.iter().find(|(id, _)| id == &(*dim, *key)) {
             None => add(dim, format!("added {}", label(key, shown))),
             Some((_, (old, _))) if old == digests => {}
+            Some((_, (_, old_shown))) if (*dim, *key) == RUSTC => add(dim, rustc_change(shown, old_shown).to_owned()),
             Some((_, (_, old_shown))) if !shown.is_empty() && !old_shown.is_empty() && old_shown != shown => {
                 add(dim, format!("{key}: {} → {}", old_shown.join(","), shown.join(",")));
             }
@@ -248,6 +285,10 @@ type Tally = BTreeMap<String, (usize, BTreeMap<String, usize>)>;
 pub(crate) fn summary(log: &str) -> Option<String> {
     let mut compiled = 0;
     let mut dims = Tally::new();
+    // (crate, provider and chain, what the dylib guard saw), and the
+    // compiled crates that reused optimized backend code (local records).
+    let mut impure: Vec<(&str, &str, &str)> = Vec::new();
+    let mut reused: BTreeMap<&str, bool> = BTreeMap::new();
     let mut note = |dim: &str, what: &str| {
         let entry = dims.entry(dim.to_owned()).or_default();
         entry.0 += 1;
@@ -264,6 +305,13 @@ pub(crate) fn summary(log: &str) -> Option<String> {
                 if !detail.starts_with("stored") {
                     note("not stored", detail);
                 }
+            }
+            IMPURE_EVENT => {
+                let (who, outcome) = detail.split_once(WHAT).unwrap_or((detail, ""));
+                impure.push((f[1], who, outcome));
+            }
+            BACKEND_REUSE_EVENT => {
+                *reused.entry(f[1]).or_default() |= detail.starts_with("local ");
             }
             "explain" => {
                 let parts: Vec<(&str, &str)> = detail.split(NEXT).filter_map(|p| p.split_once(WHAT)).collect();
@@ -313,8 +361,59 @@ pub(crate) fn summary(log: &str) -> Option<String> {
     if rows.len() > 8 {
         let _ = write!(s, "\nforge:         {} more dimensions", rows.len() - 8);
     }
+    if !impure.is_empty() {
+        let _ = write!(s, "\nforge: impure proc-macros the compiled units can see (provider, dependency chain, matched symbols):");
+        for (krate, who, outcome) in impure.iter().take(8) {
+            let _ = write!(s, "\nforge:   {}: {}: {}", printable(krate), printable(who), printable(outcome));
+        }
+        if impure.len() > 8 {
+            let _ = write!(s, "\nforge:   +{} other", impure.len() - 8);
+        }
+    }
+    if !reused.is_empty() {
+        let local = reused.values().filter(|l| **l).count();
+        let _ = write!(
+            s,
+            "\nforge: {} of them reused optimized backend code ({local} from local records): rustc ran, the optimizer and code generator did not; not counted as store hits",
+            reused.len(),
+        );
+    }
     if dims.contains_key("new") {
         let _ = write!(s, "\nforge: hint: {NO_RECORD_HINT}: build once with it where the other units were stored");
+    }
+    Some(s)
+}
+
+/// What became of the build's incremental packs, from its session log: how
+/// many crates have one stored or restored, and why the others have none, most
+/// common reason first.
+pub(crate) fn pack_summary(log: &str) -> Option<String> {
+    let (mut stored, mut bytes, mut restored) = (0usize, 0u64, 0usize);
+    let mut skipped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let &[PACK_EVENT, krate, size, _, detail] = f.as_slice() else { continue };
+        if let Some(why) = detail.strip_prefix(PACK_SKIPPED) {
+            skipped.entry(why).or_default().push(krate);
+        } else if detail == PACK_STORED {
+            stored += 1;
+            bytes += size.parse::<u64>().unwrap_or(0);
+        } else if detail == PACK_RESTORED {
+            restored += 1;
+        }
+    }
+    let count: usize = skipped.values().map(Vec::len).sum();
+    if stored + restored + count == 0 {
+        return None;
+    }
+    let mut s = format!("forge: incremental packs: {stored} stored ({}), {restored} restored, {count} skipped", crate::size::human(bytes));
+    let mut rows: Vec<_> = skipped.into_iter().collect();
+    rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+    for (why, crates) in rows {
+        let _ = write!(s, "\nforge: {:>6}  {}: {}", crates.len(), printable(why), printable(&crates[..crates.len().min(3)].join(", ")));
+        if crates.len() > 3 {
+            let _ = write!(s, ", +{} other", crates.len() - 3);
+        }
     }
     Some(s)
 }
@@ -398,6 +497,22 @@ mod tests {
     }
 
     #[test]
+    fn pack_summaries_count_each_reason_once() {
+        let line = |krate: &str, size: u64, detail: &str| format!("{PACK_EVENT}\t{krate}\t{size}\t0\t{detail}\n");
+        assert_eq!(pack_summary("miss\tapp\t10\t5\tstored\n"), None);
+        let mut log = format!("miss\tapp\t10\t5\tstored\n{}{}", line("a", 1024, PACK_STORED), line("b", 2048, PACK_STORED));
+        log += &line("c", 0, PACK_RESTORED);
+        log += &line("late", 0, &format!("{PACK_SKIPPED}names /x"));
+        for krate in ["d", "e", "f", "g", "h"] {
+            log += &line(krate, 0, &format!("{PACK_SKIPPED}has a build script"));
+        }
+        let expected = "forge: incremental packs: 2 stored (3.0 KiB), 1 restored, 6 skipped\n\
+                        forge:      5  has a build script: d, e, f, +2 other\n\
+                        forge:      1  names /x: late";
+        assert_eq!(pack_summary(&log).as_deref(), Some(expected));
+    }
+
+    #[test]
     fn records_round_trip_and_reject_anything_else() {
         let r = KeyRecord::new("we\tird", "1.0.0", "c", "lib,test", "src/lib.rs", vec![item("env", "A\nB", "d", "x\ty")]);
         assert_eq!(KeyRecord::parse(&r.to_text()), Some(r.clone()));
@@ -426,6 +541,39 @@ mod tests {
                 Change { dim: "codegen flags".into(), what: vec!["removed -C target-cpu=native".into()] },
             ]
         );
+    }
+
+    /// Only two equal digests of `rustc -vV` say that the path or launcher
+    /// changed. Records without one, in either position, still read as before.
+    #[test]
+    fn another_rustc_path_is_told_apart_from_another_rustc_version() {
+        let rustc = |id: &str, version: &str| {
+            let mut items = base();
+            items[0] = item("toolchain", "rustc", id, version);
+            // As read back from the store.
+            KeyRecord::parse(&record(items).to_text()).unwrap()
+        };
+        let changed = |now: &KeyRecord, stored: &KeyRecord| diff(now, stored).into_iter().map(|c| (c.dim, c.what)).collect::<Vec<_>>();
+        let says = |what: &str| vec![("toolchain".to_owned(), vec![what.to_owned()])];
+        let now = rustc("t1", "v1");
+        assert_eq!(changed(&now, &rustc("t2", "v1")), says("rustc path or launcher changed (`rustc -vV` output is the same)"));
+        assert_eq!(changed(&now, &rustc("t2", "v2")), says("rustc changed"));
+        assert_eq!(changed(&now, &rustc("t2", "")), says("rustc changed"));
+        assert_eq!(changed(&rustc("t2", ""), &now), says("rustc changed"));
+        assert_eq!(changed(&rustc("t2", ""), &rustc("t1", "")), says("rustc changed"));
+        // The contents of the installation in the key, not its path.
+        let contents = |id: &str, version: &str| rustc(id, &by_contents(version));
+        let files = contents("t1", "v1");
+        assert_eq!(changed(&files, &contents("t2", "v1")), says("files of rustc's installation changed (`rustc -vV` output is the same)"));
+        for (a, b) in [(&files, &rustc("t2", "v1")), (&rustc("t2", "v1"), &files)] {
+            assert_eq!(changed(a, b), says("rustc's installation, path or environment may have changed (`rustc -vV` output is the same)"));
+        }
+        for other in [contents("t2", "v2"), rustc("t2", "v2"), contents("t2", ""), rustc("t2", "")] {
+            assert_eq!(changed(&files, &other), says("rustc changed"));
+            assert_eq!(changed(&other, &files), says("rustc changed"));
+        }
+        // The digest alone is no difference: it is not in the key.
+        assert_eq!(changed(&now, &rustc("t1", "")), vec![]);
     }
 
     #[test]

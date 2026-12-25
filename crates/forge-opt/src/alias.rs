@@ -2973,6 +2973,24 @@ impl AliasInfo {
         (escaped, slot_of)
     }
 
+    /// [`Self::slots`] and the slots that are not [`Self::is_private`] in
+    /// [`Self::compute_cx`]: the same facts from the slot walk alone, for a
+    /// pass that asks nothing else when no shared facts are at hand.
+    pub(crate) fn slots_captured(f: &Function, cx: &crate::PassCtx) -> (BitSet, BitSet, Vec<StackSlot>) {
+        let ana = crate::util::analyses_rpo(f);
+        let SlotFacts { escaped, captured, slot_of, .. } =
+            slot_facts(f, ana.rpo(), Some(cx).filter(|c| c.attrs.is_some()), true);
+        if crate::options().verify_each {
+            let full = Self::compute_with_order_cx(f, ana.rpo(), Some(cx));
+            assert!(
+                full.escaped == escaped && full.captured == captured && full.slot_of == slot_of,
+                "forge-opt: slot walk facts differ from the alias facts of {}",
+                f.name
+            );
+        }
+        (escaped, captured, slot_of)
+    }
+
     /// Reuse the slot subset of a preceding pass's alias facts until the
     /// first mutation. Unlike capture and freshness, these facts do not
     /// depend on callee summaries.

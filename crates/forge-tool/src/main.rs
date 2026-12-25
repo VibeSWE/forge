@@ -9,6 +9,7 @@
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
 //! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
+//! forge cache doctor                 # local incremental sessions and shared store disk usage
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
@@ -41,10 +42,13 @@
 //! output is stdout.
 
 mod audit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cache_disk;
 mod child;
 #[cfg(windows)]
 mod child_job;
 mod deps;
+mod dev_dylib;
 mod dist;
 mod docker;
 mod doctor;
@@ -76,6 +80,7 @@ mod sshsig;
 mod store;
 mod test_runner;
 mod timings;
+mod toolchain_id;
 #[cfg(unix)]
 mod trust;
 mod watch;
@@ -151,6 +156,7 @@ fn usage_text() -> &'static str {
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
+         \x20 forge cache doctor [OPTIONS]       local incremental usage and optional disk budgets (Linux/macOS)\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target (Unix)\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
          \x20                                    build the package for each target (macos-arm64, linux-x64,\n\
@@ -190,11 +196,16 @@ fn usage_text() -> &'static str {
          environment: FORGE_STORE (overrides $FORGE_HOME/config.toml; default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
-         \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
+         \x20 FORGE_BUILD_STD=1 (build and run, nightly with rust-src: compile std with Forge too, once per toolchain and flags),\n\
+         \x20 FORGE_PGO_GEN=<dir> (the program writes .fprof profiles there when it runs), FORGE_PGO_USE=<file|dir> (optimize with them),\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
-         \x20 FORGE_FAST_NOOP=1|shadow (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
+         \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
+         \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
+         \x20 FORGE_CGU_CACHE=1|verify|0 (per-CGU function opt/codegen cache at O1+; verify checks byte parity),\n\
          \x20 FORGE_LINKER=auto|wild|mold|lld|system (select linker on Linux GNU, or lld on Windows MSVC; also [build] linker in config.toml),\n\
+         \x20 FORGE_HOST_LINKER=keep (Windows MSVC: link build scripts and proc-macros with the configured linker, not rust-lld),\n\
+         \x20 FORGE_DEV_DYLIB=1 (Linux GNU and macOS dev bin/test links: bundle third-party deps into a cached dylib),\n\
          \x20 FORGE_TRACE=front (print front-end startup timing spans to stderr),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools (`-` as the output: stdout):\n  forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target T] [-j N]\n\
@@ -1088,6 +1099,13 @@ fn main() -> ExitCode {
         // but not after `--`, which hands the rest to Cargo.
         Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => return child_exit_code(cache_disk::cmd(&rest[1..])),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => {
+            eprintln!("forge: `forge cache doctor` is only available on Linux and macOS");
+            return ExitCode::FAILURE;
+        }
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&rest[1..])),
         // Not cargo's either: cargo would only say it has no such command.

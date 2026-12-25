@@ -2,6 +2,8 @@
 //! through block parameters, and pure edge sinking (issue #1531: `str::chars()`
 //! UTF-8 decoding loop).
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -62,7 +64,7 @@ fn run_bytes_cases(tag: &str, cf: &CompiledFunction, cases: &[(&[u8], u64)]) {
         return;
     };
     let sym = if cfg!(target_os = "macos") { "_f0" } else { "f0" };
-    let bytes: Vec<_> = cf.code.iter().map(|b| b.to_string()).collect();
+    let bytes: Vec<_> = common::image(cf).iter().map(|b| b.to_string()).collect();
     let asm = format!(".text\n.globl {sym}\n.p2align 4\n{sym}: .byte {}\n", bytes.join(","));
     let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\nuint64_t f0(const uint8_t *, uint64_t);\nint main(void) {\n int bad = 0;\n");
     for (i, (input, want)) in cases.iter().enumerate() {
@@ -106,7 +108,7 @@ fn run_u64_cases(tag: &str, cf: &CompiledFunction, cases: &[(u64, u64, u64)]) {
         return;
     };
     let sym = if cfg!(target_os = "macos") { "_f0" } else { "f0" };
-    let bytes: Vec<_> = cf.code.iter().map(|b| b.to_string()).collect();
+    let bytes: Vec<_> = common::image(cf).iter().map(|b| b.to_string()).collect();
     let asm = format!(".text\n.globl {sym}\n.p2align 4\n{sym}: .byte {}\n", bytes.join(","));
     let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\nuint64_t f0(uint64_t, uint64_t);\nint main(void) {\n int bad = 0;\n");
     for (i, &(a, b, want)) in cases.iter().enumerate() {

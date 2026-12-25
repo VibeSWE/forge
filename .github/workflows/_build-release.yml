@@ -1,13 +1,13 @@
 # Builds the release archives for every host and uploads them as workflow
-# artifacts. Called by release.yml (stable tags) and nightly.yml (the rolling
-# `nightly` pre-release), each of which owns its own publish job and permissions.
+# artifacts. Called by release.yml (stable tags) and nightly.yml (dated
+# nightly pre-releases), each of which owns its own publish job and permissions.
 name: Build release
 
 on:
   workflow_call:
     inputs:
       tag:
-        description: Release tag (v0.1.0, nightly)
+        description: Release tag (v0.1.0, nightly-YYYY-MM-DD)
         required: true
         type: string
       channel:

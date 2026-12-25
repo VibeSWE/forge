@@ -1,6 +1,6 @@
 //! Leaf frames, narrow bit scans and loop entries on x86-64.
 
-use forge_codegen::{CompiledFunction, FramePointers, Triple, UnwindInfo};
+use forge_codegen::{CompiledFunction, FramePointers, TargetIsa, Triple, UnwindInfo};
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const DARWIN: &str = "x86_64-apple-darwin";
@@ -382,6 +382,19 @@ block0(x: i64):
     assert_eq!(cf.code[0], 0x50); // push rax
 }
 
+/// The registers (by encoding) that `code` starts by pushing.
+fn pushes(code: &[u8]) -> Vec<u8> {
+    let mut regs = Vec::new();
+    let mut pc = 0;
+    loop {
+        match code[pc..] {
+            [0x41, b @ 0x50..=0x57, ..] => (regs.push(b - 0x50 + 8), pc += 2),
+            [b @ 0x50..=0x57, ..] => (regs.push(b - 0x50), pc += 1),
+            _ => return regs,
+        };
+    }
+}
+
 #[test]
 fn frame_pointer_policies_follow_rustc() {
     // Non-leaf (the default, and Darwin's policy): the record in functions
@@ -397,6 +410,104 @@ fn frame_pointer_policies_follow_rustc() {
         let code = compile_fp(ir, fp).code;
         assert_eq!(count(&code, &[0x48, 0x89, 0xe5]) == 1, record, "{fp:?} mov rbp, rsp: {code:02x?}\n{ir}");
     }
+    // A leaf whose loop spills may hold a value in rbp only where nothing
+    // follows frame pointers. Non-leaf promises them to stack walkers: a leaf
+    // without a record leaves its caller's rbp alone.
+    for n in 8..=14 {
+        for slot in [None, Some(256)] {
+            let ir = leaf_loop(n, slot);
+            // rbp saved to hold a value: by a push and in the CFI, no record.
+            let saves_rbp = |fp| {
+                let cf = compile_fp(&ir, fp);
+                let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+                let cfi_saves = cfi_rows(cfi).iter().any(|row| row.2.iter().any(|&(r, _)| r == 6));
+                assert_eq!(cfi_saves, pushes(&cf.code).contains(&5), "{fp:?}: {:02x?}", cf.code);
+                cfi_saves && count(&cf.code, &[0x48, 0x89, 0xe5]) == 0
+            };
+            assert!(!saves_rbp(FramePointers::NonLeaf), "{n} values, slot {slot:?}");
+            if n >= 12 {
+                assert!(saves_rbp(FramePointers::MayOmit), "{n} values, slot {slot:?}");
+            }
+        }
+    }
+}
+
+/// A loop without calls that spills and, after it, a cold path with a call.
+/// rbp holds a value of the loop: the CFI must give its save to unwinders
+/// that start in the callee, and rsp must be 16-byte aligned at the call.
+#[test]
+fn a_spilling_loop_next_to_a_cold_call_saves_rbp_and_aligns_the_call() {
+    for n in 12..=17 {
+        for slot in [None, Some(8), Some(256)] {
+            let ir = leaf_loop(n, slot)
+                .replace("block3:\n  t = call @g(r2)\n  return t\n", "block3: cold\n  t = call @g(r2)\n  u = iadd t, r1\n  return u\n");
+            assert!(ir.contains("cold"), "{ir}");
+            let cf = compile_fp(&ir, FramePointers::MayOmit);
+            let code = &cf.code;
+            let what = format!("{n} values, slot {slot:?}: {code:02x?}");
+            assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {what}");
+            let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+            let rows = cfi_rows(cfi);
+            assert!(rows.iter().all(|r| r.3 == 7), "CFA from rsp: {rows:?} {what}");
+            let full = rows.iter().map(|r| r.1).max().unwrap();
+            // `call g` or `call [rip + g@GOTPCREL]`, in the frame.
+            let calls: Vec<u32> = cf
+                .relocs
+                .iter()
+                .filter_map(|r| match code[..r.offset as usize] {
+                    [.., 0xff, 0x15] => Some(r.offset - 2),
+                    [.., 0xe8] => Some(r.offset - 1),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls.len(), 1, "{what}");
+            let at = rows.iter().rev().find(|r| r.0 <= calls[0]).unwrap();
+            assert_eq!((at.1, at.1 % 16), (full, 0), "rsp at the call: {rows:?} {what}");
+            // `push rbp` is the k-th push: it writes at CFA - 8 * (k + 2),
+            // below the return address, where the CFI must find it.
+            let push = pushes(code).iter().position(|&r| r == 5).unwrap_or_else(|| panic!("push rbp: {what}"));
+            let saved = at.2.iter().find(|&&(r, _)| r == 6).unwrap_or_else(|| panic!("rbp is saved: {rows:?} {what}"));
+            assert_eq!(saved.1, 8 * (push as u64 + 2), "{rows:?} {what}");
+        }
+    }
+}
+
+/// Six arguments live across a call, in straight-line code.
+const SIX_ACROSS_A_CALL: &str = r#"
+decl @g(i64) -> i64 import
+func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  r = call @g(a)
+  s1 = iadd r, a
+  s2 = bxor s1, b
+  s3 = iadd s2, c
+  s4 = bxor s3, d
+  s5 = iadd s4, e
+  s6 = bxor s5, f
+  return s6
+}
+"#;
+
+#[test]
+fn rbp_gpr_holds_a_value_in_a_function_without_loops() {
+    let compile_rbp = |on: bool| {
+        let module = forge_ir::parse::parse_module(SIX_ACROSS_A_CALL).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::X64Isa::new(Triple::parse(LINUX).unwrap()).with_frame_pointers(FramePointers::MayOmit).with_rbp_gpr(on);
+        isa.compile_function(&module.decls, body, &mut Default::default()).unwrap()
+    };
+    // Without it, only a call in a loop makes rbp worth its save: the
+    // sixth value goes through a stack slot.
+    let off = compile_rbp(false);
+    assert!(!pushes(&off.code).contains(&5), "{:02x?}", off.code);
+    let on = compile_rbp(true);
+    let code = &on.code;
+    assert!(pushes(code).contains(&5), "push rbp: {code:02x?}");
+    assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {code:02x?}");
+    let UnwindInfo::DwarfCfi(cfi) = &on.unwind else { panic!("{:?}", on.unwind) };
+    let rows = cfi_rows(cfi);
+    assert!(rows.iter().all(|r| r.3 == 7), "CFA from rsp: {rows:?}");
+    assert!(rows.iter().any(|row| row.2.iter().any(|&(r, _)| r == 6)), "rbp is saved: {rows:?}");
 }
 
 #[test]
@@ -699,17 +810,21 @@ fn elf_leaf_epilogues_are_described_by_the_cfi() {
     // holds the caller's value again), down to `CFA = rsp + 8` at the
     // `ret` or the tail call's `jmp`; the code after an epilogue is in
     // the frame again (`remember_state` / `restore_state`). Spills, then
-    // a slot too: `add rsp, imm8` and `add rsp, imm32`.
-    let spill_ir = leaf_loop(11, None);
-    let slot_ir = leaf_loop(7, Some(256));
-    assert!(count(&compile(&spill_ir, LINUX).code, &[0x48, 0x83, 0xc4]) >= 1, "expected frameless `add rsp, imm8` epilogue");
-    for ir in [spill_ir, slot_ir] {
-        leaf_cfi_follows_rsp(&ir);
+    // a slot too: `add rsp, imm8` and `add rsp, imm32`. Where no function
+    // needs a record, the spilling loop also saves rbp, as one more register
+    // for its values.
+    for (n, fp) in [(11, FramePointers::NonLeaf), (13, FramePointers::MayOmit)] {
+        let spill_ir = leaf_loop(n, None);
+        let slot_ir = leaf_loop(7, Some(256));
+        assert!(count(&compile_fp(&spill_ir, fp).code, &[0x48, 0x83, 0xc4]) >= 1, "expected frameless `add rsp, imm8` epilogue");
+        for ir in [spill_ir, slot_ir] {
+            leaf_cfi_follows_rsp(&ir, fp);
+        }
     }
 }
 
-fn leaf_cfi_follows_rsp(ir: &str) {
-    let cf = compile(ir, LINUX);
+fn leaf_cfi_follows_rsp(ir: &str, fp: FramePointers) {
+    let cf = compile_fp(ir, fp);
     let code = &cf.code;
     assert_ne!(code[0], 0x55, "push rbp: {code:02x?}");
     let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("expected DWARF CFI, got {:?}", cf.unwind) };
@@ -729,7 +844,9 @@ fn leaf_cfi_follows_rsp(ir: &str) {
         // An epilogue's step: `pop r` (8 bytes) or `add rsp, imm`.
         let step = before - cfa;
         if code[pc - 1] & 0xf8 == 0x58 && step == 8 {
+            // DWARF numbers rbx and r8 to r15 as the encoding does, and rbp 6.
             let reg = (code[pc - 1] & 7) | if code[pc - 2] == 0x41 { 8 } else { 0 };
+            let reg = if reg == 5 { 6 } else { reg };
             assert!(prologue.2.iter().any(|&(r, _)| r == reg), "pop r{reg} at {pc:#x} was not saved: {rows:?}");
             assert!(!saved.iter().any(|&(r, _)| r == reg), "r{reg} not restored at {pc:#x}: {rows:?}");
         } else {
@@ -941,21 +1058,41 @@ fn frame_disps(code: &[u8]) -> (usize, usize) {
 }
 
 #[test]
+fn spilled_loop_branches_on_the_memory_decrement_flags() {
+    // All 24 accumulators cross the branch. Check the final encoding after
+    // register allocation, including any spill reloads on the loop edge.
+    let ir = leaf_loop(24, None).replace("c = icmp ult i1, n", "old = load.i64 n
+  next = isub old, one
+  store next, n
+  c = icmp ne next, z");
+    let code = compile(&ir, LINUX).code;
+    let (short, long) = frame_disps(&code);
+    assert!(short + long > 10, "expected spills: {code:02x?}");
+    // REX.W FF /1 [reg] followed immediately by short or near JZ/JNZ.
+    assert!(code.windows(5).any(|w| {
+        w[0] & 0xf8 == 0x48 && w[1] == 0xff && w[2] & 0xf8 == 0x08
+            && (matches!(w[3], 0x74 | 0x75) || (w[3] == 0x0f && matches!(w[4], 0x84 | 0x85)))
+    }), "{code:02x?}");
+}
+
+#[test]
 fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     // The last two arguments arrive on the stack. In size-optimized builds,
     // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use
     // short offsets. Default (speed) builds keep the standard rbp = rsp base.
-    let ir = leaf_loop(20, None);
-    let speed = compile_fp(&ir, FramePointers::MayOmit);
+    // (with enough values to keep it: fewer go without a record).
+    let large = leaf_loop(24, None);
+    let speed = compile_fp(&large, FramePointers::MayOmit);
     assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
     let UnwindInfo::DwarfCfi(speed_cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
     let speed_ops = cfi_ops(speed_cfi);
     assert!(!speed_ops.iter().any(|(op, args)| *op == 0x0c && args.first() == Some(&6)), "unexpected biased CFA: {speed_ops:?}");
-    let cold = compile_fp(&ir.replace("export {\n", "export cold {\n"), FramePointers::MayOmit);
+    let cold = compile_fp(&large.replace("export {\n", "export cold {\n"), FramePointers::MayOmit);
     assert!(cold.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", cold.code);
     let UnwindInfo::DwarfCfi(cold_cfi) = &cold.unwind else { panic!("{:?}", cold.unwind) };
     assert!(!cfi_ops(cold_cfi).iter().any(|(op, args)| *op == 0x0c && args.first() == Some(&6)), "unexpected cold biased CFA");
 
+    let ir = leaf_loop(20, None);
     for policy in ["s", "z"] {
         let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
         let cf = compile_fp(&sized_ir, FramePointers::MayOmit);
@@ -1039,6 +1176,24 @@ fn elf_leaf_spills_take_short_displacements() {
             }
             // The slot's address and its store at most.
             assert!(d32 <= if slot.is_some() { 2 } else { 0 }, "{what}");
+        }
+    }
+    // Where no function needs a record, rbp holds one of the values as long
+    // as the spills fit in the window above rsp.
+    for slot in [None, Some(256)] {
+        for n in 6..=28 {
+            let cf = compile_fp(&leaf_loop(n, slot), FramePointers::MayOmit);
+            let (d8, d32) = frame_disps(&cf.code);
+            let fp = cf.code[0] == 0x55;
+            let what = format!("{n} values, slot {slot:?}: {d8} disp8, {d32} disp32, record {fp}: {:02x?}", cf.code);
+            assert!(fp == (n >= 21), "{what}");
+            if n >= 15 {
+                assert!(d8 > n, "{what}");
+            }
+            // The slot's address and its store at most, and without a record
+            // the two arguments that arrive on the stack, read once.
+            let incoming = if !fp && n >= 16 { 2 } else { 0 };
+            assert!(d32 <= incoming + if slot.is_some() { 2 } else { 0 }, "{what}");
         }
     }
 }
@@ -1671,4 +1826,104 @@ block0(x: i64):
         "Win64 must NEVER use red-zone (expected sub rsp): {:02x?}",
         cf_win.code
     );
+}
+
+/// The loop of issue #1485: a scan of a byte stream with nine loop-carried
+/// values and five that only the turns read. They do not all fit in the GPRs,
+/// and the first ones to leave in memory are those that no turn changes. The
+/// counters stay in registers: each would cost a store and a reload per turn.
+#[test]
+fn byte_scan_with_many_counters_keeps_them_in_registers() {
+    let ir = r#"
+func @scan(i64, i64, i64, i64, i64, i64, i64) -> i64, i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
+  v10 = iconst.i64 0
+  v11 = iconst.i64 -1
+  v12 = iadd v1, v0
+  jump block1(v0, v10, v10, v10, v11, v10, v10, v10, v10, v10)
+block1(v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64):
+  v23 = icmp eq v12, v13
+  brif v23, block10, block2
+block2:
+  v24 = iconst.i64 1
+  v25 = iadd v13, v24
+  v26 = load.i8 notrap aligned v25-1
+  v27 = uext.i64 v26
+  v28 = icmp eq v20, v27
+  brif v28, block1(v25, v14, v15, v16, v17, v18, v19, v20, v21, v22), block3
+block3:
+  v29 = imul v4, v20
+  v30 = iadd v29, v27
+  v31 = icmp ugt v3, v30
+  brif v31, block4, block12
+block4:
+  v32 = iconst.i64 2
+  v33 = ishl v30, v32
+  v34 = iadd v2, v33
+  v35 = load.i32 notrap aligned v34
+  v36 = trunc.i16 v35
+  v37 = iconst.i16 65535
+  v38 = icmp eq v36, v37
+  brif v38, block9, block5
+block5:
+  v39 = iconst.i32 16
+  v40 = ushr v35, v39
+  v41 = uext.i64 v36
+  brif v40, block6, block8(v10)
+block6:
+  v42 = uext.i64 v40
+  v43 = iadd v11, v42
+  v44 = icmp ugt v6, v43
+  brif v44, block7, block11
+block7:
+  v45 = ishl v43, v32
+  v46 = iadd v5, v45
+  v47 = load.i32 notrap aligned v46
+  v48 = uext.i64 v47
+  jump block8(v48)
+block8(v49: i64):
+  v50 = iadd v41, v49
+  v51 = iadd v14, v50
+  v52 = umin v17, v50
+  v53 = icmp ult v21, v50
+  v54 = isub v50, v21
+  v55 = isub v21, v50
+  v56 = select v53, v54, v55
+  v57 = iadd v19, v56
+  v58 = icmp ne v21, v50
+  v59 = uext.i64 v58
+  v60 = iadd v18, v59
+  v61 = umax v15, v50
+  v62 = iconst.i64 128
+  v63 = icmp ult v50, v62
+  v64 = iadd v22, v24
+  v65 = select v63, v64, v10
+  v66 = umax v16, v65
+  jump block1(v25, v51, v61, v66, v52, v60, v57, v27, v50, v65)
+block9:
+  return v10, v10
+block10:
+  v67 = iadd v14, v15
+  v68 = iadd v16, v67
+  v69 = iadd v17, v68
+  v70 = iadd v18, v69
+  v71 = iadd v19, v70
+  return v12, v71
+block11: cold
+  return v43, v6
+block12: cold
+  return v30, v3
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    let code = &cf.code;
+    assert!(code.starts_with(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x55]), "rbp holds a value: {code:02x?}");
+    // Past the load of the byte (`movzx r32, byte [r]`), the start of the
+    // turn: `mov [rsp], r64` or `mov [rsp + disp8], r64`, and the reverse.
+    let turn = code.windows(2).position(|w| w == [0x0f, 0xb6]).expect("movzx");
+    let moves = |opcode: u8| {
+        code[turn..].windows(4).filter(|w| w[0] & 0xfb == 0x48 && w[1] == opcode && matches!(w[2] & 0xc7, 0x04 | 0x44) && w[3] == 0x24).count()
+    };
+    assert!(moves(0x89) <= 2, "{} spill stores: {code:02x?}", moves(0x89));
+    assert!(moves(0x8b) <= 6, "{} reloads: {code:02x?}", moves(0x8b));
 }

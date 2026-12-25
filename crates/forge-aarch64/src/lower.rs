@@ -25,6 +25,8 @@ use crate::regs::*;
 
 mod crc;
 mod ops;
+mod strided;
+mod triple;
 mod vec;
 
 /// A machine block produced by lowering.
@@ -661,9 +663,65 @@ impl<'a> Lower<'a> {
             pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class, &c.call_infos);
             compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
             sink_edge_increments(c);
+            self.widen_final_copy(entry);
         }
         self.plan_emission(entry);
         Ok(())
+    }
+
+    /// A complete, bounded 32-byte copy that ends a single-block leaf:
+    /// LDP X; LDP X; STP X; STP X -> LDP Q; STP Q. All loads still precede
+    /// stores, and exact argument metadata proves the whole widened access
+    /// dereferenceable and the two ranges nonoverlapping. Volatile/atomic
+    /// accesses are fenced in machine code and cannot match this sequence.
+    fn widen_final_copy(&mut self, entry: Block) {
+        if self.c.mblocks.len() != 1 || self.c.insts.len() < 5 || self.f.noalias_args.len() < 2 {
+            return;
+        }
+        let at = self.c.insts.len() - 5;
+        let [
+            MInst::LoadPair { op: LoadOp::X64, rd1: a, rd2: b, mem: src },
+            MInst::LoadPair { op: LoadOp::X64, rd1: c, rd2: d, mem: src2 },
+            MInst::StorePair { op: StoreOp::X64, rt1: sa, rt2: sb, mem: dst },
+            MInst::StorePair { op: StoreOp::X64, rt1: sc, rt2: sd, mem: dst2 },
+            MInst::Ret { .. },
+        ] = self.c.insts[at..] else { return };
+        if [a, b, c, d] != [sa, sb, sc, sd]
+            || !next_to(src, src2, 16) || !next_to(dst, dst2, 16)
+        {
+            return;
+        }
+        let f = self.f;
+        let mut arg = |mem| {
+            let AMode::RegOff { rn, off } = mem else { return None };
+            if off < 0 || off % 16 != 0 || off >= 1024 {
+                return None;
+            }
+            f.deref_args.iter().copied().find_map(|(i, bytes)| {
+                if i as usize >= f.block_params(entry).len()
+                    || u32::try_from(off + 32).ok()? > bytes || !f.noalias_args.contains(&i)
+                {
+                    return None;
+                }
+                let v = f.block_params(entry)[i as usize];
+                (self.vreg(v) == rn).then_some(i)
+            })
+        };
+        if !matches!((arg(src), arg(dst)), (Some(a), Some(b)) if a != b) {
+            return;
+        }
+        let q0 = self.new_vreg(RegClass::Vector);
+        let q1 = self.new_vreg(RegClass::Vector);
+        let c = &mut self.c;
+        c.insts[at] = MInst::LoadPair { op: LoadOp::Q128, rd1: q0, rd2: q1, mem: src };
+        c.insts[at + 2] = MInst::StorePair { op: StoreOp::Q128, rt1: q0, rt2: q1, mem: dst };
+        c.insts.remove(at + 3);
+        c.insts.remove(at + 1);
+        if !c.inst_locs.is_empty() {
+            c.inst_locs.remove(at + 3);
+            c.inst_locs.remove(at + 1);
+        }
+        c.mblocks[0].end -= 2;
     }
 
     /// Emission order: the function's preferred block order when it has one
@@ -1584,11 +1642,7 @@ impl<'a> Lower<'a> {
             }
             let c = self.iconst(v).unwrap();
             let r = self.new_int();
-            let k = r.as_vreg().unwrap().0 as usize;
-            if self.c.fresh_const.len() <= k {
-                self.c.fresh_const.resize(k + 1, false);
-            }
-            self.c.fresh_const[k] = true;
+            self.mark_fresh(r);
             self.emit(MInst::LoadConst { sz: size_of(ty), rd: r, value: c });
             return r;
         }
@@ -1770,9 +1824,10 @@ impl<'a> Lower<'a> {
                 // umov / fmov w, s / reductions zero the upper bits.
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
                 InstData::VBitmask { .. } => true,
+                // Even an all-ones i32 mask writes a W register unless
+                // lower_logic proves the input already fits.
                 InstData::Binary { op: BinaryOp::Band, args } => {
-                    (ty == Type::I32 && self.iconst(args[0]) != Some(0xffff_ffff) && self.iconst(args[1]) != Some(0xffff_ffff))
-                        || (ty.bits() < 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some()))
+                    ty == Type::I32 || (ty.bits() < 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some()))
                 }
                 // A logical shift right by a constant is `ubfx w` (`lsr w`),
                 // by a register `lsr w` for 32 bits.
@@ -2613,6 +2668,8 @@ impl<'a> Lower<'a> {
                 locs[..k].fill(first);
             }
         }
+        let triple = triple::recognize(f, self.c, b);
+        let mut strided = strided::recognize(f, self.c, b);
         for (k, &inst) in insts.iter().enumerate().rev() {
             let is_term = k + 1 == insts.len();
             if !is_term {
@@ -2636,6 +2693,10 @@ impl<'a> Lower<'a> {
             }
             if is_term {
                 block_args = self.lower_terminator(inst)?;
+            } else if let Some(t) = &triple && t.anchor == inst {
+                self.lower_vec_triple(t);
+            } else if strided.last().is_some_and(|p| p.anchor == inst) {
+                self.lower_strided(strided.pop().unwrap());
             } else {
                 self.lower_inst(inst)?;
             }
@@ -5207,7 +5268,7 @@ fn fold_bit_test(c: &mut LowerCtx, uses: &mut [u32], defs: &[u32], edge: &[bool]
     }
 }
 
-/// A constant rematerialized at each use (see `is_cheap_const`) that
+/// A constant rematerialized at each use (see `mark_fresh`) that
 /// another such constant of the same block already holds, a few
 /// instructions before and with no call in between, is that register:
 /// `mov w9, #1; strb w9, [x0, #8]; mov w9, #1; strb w9, [x0, #9]` sets
@@ -5628,7 +5689,7 @@ fn pair_accesses(
                 continue;
             }
             match insts[i] {
-                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::F32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
+                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::S32 | LoadOp::F32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
                     let size = 1i64 << op.log2();
                     // The stores passed on the way down.
                     let mut stores: SmallVec<[(AMode, i64); 4]> = SmallVec::new();
@@ -6140,6 +6201,33 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
 #[cfg(test)]
 mod extract_tests {
     use super::*;
+
+    #[test]
+    fn narrow_mask_after_a_shift_needs_only_one_instruction() {
+        let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
+        for bits in [8, 16, 32] {
+            // A zero shift of a truncation still needs the mask. A load or
+            // a nonzero shift already clears the high bits by itself.
+            for (source, count) in [("trunc", 0), ("trunc", bits), ("load", 0), ("trunc", 1)] {
+                let src = format!(
+                    "func @f(i64) -> i64 export {{
+block0(a: i64):
+  x = {source}.i{bits} a
+  k = iconst.i{bits} {count}
+  s = ushr x, k
+  m = iconst.i{bits} -1
+  w = band s, m
+  u = uext.i64 w
+  return u
+}}"
+                );
+                let m = forge_ir::parse::parse_module(&src).unwrap();
+                let (_, f) = m.defined_funcs().next().unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap().code;
+                assert_eq!(code.len(), 8, "expected one instruction and ret: {src}\n{code:02x?}");
+            }
+        }
+    }
 
     #[test]
     fn combines_high_word_and_preserves_signed_word_extension() {

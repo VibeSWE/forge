@@ -28,6 +28,9 @@ struct Evex {
     vbmi: bool,
     vnni: bool,
     gfni: bool,
+    vpopcntdq: bool,
+    bf16: bool,
+    cd: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -42,6 +45,9 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         vbmi: f && has_x86_feature(fx, "avx512vbmi"),
         vnni: f && has_x86_feature(fx, "avx512vnni"),
         gfni: f && has_x86_feature(fx, "gfni"),
+        vpopcntdq: f && has_x86_feature(fx, "avx512vpopcntdq"),
+        bf16: f && has_x86_feature(fx, "avx512bf16"),
+        cd: f && (has_x86_feature(fx, "avx512cd") || x86_cd_cli(fx.tcx.sess)),
     }
 }
 
@@ -57,6 +63,9 @@ impl Evex {
             && (!req.avx512vnni() || self.vnni)
             && (!req.gfni() || self.gfni)
             && !req.avxvnni()
+            && (!req.avx512vpopcntdq() || self.vpopcntdq)
+            && (!req.avx512bf16() || self.bf16)
+            && (!req.avx512cd() || self.cd)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -167,6 +176,23 @@ pub(super) fn codegen_vpclmulqdq_512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, im
     let Some(name) = evex(fx).pseudo("vpclmulqdq", 512, Some(imm & 0x11)) else { return false };
     let (a, b) = (load_vec(fx, x, 512), load_vec(fx, y, 512));
     let r = fx.lib_call(&name, &[Type::V512; 2], &[Type::V512], &[a, b])[0];
+    write_vec(fx, ret, r);
+    true
+}
+
+/// Unmasked zmm BF16 dot product. Keep the existing model for narrower
+/// forms, and for functions without BF16 or with `FORGE_NO_V512=1`.
+pub(super) fn codegen_dpbf16_native<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let Some(name) = evex(fx).pseudo("vdpbf16ps", 512, None) else { return false };
+    let [acc, a, b] = [0, 1, 2].map(|i| {
+        let v = codegen_operand(fx, &args[i].node);
+        load_v512(fx, v)
+    });
+    let r = fx.lib_call(&name, &[Type::V512; 3], &[Type::V512], &[acc, a, b])[0];
     write_vec(fx, ret, r);
     true
 }
@@ -1406,6 +1432,17 @@ pub(super) fn codegen_x86_avx512_exact<'tcx>(
         return true;
     }
     if is_compress_store(rest) {
+        if rest == "avx512.mask.compress.store.d.512"
+            && let Some(name) = evex(fx).pseudo("compressstore_epi32", 512, None)
+        {
+            let dst = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let v = codegen_operand(fx, &args[1].node);
+            let v = load_v512(fx, v);
+            let k = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            let kt = fx.bcx.ty(k);
+            fx.lib_call(&name, &[Type::PTR, kt, Type::V512], &[], &[dst, k, v]);
+            return true;
+        }
         codegen_compress_store(fx, args);
         return true;
     }
@@ -1995,7 +2032,9 @@ fn same_operand<'tcx>(a: &Operand<'tcx>, b: &Operand<'tcx>) -> bool {
 /// `simd_select_bitmask` (`vpblendm*`), `simd_masked_load` and
 /// `simd_masked_store` (fault-suppressing masked `vmovdqu*`: a lane the
 /// mask clears is neither read nor written, so it cannot fault), and
-/// rotates (`simd_funnel_*` of a value with itself, `vprolv*`/`vprorv*`).
+/// rotates (`simd_funnel_*` of a value with itself, `vprolv*`/`vprorv*`),
+/// packed dword/qword `simd_ctpop` (`vpopcntd`/`vpopcntq`), and packed
+/// dword/qword `simd_ctlz` (`vplzcntd`/`vplzcntq`).
 /// Returns false, having emitted nothing, when the function lacks a
 /// feature or the operands do not fit.
 pub(super) fn try_evex_generic<'tcx>(
@@ -2004,7 +2043,10 @@ pub(super) fn try_evex_generic<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    if !matches!(n, "simd_select_bitmask" | "simd_masked_load" | "simd_masked_store" | "simd_funnel_shl" | "simd_funnel_shr") {
+    if !matches!(
+        n,
+        "simd_select_bitmask" | "simd_masked_load" | "simd_masked_store" | "simd_funnel_shl" | "simd_funnel_shr" | "simd_ctpop" | "simd_ctlz"
+    ) {
         return false;
     }
     let e = evex(fx);
@@ -2020,6 +2062,30 @@ pub(super) fn try_evex_generic<'tcx>(
         _ => "q",
     };
     match n {
+        "simd_ctpop" | "simd_ctlz" => {
+            let vt = arg_ty(fx, 0);
+            let Some(bits) = vec_bits(fx, vt) else { return false };
+            let (count, lane) = vt.simd_size_and_type(fx.tcx);
+            let w = lane_bits(fx, vt);
+            if ret.layout().ty != vt || !lane.is_integral() || !matches!(w, 32 | 64) || count * u64::from(w) != u64::from(bits) {
+                return false;
+            }
+            let r = if n == "simd_ctpop" {
+                let Some(name) = e.pseudo(if w == 32 { "vpopcntd" } else { "vpopcntq" }, bits, None) else { return false };
+                let x = op(fx, 0);
+                let v = load_vec(fx, x, bits);
+                // Every lane is active: no merge operand is read and no k register is needed.
+                let k = fx.bcx.iconst(Type::I16, (1i64 << count) - 1);
+                fx.lib_call(&name, &[vty(bits), vty(bits), Type::I16], &[vty(bits)], &[v, v, k])[0]
+            } else {
+                let Some(name) = e.pseudo(if w == 32 { "vplzcntd" } else { "vplzcntq" }, bits, None) else { return false };
+                let x = op(fx, 0);
+                let v = load_vec(fx, x, bits);
+                fx.lib_call(&name, &[vty(bits)], &[vty(bits)], &[v])[0]
+            };
+            write_vec(fx, ret, r);
+            true
+        }
         "simd_select_bitmask" => {
             let vt = arg_ty(fx, 1);
             let Some(bits) = vec_bits(fx, vt) else { return false };
@@ -2134,10 +2200,12 @@ pub(super) fn try_evex_generic<'tcx>(
 /// - anything else on 32- or 64-bit lanes (or byte pairs): one `vpermi2d`,
 ///   `vpermi2q` or (AVX512BW) `vpermi2w` with a constant index;
 /// - bytes within their 128-bit block (AVX512BW): `vpshufb`, twice when
-///   both vectors contribute.
+///   both vectors contribute;
+/// - otherwise, two full byte tables crossing blocks (AVX512VBMI):
+///   `vpermi2b`.
 ///
 /// Returns false, having emitted nothing, for anything else, which then
-/// takes the chunked lowering (bytes across blocks, without AVX512VBMI).
+/// takes the chunked lowering.
 pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
     let e = evex(fx);
     if !e.f {
@@ -2249,6 +2317,34 @@ pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[
             write_vec(fx, ret, r);
             return true;
         }
+        // Keep the existing one-instruction VPSHUFB for in-lane layouts. For
+        // cross-lane byte shuffles from one table and zero, use a non-destructive
+        // VPERMB with destination zero masking instead of a two-table permute
+        // and recurring zero-table setup.
+        let bytes_cross_lanes = bidx.iter().enumerate().any(|(i, &b)| b < 64 && b / 16 != i as u64 / 16);
+        if lb == 1 && b_zero && bytes_cross_lanes
+            && in_ty.simd_size_and_type(fx.tcx).0 == 64
+            && ret_ty.simd_size_and_type(fx.tcx).0 == 64
+            && let Some(name) = e.pseudo("vpermb_zero", 512, None)
+        {
+            let mut control = [0u8; 64];
+            let mut mask = 0u64;
+            for (i, &b) in bidx.iter().enumerate() {
+                if b < 64 {
+                    control[i] = b as u8;
+                    mask |= 1 << i;
+                }
+            }
+            if mask != u64::MAX {
+                let x = codegen_operand(fx, &args[0].node);
+                let data = load_v512(fx, x);
+                let indices = vconst512_bytes(fx, control);
+                let k = fx.bcx.iconst(Type::I64, mask as i64);
+                let r = fx.lib_call(&name, &[Type::V512, Type::V512, Type::I64], &[Type::V512], &[data, indices, k])[0];
+                write_vec(fx, ret, r);
+                return true;
+            }
+        }
         // Bytes within their 128-bit block: `vpshufb` (a control byte with
         // its top bit set gives zero).
         let in_block = bidx.iter().enumerate().all(|(i, &b)| (b % 64) / 16 == i as u64 / 16);
@@ -2280,6 +2376,26 @@ pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[
                 });
             }
             write_vec(fx, ret, acc.expect("a source"));
+            return true;
+        }
+        // Two live byte sources crossing 128-bit blocks. Keep the cheaper
+        // element-width and in-lane shuffles above; these don't need VBMI.
+        if e.vbmi
+            && lb == 1
+            && !b_zero
+            && !one_source
+            && in_ty.simd_size_and_type(fx.tcx).0 == 64
+            && ret_ty.simd_size_and_type(fx.tcx).0 == 64
+        {
+            let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+            let (a, b) = (load_v512(fx, x), load_v512(fx, y));
+            let mut ib = [0u8; 64];
+            for (byte, i) in ib.iter_mut().zip(bidx) {
+                *byte = i as u8;
+            }
+            let index = vconst512_bytes(fx, ib);
+            let r = fx.lib_call("__forge_x86_vpermi2b_512", &[Type::V512; 3], &[Type::V512], &[a, index, b])[0];
+            write_vec(fx, ret, r);
             return true;
         }
         return false;

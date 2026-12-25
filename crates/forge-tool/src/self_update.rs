@@ -4,7 +4,7 @@
 //! ```text
 //! forge self-update                    # latest stable release
 //! forge self-update --version v0.1.0   # that release
-//! forge self-update --nightly          # the rolling `nightly` pre-release
+//! forge self-update --nightly          # latest nightly pre-release
 //! forge self-update --check            # what is installed and what is available
 //! ```
 //!
@@ -30,7 +30,7 @@ use crate::{private_tmp, sha256, sshsig, store};
 
 /// The repository releases come from (`FORGE_REPO` overrides it).
 pub const DEFAULT_REPO: &str = "0xtlt/forge";
-/// The rolling pre-release tag.
+/// The nightly channel name and legacy pre-release tag.
 pub const NIGHTLY: &str = "nightly";
 /// The primary stable rustc toolchain Forge ships a prebuilt backend for.
 pub const STABLE_TOOLCHAIN: &str = STABLE_TOOLCHAINS[0];
@@ -254,7 +254,7 @@ pub(crate) fn installed_bin_name(home: &Path) -> String {
 /// What this binary is: set by the release workflows at build time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildInfo {
-    /// The release tag (`v0.1.0`, `nightly`), or `v<crate version>` for a local build.
+    /// The release tag (`v0.1.0`, `nightly-YYYY-MM-DD`), or `v<crate version>` for a local build.
     pub version: String,
     pub git_sha: Option<String>,
     /// `stable`, `nightly`, `nix`, or `dev` for a local build.
@@ -311,6 +311,16 @@ pub enum Request {
     Tag(String),
 }
 
+impl Request {
+    pub(crate) fn resolve(&self, repo: &str) -> Result<String, String> {
+        match self {
+            Request::Latest => latest_tag(repo),
+            Request::Nightly => latest_nightly(repo, &fetch),
+            Request::Tag(tag) => Ok(tag.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
     pub request: Request,
@@ -321,7 +331,7 @@ pub struct Options {
 const USAGE: &str = "usage: forge self-update [--version vX.Y.Z | --nightly] [--check] [--force]\n\
     \x20 (no flag)        the latest stable release\n\
     \x20 --version TAG    that release (`0.1.0` means `v0.1.0`; `nightly` is --nightly)\n\
-    \x20 --nightly        the rolling nightly pre-release\n\
+    \x20 --nightly        the latest nightly pre-release\n\
     \x20 --check          print the installed and available versions, change nothing\n\
     \x20 --force          reinstall even if it is the installed version\n\
     environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge), FORGE_OFFLINE=1 (disable network)";
@@ -390,7 +400,7 @@ pub fn download_url(repo: &str, tag: &str, file: &str) -> String {
 pub fn tag_from_latest_url(url: &str) -> Option<String> {
     let tag = url.trim().split("/releases/tag/").nth(1)?.split(['?', '#', '/']).next()?;
     match normalize_tag(tag).ok()? {
-        Request::Tag(t) => Some(t),
+        Request::Tag(t) if nightly_date(&t).is_none() => Some(t),
         _ => None,
     }
 }
@@ -442,6 +452,7 @@ pub fn up_to_date(current: &BuildInfo, request: &Request, tag: &str, remote_sha:
             current.channel == NIGHTLY
                 && matches!((current.git_sha.as_deref(), remote_sha), (Some(a), Some(b)) if a == b)
         }
+        Request::Tag(_) if nightly_date(tag).is_some() => current.channel == NIGHTLY && current.version == tag,
         _ => current.channel == "stable" && current.version == tag,
     }
 }
@@ -504,6 +515,58 @@ fn latest_tag(repo: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{repo} has no stable release yet (try --nightly)"))
 }
 
+/// The legacy tag sorts before every dated nightly. Keep the accepted syntax
+/// narrow: setup exempts these tags from the stable signature requirement.
+fn nightly_date(tag: &str) -> Option<&str> {
+    if tag == NIGHTLY {
+        return Some("");
+    }
+    let rest = tag.strip_prefix("nightly-")?;
+    let (date, suffix) = rest.split_at_checked(10)?;
+    if !suffix.is_empty() {
+        let suffix = suffix.strip_prefix('-')?;
+        if !suffix.as_bytes().first()?.is_ascii_alphanumeric()
+            || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+        {
+            return None;
+        }
+    }
+    if !date.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) {
+        return None;
+    }
+    let month = date[5..7].parse::<u8>().ok()?;
+    let day = date[8..].parse::<u8>().ok()?;
+    ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some(date)
+}
+
+/// A short SHA is not chronological. Rank by UTC date, then publication
+/// time and release ID for multiple builds on the same day.
+fn latest_nightly(repo: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {
+    let mut best = None;
+    for page in 1.. {
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
+        let data = fetch(&url).map_err(|e| {
+            format!("{e}. If GitHub rate-limited the request, pin a build with --version nightly-YYYY-MM-DD")
+        })?;
+        let releases: Vec<serde_json::Value> = serde_json::from_slice(&data).map_err(|e| format!("invalid release list for {repo}: {e}"))?;
+        for release in &releases {
+            if release["draft"] != false || release["prerelease"] != true {
+                continue;
+            }
+            let Some(tag) = release["tag_name"].as_str() else { continue };
+            let Some(date) = nightly_date(tag) else { continue };
+            let published = release["published_at"].as_str().unwrap_or_default();
+            let id = release["id"].as_u64().unwrap_or_default();
+            let candidate = (date.to_owned(), published.to_owned(), id, tag.to_owned());
+            best = best.max(Some(candidate));
+        }
+        if releases.len() < 100 {
+            break;
+        }
+    }
+    best.map(|(_, _, _, tag)| tag).ok_or_else(|| format!("{repo} has no nightly pre-release yet"))
+}
+
 fn manifest_sha(json: &str) -> Option<String> {
     Json::parse(json)?.str("git_sha").map(String::from)
 }
@@ -558,11 +621,7 @@ fn run(opts: &Options) -> Result<(), String> {
     if !RELEASE_TARGETS.contains(&target) {
         return Err(format!("no prebuilt release for {target}: build Forge from source (see README.md)"));
     }
-    let tag = match &opts.request {
-        Request::Latest => latest_tag(&repo)?,
-        Request::Nightly => NIGHTLY.to_string(),
-        Request::Tag(t) => t.clone(),
-    };
+    let tag = opts.request.resolve(&repo)?;
     let remote_sha = match opts.request {
         Request::Nightly => {
             let json = curl(&[&download_url(&repo, &tag, "manifest.json")])?;
@@ -576,7 +635,16 @@ fn run(opts: &Options) -> Result<(), String> {
         println!("installed  {}", current.headline());
         let short = remote_sha.as_deref().map(|s| format!(" ({})", s.chars().take(12).collect::<String>())).unwrap_or_default();
         println!("available  {tag}{short} for {target}");
-        println!("{}", if fresh { "up to date".into() } else { format!("update available: {cmd_name} self-update") });
+        if fresh {
+            println!("up to date");
+        } else {
+            let args = match &opts.request {
+                Request::Latest => String::new(),
+                Request::Nightly => " --nightly".into(),
+                Request::Tag(tag) => format!(" --version {tag}"),
+            };
+            println!("update available: {cmd_name} self-update{args}");
+        }
         return Ok(());
     }
     if fresh && !opts.force {
@@ -773,11 +841,9 @@ pub(crate) enum Trust {
 }
 
 impl Trust {
-    /// What `forge setup` requires of the release `tag`: every release but
-    /// the rolling `nightly`, which is not signed (SECURITY.md), is signed
-    /// with a key of `keys/allowed_signers`.
+    /// Only nightly releases are unsigned (SECURITY.md).
     pub(crate) fn for_tag(tag: &str) -> Trust {
-        if tag == NIGHTLY { Trust::ChecksumOnly } else { Trust::Signed(sshsig::parse_allowed_signers(ALLOWED_SIGNERS)) }
+        if nightly_date(tag).is_some() { Trust::ChecksumOnly } else { Trust::Signed(sshsig::parse_allowed_signers(ALLOWED_SIGNERS)) }
     }
 }
 
@@ -843,12 +909,12 @@ fn bundled_plugins(unpacked: &Path) -> Result<Vec<PathBuf>, String> {
 /// The release whose backend `forge setup` downloads: the one `requested`
 /// (`--version`), or the one this forge was built from. Err: why there is
 /// none.
-pub(crate) fn setup_release(build: &BuildInfo, requested: Option<&Request>) -> Result<String, String> {
+pub(crate) fn setup_release(build: &BuildInfo, requested: Option<&Request>) -> Result<Request, String> {
     match (requested, build.channel.as_str()) {
-        (Some(Request::Tag(tag)), _) => Ok(tag.clone()),
-        (Some(Request::Nightly), _) | (None, NIGHTLY) => Ok(NIGHTLY.into()),
         (Some(Request::Latest), _) => Err("--version must name a release (vX.Y.Z or nightly)".into()),
-        (None, "stable") => Ok(build.version.clone()),
+        (Some(request), _) => Ok(request.clone()),
+        // An implicit download must match the installed binary, even after a newer nightly ships.
+        (None, "stable" | NIGHTLY) => Ok(Request::Tag(build.version.clone())),
         (None, "nix") => Err("this forge is managed by Nix, which provides its backend (FORGE_BACKEND)".into()),
         (None, _) => Err(format!("this forge ({}) was built from source, so no release is known to match it", build.version)),
     }
@@ -1199,18 +1265,75 @@ mod tests {
     }
 
     #[test]
+    fn nightly_tags_and_pins() {
+        assert_eq!(nightly_date("nightly"), Some(""));
+        for tag in ["nightly-2026-12-09", "nightly-2026-12-09-f0123abc", "nightly-2026-12-09-f0123abc-2"] {
+            assert_eq!(nightly_date(tag), Some("2026-12-09"));
+            assert_eq!(normalize_tag(tag), Ok(Request::Tag(tag.into())));
+        }
+        for bad in [
+            "nightly-", "nightly-preview", "nightly-2026-1-02", "nightly-2026-13-01", "nightly-2026-01-00",
+            "nightly-2026-01-02-", "nightly-2026-01-02-/foo", "nightly-2026-01-02x", "nightly-2026-01-0é",
+        ] {
+            assert_eq!(nightly_date(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn nightly_resolution_ignores_drafts_and_prefers_dated_prereleases() {
+        let mut releases = serde_json::json!([
+            {"tag_name":"nightly-2026-12-31","draft":true,"prerelease":true},
+            {"tag_name":"nightly-2026-12-30","draft":false,"prerelease":false},
+            {"tag_name":"v3.0.0-rc1","draft":false,"prerelease":true},
+            {"tag_name":"nightly-broken","draft":false,"prerelease":true}
+        ]);
+        let resolve = |list: &serde_json::Value| latest_nightly("o/r", &|_| Ok(list.to_string().into_bytes()));
+        assert!(resolve(&releases).unwrap_err().contains("no nightly"));
+        releases.as_array_mut().unwrap().push(serde_json::json!({"tag_name":"nightly","draft":false,"prerelease":true}));
+        assert_eq!(resolve(&releases).unwrap(), NIGHTLY);
+        releases.as_array_mut().unwrap().push(serde_json::json!({"tag_name":"nightly-2026-12-09","draft":false,"prerelease":true}));
+        assert_eq!(resolve(&releases).unwrap(), "nightly-2026-12-09");
+        assert!(latest_nightly("o/r", &|_| Ok(b"invalid".to_vec())).is_err());
+        let err = latest_nightly("o/r", &|_| Err("rate limited".into())).unwrap_err();
+        assert!(err.contains("rate limited") && err.contains("--version nightly-YYYY-MM-DD"), "{err}");
+    }
+
+    #[test]
+    fn nightly_resolution_orders_by_date_then_publication_across_pages() {
+        let release = |tag, time, id| serde_json::json!({
+            "tag_name": tag, "published_at": time, "id": id, "draft": false, "prerelease": true
+        });
+        let mut first = vec![release("nightly", "2026-12-31T12:00:00Z", 5); 100];
+        first[0] = release("nightly-2026-12-10-ffff", "2026-12-10T01:00:00Z", 2);
+        first[1] = release("nightly-2026-12-09", "2026-12-11T00:00:00Z", 4);
+        let second = [
+            release("nightly-2026-12-10-aaaa", "2026-12-10T02:00:00Z", 3),
+            release("nightly-2026-12-10-bbbb", "2026-12-10T02:00:00Z", 1),
+        ];
+        let tag = latest_nightly("owner/repo", &|url| match url {
+            "https://api.github.com/repos/owner/repo/releases?per_page=100&page=1" => Ok(serde_json::to_vec(&first).unwrap()),
+            "https://api.github.com/repos/owner/repo/releases?per_page=100&page=2" => Ok(serde_json::to_vec(&second).unwrap()),
+            _ => panic!("unexpected URL {url}"),
+        }).unwrap();
+        assert_eq!(tag, "nightly-2026-12-10-aaaa");
+    }
+
+    #[test]
     fn setup_downloads_the_release_of_this_forge() {
         let build = |version: &str, channel: &str| BuildInfo { version: version.into(), git_sha: Some("abc".into()), channel: channel.into(), toolchain: None };
-        assert_eq!(setup_release(&build("v0.2.1", "stable"), None), Ok("v0.2.1".into()));
-        assert_eq!(setup_release(&build(NIGHTLY, NIGHTLY), None), Ok(NIGHTLY.into()));
+        assert_eq!(setup_release(&build("v0.2.1", "stable"), None), Ok(Request::Tag("v0.2.1".into())));
+        assert_eq!(setup_release(&build(NIGHTLY, NIGHTLY), None), Ok(Request::Tag(NIGHTLY.into())));
         // Asked for.
-        assert_eq!(setup_release(&build("v0.2.1", "dev"), Some(&Request::Tag("v0.2.0".into()))), Ok("v0.2.0".into()));
-        assert_eq!(setup_release(&build("v0.2.1", "stable"), Some(&Request::Nightly)), Ok(NIGHTLY.into()));
+        assert_eq!(setup_release(&build("v0.2.1", "dev"), Some(&Request::Tag("v0.2.0".into()))), Ok(Request::Tag("v0.2.0".into())));
+        assert_eq!(setup_release(&build("v0.2.1", "stable"), Some(&Request::Nightly)), Ok(Request::Nightly));
         assert!(setup_release(&build("v0.2.1", "stable"), Some(&Request::Latest)).is_err());
         // None is known to match.
         assert!(setup_release(&build("v0.2.1", "dev"), None).unwrap_err().contains("built from source"));
         assert!(setup_release(&build("v0.2.1", "nix"), None).unwrap_err().contains("Nix"));
-        // Every release is signed, but the rolling nightly.
+        let tag = "nightly-2026-12-19-abc123";
+        assert_eq!(setup_release(&build(tag, NIGHTLY), None), Ok(Request::Tag(tag.into())));
+        assert!(matches!(Trust::for_tag(tag), Trust::ChecksumOnly));
+        assert!(matches!(Trust::for_tag("nightly-preview"), Trust::Signed(_)));
         assert!(matches!(Trust::for_tag("v0.2.1"), Trust::Signed(keys) if keys.len() == 1));
         assert!(matches!(Trust::for_tag(NIGHTLY), Trust::ChecksumOnly));
     }
@@ -1413,6 +1536,7 @@ mod tests {
         // No release: GitHub stays on /releases.
         assert_eq!(tag_from_latest_url("https://github.com/o/r/releases"), None);
         assert_eq!(tag_from_latest_url("https://github.com/o/r/releases/tag/nightly"), None);
+        assert_eq!(tag_from_latest_url("https://github.com/o/r/releases/tag/nightly-2026-12-19"), None);
     }
 
     #[test]
@@ -1440,7 +1564,7 @@ mod tests {
         assert_eq!(toolchain_channel(toml).as_deref(), Some("nightly-2026-11-13"));
         assert_eq!(toolchain_channel("[toolchain]\n"), None);
         let info = BuildInfo::current();
-        assert!(info.version.starts_with('v') || info.version == NIGHTLY);
+        assert!(info.version.starts_with('v') || nightly_date(&info.version).is_some());
         assert!(info.toolchain.is_some());
         let desc = info.describe();
         assert!(desc.starts_with("forge "));
@@ -1466,6 +1590,11 @@ mod tests {
         assert!(up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("abc")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("def")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, None));
+        cur.version = "nightly-2026-12-18".into();
+        assert!(up_to_date(&cur, &Request::Nightly, "nightly-2026-12-19", Some("abc")));
+        let pin = Request::Tag(cur.version.clone());
+        assert!(up_to_date(&cur, &pin, &cur.version, None));
+        assert!(!up_to_date(&cur, &pin, "nightly-2026-12-19", None));
     }
 
     #[test]

@@ -449,10 +449,13 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
             spec.kind,
             forge_ir::x86_intrinsic::X86IntrinsicKind::AvxBroadcastMem
                 | forge_ir::x86_intrinsic::X86IntrinsicKind::AvxMaskLoad
+                | forge_ir::x86_intrinsic::X86IntrinsicKind::Avx2Gather
                 | forge_ir::x86_intrinsic::X86IntrinsicKind::EvexMaskLoad
         )
     {
-        let ptrs = all & 0b1;
+        // A gather's pointer follows its passthrough vector.
+        let gather = spec.kind == forge_ir::x86_intrinsic::X86IntrinsicKind::Avx2Gather;
+        let ptrs = all & if gather { 0b10 } else { 0b1 };
         return Some(Summary { no_write: true, ret_fresh: false, nocapture: ptrs, readonly: ptrs, null_tested: 0 });
     }
     let n = d.name.as_str();

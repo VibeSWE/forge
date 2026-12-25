@@ -3,15 +3,20 @@
 //! or `pmuldq`, with none of the masks, shifts and extensions that only
 //! prepare the high halves these instructions do not read.
 
-use forge_codegen::{CodegenContext, TargetIsa, Triple};
+use forge_codegen::{CodegenContext, CompiledFunction, TargetIsa, Triple};
 use forge_x86_64::X64Isa;
 
 const MASK: &str = "0xffffffff, 0xffffffff";
 const RET: u8 = 0xc3;
 
-/// The code of `body` (computing `r` from `a` and `b`) as a System V
-/// function of two vectors of type `ty` returning one, with `features`.
+/// The code of `body` (see [`compile_function`]).
 fn compile(ty: &str, features: &str, body: &str) -> Vec<u8> {
+    compile_function(ty, features, body).code
+}
+
+/// `body` (computing `r` from `a` and `b`) as a System V function of two
+/// vectors of type `ty` returning one, with `features`.
+fn compile_function(ty: &str, features: &str, body: &str) -> CompiledFunction {
     let attrs = if features.is_empty() { String::new() } else { format!(" target_features \"{features}\"") };
     let ir = format!(
         "decl @__forge_x86_vpmovsxdq_256(v128) -> v256 import\n\
@@ -21,13 +26,13 @@ fn compile(ty: &str, features: &str, body: &str) -> Vec<u8> {
     forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("IR verify failed: {e}\n{ir}"));
     let (_, f) = m.defined_funcs().next().unwrap();
     let isa = X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-    isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}")).code
+    isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
 }
 
-/// `code` up to its `ret`, without the padding and literal pool after it.
+/// `code` up to its `ret`, which ends it.
 #[track_caller]
 fn body(code: &[u8], len: usize) -> &[u8] {
-    assert!(code.len() > len && code[len] == RET, "expected {len} bytes and `ret`, got {code:02x?}");
+    assert!(code.len() == len + 1 && code[len] == RET, "expected {len} bytes and `ret`, got {code:02x?}");
     &code[..len]
 }
 
@@ -70,46 +75,33 @@ fn mul_epi32_encodes_as_pmuldq_alone() {
 
 #[test]
 fn constant_and_shifted_operands_multiply_without_scalar_code() {
-    // A constant with clear high halves is read straight from the naturally aligned
-    // 16-byte literal pool (`.rodata.cst16`): one `pmuludq xmm0, [rip + pool]`, no scratch register.
-    let code = compile("v128", "", &format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x9e3779b1\n  r = vimul.i64x2 x, k"));
-    let at = code.iter().position(|&b| b == RET).unwrap();
-    assert_eq!(code[..4], [0x66, 0x0f, 0xf4, 0x05], "{code:02x?}");
-    assert_eq!(at, 8, "{code:02x?}");
-    // The legacy-SSE memory operand must be 16-byte aligned and hold the constant in both lanes.
-    let disp = i32::from_le_bytes([code[4], code[5], code[6], code[7]]);
-    let pool = usize::try_from(8 + i64::from(disp)).unwrap();
-    assert_eq!(pool % 16, 0, "{code:02x?}");
-    let lane = 0x9e3779b1u64.to_le_bytes();
-    assert_eq!(code[pool..pool + 8], lane, "{code:02x?}");
-    assert_eq!(code[pool + 8..pool + 16], lane, "{code:02x?}");
+    // A constant with clear high halves is read straight from its aligned
+    // 16-byte constant: one `pmuludq xmm0, [rip + constant]`, no scratch register.
+    let f = compile_function("v128", "", &format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x9e3779b1\n  r = vimul.i64x2 x, k"));
+    assert_eq!(body(&f.code, 8), [0x66, 0x0f, 0xf4, 0x05, 0, 0, 0, 0]);
+    let [k] = &f.constants[..] else { panic!("{:?}", f.constants) };
+    assert_eq!((&k.bytes[..], &k.refs[..]), (&[0x9e3779b1u64.to_le_bytes(); 2].concat()[..], &[4][..]));
     // `x >> 32` is one `psrlq`.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 32, 32\n  x = vushr.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
     // psrlq xmm0, 32; pmuludq xmm0, xmm1
     assert_eq!(body(&code, 9), [0x66, 0x0f, 0x73, 0xd0, 0x20, 0x66, 0x0f, 0xf4, 0xc1]);
     // A mask of fewer bits is needed, the one of `mul_epu32` next to it is not.
     // `0xffff` in both 64-bit lanes is read from the aligned 16-byte pool by `pand`'s memory operand.
-    let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 0xffff, 0xffff\n  x = vband.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
-    let at = code.iter().position(|&b| b == RET).unwrap();
-    // pand xmm0, [rip + pool]; pmuludq xmm0, xmm1
-    assert_eq!(code[..4], [0x66, 0x0f, 0xdb, 0x05], "{code:02x?}");
-    assert_eq!(code[8..at], [0x66, 0x0f, 0xf4, 0xc1], "{code:02x?}");
-    let disp = i32::from_le_bytes([code[4], code[5], code[6], code[7]]);
-    let pool = usize::try_from(8 + i64::from(disp)).unwrap();
-    assert_eq!(pool % 16, 0, "{code:02x?}");
-    let lane = 0xffffu64.to_le_bytes();
-    assert_eq!(code[pool..pool + 8], lane, "{code:02x?}");
-    assert_eq!(code[pool + 8..pool + 16], lane, "{code:02x?}");
+    let f = compile_function("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 0xffff, 0xffff\n  x = vband.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
+    assert_eq!(body(&f.code, 12), [0x66, 0x0f, 0xdb, 0x05, 0, 0, 0, 0, 0x66, 0x0f, 0xf4, 0xc1]);
+    let [k] = &f.constants[..] else { panic!("{:?}", f.constants) };
+    assert_eq!((&k.bytes[..], &k.refs[..]), (&[0xffffu64.to_le_bytes(); 2].concat()[..], &[4][..]));
 }
 
 #[test]
 fn full_64_bit_multiply_is_not_narrowed() {
-    for (ty, features, body) in [("v128", "", "  r = vimul.i64x2 a, b"), ("v256", "avx2", "  r = vimul.i64x4 a, b")] {
+    for (ty, features, body) in [("v128", "", "  r = vimul.i64x2 a, b"), ("v256", "avx", "  r = vimul.i64x4 a, b"), ("v256", "avx2", "  r = vimul.i64x4 a, b")] {
         let code = compile(ty, features, body);
         // Every bit of the product: three `pmuludq`, `al bl + ((ah bl + al bh) << 32)`
         // (`lower_mul64`, tests/mul64_lanes.rs runs it), and no lane-by-lane `imul r64, r64`.
+        // AVX without AVX2 multiplies each 128-bit half.
         let imul = code.windows(3).filter(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]).count();
         let pmuludq = code.windows(3).filter(|w| *w == [0x66, 0x0f, 0xf4] || (w[0] == 0xc5 && w[1] & 3 == 1 && w[2] == 0xf4)).count();
-        assert_eq!((imul, pmuludq), (0, 3), "{code:02x?}");
+        assert_eq!((imul, pmuludq), (0, if features == "avx" { 6 } else { 3 }), "{ty} {features}: {code:02x?}");
     }
 }

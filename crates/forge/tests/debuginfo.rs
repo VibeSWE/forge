@@ -163,14 +163,16 @@ impl Cursor<'_> {
 
 /// The file names and the sequences of a DWARF 4 `.debug_line` section with
 /// one unit (DWARF 4, 6.2).
-fn line_program(section: &[u8]) -> (Vec<String>, Vec<Vec<Row>>) {
+/// AArch64's advances count 4-byte instructions.
+fn line_program(triple: &str, section: &[u8]) -> (Vec<String>, Vec<Vec<Row>>) {
     let mut c = Cursor(section);
     assert_eq!(c.uint(4) as usize, section.len() - 4, "one unit, its length");
     assert_eq!(c.uint(2), 4, "DWARF version");
     let header_length = c.uint(4) as usize;
     let program_at = section.len() - c.0.len() + header_length;
     let (min_inst, max_ops, default_is_stmt) = (c.u8(), c.u8(), c.u8());
-    assert_eq!((min_inst, max_ops, default_is_stmt), (1, 1, 1));
+    assert_eq!((min_inst, max_ops, default_is_stmt), (if triple.starts_with("aarch64") { 4 } else { 1 }, 1, 1));
+    let min_inst = u64::from(min_inst);
     let (line_base, line_range, opcode_base) = (c.u8() as i8, c.u8(), c.u8());
     let lengths: Vec<u8> = (1..opcode_base).map(|_| c.u8()).collect();
     assert_eq!(c.u8(), 0, "no include directories");
@@ -192,7 +194,7 @@ fn line_program(section: &[u8]) -> (Vec<String>, Vec<Vec<Row>>) {
         let op = c.u8();
         if op >= opcode_base {
             let adj = op - opcode_base;
-            r.offset += u64::from(adj / line_range);
+            r.offset += min_inst * u64::from(adj / line_range);
             r.line += i64::from(line_base) + i64::from(adj % line_range);
             rows.push(r.clone());
             r.prologue_end = false;
@@ -221,11 +223,11 @@ fn line_program(section: &[u8]) -> (Vec<String>, Vec<Vec<Row>>) {
                 rows.push(r.clone());
                 r.prologue_end = false;
             }
-            2 => r.offset += c.leb(false) as u64,
+            2 => r.offset += min_inst * c.leb(false) as u64,
             3 => r.line += c.leb(true),
             4 => r.file = c.leb(false) as u64,
             5 => r.column = c.leb(false) as u64,
-            8 => r.offset += u64::from((255 - opcode_base) / line_range),
+            8 => r.offset += min_inst * u64::from((255 - opcode_base) / line_range),
             10 => r.prologue_end = true,
             _ => panic!("opcode {op} (lengths {lengths:?})"),
         }
@@ -243,7 +245,7 @@ fn the_object_has_a_line_program_with_the_rows_of_each_function() {
             let obj = object::File::parse(&*bytes).unwrap();
             let section = |name: &str| obj.sections().find(|s| s.name().is_ok_and(|n| n == format!(".debug_{name}") || n == format!("__debug_{name}")));
             assert!(section("info").is_some() && section("abbrev").is_some() && section("str").is_some(), "{triple}");
-            let (files, sequences) = line_program(section("line").unwrap().data().unwrap());
+            let (files, sequences) = line_program(triple, section("line").unwrap().data().unwrap());
             assert_eq!(files, ["lib.rs", "other.rs"], "{triple}");
             // `leaf` is a local function: inlined at O2, its code is gone.
             let inlined = level == forge::OptLevel::O2;
@@ -339,7 +341,7 @@ fn shrink_wrapped_function_keeps_valid_debug_line_and_identical_code() {
         let bytes = forge::compile_module(with.clone(), &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let line_sec = obj.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_line" || n == "__debug_line")).unwrap();
-        let (files, sequences) = line_program(line_sec.data().unwrap());
+        let (files, sequences) = line_program(triple, line_sec.data().unwrap());
         assert_eq!(files, ["sw.rs"], "{triple}");
         assert_eq!(sequences.len(), 1, "{triple}");
         assert!(sequences[0].is_sorted_by_key(|r| r.offset), "{triple}");
@@ -536,15 +538,15 @@ block0(v0: i64, v1: i64):
         let bytes = forge::compile_module(m.clone(), &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let line_sec = obj.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_line" || n == "__debug_line")).unwrap();
-        let (_, sequences) = line_program(line_sec.data().unwrap());
+        let (_, sequences) = line_program(triple, line_sec.data().unwrap());
         assert_eq!(sequences.len(), 1, "{triple}");
         let rows = &sequences[0];
         assert!(rows.len() >= 3, "{triple}: {rows:#?}");
         assert_eq!((rows[0].offset, rows[0].line, rows[0].prologue_end), (0, 1, false), "{triple}: {rows:#?}");
         assert_eq!((rows[1].line, rows[1].prologue_end), (2, true), "{triple}: {rows:#?}");
-        // Prologue (sub sp/rsp: >=4 bytes) + two 64-bit arg stores (>=8 bytes) => offset >= 12.
+        // The prologue and two 64-bit argument stores: 12 bytes, or 10 where the red zone needs no `sub rsp`.
         assert!(
-            rows[1].offset >= 12,
+            rows[1].offset >= 10,
             "{triple}: prologue_end at offset {} is before argument spills finished ({rows:#?})",
             rows[1].offset
         );

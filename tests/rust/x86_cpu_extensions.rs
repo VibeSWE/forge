@@ -5,10 +5,13 @@
 // prints what it detected and a digest of every result, which must be the
 // same with LLVM and with Forge.
 //
-// Forge lowers AVX-VNNI in software, so `--emulated` (Forge builds only) runs
-// those functions whatever the CPU; LLVM's build runs the same dot products
-// with AVX512-VNNI and AVX512VL where the CPU lacks AVX-VNNI but has those
-// (AMD Zen 4), so that both print one digest.
+// Forge lowers 128-/256-bit AVX-VNNI `dpbusd` natively (VEX `vpdpbusd`) and
+// emulates the remaining VNNI forms (including AVX512-VNNI). When the CPU has
+// AVX-VNNI both LLVM and Forge run `avxvnni` directly; when the CPU lacks
+// AVX-VNNI but has AVX512-VNNI and AVX512VL (e.g. AMD Zen 4), LLVM detects
+// those and runs `avx512vnni_vl`, while Forge masks AVX512-VNNI so
+// `--emulated` selects the emulated `avx512vnni_vl` path so both print one
+// digest without executing VEX `vpdpbusd`.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -609,13 +612,13 @@ mod x86 {
         }
     }
 
-    /// Which implementation ran (`avxvnni`, `avxvnni-emulated`, `avx512vnni`
+    /// Which implementation ran (`avxvnni`, `avx512vnni-emulated`, `avx512vnni`
     /// or none) and the digest of the results.
     fn vnni(rng: &mut Rng, d: &mut Digest, emulated: bool) -> &'static str {
         let path = if is_x86_feature_detected!("avxvnni") {
             "avxvnni"
         } else if emulated {
-            "avxvnni-emulated"
+            "avx512vnni-emulated"
         } else if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl") {
             "avx512vnni"
         } else {
@@ -634,7 +637,7 @@ mod x86 {
                 (rng.fill(), rng.fill(), rng.fill())
             };
             let (src, a, b) = (black_box(src), black_box(a), black_box(b));
-            let r = if path == "avx512vnni" { unsafe { avx512vnni_vl(src, a, b) } } else { unsafe { avxvnni(src, a, b) } };
+            let r = if path == "avxvnni" { unsafe { avxvnni(src, a, b) } } else { unsafe { avx512vnni_vl(src, a, b) } };
             check_vnni(&r, &src, &a, &b);
             d.val(r);
         }

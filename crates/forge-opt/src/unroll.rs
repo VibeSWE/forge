@@ -11,6 +11,7 @@
 //! iteration (back edges go to the next copy's header) followed by a final
 //! header copy that jumps to the exit; constant folding and CFG
 //! simplification then clean up the copies.
+//! Short AArch64 loops can also unroll via a private stack cursor.
 //!
 //! A loop of two or more trips must also be worth its copies (see
 //! [`worth_copying`]); one trip never grows the code:
@@ -61,6 +62,8 @@ pub struct Limits {
     pub nest: bool,
     /// Cold loops only when they run once at most.
     pub cold: bool,
+    /// Allow a proven stack cursor to drive a short array loop.
+    pub stack_cursor: bool,
 }
 
 /// `FORGE_UNROLL` (see the module documentation).
@@ -101,9 +104,9 @@ pub fn limits(level: OptLevel) -> Limits {
         _ => (8, 48),
     };
     if k.legacy {
-        return Limits { max_trips, budget, call_budget: usize::MAX, nest: false, cold: false };
+        return Limits { max_trips, budget, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false };
     }
-    Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true }
+    Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true, stack_cursor: level == OptLevel::O3 }
 }
 
 /// Unroll rounds [`run`] replays: unrolling an outer loop gives its inner
@@ -141,6 +144,8 @@ struct Plan {
     /// Edge of the header's brif that exits the loop (0 = then, 1 = else).
     exit_edge: usize,
     iv: Value,
+    /// A zero-based stack cursor whose value is the copy number.
+    cursor_load: Option<Inst>,
     /// Loop values used outside the loop, with the exit target that
     /// dominates those uses (see [`exit_values`]).
     carried: Vec<(Block, Value)>,
@@ -606,6 +611,83 @@ fn bounded_guarded_ptr_trips(
     Some(trips)
 }
 
+/// `array.into_iter().enumerate()` may keep its cursor in the same
+/// stack slot as the array it indexes. That dynamic access prevents
+/// SROA until we have unrolled the loop.
+#[allow(clippy::too_many_arguments)]
+fn stack_cursor(
+    f: &Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, pre: Block, init_args: ValueList,
+    exit_edge: usize, size: usize, lim: &Limits, aliases: &mut Option<crate::alias::AliasInfo>,
+) -> Option<(Inst, u32)> {
+    use crate::alias::{AliasInfo, Base, loc};
+    let h = l.header;
+    let &[load, cmp, br] = f.block_insts(h) else { return None };
+    let InstData::Load { ty: Type::I64, flags, addr, offset } = *f.inst(load) else { return None };
+    let InstData::Icmp { cc, args: [a, b] } = *f.inst(cmp) else { return None };
+    let InstData::Brif { cond, .. } = *f.inst(br) else { return None };
+    let iv = f.first_result(load);
+    if flags.contains(MemFlags::VOLATILE) || f.resolve(iv) != iv || f.resolve(cond) != f.first_result(cmp)
+        || !matches!((cc, exit_edge), (IntCC::Eq, 0) | (IntCC::Ne, 1)) {
+        return None;
+    }
+    let bound = if f.resolve(a) == iv { b } else if f.resolve(b) == iv { a } else { return None };
+    let trips = u32::try_from(iconst_sext(f, bound)?).ok()?;
+    let cursor = loc(f, addr, offset.into(), 8);
+    let Base::Slot(slot) = cursor.base else { return None };
+    if !(2..=4).contains(&trips) || trips > lim.max_trips || (trips as usize + 1) * size > lim.budget
+        || cursor.off < 0 || cursor.off > i64::from(f.slots[slot.index()].size) - 8 || cfg.preds(h).len() != 2 {
+        return None;
+    }
+    let latch = *cfg.preds(h).iter().find(|&&b| b != pre)?;
+    let fc = FoldCx::new(f, h, &l.blocks, in_loop, iv);
+    if !indexes_stack_slot_by_iv(f, h, init_args, &l.blocks, &fc) {
+        return None;
+    }
+    // The last write on entry must initialize the entire cursor. The
+    // only overlapping write in the loop must run on every backedge.
+    let alias = aliases.get_or_insert_with(|| AliasInfo::compute_with_order(f, &dt.rpo));
+    if !alias.is_private(cursor.base) {
+        return None;
+    }
+    // None rejects the loop; Some(None) leaves the cursor unchanged.
+    let write = |i| match *f.inst(i) {
+        InstData::Store { flags, value, addr, offset } => {
+            let w = loc(f, addr, offset.into(), f.value_type(value).bytes().into());
+            if !alias.may_alias(&cursor, &w) {
+                Some(None)
+            } else if w == cursor && !flags.contains(MemFlags::VOLATILE) && f.value_type(value) == Type::I64 {
+                Some(Some(f.resolve(value)))
+            } else {
+                None
+            }
+        }
+        InstData::Load { .. } | InstData::Jump { .. } | InstData::Brif { .. } => Some(None),
+        d if d.is_pure() => Some(None),
+        _ => None,
+    };
+    let mut before = f.block_insts(pre).iter().rev();
+    let init = loop {
+        if let Some(v) = write(*before.next()?)? {
+            break v;
+        }
+    };
+    if iconst_sext(f, init) != Some(0) {
+        return None;
+    }
+    let mut updated = false;
+    for &b in &l.blocks {
+        for &i in f.block_insts(b) {
+            if let Some(v) = write(i)? {
+                if updated || !dt.dominates(b, latch) || !matches!(iv_const_step(f, iv, Type::I64, v), Some(IvStep::Add(1))) {
+                    return None;
+                }
+                updated = true;
+            }
+        }
+    }
+    updated.then_some((load, trips))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze(
     f: &Function,
@@ -617,6 +699,7 @@ fn analyze(
     lim: &Limits,
     log: bool,
     umax_cache: &mut Option<Vec<u128>>,
+    aliases: &mut Option<crate::alias::AliasInfo>,
 ) -> Option<Plan> {
     let (max_trips, budget) = (lim.max_trips, lim.budget);
     let h = l.header;
@@ -665,11 +748,30 @@ fn analyze(
         return None;
     }
     let init_args = init_args?;
+    let finish = |iv, trips, guarded: bool, cursor_load| {
+        if !guarded && trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim, log) {
+            return None;
+        }
+        // Last: this walks the whole function, and most loops were turned down above.
+        let carried = if (early_exit || guarded) && loop_values_used_outside(f, &l.blocks, &in_loop) {
+            exit_values(f, cfg, dt, &l.blocks, &in_loop)?
+        } else {
+            Vec::new()
+        };
+        Some(Plan { header: h, blocks: l.blocks.clone(), trips, guarded, exit_edge, iv, cursor_load, carried })
+    };
+    let params = f.block_params(h);
+    if params.is_empty() {
+        if !lim.stack_cursor || !decls.aarch64 || decls.x86_64 || f.ptr_32 || f.blocks[h.index()].cold {
+            return None;
+        }
+        let (load, trips) = stack_cursor(f, cfg, dt, l, &in_loop, outside[0], init_args, exit_edge, size, lim, aliases)?;
+        return finish(f.first_result(load), trips, false, Some(load));
+    }
     // Condition: `icmp cc i, N` with i a header param, or `brif i` itself
     // (= `i != 0`, e.g. a one-chunk `swap_nonoverlapping` loop). N is a
     // constant, or (for `eq`/`ne`, e.g. slice iterators `ptr == end`) any
     // loop-invariant value with the same symbolic base as i's start.
-    let params = f.block_params(h);
     let cond_r = f.resolve(cond);
     // `bias` is the constant the test adds to i first (`i + 1 < N`).
     let (cc, iv, nval, iv_left, bias) = if params.contains(&cond_r) {
@@ -800,6 +902,20 @@ fn analyze(
         if step == 0 {
             return None;
         }
+        // The short byte scan of an already bounded 32-byte chunk is a
+        // particularly cheap unroll: all 32 copies retain the early-exit
+        // branch, but eliminate the pointer/count updates and bound tests.
+        // Keep the ordinary code-growth budget and do not extend arbitrary
+        // nested, writing, calling or non-byte loops beyond the normal cap.
+        // No read is moved ahead of a potentially failing earlier test.
+        let max_trips = if decls.x86_64 && max_trips == 16 && step == 1
+            && nk.wrapping_sub(x) == 32 && early_exit
+            && byte_scan_chunk(f, l, size)
+        {
+            32
+        } else {
+            max_trips
+        };
         // (Offsets add up modulo 2^64; a narrower IV compares modulo its
         // own width, which divides it.)
         let width = ty.mask() as i64;
@@ -817,17 +933,37 @@ fn analyze(
             x = x.wrapping_add(step);
         }
     }
-    if !guarded && trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim, log) {
-        return None;
+    finish(iv, trips, guarded, None)
+}
+
+/// Tiny, two-block read-only byte classifiers. Exactly two byte loads,
+/// one of which is a boolean table lookup; no calls, writes, extra
+/// branches, or potentially trapping arithmetic are admitted.
+fn byte_scan_chunk(f: &Function, l: &Loop, size: usize) -> bool {
+    if l.blocks.len() != 2 || size > 12 {
+        return false;
     }
-    // Last: this walks the whole function, and most loops were turned
-    // down above.
-    let carried = if (early_exit || guarded) && loop_values_used_outside(f, &l.blocks, &in_loop) {
-        exit_values(f, cfg, dt, &l.blocks, &in_loop)?
-    } else {
-        Vec::new()
-    };
-    Some(Plan { header: h, blocks: l.blocks.clone(), trips, guarded, exit_edge, iv, carried })
+    let mut loads = 0;
+    let mut bool_loads = 0;
+    for &b in &l.blocks {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Load { ty: Type::I8, flags, .. }
+                    if !flags.contains(MemFlags::VOLATILE) =>
+                {
+                    loads += 1;
+                    bool_loads += usize::from(flags.contains(MemFlags::BOOL));
+                }
+                InstData::Brif { .. } | InstData::Jump { .. }
+                | InstData::Iconst { .. } | InstData::SymbolAddr { .. }
+                | InstData::Icmp { .. }
+                | InstData::Unary { op: UnaryOp::Uext | UnaryOp::NonNull, .. }
+                | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => {}
+                _ => return false,
+            }
+        }
+    }
+    loads == 2 && bool_loads == 1
 }
 
 /// The value of `v` if it is an integer constant, or arithmetic on constants
@@ -1224,7 +1360,7 @@ fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
 /// (`for i in 1..4 { let max = max_scalar_value(i); if .. { push(start,
 /// max); .. } }` in regex-syntax's `Utf8Sequences`), and every copy of the
 /// body passes its own.
-fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
+pub(crate) fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
     let mut def = BitSet::new(f.values.len());
     let mut def_block: FxHashMap<Value, Block> = FxHashMap::default();
     let mut targets: SmallVec<[Block; 4]> = SmallVec::new();
@@ -1288,24 +1424,15 @@ pub(crate) fn carry_loop_exit_values(f: &mut Function, cfg: &Cfg, dt: &DomTree, 
     let Some(carried) = exit_values(f, cfg, dt, blocks, in_loop) else {
         return false;
     };
-    let dummy = Plan {
-        header: blocks[0],
-        blocks: blocks.to_vec(),
-        trips: 0,
-        guarded: false,
-        exit_edge: 0,
-        iv: Value::INVALID,
-        carried,
-    };
-    carry_exit_values(f, &dummy, dt);
+    carry_exit_values(f, blocks, &carried, dt);
     true
 }
 
-/// Passes the plan's `carried` values to their exit targets as arguments.
-fn carry_exit_values(f: &mut Function, p: &Plan, dt: &DomTree) {
-    for &(s, v) in &p.carried {
+/// Passes the values found by [`exit_values`] to their exit targets as arguments.
+pub(crate) fn carry_exit_values(f: &mut Function, blocks: &[Block], carried: &[(Block, Value)], dt: &DomTree) {
+    for &(s, v) in carried {
         let np = f.append_block_param(s, f.value_type(v));
-        for &b in &p.blocks {
+        for &b in blocks {
             let Some(t) = f.terminator(b) else { continue };
             for e in 0..num_edges(f, t) {
                 if edge(f, t, e).block == s {
@@ -1315,7 +1442,7 @@ fn carry_exit_values(f: &mut Function, p: &Plan, dt: &DomTree) {
         }
         for bi in 0..f.layout.len() {
             let u = f.layout[bi];
-            if !dt.dominates(s, u) || !dt.is_reachable(u) || p.blocks.contains(&u) {
+            if !dt.dominates(s, u) || !dt.is_reachable(u) || blocks.contains(&u) {
                 continue;
             }
             for k in 0..f.blocks[u.index()].insts.len() {
@@ -1374,7 +1501,7 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     }
     // (Before any copy is made: the dominator tree is of this function.)
     for p in &plans {
-        carry_exit_values(f, p, dt);
+        carry_exit_values(f, &p.blocks, &p.carried, dt);
     }
     for p in &plans {
         apply(f, p, dt);
@@ -1389,11 +1516,12 @@ fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopIn
     let mut plans = Vec::new();
     let mut taken = BitSet::new(f.blocks.len());
     let mut umax_cache: Option<Vec<u128>> = None;
+    let mut aliases = None;
     for l in li.loops.iter().rev() {
         if l.blocks.iter().any(|b| taken.contains(b.index())) {
             continue;
         }
-        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, log, &mut umax_cache) {
+        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, log, &mut umax_cache, &mut aliases) {
             for &b in &p.blocks {
                 taken.insert(b.index());
             }
@@ -1518,7 +1646,7 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
             add(&mut out, &round(&work, &plans), &origins);
         }
         for p in &plans {
-            carry_exit_values(&mut work, p, dt);
+            carry_exit_values(&mut work, &p.blocks, &p.carried, dt);
         }
         for p in &plans {
             apply_with_origins(&mut work, p, dt, Some(&mut origins));
@@ -1583,6 +1711,12 @@ fn apply_with_origins(f: &mut Function, p: &Plan, dt: &DomTree, mut origins: Opt
             let Some(&nb) = copies[j].get(&b) else { continue };
             let insts: Vec<Inst> = f.block_insts(b).to_vec();
             for i in insts {
+                if p.cursor_load == Some(i) {
+                    let (ci, value) = make_const(f, Type::I64, j as u128).unwrap();
+                    vmaps[j].insert(p.iv, value);
+                    f.append_inst(nb, ci);
+                    continue;
+                }
                 let d = *f.inst(i);
                 if d.is_terminator() && b == h {
                     if p.guarded && j < k {
@@ -1761,6 +1895,206 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn x86_bounded_byte_classifier_unrolls_thirty_two_preserving_early_exit() {
+        let table: String = (0..256).map(|x| if x == 97 { "\\01" } else { "\\00" }).collect();
+        let inputs: String = (0..=32).flat_map(|stop| (0..32).map(move |i| if i == stop { "\\00" } else { "a" })).collect();
+        let src = format!(r#"
+data @table local rodata align 1 = "{table}"
+data @inputs local rodata align 1 = "{inputs}"
+func @scan(i64) -> i64 local noinline {{
+block0(p: i64):
+  n = iconst.i64 32
+  z = iconst.i64 0
+  end = iadd p, n
+  tab = symbol_addr @table
+  jump block1(p, z)
+block1(q: i64, count: i64):
+  done = icmp eq q, end
+  brif done, block3(count), block2
+block2:
+  b = load.i8 notrap q
+  ix = uext.i64 b
+  addr = iadd tab, ix
+  ok = load.i8 notrap bool addr
+  one = iconst.i64 1
+  next = iadd q, one
+  c = iadd count, one
+  brif ok, block1(next, c), block3(count)
+block3(r: i64):
+  return r
+}}
+func @driver(i64) -> i64 export {{
+block0(i: i64):
+  base = symbol_addr @inputs
+  k = iconst.i64 32
+  off = imul i, k
+  p = iadd base, off
+  r = call @scan(p)
+  return r
+}}
+"#);
+        for (x86, level, bound, volatile, expected) in [
+            (true, OptLevel::O3, 32, false, true),
+            (true, OptLevel::O2, 32, false, false),
+            (false, OptLevel::O3, 32, false, false),
+            (true, OptLevel::O3, 33, false, false),
+            (true, OptLevel::O3, 32, true, false),
+        ] {
+            let mut src = src.replace("n = iconst.i64 32", &format!("n = iconst.i64 {bound}"));
+            if volatile {
+                src = src.replace("load.i8 notrap q", "load.i8 notrap volatile q");
+            }
+            let mut m = parse_module(&src).unwrap();
+            m.decls.x86_64 = x86;
+            verify_module(&m).unwrap();
+            let orig = m.clone();
+            let id = m.decls.func_by_name("scan").unwrap();
+            let driver = m.decls.func_by_name("driver").unwrap();
+            let cx = PassCtx { decls: &m.decls, level, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["unroll", "cfg_simplify", "instcombine", "dce"], f, &cx);
+            assert_eq!(!may_have_loops(f), expected);
+            verify_module(&m).unwrap();
+            if expected {
+                for stop in 0..=32 {
+                    let args = [Val::i64(stop)];
+                    let before = run_outcome(&orig, driver, &args, 2048);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&m, driver, &args, 2048)).unwrap();
+                }
+            }
+        }
+    }
+
+    const STACK_ITER: &str = r#"
+func @walk(i64) -> i64 export {
+  ss0 = slot 48 align 8
+block0(seed: i64):
+  base = stack_addr ss0
+  data = stack_addr ss0+8
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  store zero, base
+  store seed, base+8
+  store one, base+16
+  store three, base+24
+  store seed, base+32
+  store zero, base+40
+  jump block1
+block1:
+  i = load.i64 base
+  more = icmp ne i, three
+  brif more, block2, block3
+block2:
+  next = iadd i, one
+  store next, base
+  off = ishl i, three
+  p = iadd data, off
+  x = load.i64 p
+  sum = load.i64 base+40
+  result = iadd x, sum
+  store result, base+40
+  jump block1
+block3:
+  total = load.i64 base+40
+  final = iadd total, i
+  return final
+}
+"#;
+
+    #[test]
+    fn stack_cursor_unrolls_indexed_array() {
+        for bound in [2, 3, 4] {
+            let src = STACK_ITER.replace("more = icmp ne i, three", "more = icmp ne i, bound")
+                .replace("  store zero, base\n", &format!("  bound = iconst.i64 {bound}\n  store zero, base\n"));
+            let mut m = parse_module(&src).unwrap();
+            m.decls.aarch64 = true;
+            m.decls.x86_64 = false;
+            verify_module(&m).unwrap();
+            let orig = m.clone();
+            let id = m.decls.func_by_name("walk").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], f, &cx);
+            assert!(!may_have_loops(f));
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. })));
+            verify_module(&m).unwrap();
+            for seed in [0, 1, -7, i64::MAX] {
+                let args = [Val::i64(seed)];
+                let before = run_outcome(&orig, id, &args, 500);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&m, id, &args, 500)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn stack_cursor_keeps_early_exit_and_final_value() {
+        let src = STACK_ITER.replace("icmp ne i, three", "icmp eq three, i")
+            .replace("brif more, block2, block3", "brif more, block3, block2")
+            .replace("  jump block1\nblock3:", "  stop = icmp eq seed, i\n  brif stop, block3, block1\nblock3:");
+        let mut m = parse_module(&src).unwrap();
+        m.decls.aarch64 = true;
+        m.decls.x86_64 = false;
+        verify_module(&m).unwrap();
+        let orig = m.clone();
+        let id = m.decls.func_by_name("walk").unwrap();
+        assert!(unroll(m.bodies[id.index()].as_mut().unwrap(), &m.decls, &limits(OptLevel::O3)));
+        verify_module(&m).unwrap();
+        for seed in [0, 1, 2, 3, 4] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&orig, id, &args, 500);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn stack_cursor_preserves_fallbacks() {
+        let check = |src: &str, arm, lim| {
+            let mut m = parse_module(src).unwrap();
+            m.decls.aarch64 = arm;
+            m.decls.x86_64 = !arm;
+            verify_module(&m).unwrap();
+            assert!(!unroll(m.bodies[0].as_mut().unwrap(), &m.decls, &lim), "{src}");
+        };
+        let lim = limits(OptLevel::O3);
+        // An aliased load can still be present in the raw layout even
+        // though the comparison now tests a different value.
+        let mut m = parse_module(STACK_ITER).unwrap();
+        m.decls.aarch64 = true;
+        m.decls.x86_64 = false;
+        let f = m.bodies[0].as_mut().unwrap();
+        let seed = f.block_params(f.entry_block().unwrap())[0];
+        let load = f.block_insts(f.layout[1])[0];
+        f.replace_uses(f.first_result(load), seed);
+        assert!(!unroll(f, &m.decls, &lim));
+        check(STACK_ITER, false, lim);
+        check(STACK_ITER, true, limits(OptLevel::O2));
+        check(STACK_ITER, true, Limits { budget: 1, ..lim });
+        for (from, to) in [
+            ("store zero, base\n", "store one, base\n"),
+            ("load.i64 base\n", "load.i64 volatile base\n"),
+            ("store next, base", "store volatile next, base"),
+            ("store next, base", "store next, base\n  store seed, base+4"),
+            ("store next, base", "store next, base\n  store seed, base"),
+            ("store next, base", "store next, base\n  q = iadd base, seed\n  store seed, q"),
+            ("store next, base", "brif seed, block4, block5\nblock4:\n  store next, base\n  jump block5\nblock5:"),
+            ("store next, base", "store next, base\n  store base, data"),
+            ("next = iadd i, one", "next = iadd i, three"),
+            ("p = iadd data, off", "p = iadd data, zero"),
+            ("icmp ne i, three", "icmp ne i, seed"),
+            ("icmp ne i, three", "icmp eq i, three"),
+            ("icmp ne i, three", "icmp ne i, zero"),
+            ("three = iconst.i64 3", "three = iconst.i64 5"),
+            ("block1:", "block1: cold"),
+        ] {
+            check(&STACK_ITER.replace(from, to), true, lim);
+        }
+    }
 
     #[test]
     fn guarded_chunk_count_preserves_partial_and_wrapping_trips() {

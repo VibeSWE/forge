@@ -395,7 +395,8 @@ impl FloatCC {
 ///   `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle` on `i8x16`.
 /// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
 ///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
-/// * `VUnary`, integer shapes: `ineg bnot`, and `popcnt` on `i8x16` only.
+/// * `VUnary`, integer shapes: `ineg bnot`, `popcnt` on `i8x16`, and `clz`
+///   on `i8x16`/`i16x8`/`i32x4` (currently emitted by AArch64 only).
 /// * `VUnary`, float shapes: `fneg fabs sqrt floor ceil ftrunc nearest round`.
 /// * `VUnary` conversions between same-width lanes, `shape` = result shape:
 ///   `stof utof` (result `f32x4`/`f64x2`/`f32x8`/`f64x4`), `ftos_sat ftou_sat` (result

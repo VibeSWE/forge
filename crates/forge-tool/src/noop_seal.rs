@@ -59,6 +59,9 @@ const NOOP_INDEX_DIR: &str = "noop-index";
 /// script's `rerun-if-env-changed` is explicitly recorded and checked on the
 /// fast path (except `FORGE_FAST_NOOP` and `FORGE_TRACE`, which are stripped
 /// from Cargo's child environment).
+///
+/// `FORGE_TURBO` is intentionally NOT denylisted so toggling it (which can
+/// change effective linker or CGU cache settings) invalidates and seals cleanly.
 const ENV_DENYLIST: &[&str] = &[
     "_",
     "OLDPWD",
@@ -81,17 +84,36 @@ pub(crate) enum Mode {
 
 impl Mode {
     pub(crate) fn from_env() -> Self {
-        Self::from_var(std::env::var_os(FORGE_FAST_NOOP_ENV).as_deref())
+        Self::from_vars(
+            std::env::var_os(FORGE_FAST_NOOP_ENV).as_deref(),
+            std::env::var_os(crate::front::FORGE_TURBO_ENV).as_deref(),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn from_var(val: Option<&OsStr>) -> Self {
-        let Some(s) = val.and_then(OsStr::to_str) else {
-            return Self::Off;
-        };
-        match s.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "enforce" => Self::Enforce,
-            "shadow" => Self::Shadow,
-            _ => Self::Off,
+        Self::from_vars(val, None)
+    }
+
+    /// Resolve effective fast no-op mode from `FORGE_FAST_NOOP` and `FORGE_TURBO`.
+    /// Any explicit non-empty `FORGE_FAST_NOOP` value always wins over `FORGE_TURBO`.
+    pub(crate) fn from_vars(fast_noop: Option<&OsStr>, turbo: Option<&OsStr>) -> Self {
+        if let Some(val) = fast_noop
+            && val.to_str().is_none_or(|s| !s.trim().is_empty())
+        {
+            let Some(s) = val.to_str() else {
+                return Self::Off;
+            };
+            return match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "enforce" => Self::Enforce,
+                "shadow" => Self::Shadow,
+                _ => Self::Off,
+            };
+        }
+        if crate::front::parse_turbo_var(turbo).0 {
+            Self::Enforce
+        } else {
+            Self::Off
         }
     }
 
@@ -160,6 +182,8 @@ pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Opt
         || std::env::var_os("FORGE_VERBOSE").is_some()
         || std::env::var_os("FORGE_EXPLAIN_MISSES").is_some_and(|v| !v.is_empty() && v != "0")
         || env_cargo_term_verbose()
+        // The profile's contents are not among the files a seal checks.
+        || std::env::var_os(crate::wrapper::PGO_USE_ENV).is_some_and(|v| !v.is_empty())
     {
         return None;
     }
@@ -4139,6 +4163,40 @@ mod tests {
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
         assert_ne!(base, with_custom);
+
+        // `FORGE_TURBO` must stay tracked in the noop seal env digest so toggling
+        // turbo mode never reuses a seal from a different effective configuration.
+        let with_turbo = compute_env_digest(
+            [("A", "1"), ("B", "2"), ("FORGE_TURBO", "true")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        assert_ne!(base, with_turbo);
+    }
+
+    #[test]
+    fn mode_from_vars_honors_turbo_and_explicit_overrides() {
+        let os = |s: &'static str| Some(OsStr::new(s));
+        // Default off when both unset or false.
+        assert_eq!(Mode::from_vars(None, None), Mode::Off);
+        assert_eq!(Mode::from_vars(None, os("0")), Mode::Off);
+        assert_eq!(Mode::from_vars(None, os("false")), Mode::Off);
+        assert_eq!(Mode::from_vars(None, os("off")), Mode::Off);
+        assert_eq!(Mode::from_vars(None, os("no")), Mode::Off);
+        assert_eq!(Mode::from_vars(None, os("")), Mode::Off);
+
+        // FORGE_TURBO enables Enforce when FORGE_FAST_NOOP is unset or empty.
+        for val in ["1", "true", "TRUE", " yes ", "ON"] {
+            assert_eq!(Mode::from_vars(None, os(val)), Mode::Enforce, "turbo={val}");
+            assert_eq!(Mode::from_vars(os(""), os(val)), Mode::Enforce, "empty fast_noop + turbo={val}");
+        }
+
+        // Explicit FORGE_FAST_NOOP always wins over FORGE_TURBO.
+        assert_eq!(Mode::from_vars(os("0"), os("true")), Mode::Off);
+        assert_eq!(Mode::from_vars(os("false"), os("1")), Mode::Off);
+        assert_eq!(Mode::from_vars(os("off"), os("true")), Mode::Off);
+        assert_eq!(Mode::from_vars(os("shadow"), os("true")), Mode::Shadow);
+        assert_eq!(Mode::from_vars(os("1"), os("0")), Mode::Enforce);
     }
 
     #[test]
@@ -4765,5 +4823,17 @@ f = { path = "crates/f" }
         assert!(!verify_entries(&entries, SystemTime::now() + Duration::from_secs(6)));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forge_dev_dylib_is_tracked_in_noop_seal_env() {
+        assert!(!ENV_DENYLIST.contains(&crate::dev_dylib::ENV_FLAG));
+    }
+
+    /// Cargo must run again to link the build scripts and proc-macros anew.
+    #[test]
+    fn forge_host_linker_is_tracked_in_noop_seal_env() {
+        let digest = |vars: &[(&str, &str)]| compute_env_digest(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+        assert_ne!(digest(&[]), digest(&[(crate::wrapper::HOST_LINKER_ENV, "keep")]));
     }
 }

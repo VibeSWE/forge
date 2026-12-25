@@ -1428,17 +1428,15 @@ pub(crate) fn aarch64_feature_directives(
         return String::new();
     }
     let baseline = crate::aarch64_default_target_features(&tcx.sess.target);
-    let target_def = def_id.unwrap_or_else(|| rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
-    let features: Vec<&str> = tcx
-        .asm_target_features(target_def)
-        .iter()
-        .chain(callers)
-        .map(|f| f.as_str())
-        .chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature))
-        .collect();
+    let mut features: Vec<&str> = crate::base::target_features(tcx, def_id).collect();
+    features.extend(callers.iter().map(rustc_span::Symbol::as_str));
+    features.extend(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
     let gnu_as = !tcx.sess.target.is_like_darwin
         && features.iter().any(|f| !baseline.contains(f) && gnu_as_min_arch(f).is_some())
-        && crate::driver::uses_gnu_as(&tcx.sess.target.llvm_target);
+        && crate::driver::uses_gnu_as(crate::driver::AssemblerTarget {
+            rust: tcx.sess.opts.target_triple.tuple(),
+            llvm: &tcx.sess.target.llvm_target,
+        });
     arch_extension_lines(features, &baseline, gnu_as)
 }
 

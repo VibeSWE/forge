@@ -14,7 +14,8 @@
 //!
 //! ## The key
 //!
-//! Level 1 (`K1`), known before compiling: rustc version, backend (plugin
+//! Level 1 (`K1`), known before compiling: rustc (`rustc -vV` and its path,
+//! or the contents of its installation, see `toolchain_id`), backend (plugin
 //! content hash) and whether this unit uses it, the working directory, every
 //! argument (features and cfgs, opt flags, `-C metadata`, RUSTFLAGS, ...),
 //! the environment cargo sets (`CARGO_PKG_*`, ...), the contents of the
@@ -110,6 +111,9 @@
 //! proc-macro of Forge's may have caused: that one takes the two builds
 //! above.
 
+#[cfg(unix)]
+pub(crate) mod snapshot;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -124,6 +128,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
+use crate::toolchain_id::Installation;
 
 #[cfg(not(any(
     all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
@@ -280,6 +285,10 @@ pub struct Ctx {
     pub store_root: PathBuf,
     pub no_store: bool,
     pub rustc_id: String,
+    /// A digest of the `rustc -vV` output, for `--explain-misses` only (empty
+    /// without it), marked by [`explain::by_contents`] with a `rustc_id` that
+    /// is. In no key: `rustc_id` already covers it.
+    pub rustc_version_digest: String,
     /// The Forge plugin, when this build uses it.
     pub backend: Option<String>,
     pub backend_id: String,
@@ -338,15 +347,33 @@ pub struct Ctx {
     pub no_lld: NoLld,
     /// Active linker override forwarded from the front-end (`__FORGE_LINKER`).
     pub linker: ForgeLinker,
+    /// `FORGE_HOST_LINKER=keep`: build scripts and proc-macros keep the
+    /// configured linker on Windows MSVC (see [`select_msvc_host_tool_linker`]).
+    pub keep_host_linker: bool,
     /// `--no-llvm-fallback`: Forge compiles every unit it would (target code,
     /// and proc-macros / host libraries when `host_macros` is active), even
     /// one an earlier build gave to LLVM, and a unit it fails on fails the
     /// build instead of being given to LLVM (no marker is written). See
     /// [`refuses_llvm`].
     pub no_llvm_fallback: bool,
+    /// `--llvm`: LLVM compiles the build because the user asked for it, not
+    /// because Forge gave it a unit.
+    pub llvm_asked: bool,
     /// `--explain-misses`: record what went into each unit's key, and say
     /// why each unit was compiled (see `explain.rs`).
     pub explain: bool,
+    /// Opt-in automatic dev dylib (`FORGE_DEV_DYLIB=1` / `__FORGE_DEV_DYLIB=1`)
+    /// bundling third-party dependencies on native Linux GNU and macOS dev links.
+    pub dev_dylib: bool,
+    /// Set by the front-end when `FORGE_RELOCATE_WORKSPACE=0` while
+    /// `__FORGE_WORKSPACE_ROOT` is still forwarded for `dev_dylib`.
+    pub no_relocate: bool,
+    /// The record of what is in rustc's installation (`toolchain_id`), when
+    /// it can share its units with an identical one.
+    pub rustc_contents: Option<PathBuf>,
+    /// That record, for the units it applies to ([`shared_installation`]).
+    /// Their keys hold the identity of the contents instead of `rustc_id`.
+    installation: Option<std::sync::Arc<Installation>>,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -426,7 +453,8 @@ pub enum ForgeLinker {
     Default,
     /// Opt-in bundled `rust-lld` (`lld-link` on Windows MSVC; bundled `gcc-ld/ld.lld` on Linux GNU).
     Lld,
-    /// Disable Forge's linker injection (same as `FORGE_NO_LLD=1`).
+    /// Disable Forge's linker injection (same as `FORGE_NO_LLD=1`). On Windows
+    /// MSVC, that of [`select_msvc_host_tool_linker`].
     System { disable_rustc_lld: bool },
     /// External Linux GNU linker (`wild` or `mold`) resolved into a shim directory containing `ld`.
     External {
@@ -438,6 +466,23 @@ pub enum ForgeLinker {
 }
 
 const DISABLE_RUSTC_LLD_FLAG: &str = "disable-rustc-lld";
+
+/// Opt-out of the linker Forge gives build scripts and proc-macros on Windows
+/// MSVC when the configured one is not `link.exe` or `lld-link`.
+pub(crate) const HOST_LINKER_ENV: &str = "FORGE_HOST_LINKER";
+
+/// [`HOST_LINKER_ENV`] as the front-end passes it on (Windows MSVC hosts only).
+pub(crate) const INTERNAL_HOST_LINKER_ENV: &str = "__FORGE_HOST_LINKER";
+
+/// Does this `FORGE_HOST_LINKER` value keep the configured linker? `None` for
+/// a value that is neither `keep` nor `auto` (the default).
+pub(crate) fn parse_keep_host_linker(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keep" => Some(true),
+        "auto" | "" => Some(false),
+        _ => None,
+    }
+}
 
 impl ForgeLinker {
     pub fn encode_env(&self) -> Option<String> {
@@ -502,7 +547,7 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Whether bounded solid-zstd workspace incremental session caching
+/// Whether bounded workspace incremental session caching
 /// (`v2/incr-packs/`) is enabled given `incr_max_size` and env lookup `var`.
 ///
 /// - Explicit `FORGE_STORE_INCREMENTAL=1|true|yes|on`: enabled (even in CI),
@@ -567,6 +612,14 @@ impl Ctx {
         !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
     }
 
+    /// May `dev_dylib` pass `-Zunstable-options --extern force:...` on this
+    /// unit? Allowed on nightly `rustc` or when Forge already passes
+    /// `RUSTC_BOOTSTRAP=1` for its own backend; never on plain stable `--llvm`
+    /// builds or when `RUSTC_BOOTSTRAP=-1`.
+    pub(crate) fn can_use_dev_dylib_unstable(&self, uses_forge: bool) -> bool {
+        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+    }
+
     pub fn from_env() -> Option<Ctx> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let bootstrap_disabled = rustc_bootstrap_disabled();
@@ -574,6 +627,7 @@ impl Ctx {
             store_root: PathBuf::from(var("__FORGE_STORE")?),
             no_store: var("__FORGE_NO_STORE").is_some(),
             rustc_id: var("__FORGE_RUSTC_ID")?,
+            rustc_version_digest: var("__FORGE_EXPLAIN_RUSTC_VERSION").unwrap_or_default(),
             backend: (!bootstrap_disabled).then(|| var("__FORGE_BACKEND")).flatten(),
             backend_id: if bootstrap_disabled { "llvm".into() } else { var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()) },
             unwind: var("__FORGE_UNWIND").is_some(),
@@ -606,7 +660,19 @@ impl Ctx {
                     _ => ForgeLinker::Default,
                 },
             },
+            keep_host_linker: match var(INTERNAL_HOST_LINKER_ENV) {
+                Some(v) => parse_keep_host_linker(&v) == Some(true),
+                None => var(HOST_LINKER_ENV).is_some_and(|v| parse_keep_host_linker(&v) == Some(true)),
+            },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
+            llvm_asked: var("__FORGE_LLVM_ASKED").is_some(),
+            dev_dylib: match var(crate::dev_dylib::INTERNAL_ENV_FLAG).as_deref() {
+                Some(v) => crate::dev_dylib::parse_toggle(Some(v)),
+                None => crate::dev_dylib::parse_toggle(var(crate::dev_dylib::ENV_FLAG).as_deref()),
+            },
+            no_relocate: var(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV).is_some(),
+            rustc_contents: var("__FORGE_RUSTC_CONTENTS").map(PathBuf::from),
+            installation: None,
         })
     }
 }
@@ -690,6 +756,8 @@ pub struct Invocation<'a> {
     loads_manifest_reader: OnceLock<bool>,
     /// Memoized result of [`Invocation::loads_impure_macro`].
     loads_impure_macro: OnceLock<ImpureDep>,
+    /// Memoized result of [`Invocation::impure_provenance`].
+    impure_provenance: OnceLock<Option<Provenance>>,
 }
 
 /// Whether a compilation unit can load an impure proc-macro (directly or
@@ -713,6 +781,135 @@ impl ImpureDep {
 
     fn is_verified_impure(self) -> bool {
         self == ImpureDep::VerifiedImpure
+    }
+}
+
+/// Where a unit's exposure to an impure proc-macro comes from, for
+/// `--explain-misses`: the crate that provides the macro, the digest of its
+/// dylib, the symbols `macro_scan` matched in it, and the dependencies
+/// that lead from the unit to it (the provider last). Kept next to each
+/// impure output (`.impure-why`) so the units built on it can name it too.
+/// Only ever shown: nothing is decided on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Provenance {
+    provider: String,
+    digest: String,
+    symbols: Vec<String>,
+    chain: Vec<String>,
+}
+
+impl Provenance {
+    /// A field of a record: no separators, no control characters.
+    fn field(s: &str) -> String {
+        s.chars().map(|c| if c.is_control() || c == ',' { '_' } else { c }).collect()
+    }
+
+    fn to_record(&self) -> String {
+        let list = |items: &[String]| items.iter().map(|i| Self::field(i)).collect::<Vec<_>>().join(",");
+        format!("1\t{}\t{}\t{}\t{}\n", Self::field(&self.provider), Self::field(&self.digest), list(&self.symbols), list(&self.chain))
+    }
+
+    fn parse(text: &str) -> Option<Provenance> {
+        let rest = text.strip_suffix('\n').unwrap_or(text).strip_prefix("1\t")?;
+        let mut parts = rest.split('\t');
+        let (provider, digest, symbols, chain) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let list = |s: &str| s.split(',').filter(|i| !i.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        (parts.next().is_none() && !provider.is_empty())
+            .then(|| Provenance { provider: provider.to_owned(), digest: digest.to_owned(), symbols: list(symbols), chain: list(chain) })
+    }
+
+    /// The same provider, one dependency further away.
+    fn via(mut self, dependency: &str) -> Provenance {
+        self.chain.insert(0, dependency.to_owned());
+        self
+    }
+
+    /// One session log field (no tabs): provider, digest, dependency chain
+    /// and matched symbols.
+    fn describe(&self) -> String {
+        let digest = self.digest.get(..16).unwrap_or(&self.digest);
+        let mut s = format!("{} (blake3 {digest})", self.provider);
+        if !self.chain.is_empty() {
+            s += &format!(" via {}", self.chain.join(" -> "));
+        }
+        if !self.symbols.is_empty() {
+            s += &format!(", matched {}", self.symbols.join(", "));
+        }
+        s.replace(['\t', '\n', '\r'], " ")
+    }
+}
+
+fn impure_why_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".impure-why");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+fn read_impure_why(artifact: &Path) -> Option<Provenance> {
+    Provenance::parse(&fs::read_to_string(impure_why_file(artifact)).ok()?)
+}
+
+/// The crate name of an `--extern` (`opts:name`).
+fn extern_crate_name(e: &Extern) -> String {
+    e.spec.rsplit(':').next().unwrap_or(e.spec).replace('-', "_")
+}
+
+/// The crate name in a dylib's file name (`libname-hash.so`, `name.dll`).
+fn dylib_crate_name(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    stem.rsplit_once('-').map_or(stem, |(name, _)| name).to_owned()
+}
+
+/// A proc-macro dylib that is impure itself: it provides the macro.
+fn own_provenance(name: &str, bytes: &[u8]) -> Option<Provenance> {
+    let symbols = crate::macro_scan::impure_symbols(bytes);
+    (!symbols.is_empty()).then(|| Provenance {
+        provider: name.to_owned(),
+        digest: hash::hex_of(bytes),
+        symbols,
+        chain: vec![name.to_owned()],
+    })
+}
+
+/// The flag of `artifact`'s impure-macro record, as just written.
+fn recorded_impure_flag(artifact: &Path) -> Option<bool> {
+    let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
+    match text.strip_prefix("2\t")?.split('\t').next()? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// After `artifact`'s impure-macro record was written for `inv`: keeps
+/// where the impurity comes from next to it, or drops a stale note.
+fn note_impure_provenance(artifact: &Path, inv: &Invocation, data: Option<&[u8]>) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    // Only a dylib can be impure itself; a library only through its
+    // dependencies, which then marked it verified-impure.
+    if !dylib && !inv.loads_impure_macro().is_verified_impure() {
+        return;
+    }
+    let why = impure_why_file(artifact);
+    if recorded_impure_flag(artifact) != Some(true) {
+        let _ = fs::remove_file(&why);
+        return;
+    }
+    let own = if dylib {
+        match data {
+            Some(bytes) => own_provenance(inv.crate_name, bytes),
+            None => fs::read(artifact).ok().and_then(|bytes| own_provenance(inv.crate_name, &bytes)),
+        }
+    } else {
+        None
+    };
+    match own.or_else(|| inv.impure_provenance().cloned()) {
+        Some(p) => drop(write_artifact_record(&why, &p.to_record())),
+        None => drop(fs::remove_file(&why)),
     }
 }
 
@@ -763,6 +960,7 @@ impl<'a> Invocation<'a> {
             uncacheable: None,
             loads_manifest_reader: OnceLock::new(),
             loads_impure_macro: OnceLock::new(),
+            impure_provenance: OnceLock::new(),
         };
         let mut input = None;
         let mut incremental = false;
@@ -921,6 +1119,12 @@ impl<'a> Invocation<'a> {
         last == Some("native")
     }
 
+    /// Does rustc write debug info for this unit? Yes if in doubt.
+    fn has_debuginfo(&self) -> bool {
+        let options = codegen_options(self.hashed.iter().copied()).filter(|(key, _)| key == "debuginfo");
+        self.hashed.iter().any(|(flag, _)| *flag == "-g") || options.last().is_some_and(|(_, level)| !matches!(level, Some("0" | "none")))
+    }
+
     /// Returns `true` when the effective `-C strip` option drops debuginfo
     /// (`debuginfo` or `symbols`), so Mach-O `N_OSO` debug map entries are
     /// stripped from linked outputs.
@@ -1011,7 +1215,7 @@ impl<'a> Invocation<'a> {
         self.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative())
     }
 
-    fn has_explicit_lto(&self) -> bool {
+    pub(crate) fn has_explicit_lto(&self) -> bool {
         codegen_options(self.hashed.iter().copied()).any(|(key, val)| {
             key == "lto" && !matches!(val, Some("false" | "off" | "no" | "n"))
         })
@@ -1077,6 +1281,26 @@ impl<'a> Invocation<'a> {
         self.link_cache_blocker(lib).is_none()
             && !self.blocks_workspace_relocation()
             && !self.loads_manifest_reader()
+    }
+
+    /// Why a cold build left this unit cargo's `-C incremental=<dir>`, and so
+    /// has no session to store (see [`Self::strip_cold_incremental`]).
+    fn kept_incremental_reason(&self, lib: Option<&OsStr>, is_response_file: bool, user_asks_incremental: bool) -> &'static str {
+        if is_response_file {
+            "cargo gives its arguments in a response file"
+        } else if user_asks_incremental {
+            "the rustflags name an incremental directory"
+        } else if let Some(why) = self.link_cache_blocker(lib) {
+            why
+        } else if self.blocks_workspace_relocation() {
+            "its flags map paths or instrument coverage"
+        } else if self.loads_manifest_reader() {
+            "loads a proc-macro that reads CARGO_MANIFEST_DIR"
+        } else if self.loads_impure_macro().is_impure() {
+            "loads impure proc-macro"
+        } else {
+            "its incremental directory is not the profile's own"
+        }
     }
 
     /// Can a library of this unit's side of the build be without native
@@ -1230,6 +1454,35 @@ impl<'a> Invocation<'a> {
         let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
         let host_side = ctx.cross || !self.target_panic(ctx);
         self.target.is_none() && !self.is_test && (proc_macro || (library && host_side))
+    }
+
+    /// Host code as native PGO sees it: what the build itself runs (a
+    /// proc-macro, a build script) and the libraries only that links. It is
+    /// not the program being profiled, and with counters it would write
+    /// profiles during the build.
+    ///
+    /// When cargo compiles for the machine that builds, nothing says which
+    /// libraries those are: `host` (the value of [`PGO_HOST_ENV`]) is how to
+    /// recognize them. A library the program links too is the program's, and
+    /// keeps its counters: [`drop_build_time_profiles`] is for that one.
+    fn pgo_host_code(&self, ctx: &Ctx, has_cargo_bin_name: bool, host: Option<&str>) -> bool {
+        if self.is_test {
+            return false;
+        }
+        if self.is_proc_macro() || self.is_build_script(has_cargo_bin_name) || self.host_code(ctx) {
+            return true;
+        }
+        let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib" | "dylib"));
+        library
+            && self.target.is_none()
+            && match host {
+                Some(PGO_HOST_NO_TARGET) => true,
+                Some(PGO_HOST_NO_OPT) => codegen_options(self.hashed.iter().copied())
+                    .filter(|(key, _)| key == "opt-level")
+                    .last()
+                    .is_none_or(|(_, level)| level == Some("0")),
+                _ => false,
+            }
     }
 
     /// Any unit whose linked artifact a host proc-macro can load or link: a
@@ -1458,6 +1711,44 @@ impl<'a> Invocation<'a> {
         }
     }
 
+    /// Where this unit's exposure to an impure proc-macro comes from (see
+    /// [`Provenance`]): the first `--extern` that is or leads to one, else
+    /// an impure dylib of the search directories.
+    fn impure_provenance(&self) -> Option<&Provenance> {
+        self.impure_provenance.get_or_init(|| self.compute_impure_provenance()).as_ref()
+    }
+
+    fn compute_impure_provenance(&self) -> Option<Provenance> {
+        for e in &self.externs {
+            let Some(path) = e.path.map(Path::new) else { continue };
+            let name = extern_crate_name(e);
+            if cached_impure_macro(path) != Some(true) && !(is_dylib_path(path) && dylib_is_impure_cached(path)) {
+                continue;
+            }
+            if let Some(p) = read_impure_why(path) {
+                return Some(if p.chain.first() == Some(&name) { p } else { p.via(&name) });
+            }
+            if is_dylib_path(path)
+                && let Some(p) = fs::read(path).ok().and_then(|bytes| own_provenance(&name, &bytes))
+            {
+                return Some(p);
+            }
+            return Some(Provenance { provider: name.clone(), digest: String::new(), symbols: Vec::new(), chain: vec![name] });
+        }
+        let dirs = self.search_dirs.iter().filter(|(kind, _)| matches!(*kind, "all" | "crate")).map(|(_, dir)| *dir).chain(self.dep_dirs.iter().copied());
+        let own_stem = self.output_stem();
+        let mut files: Vec<PathBuf> = dirs
+            .filter_map(|dir| fs::read_dir(dir).ok())
+            .flat_map(|rd| rd.flatten().map(|e| e.path()))
+            .filter(|p| is_dylib_path(p) && !is_own_output_dylib(p, &own_stem))
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        let path = files.into_iter().find(|p| dylib_is_impure_cached(p))?;
+        let bytes = fs::read(&path).ok()?;
+        own_provenance(&dylib_crate_name(&path), &bytes)
+    }
+
     /// Can a downstream crate pass this unit's outputs via `--extern`?
     /// Binaries, test harnesses, and build scripts cannot be `--extern`ed.
     fn can_be_extern(&self) -> bool {
@@ -1477,7 +1768,25 @@ impl<'a> Invocation<'a> {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
 
-    fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
+    /// The directories an output of this unit can name: its own, and for a
+    /// link those of its libraries.
+    fn named_dirs(&self) -> Vec<&'a Path> {
+        let libraries = if self.is_link() { self.library_dirs() } else { Vec::new() };
+        std::iter::once(self.out_dir).chain(libraries).collect()
+    }
+
+    /// The directories the linker takes this unit's libraries from. None for
+    /// a unit without: the older layout of Cargo gives it `deps` all the same.
+    fn library_dirs(&self) -> Vec<&'a Path> {
+        let mut dirs: Vec<&Path> = self.externs.iter().filter_map(|e| Path::new(e.path?).parent()).collect();
+        if !dirs.is_empty() {
+            dirs.extend(self.dep_dirs.iter().map(|dir| Path::new(*dir)));
+        }
+        dirs.extend(self.search_dirs.iter().map(|(_, dir)| Path::new(*dir)));
+        dirs
+    }
+
+    pub(crate) fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
         // Cargo always sets `CARGO_BIN_NAME` for user `[[bin]]` / `[[example]]`
         // targets and never for `build.rs` build scripts.
         !self.is_test
@@ -1606,6 +1915,53 @@ fn root_leak_needles(root: &str) -> Vec<Vec<u8>> {
     }
 }
 
+/// The links on the way from the target directory to each of `dirs`
+/// (`target/debug`), and the directories they lead to.
+fn links_below<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> BTreeMap<&'p Path, PathBuf> {
+    let mut seen = HashSet::new();
+    let mut links = BTreeMap::new();
+    for dir in dirs {
+        // What is above a directory seen before was seen too.
+        for dir in dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir) && seen.insert(*dir)) {
+            if fs::symlink_metadata(dir).is_ok_and(|md| md.is_symlink())
+                && let Ok(real) = dir.canonicalize()
+            {
+                links.insert(dir, strip_verbatim(&real).to_owned());
+            }
+        }
+    }
+    links
+}
+
+/// What an output that names the target directory holds: its path as it is
+/// spelled, or as it resolves. With a link in that path, or below it on the
+/// way to one of `dirs` (`target/debug`), rustc names a program's own objects
+/// by the first and those of its libraries by the second, and ld takes only
+/// one of them out of the debug map of a Mach-O image. (Where a path does not
+/// resolve, rustc keeps the first too.) What ld makes relative is not looked
+/// for: see [`oso_paths_tag`].
+fn target_leak_needles<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> Vec<Vec<u8>> {
+    let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+    let mut names = vec![target_dir.to_owned()];
+    let real = target_dir.canonicalize().map(|real| strip_verbatim(&real).to_owned());
+    for real in real.into_iter().chain(links_below(target_dir, dirs).into_values()) {
+        // `/private/var/x` is found with `/var/x`, and `x/debug` with `x`.
+        if !names.iter().any(|known| contains(&bytes(&real), &bytes(known))) {
+            names.push(real);
+        }
+    }
+    let mut needles = Vec::new();
+    for dir in names {
+        #[cfg(windows)]
+        if let Some(dir) = dir.to_str() {
+            let slash = dir.replace('\\', "/");
+            needles.extend([win_utf16le(dir), win_utf16le(&slash), slash.into_bytes()]);
+        }
+        needles.push(bytes(&dir));
+    }
+    needles
+}
+
 struct WorkspaceLeakScanner {
     hard: Vec<Vec<u8>>,
     checkout: Vec<Vec<u8>>,
@@ -1621,10 +1977,94 @@ impl WorkspaceLeakScanner {
             None
         }
     }
+}
 
-    fn max_len(&self) -> usize {
-        self.hard.iter().chain(self.checkout.iter()).map(Vec::len).max().unwrap_or(0)
+/// Finds, in the files of an incremental session, the directories a portable
+/// pack must never name: the target directory, the session's own directory and
+/// the checkout, as they are spelled and as they resolve. A session that names
+/// one belongs to it, and is not stored.
+///
+/// Windows compares paths without regard to case and takes both separators:
+/// `D:\Temp\out`, `d:/temp/out` and `\\?\D:\temp\out` are one directory. There the
+/// scan folds ASCII case and separators on both sides, and also looks for
+/// escaped (`D:\\Temp`) and UTF-16 spellings. Folding can only find too much,
+/// which keeps a session out of the store. Only ASCII case is folded: another
+/// case of a non-ASCII letter is not found.
+struct SessionLeakScanner {
+    roots: Vec<(String, Vec<Vec<u8>>)>,
+    windows: bool,
+}
+
+impl SessionLeakScanner {
+    fn new(roots: impl IntoIterator<Item = String>, windows: bool) -> SessionLeakScanner {
+        let mut found: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+        let mut roots: Vec<(String, String)> = roots
+            .into_iter()
+            .map(|root| {
+                let key = if windows { fold_windows_path(&root) } else { root.clone() };
+                (root, key)
+            })
+            .filter(|(_, key)| !key.is_empty())
+            .collect();
+        // A path below another root is found with that root.
+        roots.sort_by_key(|(_, key)| key.len());
+        for (root, key) in roots {
+            if found.iter().any(|(_, needles)| contains(key.as_bytes(), &needles[0])) {
+                continue;
+            }
+            let mut needles = vec![key.clone().into_bytes()];
+            if windows {
+                let escaped = key.replace('\\', r"\\");
+                let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).map(fold_windows_byte).collect();
+                needles.extend([wide(&key), wide(&escaped), escaped.into_bytes()]);
+            }
+            found.push((root, needles));
+        }
+        SessionLeakScanner { roots: found, windows }
     }
+
+    /// The scanner for a unit of `paths` whose session is in `session_dir`.
+    /// `None`: some spelling of a directory is not known, or not Unicode.
+    fn for_unit(paths: &Paths, session_dir: &Path) -> Option<SessionLeakScanner> {
+        let mut roots = Vec::new();
+        for dir in [Path::new(&paths.target_dir), Path::new(&paths.out_dir), session_dir] {
+            roots.push(dir.to_str()?.to_owned());
+            roots.push(dir.canonicalize().ok()?.into_os_string().into_string().ok()?);
+        }
+        if let Some(ws) = &paths.workspace {
+            roots.extend([ws.spelled.clone(), ws.real.clone()]);
+        }
+        Some(SessionLeakScanner::new(roots, cfg!(windows)))
+    }
+
+    /// The longest needle: what two chunks of a file must overlap by.
+    fn max_len(&self) -> usize {
+        self.roots.iter().flat_map(|(_, needles)| needles).map(Vec::len).max().unwrap_or(0)
+    }
+
+    /// The first directory `data` names.
+    fn find(&self, data: &[u8]) -> Option<&str> {
+        let folded: Cow<[u8]> = if self.windows { data.iter().map(|b| fold_windows_byte(*b)).collect() } else { data.into() };
+        self.roots.iter().find(|(_, needles)| needles.iter().any(|n| contains(&folded, n))).map(|(root, _)| root.as_str())
+    }
+}
+
+/// `b` of a Windows path, one value for all spellings: ASCII lower case, and
+/// `\` for `/`. On UTF-16 text, too, where it maps the two bytes of a unit alone.
+fn fold_windows_byte(b: u8) -> u8 {
+    if b == b'/' { b'\\' } else { b.to_ascii_lowercase() }
+}
+
+/// A Windows directory as [`SessionLeakScanner`] looks for it: folded, and
+/// without the verbatim prefix (`\\?\`) or a trailing separator, which other
+/// spellings of it lack.
+fn fold_windows_path(path: &str) -> String {
+    let folded: String = path.chars().map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() }).collect();
+    let plain = match folded.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix(r"unc\").unwrap_or(rest),
+        None => folded.trim_start_matches('\\'),
+    };
+    plain.trim_end_matches('\\').to_owned()
 }
 
 const WORKSPACE_MARKERS: [&str; 3] = ["$FORGE{WORKSPACE}", "$FORGE{WORKSPACE_JSON}", "$FORGE{WORKSPACE_SLASH}"];
@@ -1646,6 +2086,9 @@ impl Workspace {
     /// (`inv.uncacheable == Some("incremental")`) so `-Zremap-cwd-prefix` stays
     /// identical between cold store builds and subsequent local incremental edits.
     fn of_relocatable(ctx: &Ctx, inv: &Invocation, cwd: &Path, manifest_dir: Option<&str>) -> Option<Workspace> {
+        if ctx.no_relocate {
+            return None;
+        }
         let root = ctx.workspace_root.as_deref()?;
         if !matches!(inv.uncacheable, None | Some("incremental")) || root.parent().is_none() {
             return None;
@@ -2090,11 +2533,36 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// wrapper. The plugin does not know them, and they are not in the key.
 /// The rest only configure `forge` subcommands (watch, docker, self-update,
 /// deps, audit, install) and never reach a compilation.
-const FRONT_END_ONLY_ENV: &[&str] = &[
-    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
+    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+    "FORGE_TURBO",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
+
+/// Native PGO: the plugin adds counters to what it compiles.
+pub(crate) const PGO_GEN_ENV: &str = "FORGE_PGO_GEN";
+/// Native PGO: the profile the plugin compiles with.
+pub(crate) const PGO_USE_ENV: &str = "FORGE_PGO_USE";
+/// Where a program with counters writes them, read when it exits. No
+/// compilation depends on it ([`tracks_env`]).
+pub(crate) const PGO_GEN_OUT_ENV: &str = "FORGE_PGO_GEN_OUT";
+/// A [`PGO_GEN_OUT_ENV`] no file can be created in: the counters are lost.
+pub(crate) const PGO_NOWHERE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+/// The contents of the profile [`PGO_USE_ENV`] names (`front::Pgo`):
+/// with the path alone, a new profile at the same path would change nothing.
+pub(crate) const PGO_USE_ID_ENV: &str = "__FORGE_PGO_USE_ID";
+/// How to recognize the libraries only host code links
+/// ([`Invocation::pgo_host_code`]): [`PGO_HOST_NO_TARGET`] or
+/// [`PGO_HOST_NO_OPT`].
+pub(crate) const PGO_HOST_ENV: &str = "__FORGE_PGO_HOST";
+/// Cargo has a `--target`, which it does not pass for host code.
+pub(crate) const PGO_HOST_NO_TARGET: &str = "no-target";
+/// The profile is optimized. Cargo compiles the libraries of build scripts
+/// and proc-macros without optimization, unless the profile says otherwise.
+pub(crate) const PGO_HOST_NO_OPT: &str = "no-opt";
+/// What native PGO tells the plugin, kept from host code and from its key.
+const PGO_ENV: &[&str] = &[PGO_GEN_ENV, "FORGE_PGO_ATOMIC", PGO_USE_ENV, PGO_USE_ID_ENV];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -2109,8 +2577,10 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER",
-          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
+          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
+          // Read by the programs `FORGE_PGO_GEN` builds, when they exit.
+          PGO_GEN_OUT_ENV,
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV,
           // The plugin's wall times, and nothing else: no output depends on
@@ -2127,7 +2597,8 @@ pub(super) fn tracks_env(name: &str) -> bool {
 }
 
 /// The environment variables in a unit's key: the tracked ones
-/// ([`tracks_env`]) but `FORGE_LAZY_LIBS`. The plugin reads it only for a
+/// ([`tracks_env`]) and the contents of the PGO profile
+/// ([`PGO_USE_ID_ENV`]), but not `FORGE_LAZY_LIBS`. The plugin reads it only for a
 /// library the wrapper defers the native code of (`__FORGE_LAZY_LIB`), and
 /// the key says that one is (`forge:deferred-native-code`); every other
 /// unit is the same whatever its value. So a build that keeps the
@@ -2138,7 +2609,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
 /// cargo must compile again a library whose native code an earlier build
 /// deferred.
 pub(super) fn keys_env(name: &str) -> bool {
-    tracks_env(name) && name != "FORGE_LAZY_LIBS"
+    (tracks_env(name) && name != "FORGE_LAZY_LIBS") || name == PGO_USE_ID_ENV
 }
 
 /// The part of the environment `vars` a unit's key hashes ([`keys_env`]).
@@ -2367,6 +2838,9 @@ fn out_dir_relative_digest(bytes: &[u8], out_dir: &str) -> Option<String> {
 /// reads exactly like one: a version, then up to four fields of digests,
 /// flags and stamps, on one line.
 fn is_artifact_record(name: &str, bytes: &[u8]) -> bool {
+    if crate::dev_dylib::is_graph_record(name, bytes) {
+        return true;
+    }
     let in_ids = name.rsplit_once('/').is_some_and(|(dir, _)| dir.rsplit('/').next() == Some(".forge-ids"));
     let Some(line) = std::str::from_utf8(bytes).ok().filter(|_| in_ids && bytes.len() <= 512).and_then(|text| text.strip_suffix('\n')) else {
         return false;
@@ -3393,7 +3867,9 @@ fn retire_artifact_records(artifact: &Path) {
     let _ = fs::remove_file(id_file(artifact));
     let _ = fs::remove_file(manifest_reader_file(artifact));
     let _ = fs::remove_file(impure_macro_file(artifact));
+    let _ = fs::remove_file(impure_why_file(artifact));
     let _ = fs::remove_file(proc_macro_marker_file(artifact));
+    let _ = fs::remove_file(crate::dev_dylib::graph_file(artifact));
 }
 
 fn retire_warm_incr_records(inv: &Invocation) {
@@ -3416,6 +3892,7 @@ fn write_warm_incr_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_warm_incr_id_with_stamp(path, stamp);
     write_manifest_reader_stamp_only(path, inv.loads_manifest_reader(), stamp);
     write_impure_macro_stamp_only(path, inv.loads_impure_macro(), stamp);
+    note_impure_provenance(path, inv, None);
 }
 
 fn is_rlib_or_rmeta(path: &Path) -> bool {
@@ -3424,7 +3901,7 @@ fn is_rlib_or_rmeta(path: &Path) -> bool {
         .is_some_and(|x| x == "rlib" || x == "rmeta")
 }
 
-fn is_dylib_path(path: &Path) -> bool {
+pub(crate) fn is_dylib_path(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
         .is_some_and(|x| x == "dylib" || x == "so" || x == "dll")
@@ -3891,7 +4368,7 @@ fn scan_non_cargo_target_files(target_dir: &Path, out_dir: &Path, max_entries: u
     TargetFileScan { files, truncated }
 }
 
-fn is_proc_macro_dylib_fast(path: &Path) -> bool {
+pub(crate) fn is_proc_macro_dylib_fast(path: &Path) -> bool {
     let started = SystemTime::now();
     if let Some(cur_stamp) = settled_extern_stamp(path, started) {
         if let Ok(text) = fs::read_to_string(proc_macro_marker_file(path))
@@ -4220,7 +4697,7 @@ fn log_hash_stats(ctx: &Ctx, inv: &Invocation, output_hashes: usize, extern_hash
 
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
-fn extern_id(artifact: &Path) -> (String, bool) {
+pub(crate) fn extern_id(artifact: &Path) -> (String, bool) {
     let started = SystemTime::now();
     let id_text = fs::read_to_string(id_file(artifact)).ok();
     if let Some(text) = id_text.as_deref() {
@@ -4291,6 +4768,16 @@ fn key_with_items(
     uses_forge: bool,
     items: Option<&mut Vec<explain::Item>>,
 ) -> Level1Key {
+    // Installations of rustc with the same contents have the same keys.
+    let shared;
+    let ctx = match &ctx.installation {
+        Some(installation) => {
+            let rustc_version_digest = explain::by_contents(&ctx.rustc_version_digest);
+            shared = Ctx { rustc_id: installation.id(inv.is_link()), rustc_version_digest, installation: None, ..ctx.clone() };
+            &shared
+        }
+        None => ctx,
+    };
     let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
@@ -4317,7 +4804,7 @@ fn key_with_items(
     };
     let named = |dim, key: &str| (dim, key.to_owned(), String::new());
     let section = || ("", String::new(), String::new());
-    input(&h, &|| named("toolchain", "rustc"));
+    input(&h, &|| (explain::RUSTC.0, explain::RUSTC.1.into(), ctx.rustc_version_digest.clone()));
     h.field(&ctx.rustc_id);
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
@@ -4631,7 +5118,7 @@ fn explain_env(name: &str, value: &str) -> (&'static str, String, String) {
 /// `f` applied to each of `items` on up to `workers` threads (none of its
 /// own for one), the results in the order of the items. Once `stop` holds
 /// for a result, the items not started yet are left out (None).
-fn parallel_map<T: Send, R: Send>(
+pub(crate) fn parallel_map<T: Send, R: Send>(
     items: Vec<T>,
     workers: usize,
     f: impl Fn(T) -> R + Sync,
@@ -5217,23 +5704,45 @@ fn msvc_object_dir_remap(inv: &Invocation, remap: bool) -> Option<String> {
 
 /// Use identical checkout-specific mappings for cold and warm sessions.
 /// These mappings participate in rustc's dep-tracking hash, so sessions
-/// using either one must stay local.
+/// using either one must stay local ([`local_session_reason`]). Only LLVM
+/// writes the path of an MSVC object, as part of its debug info: what Forge
+/// writes there (`S_OBJNAME`) is empty.
 fn checkout_remaps(
     inv: &Invocation,
     build_out: Option<&(String, String)>,
     workspace: bool,
     primary: bool,
+    uses_forge: bool,
 ) -> [Option<String>; 2] {
     let remap = workspace || !primary;
     let generated = build_out.filter(|(real, _)| remap && template_safe_path(real));
     [
-        msvc_object_dir_remap(inv, remap),
+        msvc_object_dir_remap(inv, remap && !uses_forge && inv.has_debuginfo()),
         generated.map(|(real, mapped)| format!("--remap-path-prefix={real}={mapped}")),
     ]
 }
 
+/// Why the incremental sessions of a unit only serve the target directory they
+/// were made in, given the unit's `mappings` ([`checkout_remaps`]): rustc throws
+/// a session away when a path mapping changes. `None`: they can be portable,
+/// wherever the target directory is.
+fn local_session_reason(windows_host: bool, target: &str, portable: bool, mappings: &[Option<String>; 2]) -> Option<&'static str> {
+    let [objects, generated] = mappings;
+    if !portable {
+        Some("store.incr_max_size is 0")
+    } else if windows_host && !target.ends_with("-windows-msvc") {
+        Some("on Windows, only MSVC targets have portable sessions")
+    } else if objects.is_some() {
+        Some("LLVM names its MSVC objects by their path in the target directory")
+    } else if generated.is_some() {
+        Some("the crate has a build script, and its OUT_DIR is in the target directory")
+    } else {
+        None
+    }
+}
+
 /// Codegen options accept both hyphens and underscores in their names.
-fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
+pub(crate) fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
     args.filter(|(flag, _)| matches!(*flag, "-C" | "--codegen")).map(|(_, option)| {
         let (key, value) = option.split_once('=').map_or((option, None), |(key, value)| (key, Some(value)));
         let key = if key.contains('_') { Cow::Owned(key.replace('_', "-")) } else { Cow::Borrowed(key) };
@@ -5245,17 +5754,66 @@ fn has_linker_or_flavor<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> b
     codegen_options(args).any(|(key, _)| matches!(key.as_ref(), "linker" | "linker-flavor"))
 }
 
-/// Is the linker `link.exe` or `lld-link` (the default, or named so), which
-/// take `/DEBUG:NONE` and `/Brepro`?
-fn msvc_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    codegen_options(args).all(|(key, value)| match key.as_ref() {
-        "linker-flavor" => matches!(value, Some("msvc" | "msvc-lld" | "lld-link")),
-        "linker" => value.is_some_and(|v| {
-            let name = Path::new(v).file_stem().and_then(OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
-            matches!(name.as_str(), "link" | "lld-link" | "rust-lld")
-        }),
-        _ => true,
-    })
+/// What an MSVC link runs, as far as Forge can tell from its options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsvcLinker {
+    /// `link.exe` or `lld-link` (the default, or named so), which take
+    /// `/DEBUG:NONE` and `/Brepro`.
+    Known,
+    /// Another linker with their command line (`radlink.exe`, a wrapper).
+    Custom,
+    /// A linker flavor that is not MSVC's.
+    Foreign,
+}
+
+/// The linker the options select: rustc takes the last `-C linker` and the
+/// last `-C linker-flavor`.
+fn msvc_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> MsvcLinker {
+    let (mut linker, mut flavor) = (None, None);
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "linker" => linker = value,
+            "linker-flavor" => flavor = value,
+            _ => {}
+        }
+    }
+    if flavor.is_some_and(|f| !matches!(f, "msvc" | "msvc-lld" | "lld-link")) {
+        return MsvcLinker::Foreign;
+    }
+    let known = linker.is_none_or(|v| {
+        // The stem of a Windows path, on any system (`Path` only knows `\` on Windows).
+        let name = v.rsplit(['/', '\\']).next().unwrap_or(v).to_ascii_lowercase();
+        matches!(name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem), "link" | "lld-link" | "rust-lld")
+    });
+    if known { MsvcLinker::Known } else { MsvcLinker::Custom }
+}
+
+/// What the linker of a build script or a proc-macro is told on MSVC (see
+/// [`link_step`]).
+///
+/// Without debug info, the image depends on neither the target directory nor
+/// the time of the link. With debug info it still does: the PDB names the
+/// linker's inputs by path, which keeps the unit out of the store, and the
+/// image holds an identifier of that PDB. `/PDBALTPATH` only has the image
+/// name its PDB without the directory; rustc asks for that by default, and it
+/// is said again here unless the user chose another name.
+fn msvc_host_tool_link_args(inv: &Invocation) -> Vec<String> {
+    let mut flags = Vec::with_capacity(2);
+    if inv.strips_debuginfo() {
+        flags.push("-Clink-arg=/DEBUG:NONE".to_string());
+    } else if !linker_args(inv.hashed.iter().copied()).any(names_pdb_path) {
+        flags.push("-Clink-arg=/PDBALTPATH:%_PDB%".to_string());
+    }
+    flags.push("-Clink-arg=/Brepro".to_string());
+    flags
+}
+
+/// Is this linker argument `/PDBALTPATH:<path>` (or `-pdbaltpath:<path>`)?
+fn names_pdb_path(arg: &str) -> bool {
+    const OPTION: &str = "pdbaltpath:";
+    arg.strip_prefix(['/', '-'])
+        .and_then(|a| a.get(..OPTION.len()))
+        .is_some_and(|a| a.eq_ignore_ascii_case(OPTION))
 }
 
 /// Cargo forwards a configured target linker as a codegen option.
@@ -5419,7 +5977,7 @@ fn has_explicit_linker_features(args: &[(&str, &str)]) -> bool {
     codegen_options(args.iter().copied()).any(|(key, _)| key == "linker-features")
 }
 
-fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) -> Option<&'a Path> {
+pub(crate) fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) -> Option<&'a Path> {
     if let Some((_, dir)) = inv.hashed.iter().rev().find(|(flag, _)| *flag == "--sysroot") {
         return Some(Path::new(dir));
     }
@@ -5448,13 +6006,13 @@ pub(crate) fn bundled_windows_rust_lld_path(sysroot: &Path, target: &str) -> Opt
 }
 
 /// Spec for retrying a link unit with a fallback linker when an injected
-/// primary linker (`wild`/`mold` on Linux GNU, or `lld-link` on Windows MSVC)
-/// fails at link time.
+/// primary linker (`wild`/`mold` on Linux GNU, `lld-link` on Windows MSVC, or
+/// `rust-lld` for its build scripts and proc-macros) fails at link time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LinkerFallbackSpec {
-    /// Human-readable primary linker name (`"wild"`, `"mold"`, or `"lld-link"`).
+    /// Human-readable primary linker name (`"wild"`, `"mold"`, `"lld-link"`, or `"rust-lld"`).
     primary_name: &'static str,
-    /// Human-readable fallback linker name (`"rust-lld"`, `"system linker"`, or `"link.exe"`).
+    /// Human-readable fallback linker name (`"rust-lld"`, `"system linker"`, `"link.exe"`, or `"the configured linker"`).
     fallback_name: &'static str,
     /// Flags injected for the primary linker (replaced on retry).
     primary_flags: Vec<String>,
@@ -5499,6 +6057,11 @@ fn linker_fallback_marker_path(cache_dir: &Path, ctx: &Ctx, inv: &Invocation, pr
     h.field(inv.crate_name);
     for ty in &inv.crate_types {
         h.field(ty);
+    }
+    // Every build script has the same crate name: one that the primary linker
+    // cannot link must not decide for the others.
+    if inv.crate_name.starts_with("build_script_") {
+        h.field(inv.extra_filename);
     }
     h.field(primary_tag);
     cache_dir.join(format!("{LINKER_FALLBACK_PREFIX}{}", &h.hex()[..24]))
@@ -5703,9 +6266,76 @@ fn default_windows_msvc_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>,
     Some("forge:windows-lld-link")
 }
 
-/// Select host linker flags (native Linux GNU or opt-in Windows MSVC `lld`).
+/// On native Windows MSVC hosts, link a build script or a proc-macro with the
+/// bundled `rust-lld` when the configured linker (`-C linker=radlink.exe`) is
+/// not one Forge knows to write the same bytes in every target directory.
+///
+/// Such a linker can leave the target directory in the output, which keeps the
+/// unit out of the store, or imports and symbols that `macro_scan` takes for a
+/// proc-macro that writes files, which keeps every crate built on it out too.
+/// These tools only run during the build: what the build ships, and its tests,
+/// keep the configured linker. The bundled `rust-lld` comes with rustc, whose
+/// id is in the key.
+///
+/// Not without a store (`--no-store`), which is what this is for, nor when the
+/// user wants no linker of Forge's: `FORGE_HOST_LINKER=keep`, or
+/// `FORGE_LINKER=system` however it is spelled.
+///
+/// The flags for a reproducible output ([`msvc_host_tool_link_args`]) are part
+/// of the selection, so that a retry after a failed link runs exactly what the
+/// user configured.
+fn select_msvc_host_tool_linker(
+    ctx: &Ctx,
+    inv: &Invocation,
+    rustc: Option<&str>,
+    has_cargo_bin_name: bool,
+) -> Option<LinkerSelection> {
+    let system = match ctx.linker {
+        ForgeLinker::System { .. } => true,
+        // `FORGE_NO_LLD=1` on a wrapper that no front-end started.
+        ForgeLinker::Default => ctx.no_lld != NoLld::Off,
+        _ => false,
+    };
+    if ctx.no_store || ctx.keep_host_linker || system {
+        return None;
+    }
+    if !inv.is_link() || !(inv.is_build_script(has_cargo_bin_name) || inv.is_proc_macro()) {
+        return None;
+    }
+    let target = inv.target.unwrap_or(ctx.host.as_str());
+    if target != ctx.host || !target.ends_with("-pc-windows-msvc") {
+        return None;
+    }
+    if msvc_linker(inv.hashed.iter().copied()) != MsvcLinker::Custom || has_explicit_linker_features(&inv.hashed) {
+        return None;
+    }
+    let sysroot = rustc_sysroot(ctx, inv, rustc)?;
+    bundled_windows_rust_lld_path(sysroot, target)?;
+    // rustc uses the last `-C linker`, and infers its flavor from its name
+    // only when no flavor is given.
+    let mut flags = vec!["-Clinker=rust-lld".to_string()];
+    if codegen_options(inv.hashed.iter().copied()).any(|(key, _)| key == "linker-flavor") {
+        flags.push("-Clinker-flavor=lld-link".to_string());
+    }
+    flags.extend(msvc_host_tool_link_args(inv));
+    let tag = "forge:windows-host-linker=rust-lld".to_string();
+    let fallback = Some(LinkerFallbackSpec {
+        primary_name: "rust-lld",
+        fallback_name: "the configured linker",
+        primary_flags: flags.clone(),
+        fallback_flags: Vec::new(),
+        primary_tag: tag.clone(),
+        fallback_tag: None,
+    });
+    Some(LinkerSelection { flags, tag, fallback })
+}
+
+/// Select host linker flags (native Linux GNU, opt-in Windows MSVC `lld`, or
+/// the Windows MSVC build tools of a build with a custom linker).
 fn select_host_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>) -> Option<LinkerSelection> {
-    select_linux_gnu_linker(ctx, inv, rustc).or_else(|| select_windows_msvc_linker(ctx, inv, rustc))
+    select_linux_gnu_linker(ctx, inv, rustc)
+        .or_else(|| select_windows_msvc_linker(ctx, inv, rustc))
+        .or_else(|| select_msvc_host_tool_linker(ctx, inv, rustc, std::env::var_os("CARGO_BIN_NAME").is_some()))
 }
 
 /// Rustdoc compiles doctests itself and Cargo forwards its resolved linker and
@@ -5848,7 +6478,7 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 ///
 /// The executable's `strip` stays: it also drops from the string table
 /// the names the linker removed from the symbol table. A build script or
-/// a proc-macro is not shipped: its linker is told not to write the debug
+/// a proc-macro is not shipped: the C driver is told not to write the debug
 /// notes (`-S`), which is the part of stripping that matters there (they
 /// name object files by their path, and would keep the output out of the
 /// store).
@@ -5861,7 +6491,10 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 /// When cargo asked for no debug info there (`-C strip=debuginfo`, as for
 /// build scripts and proc-macros by default), the linker writes no PDB
 /// (`/DEBUG:NONE`) and derives the timestamp from the content (`/Brepro`):
-/// the same unit links to the same bytes in any target directory.
+/// the same unit links to the same bytes in any target directory. One that
+/// keeps its debug info keeps its PDB ([`msvc_host_tool_link_args`]). A custom
+/// linker may not take these flags: [`select_msvc_host_tool_linker`] replaces
+/// it for these units.
 ///
 /// None of this is in the key: it is how the same link is run.
 fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
@@ -5878,16 +6511,18 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     }
     let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
     let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
-    if host_only && strips && inv.effective_target().ends_with("-windows-msvc") && msvc_linker(inv.hashed.iter().copied()) {
-        extra.push("-Clink-arg=/DEBUG:NONE".to_string());
-        extra.push("-Clink-arg=/Brepro".to_string());
+    if inv.effective_target().ends_with("-windows-msvc") {
+        let host_tool = inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) || inv.is_proc_macro();
+        if host_tool && msvc_linker(inv.hashed.iter().copied()) == MsvcLinker::Known {
+            extra.extend(msvc_host_tool_link_args(inv));
+        }
         return None;
     }
     let mac = cfg!(target_os = "macos") && inv.target.is_none_or(|t| t.ends_with("-apple-darwin"));
     if !mac {
         return None;
     }
-    if host_only && strips {
+    if host_only && strips && macos_c_driver(inv).is_some() {
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
     }
@@ -5898,6 +6533,41 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         extra.push(format!("-Clinker={cc}"));
     }
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
+}
+
+/// The driver that accepts `-Wl,` arguments. Darwin defaults to a C driver
+/// even for unfamiliar wrappers. Selecting LLD behind it does not change
+/// the calling convention. A direct linker takes raw arguments instead.
+fn macos_c_driver<'a>(inv: &Invocation<'a>) -> Option<&'a str> {
+    if !cfg!(target_os = "macos") || !inv.effective_target().contains("-apple-") {
+        return None;
+    }
+    let (mut linker, mut flavor) = ("cc", None);
+    for (key, value) in codegen_options(inv.hashed.iter().copied()) {
+        match key.as_ref() {
+            "linker" => linker = value.unwrap_or_default(),
+            "linker-flavor" => flavor = value,
+            _ => {}
+        }
+    }
+    let path = Path::new(linker);
+    let name = path.file_name()?.to_str()?;
+    // An explicit flavor overrides rustc's inference from the executable stem.
+    if let Some(flavor) = flavor {
+        return matches!(flavor, "darwin-cc" | "darwin-lld-cc" | "gcc").then_some(name);
+    }
+    // Include ld64 and ld64.lld (both have stem ld64) when named directly.
+    let stem = forge::unversioned_linker_name(path.file_stem()?.to_str()?);
+    let direct = matches!(stem, "ld" | "ld64" | "lld" | "rust-lld" | "lld-link" | "link" | "llvm-bitcode-linker")
+        || stem.ends_with("-ld");
+    (!direct).then_some(name)
+}
+
+/// rustc loads a proc-macro by path. A fixed install name keeps the target
+/// directory out of the dylib and lets other checkouts reuse it.
+fn macos_install_name(inv: &Invocation, no_store: bool) -> Option<String> {
+    (inv.crate_types.contains(&"proc-macro") && !no_store && macos_c_driver(inv).is_some())
+        .then(|| format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()))
 }
 
 /// Choose the macOS linker `-Wl,-oso_prefix` flag and optional K1 cache-key
@@ -5912,11 +6582,20 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
 ///   root (or `cwd` when workspace relocation is off) strip that root (`.`
 ///   when at the root, else `{root}/`), preserving `target/debug/deps/...` so
 ///   `lldb` and `dsymutil` work zero-config from the workspace root. Keying
-///   `forge:oso-rel=<rel>` on unstripped links prevents `target/` vs
+///   `forge:oso-paths=<rel>` on unstripped links prevents `target/` vs
 ///   `target-alt/` or external `CARGO_TARGET_DIR` collisions while sharing
 ///   standard `target/` worktrees and stripped `--release` builds.
 /// - External `CARGO_TARGET_DIR` links strip `target_dir/` so cross-target-dir
 ///   caching stays intact.
+///
+/// The key also has each link the names that stay relative depend on
+/// ([`oso_paths_tag`]): with `target/debug` a link to `out-one`, a program's
+/// own objects are in `target/debug/...`, and its libraries in `out-one/...`.
+///
+/// Proc-macros are links like the others. One with debug info (a workspace
+/// member, in a dev build) that names its objects by their absolute paths
+/// embeds the target directory: it is never stored, and each crate that
+/// depends on it can be compiled again after a clean.
 fn macos_oso_prefix(
     inv: &Invocation,
     no_store: bool,
@@ -5925,42 +6604,37 @@ fn macos_oso_prefix(
     cwd: &Path,
     rel_out_str: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    if !cfg!(target_os = "macos")
-        || no_store
-        || inv.uncacheable.is_some()
-        || !inv.is_link()
-        || inv.crate_types.contains(&"proc-macro")
-        || !inv.target.is_none_or(|t| t.contains("-apple-"))
-    {
+    // Apple ld and LLD accept -oso_prefix, but Zig rejects it.
+    if no_store || inv.uncacheable.is_some() || !inv.is_link() || forge::is_zig_driver(macos_c_driver(inv)?) {
         return None;
     }
     let t = target_dir?;
     let t_canon = fs::canonicalize(t).ok();
+    let key_tag = |rel_target: &str, own: Option<&Path>, stripped: &Path| {
+        (!inv.strips_debuginfo()).then(|| oso_paths_tag(inv, Path::new(t), rel_target, own, stripped, rel_out_str))
+    };
     let in_root = if let Some(ws) = workspace {
         t_canon
             .as_deref()
             .and_then(|tc| tc.strip_prefix(&ws.real).ok())
             .filter(|rel| !rel.as_os_str().is_empty())
             .and_then(|rel| rel.to_str())
-            .map(|rel| (ws.cwd_is_root(cwd), ws.real.as_str(), rel))
+            .map(|rel| (ws.cwd_is_root(cwd), PathBuf::from(&ws.real), rel))
     } else {
-        let cwd_canon = cwd.canonicalize().ok();
-        cwd_canon.as_deref().and_then(|cc| {
-            let rel = t_canon.as_deref()?.strip_prefix(cc).ok()?;
-            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, "", rel))
+        cwd.canonicalize().ok().and_then(|cc| {
+            let rel = t_canon.as_deref()?.strip_prefix(&cc).ok()?;
+            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, cc, rel))
         })
     };
-    if let Some((at_root, root_real, rel_target)) = in_root {
+    if let Some((at_root, root, rel_target)) = in_root {
         let flag = if at_root {
             "-Clink-arg=-Wl,-oso_prefix,.".to_string()
         } else {
-            format!("-Clink-arg=-Wl,-oso_prefix,{root_real}/")
+            format!("-Clink-arg=-Wl,-oso_prefix,{}/", root.display())
         };
-        let key_tag = (!inv.strips_debuginfo()).then(|| {
-            let rel = rel_target.replace('\\', "/");
-            format!("forge:oso-rel={rel}")
-        });
-        return Some((flag, key_tag));
+        let spelled = workspace.map_or(cwd, |ws| Path::new(&ws.spelled));
+        let own = [&root, spelled].into_iter().find_map(|root| Path::new(t).strip_prefix(root).ok());
+        return Some((flag, key_tag(rel_target, own, &root)));
     }
     let oso_dir = if rel_out_str.is_some() {
         t_canon.and_then(|p| p.into_os_string().into_string().ok())
@@ -5968,7 +6642,34 @@ fn macos_oso_prefix(
         None
     };
     let prefix = oso_dir.as_deref().unwrap_or(t);
-    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), None))
+    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), key_tag("", None, Path::new(prefix))))
+}
+
+/// The part of the key for the relative names [`macos_oso_prefix`] leaves in
+/// a debug map. They must lead to the objects of every build with that key,
+/// so it has the links they go through:
+/// - `rel_target`, the real target directory from the `stripped` one, where
+///   it is in the workspace, and the way it is spelled (`own`) if that is
+///   another: the program's own objects are named by it.
+/// - The links below it that lead to a library, and to where in `stripped`.
+///   rustc names a library by its real path. (One outside of `stripped` keeps
+///   an absolute name, and the program is not stored.) The program's own
+///   objects are named that way too when rustc is given a real `--out-dir`.
+///
+/// `forge:oso-rel` had `rel_target` only, or was missing: an older entry can
+/// name another directory than that of the build, and no key finds it now.
+fn oso_paths_tag(inv: &Invocation, target_dir: &Path, rel_target: &str, own: Option<&Path>, stripped: &Path, rel_out: Option<&str>) -> String {
+    let mut tag = format!("forge:oso-paths={rel_target:?}");
+    if let Some(own) = own.filter(|own| *own != Path::new(rel_target)) {
+        tag.push_str(&format!(", {own:?}"));
+    }
+    let own_dir = rel_out.is_some_and(|rel| !inv.out_dir.ends_with(rel)).then_some(inv.out_dir);
+    for (link, real) in links_below(target_dir, inv.library_dirs().into_iter().chain(own_dir)) {
+        if let (Ok(link), Ok(real)) = (link.strip_prefix(target_dir), real.strip_prefix(stripped)) {
+            tag.push_str(&format!(", {link:?} -> {real:?}"));
+        }
+    }
+    tag
 }
 
 /// Where the front-end leaves what `xcrun` answered: the path of the
@@ -6018,6 +6719,12 @@ struct Forward<'a> {
     /// ([`starts_failure`]) on, nothing goes to cargo until the wrapper
     /// knows whether it retries. A unit that compiles holds nothing back.
     hold_failure: bool,
+    /// With `hold_failure`, for a unit whose session may crash rustc
+    /// ([`restored_crash`]): the metadata's notification, and what follows
+    /// it, wait until rustc has compiled the unit. Cargo starts no dependent
+    /// on the metadata of a compile that crashes, so the one that replaces
+    /// it owes nothing to it.
+    hold_metadata: bool,
     /// A retry's: the lines of the first attempt cargo already has (the
     /// metadata's notification, which cargo must not get twice, and the
     /// warnings), counted, and not passed on again.
@@ -6033,7 +6740,8 @@ struct Forward<'a> {
 
 /// What [`run_rustc`] held back of the stderr it returns: from `from` on,
 /// but the metadata's notifications (`passed`), which went to cargo as
-/// they came, for it to start the crates that depend on this one.
+/// they came, for it to start the crates that depend on this one
+/// (none with [`Forward::hold_metadata`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Held {
     from: usize,
@@ -6133,6 +6841,13 @@ fn run_rustc<T>(
     let mut line = Vec::new();
     // Where the empty lines that wait for the next one start.
     let mut blank_from: Option<usize> = None;
+    let mut tell = |line: &[u8]| {
+        let deferred = before_line(line);
+        let mut err = io::stderr();
+        let _ = err.write_all(line);
+        let _ = err.flush();
+        after_line(deferred);
+    };
     forward.held = None;
     loop {
         line.clear();
@@ -6153,7 +6868,7 @@ fn run_rustc<T>(
             line = text.into_bytes();
         }
         if forward.hold_failure && forward.held.is_none() {
-            if starts_failure(&line) {
+            if starts_failure(&line) || (forward.hold_metadata && announces_metadata(&line)) {
                 forward.held = Some(Held { from: blank_from.take().unwrap_or(stderr_all.len()), passed: Vec::new() });
             } else if line.iter().all(u8::is_ascii_whitespace) {
                 // rustc writes an empty line before a panic: it waits for
@@ -6189,18 +6904,14 @@ fn run_rustc<T>(
                 // Held back or not, the metadata goes on right away: cargo
                 // starts the dependents with it (a proc-macro may print
                 // `error` and compile all the same).
-                Some(held) if announces_metadata(&line) => {
+                Some(held) if announces_metadata(&line) && !forward.hold_metadata => {
                     held.passed.push(stderr_all.len()..stderr_all.len() + line.len());
                     true
                 }
                 Some(_) => false,
             };
         if pass {
-            let deferred = before_line(&line);
-            let mut err = io::stderr();
-            let _ = err.write_all(&line);
-            let _ = err.flush();
-            after_line(deferred);
+            tell(&line);
         }
         stderr_all.extend_from_slice(&line);
     }
@@ -6213,6 +6924,12 @@ fn run_rustc<T>(
     #[cfg(windows)]
     let signal = None;
     let exit = Exit { code: status.code(), signal };
+    if forward.hold_metadata
+        && exit.code == Some(0)
+        && let Some(held) = forward.held.take()
+    {
+        held.kept(&stderr_all).split_inclusive(|&b| b == b'\n').for_each(&mut tell);
+    }
     Ok((exit, stderr_all, out_thread.join().unwrap_or_default()))
 }
 
@@ -6293,6 +7010,60 @@ fn backend_failure_reason(code: Option<i32>, stderr: &[u8]) -> Option<String> {
         None => blamed.and_then(|l| json_string_field(l, "message")).unwrap_or_else(|| "the backend crashed".into()),
     };
     Some(reason.replace(['\t', '\n', '\\'], " "))
+}
+
+/// How the reason starts when rustc crashed on a session the store restored
+/// ([`restored_crash`]). It never gets into an LLVM-only marker.
+pub const RESTORED_REASON: &str = "on a restored incremental session, rustc ";
+
+/// The session log's kind for such a crash when it failed the build.
+pub(crate) const RESTORED_CRASH: &str = "restored-crash";
+
+/// The same, when Forge could not remove what the store restored from this
+/// checkout ([`forget_restored`]): the next build can meet it again.
+pub(crate) const RESTORED_KEPT: &str = "restored-kept";
+
+/// The session log's kind for such a crash when the wrapper ran rustc again
+/// without the session ([`Unit::runs_again_without_session`]).
+pub(crate) const RESTORED_RETRY: &str = "restored-retry";
+
+/// A crash of rustc on a session the store restored ([`restored_crash`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RestoredCrash {
+    reason: String,
+    /// What was restored is still there ([`RESTORED_KEPT`]).
+    kept: bool,
+}
+
+/// How rustc, started from a session the store restored, crashed: `None` if
+/// it did not. A rustc that compiled the unit did not crash, whatever it
+/// printed: a warning can quote the crate's own text.
+///
+/// The store proves that a session is the one that was stored, not that rustc
+/// can use it, so the crash is no evidence against the backend or a
+/// proc-macro: nothing is remembered of it, and the unit's next compile,
+/// without the session, tells. That is a later build's, or the same call's
+/// ([`Unit::runs_again_without_session`]).
+fn restored_crash(exit: Exit, stderr: &[u8]) -> Option<RestoredCrash> {
+    let text = String::from_utf8_lossy(stderr);
+    let crashed = exit.code != Some(0)
+        && (exit.code == Some(101)
+            || exit.signal.is_some_and(|s| CRASH_SIGNALS.contains(&s))
+            || text.contains("internal compiler error")
+            || text.contains("the compiler unexpectedly panicked"));
+    crashed.then(|| {
+        let how = panic_message(&text).map_or_else(|| how_it_died(exit), |p| format!("panicked at {p}"));
+        RestoredCrash { reason: format!("{RESTORED_REASON}{how}").replace(['\t', '\n', '\\'], " "), kept: false }
+    })
+}
+
+/// Drops what the store restored for this checkout alone: the reference to a
+/// snapshot (a file), or the unit's directory in cargo's incremental one,
+/// which had no session before the restore. The store keeps its pack.
+/// Returns whether it is gone.
+fn forget_restored(path: &Path) -> bool {
+    let _ = if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 /// How the recorded reason of a fallback starts when a proc-macro compiled
@@ -6941,6 +7712,12 @@ struct Rerun<'a> {
 /// cargo again for a backend failure) and cargo gets what was held back.
 /// Returns whether the retry compiled the unit. Nothing here runs for a
 /// unit that compiles.
+///
+/// `restored`: rustc crashed on a session the store restored
+/// ([`restored_crash`]), and was not run again without it
+/// ([`Unit::runs_again_without_session`]). LLVM still compiles the unit in
+/// this build, from nothing, but no marker is written and no proc-macro is
+/// blamed.
 #[allow(clippy::too_many_arguments)]
 fn after_failure(
     ctx: &Ctx,
@@ -6951,18 +7728,21 @@ fn after_failure(
     held: Option<&Held>,
     started: SystemTime,
     retry: Option<&Rerun<'_>>,
+    restored: Option<&RestoredCrash>,
 ) -> bool {
     let mut shown = false;
     if let (Some(rerun), Some(marker)) = (retry, marker)
         // LLVM cannot link a unit whose libraries left their native code
         // to the link: the front-end runs cargo again with whole libraries.
         && !inv.llvm_link_needs_whole_libraries(true)
-        && !host_may_be_to_blame(ctx, inv, exit, stderr, started)
-        && let Some(reason) = backend_failure_reason(exit.code, stderr)
+        && (restored.is_some() || !host_may_be_to_blame(ctx, inv, exit, stderr, started))
+        && let Some(reason) = restored.map(|crash| crash.reason.clone()).or_else(|| backend_failure_reason(exit.code, stderr))
     {
         // Before the retry, as without it: the next builds, and the other
         // units of this one, give the unit to LLVM without trying Forge.
-        let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
+        if restored.is_none() {
+            let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
+        }
         let all_told = Held { from: stderr.len(), passed: Vec::new() };
         let held_back = held.unwrap_or(&all_told);
         match retry_with_llvm(inv, rerun, stderr, held_back) {
@@ -6982,7 +7762,10 @@ fn after_failure(
     if !shown {
         release_held(stderr, held);
     }
-    note_failure(ctx, inv, marker, exit, stderr, started);
+    match restored {
+        Some(crash) => session_log(ctx, if crash.kept { RESTORED_KEPT } else { RESTORED_CRASH }, inv, 0, 0, &crash.reason),
+        None => note_failure(ctx, inv, marker, exit, stderr, started),
+    }
     false
 }
 
@@ -7097,7 +7880,7 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
 }
 
 /// Does `stderr` contain a rustc linker failure diagnostic (human-readable or JSON)?
-fn is_linker_failure(stderr: &[u8]) -> bool {
+pub(crate) fn is_linker_failure(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
     text.lines().any(|line| {
         (line.contains("linking with `") && line.contains("` failed"))
@@ -7241,6 +8024,120 @@ fn retry_with_linker_fallback(
     }
 }
 
+/// A link unit with injected `--extern force:forge_devdeps=<dylib>` failed due
+/// to a dependency-format conflict or linker error. Retry the link unit ONCE
+/// without the injected dev-dylib flags (normal static link).
+///
+/// On static retry success, writes a bounded 7-day negative cache marker for
+/// that `T`-hash and prints one concise stderr note. On static retry failure,
+/// leaves the negative cache untouched. When that failure is a link failure
+/// and the unit has a fallible primary linker (`linker_fallback`, from
+/// `FORGE_LINKER=auto|wild|mold`), the static flags then get that linker's
+/// fallback ([`retry_with_linker_fallback`]); otherwise the static failure is
+/// surfaced.
+#[allow(clippy::too_many_arguments)]
+fn retry_with_dev_dylib_fallback(
+    ctx: &Ctx,
+    inv: &Invocation,
+    rerun: &Rerun<'_>,
+    fb: &crate::dev_dylib::DevDylibFallback,
+    linker_fallback: Option<&LinkerFallback>,
+    first: &[u8],
+    held: &Held,
+    started: SystemTime,
+) -> Retry {
+    let Some(stripped) = crate::dev_dylib::strip_injected_flags(rerun.extra, &fb.injected_flags) else {
+        return Retry::NotRun;
+    };
+    let mut extra = stripped.clone();
+    let told: Vec<&[u8]> = held.told(first).collect();
+    let announced = told
+        .iter()
+        .rev()
+        .find(|line| announces_metadata(line))
+        .and_then(|line| std::str::from_utf8(line).ok().and_then(reported_artifact));
+    let own = match &announced {
+        Some(metadata) => {
+            let Ok(dir) = crate::private_tmp::PrivateDir::new("dev-dylib-retry") else { return Retry::NotRun };
+            let path = dir.path().join(metadata.file_name().unwrap_or(OsStr::new("lib.rmeta")));
+            let mut emit = format!("--emit=metadata={}", path.display());
+            if inv.emit.contains(&"dep-info") {
+                emit.push_str(&format!(",dep-info={}", dir.path().join(format!("{}.d", inv.output_stem())).display()));
+            }
+            if dir.path().to_str().is_none_or(|d| d.contains(',')) {
+                return Retry::NotRun;
+            }
+            extra.push(emit);
+            Some(dir)
+        }
+        None => None,
+    };
+    // A failure that the linker fallback may still fix waits for it.
+    let mut forward = Forward {
+        hold_failure: linker_fallback.is_some(),
+        hidden: own.as_ref().map(crate::private_tmp::PrivateDir::path),
+        ..Forward::default()
+    };
+    for line in told {
+        *forward.seen.entry(line).or_default() += 1;
+    }
+    remove_partial_outputs(inv);
+    let run = run_rustc(
+        rerun.compiler,
+        rerun.args,
+        &extra,
+        rerun.sdkroot,
+        rerun.bootstrap,
+        rerun.paths,
+        rerun.job.clone(),
+        rerun.rel_out_dir,
+        &mut forward,
+        |_| {},
+        |_| {},
+    );
+    let static_held = forward.held.take();
+    drop(own);
+    let (exit, stderr) = match run {
+        Ok((Exit { code: Some(0), .. }, stderr, _)) => {
+            release_held(&stderr, static_held.as_ref());
+            let note = format!("forge: dev-dylib link failed for `{}`, retried statically", inv.crate_name);
+            crate::dev_dylib::write_fallback_marker(&fb.marker_path, &format!("{note}\n"));
+            eprintln!("{note}");
+            session_log(ctx, "dev-dylib-fallback", inv, 0, 0, &fb.dylib_hash);
+            return Retry::Compiled;
+        }
+        Ok((exit, stderr, _)) => (exit, stderr),
+        Err(_) => return Retry::NotRun,
+    };
+    if let Some(lfb) = linker_fallback
+        && is_linker_failure(&stderr)
+        && backend_failure_reason(exit.code, &stderr).is_none()
+        && !host_may_be_to_blame(ctx, inv, exit, &stderr, started)
+    {
+        let static_rerun = Rerun { extra: &stripped, job: rerun.job.clone(), ..*rerun };
+        let all_told = Held { from: stderr.len(), passed: Vec::new() };
+        let held_back = static_held.as_ref().unwrap_or(&all_told);
+        let chained = retry_with_linker_fallback(ctx, inv, &static_rerun, lfb, &stderr, held_back);
+        if chained != Retry::NotRun {
+            return chained;
+        }
+    }
+    release_held(&stderr, static_held.as_ref());
+    Retry::Failed
+}
+
+fn record_rlib_graph_for_unit(ctx: &Ctx, inv: &Invocation<'_>) {
+    if !ctx.dev_dylib {
+        return;
+    }
+    if inv.crate_types.iter().any(|t| matches!(*t, "lib" | "rlib")) && inv.emit.contains(&"link") {
+        let rlib = inv.out_dir.join(format!("lib{}.rlib", inv.output_stem()));
+        if rlib.is_file() {
+            crate::dev_dylib::record_rlib_graph(ctx, inv, &rlib);
+        }
+    }
+}
+
 /// Removes what a failed attempt on a unit may have left in its output
 /// directory: the Forge IR the backend writes next to a library, and
 /// rustc's temporary objects (`<stem>.<codegen unit>.rcgu.o`).
@@ -7304,6 +8201,18 @@ pub(crate) const REFUSED_UNIT: &str = "refused-unit";
 const PENDING_INCR_DIR: &str = ".forge-pending";
 const PENDING_INCR_HEADER: &str = "forge-pending-incr\t1";
 
+/// The session log's line about a unit's incremental pack: its detail is
+/// [`PACK_STORED`], [`PACK_RESTORED`], or [`PACK_SKIPPED`] and the reason.
+pub(crate) const PACK_EVENT: &str = "incr-pack";
+pub(crate) const PACK_STORED: &str = "stored";
+pub(crate) const PACK_RESTORED: &str = "restored";
+pub(crate) const PACK_SKIPPED: &str = "skipped: ";
+
+/// Says in the session log why a unit has no incremental pack.
+fn log_pack_skipped(ctx: &Ctx, inv: &Invocation, why: &str) {
+    session_log(ctx, PACK_EVENT, inv, 0, 0, &format!("{PACK_SKIPPED}{}", why.replace(['\t', '\r', '\n'], " ")));
+}
+
 /// Per-unit configuration for portable incremental session caching and relative
 /// `--out-dir` expansion.
 #[derive(Clone, Copy, Default)]
@@ -7316,16 +8225,15 @@ struct IncrementalPlan<'a> {
     /// instead of synchronously copying/verifying incremental blobs.
     stage_pending: bool,
     /// Run `rustc` with a fresh, isolated temporary `-C incremental=<tmp>` on
-    /// cold store miss and move its finalized session into `cargo_dir`.
-    /// Also when `--out-dir` is not workspace-relative (`CARGO_TARGET_DIR`
-    /// outside the workspace): the session then names this checkout, so it
-    /// only warms this checkout's first edit and never enters the store.
+    /// cold store miss and move its finalized session into `cargo_dir`. Also
+    /// when the session is not portable: it then only warms the first edit in
+    /// this target directory.
     fresh_on_miss: bool,
     /// Also capture and store the finalized session in `v2/incr/<ab>/<k1>/<k2>`
-    /// and `v2/incr-packs/<ab>/<sha>.zst` (false when checkout-specific
-    /// `--remap-path-prefix` flags prevent cross-worktree reuse or `--out-dir`
-    /// is not workspace-relative).
+    /// and `v2/incr-packs/<ab>/<sha>.zst` (false when `local_only`).
     store_session: bool,
+    /// Why the session is not portable ([`local_session_reason`]).
+    local_only: Option<&'static str>,
     /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` and
     /// materialize the cached session right before invoking `rustc`.
     materialize_pending: bool,
@@ -7333,30 +8241,34 @@ struct IncrementalPlan<'a> {
     /// `FORGE_STORE_INCR_MAX_SIZE`, default 384 MiB).
     max_bytes: u64,
     /// `(relative, absolute)` `--out-dir` pair when `--out-dir` was rewritten
-    /// relative to `cwd` so `rustc`'s `output_filenames` query matches across worktrees.
+    /// relative to `cwd` so `rustc`'s `output_filenames` query matches across
+    /// worktrees. `None` for a target directory outside the workspace, whose
+    /// `--out-dir` stays absolute.
     rel_out_dir: Option<(&'a str, &'a str)>,
 }
 
 impl<'a> IncrementalPlan<'a> {
     /// The plan of a unit. `cold_session` and `warm_session`: the unit takes
     /// part in incremental compilation on a cold
-    /// build or on a warm edit. `use_cwd_remap`: `rustc` gets
-    /// `-Zremap-cwd-prefix` and the relative `--out-dir` (`rel_out_dir`), so
-    /// its session names no checkout and other checkouts can reuse it.
+    /// build or on a warm edit. `local_only`: why its session is not portable;
+    /// with `None`, `rustc` gets `-Zremap-cwd-prefix`, so that its session
+    /// names no checkout and others can reuse it.
     fn new(
         cargo_dir: Option<&'a Path>,
         cold_session: bool,
         warm_session: bool,
-        use_cwd_remap: bool,
+        local_only: Option<&'static str>,
         max_bytes: u64,
         rel_out_dir: Option<(&'a str, &'a str)>,
     ) -> Self {
+        let portable = local_only.is_none() && max_bytes > 0;
         IncrementalPlan {
             cargo_dir,
-            stage_pending: cold_session && use_cwd_remap && max_bytes > 0,
+            stage_pending: cold_session && portable,
             fresh_on_miss: cold_session,
-            store_session: cold_session && use_cwd_remap && max_bytes > 0,
-            materialize_pending: warm_session && use_cwd_remap && max_bytes > 0,
+            store_session: cold_session && portable,
+            local_only: local_only.filter(|_| cold_session),
+            materialize_pending: warm_session && portable,
             max_bytes,
             rel_out_dir,
         }
@@ -7439,37 +8351,33 @@ fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &st
 /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` right before
 /// invoking `rustc` and materialize the cached session from `v2/incr/`.
 /// Never clobbers an existing local finalized session and degrades gracefully
-/// if any optional incremental pack or blob is missing or damaged.
-fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> bool {
-    let Some(ptr_path) = pending_ptr_path(incr_dir, stem) else {
-        return false;
-    };
+/// if any optional incremental pack or blob is missing or damaged. Returns
+/// the crate's directory if it now holds the cached session.
+fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let ptr_path = pending_ptr_path(incr_dir, stem)?;
     let mut text = String::new();
     let read_ok = store::open_regular(&ptr_path)
         .and_then(|f| f.take(4096).read_to_string(&mut text))
         .is_ok();
     if !read_ok {
-        return false;
+        return None;
     }
     let _ = fs::remove_file(&ptr_path);
     let _ = fs::remove_dir(incr_dir.join(PENDING_INCR_DIR));
-    let Some(ptr) = parse_pending_incremental_ptr(&text) else {
-        return false;
-    };
-    if store::has_finalized_incremental_session(&incr_dir.join(&ptr.crate_dir)) {
-        return false;
+    let ptr = parse_pending_incremental_ptr(&text)?;
+    let crate_dir = incr_dir.join(&ptr.crate_dir);
+    if store::has_finalized_incremental_session(&crate_dir) {
+        return None;
     }
-    let Some(session) = store.read_incremental(&ptr.k1, &ptr.k2) else {
-        return false;
-    };
+    let session = store.read_incremental(&ptr.k1, &ptr.k2)?;
     if session.crate_dir != ptr.crate_dir {
-        return false;
+        return None;
     }
     let restored = store.restore_incremental_session(&session, incr_dir).unwrap_or(false);
     if restored {
         store.touch(&store.incr_path(&ptr.k1, &ptr.k2));
     }
-    restored
+    restored.then_some(crate_dir)
 }
 
 /// The name of the incremental directories Forge gives rustc in cargo's
@@ -7510,6 +8418,9 @@ impl Drop for FreshIncrementalDir {
     }
 }
 
+/// The one session rustc finished in `fresh_tmp`. With several, nothing says
+/// which is this compile's: none is taken. [`drop_restored_session`] removes
+/// the only other one expected there.
 fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
     let mut crate_dirs = Vec::new();
     for entry in fs::read_dir(fresh_tmp).ok()? {
@@ -7538,77 +8449,112 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
     Some((crate_dir, session_dir, session_path))
 }
 
+/// Does a file of the incremental session name rustc's installation? Yes if
+/// one cannot be read.
+fn session_names(session: &Path, installation: &Installation) -> bool {
+    let Ok(entries) = fs::read_dir(session) else { return true };
+    entries.into_iter().any(|entry| {
+        let Ok(path) = entry.map(|e| e.path()) else { return true };
+        if path.is_dir() { session_names(&path, installation) } else { fs::read(&path).map_or(true, |data| installation.named_in(&data)) }
+    })
+}
+
+/// Removes the session that the store restored to this call's private
+/// directory ([`snapshot::restore`]), once rustc is done with it. Since 1.100
+/// rustc removes it by itself. 1.99 links its files into the new session and
+/// keeps both. Those links must go before the new one gets its receipt
+/// (`cache_disk::record_install`), which has to be the only owner of its files.
+/// Only the directory that was restored: if it cannot be removed, or if there
+/// is another one, [`locate_finalized_session`] takes none.
+#[cfg(unix)]
+fn drop_restored_session(restored: &Path) {
+    let _ = fs::remove_dir_all(restored);
+}
+
 /// Compresses and BLAKE3-hashes a finalized workspace incremental session into
-/// `<store>/v2/tmp/` completely OUTSIDE all locks.
-#[allow(clippy::too_many_arguments)]
+/// `<store>/v2/tmp/` completely OUTSIDE all locks. `Err`: why it cannot be
+/// stored, for [`PACK_EVENT`].
 fn collect_incremental_session_for_store(
     store: &Store,
+    k1: &str,
     crate_dir: &str,
     session_dir: &str,
     session_path: &Path,
-    fresh_tmp: &Path,
     incr_max_bytes: u64,
-    max_leak_needle_len: usize,
-    has_leak: impl Fn(&[u8]) -> bool,
-) -> Option<store::StagedIncrementalPack> {
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>, total: &mut u64) -> Option<()> {
-        for entry in fs::read_dir(dir).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
+    leaks: &SessionLeakScanner,
+) -> Result<store::StagedIncrementalPack, String> {
+    const UNREADABLE: &str = "the session cannot be read";
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        out: &mut Vec<(String, PathBuf, u64)>,
+    ) -> Result<(), &'static str> {
+        for entry in fs::read_dir(dir).map_err(|_| UNREADABLE)? {
+            let entry = entry.map_err(|_| UNREADABLE)?;
+            let name = entry.file_name().into_string().map_err(|_| UNREADABLE)?;
             if name.ends_with(".lock") || name.ends_with("-working") {
                 continue;
             }
             let path = entry.path();
-            let md = fs::symlink_metadata(&path).ok()?;
+            let md = fs::symlink_metadata(&path).map_err(|_| UNREADABLE)?;
             let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             if md.is_dir() {
-                walk(&path, &rel, out, total)?;
+                walk(&path, &rel, out)?;
             } else if md.is_file() {
                 if out.len() >= store::MAX_INCR_FILES as usize {
-                    return None;
+                    return Err("the session has too many files");
                 }
-                let size = md.len();
-                *total = total.checked_add(size)?;
-                if *total > store::MAX_INCREMENTAL_SESSION_BYTES {
-                    return None;
-                }
-                out.push((rel, path, size));
+                out.push((rel, path, md.len()));
             } else {
                 // Symlinks, sockets, FIFOs, etc. are never stored.
-                return None;
+                return Err("the session holds something other than files");
             }
         }
-        Some(())
+        Ok(())
     }
 
     let max_pack_bytes = store::max_incremental_pack_bytes(incr_max_bytes);
-    if max_pack_bytes == 0 {
-        return None;
-    }
-
     let mut raw_files = Vec::new();
-    let mut total_bytes = 0u64;
-    walk(session_path, "", &mut raw_files, &mut total_bytes)?;
+    walk(session_path, "", &mut raw_files)?;
     if raw_files.is_empty() {
-        return None;
+        return Err("rustc left an empty session".to_owned());
+    }
+    let total_bytes = raw_files.iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
+    let session_limit = store::MAX_INCREMENTAL_RAW_BYTES;
+    if total_bytes > session_limit {
+        let (size, limit) = (
+            crate::size::human(total_bytes),
+            crate::size::human(session_limit),
+        );
+        return Err(format!("the session has {size}, over the limit of {limit}"));
     }
     raw_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let fresh_needle = fresh_tmp.as_os_str().as_encoded_bytes();
-    let fresh_canon = fs::canonicalize(fresh_tmp).ok();
-    let fresh_canon_needle = fresh_canon.as_deref().map(|p| p.as_os_str().as_encoded_bytes());
-    let max_needle_len = max_leak_needle_len
-        .max(fresh_needle.len())
-        .max(fresh_canon_needle.map_or(0, <[u8]>::len));
-
-    store
-        .stage_incremental_pack(crate_dir, session_dir, &raw_files, max_pack_bytes, max_needle_len, |data| {
-            contains(data, fresh_needle)
-                || fresh_canon_needle.is_some_and(|n| contains(data, n))
-                || has_leak(data)
-        })
-        .ok()
-        .flatten()
+    let leaked = std::cell::RefCell::new(None);
+    let staged = store.stage_incremental_pack(
+        k1,
+        crate_dir,
+        session_dir,
+        &raw_files,
+        max_pack_bytes,
+        leaks.max_len(),
+        |data| {
+            let found = leaks.find(data);
+            if let Some(root) = found {
+                *leaked.borrow_mut() = Some(root.to_owned());
+            }
+            found.is_some()
+        },
+    );
+    match staged {
+        Ok(Ok(pack)) => Ok(pack),
+        Ok(Err(store::PackRefusal::Leak)) => Err(format!("the session names {}", leaked.take().unwrap_or_default())),
+        Ok(Err(store::PackRefusal::TooLarge)) => {
+            Err(format!("the pack is over the limit of {} (a quarter of store.incr_max_size)", crate::size::human(max_pack_bytes)))
+        }
+        Ok(Err(store::PackRefusal::Unusable)) => Err(UNREADABLE.to_owned()),
+        Err(e) => Err(format!("the store cannot take the pack: {e}")),
+    }
 }
 
 fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &str, session_path: &Path) {
@@ -7630,7 +8576,10 @@ fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &st
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
         let _ = opts.open(&lock_path);
     }
-    let _ = fs::rename(session_path, dest_crate.join(session_dir));
+    let dest = dest_crate.join(session_dir);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::cache_disk::record_install(session_path, &dest);
+    let _ = fs::rename(session_path, dest);
 }
 
 fn expand_rel_out_dir_in_artifact(line: &[u8], rel: &str, abs: &str) -> Option<Vec<u8>> {
@@ -7704,6 +8653,11 @@ struct Unit<'a> {
     /// What went into `k1`, with `--explain-misses` only: the unit then
     /// stores its key record (see `explain.rs`). `None` costs nothing.
     key_parts: Option<KeyParts<'a>>,
+    /// What the plugin reports on the compile (Forge units only).
+    report: Option<&'a UnitReport>,
+    /// The unit can see an impure proc-macro, and is only stored when the
+    /// dylib guard proves its compile loaded no host dylib.
+    guarded: bool,
 }
 
 /// The arguments of [`level1_key`] a [`Unit`] does not have.
@@ -7733,7 +8687,173 @@ struct UnitResult {
     backend: UnitBackend,
 }
 
-impl Unit<'_> {
+/// What the plugin reports about one rustc invocation: whether the dylib
+/// guard proved that rustc loaded no host dylib, and which modules reused
+/// optimized backend outputs (`unit_report.rs` in `rustc_codegen_forge`).
+///
+/// The file does not exist when rustc starts: the plugin creates it, and
+/// echoes a token only this invocation knows. The wrapper removes it.
+struct UnitReport {
+    path: PathBuf,
+    token: String,
+}
+
+/// What a unit report says, once rustc has exited.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReportOutcome {
+    guard: GuardVerdict,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    incremental: Option<crate::cache_disk::WorkingSession>,
+    /// `(source, module)` of each module whose optimized object and IR
+    /// came from the backend's records (`store` or `local`).
+    reused: Vec<(String, String)>,
+}
+
+/// The dylib guard's answer for a unit that can see an impure proc-macro.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum GuardVerdict {
+    /// Armed by this invocation's plugin, and no dylib was queried until
+    /// rustc dropped its crate store.
+    Clean,
+    /// rustc looked at this dylib (a proc-macro, or any other).
+    DylibLoaded(String),
+    /// No proof either way: not armed, a wrong token, no `clean` line.
+    #[default]
+    Unproven,
+}
+
+impl UnitReport {
+    /// A fresh report path in the store's staging directory, and a token.
+    fn new(store: &Store) -> Option<UnitReport> {
+        let id = format!("{:032x}", crate::private_tmp::random_u128());
+        let path = store.unit_report_path(&id).ok()?;
+        if fs::symlink_metadata(&path).is_ok() {
+            return None;
+        }
+        Some(UnitReport { path, token: format!("{:032x}", crate::private_tmp::random_u128()) })
+    }
+
+    /// Names the report to the rustc this wrapper starts next.
+    fn export(&self) {
+        // SAFETY: the wrapper has one thread.
+        unsafe {
+            std::env::set_var("__FORGE_UNIT_REPORT", &self.path);
+            std::env::set_var("__FORGE_UNIT_TOKEN", &self.token);
+        }
+    }
+
+    /// No report for the rustc this wrapper starts next: an earlier unit's
+    /// must not reach it.
+    fn unexport() {
+        // SAFETY: the wrapper has one thread.
+        unsafe {
+            std::env::remove_var("__FORGE_UNIT_REPORT");
+            std::env::remove_var("__FORGE_UNIT_TOKEN");
+        }
+    }
+
+    /// Before rustc runs again for the same unit: what the first run said
+    /// must not be taken for the second's.
+    fn reset(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+
+    fn read(&self) -> ReportOutcome {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => parse_unit_report(&text, &self.token),
+            Err(_) => ReportOutcome::default(),
+        }
+    }
+}
+
+impl Drop for UnitReport {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Reads a unit report. The guard is `Clean` only for exactly `armed
+/// <token>` first, then `clean <token>` once, and no `dylib` line anywhere:
+/// a line this wrapper does not know, a second `armed` or a misplaced
+/// `clean` proves nothing.
+fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
+    let mut out = ReportOutcome::default();
+    let armed = format!("armed {token}");
+    let clean = format!("clean {token}");
+    let (mut first, mut cleans, mut strange, mut dylib) = (true, 0, false, None);
+    for line in text.lines() {
+        let was_first = std::mem::replace(&mut first, false);
+        if let Some(path) = line.strip_prefix("dylib\t") {
+            dylib.get_or_insert_with(|| path.to_owned());
+        } else if let Some(rest) = line.strip_prefix("reuse library ") {
+            match rest.split_once(' ') {
+                Some((source, module)) if matches!(source, "store" | "local") && !module.is_empty() => {
+                    out.reused.push((source.to_owned(), module.to_owned()));
+                }
+                _ => strange = true,
+            }
+        } else if let Some(rest) = line.strip_prefix("incremental ") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if out.incremental.is_none()
+                && let Some(session) = crate::cache_disk::WorkingSession::parse(rest, token)
+            {
+                out.incremental = Some(session);
+                continue;
+            }
+            let _ = rest;
+            strange = true;
+        } else if line == armed && was_first {
+        } else if line == clean {
+            cleans += 1;
+        } else {
+            strange = true;
+        }
+    }
+    let armed_first = text.lines().next() == Some(armed.as_str());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !armed_first || strange {
+        out.incremental = None;
+    }
+    out.guard = match dylib {
+        Some(path) => GuardVerdict::DylibLoaded(path),
+        None if armed_first && cleans == 1 && !strange => GuardVerdict::Clean,
+        None => GuardVerdict::Unproven,
+    };
+    out
+}
+
+/// The session log event of a module whose optimized object and IR came
+/// from the backend's records: counted apart from units taken from the store.
+pub(crate) const BACKEND_REUSE_EVENT: &str = "backend-reuse";
+
+/// The session log event (`--explain-misses` only) of a compiled unit that
+/// can see an impure proc-macro: which one, how, and what the guard saw.
+pub(crate) const IMPURE_EVENT: &str = "impure";
+
+/// Why a guarded unit was not stored: rustc looked at a host dylib (a
+/// proc-macro, which may then have run), or the guard proved nothing.
+const IMPURE_MACRO_RAN: &str = "loads impure proc-macro (rustc loaded a host dylib)";
+const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard proved nothing)";
+
+/// The key of a unit the dylib guard decides about: such units are only
+/// ever stored after a guarded compile, under keys no other unit has.
+const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
+
+/// Can the dylib guard decide whether this unit, which can see an impure
+/// proc-macro, is stored whole? Only for the Forge plugin compiling a
+/// plain library (rustc reads `libstd`'s dylib for anything that links),
+/// not for clippy, a test harness or wasm. Otherwise the unit bypasses the
+/// store as before, and still reuses backend outputs.
+fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
+    uses_forge
+        && !clippy
+        && !inv.is_test
+        && !inv.crate_types.is_empty()
+        && inv.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
+        && !is_wasm32(inv.effective_target())
+}
+
+impl<'a> Unit<'a> {
     /// The package of this unit, as its key records are filed.
     fn package<'s>(&'s self, parts: &'s KeyParts<'_>) -> &'s str {
         parts.env.get("CARGO_PKG_NAME").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(self.inv.crate_name)
@@ -7817,7 +8937,9 @@ impl Unit<'_> {
             let env_before: HashMap<&str, &Option<String>> = old.env.iter().map(|(k, v)| (k.as_str(), v)).collect();
             for (name, value) in &now.env {
                 if env_before.get(name.as_str()) != Some(&value) {
-                    out.push(format!("env!({name}) changed"));
+                    // Not read by the crate: see `put`.
+                    let bound = name == "__FORGE_SYSROOT";
+                    out.push(if bound { "names the path of another Rust installation".to_owned() } else { format!("env!({name}) changed") });
                 }
             }
             let unread = old.env.iter().filter(|(k, _)| !now.env.iter().any(|(n, _)| n == k));
@@ -8032,6 +9154,8 @@ impl Unit<'_> {
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
             write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
+            note_impure_provenance(&dest, self.inv, None);
+            crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, &dest);
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
             Method::Hardlink
@@ -8052,6 +9176,10 @@ impl Unit<'_> {
             && let Some(k2) = manifest.file_name().and_then(|s| s.to_str())
         {
             stage_pending_incremental(self.store, incr_dir, &self.inv.output_stem(), key, k2);
+            #[cfg(unix)]
+            if self.complete {
+                snapshot::record(self.store, incr_dir, key, k2);
+            }
         }
         self.store.touch(manifest);
         self.store.log_stat("hit", total_size, m.compile_ms, method);
@@ -8072,12 +9200,33 @@ impl Unit<'_> {
         why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
     ) -> i32 {
-        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes, None).0.code
+        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes, None, None).0.code
+    }
+
+    /// Does the build go on when rustc crashes on a session the store
+    /// restored? Not with `--no-llvm-fallback` or `--llvm`: there it fails,
+    /// and says so.
+    fn survives_restored_crash(&self) -> bool {
+        !self.ctx.llvm_asked && !refuses_llvm(self.ctx, self.inv)
+    }
+
+    /// rustc crashed on a session the store restored, and would not get it
+    /// again: is it run once more, with the same backend? Where the build
+    /// goes on and [`after_failure`] cannot have LLVM take over in this
+    /// call: a unit whose libraries left their native code to the link, host
+    /// code, and what LLVM compiled already (host code without
+    /// `FORGE_HOST_MACROS`, a crate with an LLVM-only marker). The front-end
+    /// does not run cargo again for such a crash. Nothing depends on the
+    /// first run yet: cargo was not told of its metadata
+    /// ([`Forward::hold_metadata`]).
+    fn runs_again_without_session(&self) -> bool {
+        self.survives_restored_crash() && (!self.inline_retry || self.inv.llvm_link_needs_whole_libraries(true))
     }
 
     /// Runs rustc, stores outputs when shareable, and reports exit status,
     /// producing backend, and single-flight outcome (`Shared`, `Unshareable`,
     /// or `Failed`).
+    #[allow(clippy::too_many_arguments)]
     fn compile_with_outcome(
         &self,
         compiler: &[String],
@@ -8086,6 +9235,7 @@ impl Unit<'_> {
         mut why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         linker_fallback: Option<&LinkerFallback>,
+        dev_dylib_fallback: Option<&crate::dev_dylib::DevDylibFallback>,
     ) -> (UnitResult, store::InflightOutcome) {
         set_last_output_hash_count(0);
         let initial_backend = if self.uses_forge { UnitBackend::Forge } else { UnitBackend::Llvm };
@@ -8120,12 +9270,7 @@ impl Unit<'_> {
         #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
-        let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
-        #[cfg(windows)]
-        let other_spellings = {
-            let slash = self.paths.target_dir.replace('\\', "/");
-            [win_utf16le(&self.paths.target_dir), win_utf16le(&slash), slash.into_bytes()]
-        };
+        let target_needles = if why_not.is_none() { target_leak_needles(target_dir, self.inv.named_dirs()) } else { Vec::new() };
         let ws_scanner = self.paths.workspace.as_ref().map(Workspace::leak_scanner);
         #[derive(Clone, Copy)]
         enum Leak {
@@ -8133,21 +9278,8 @@ impl Unit<'_> {
             WorkspaceHard,
             WorkspaceCheckout,
         }
-        let mut max_leak_needle_len = self.paths.target_dir.len();
-        #[cfg(windows)]
-        {
-            for n in &other_spellings {
-                max_leak_needle_len = max_leak_needle_len.max(n.len());
-            }
-        }
-        if let Some(scanner) = &ws_scanner {
-            max_leak_needle_len = max_leak_needle_len.max(scanner.max_len());
-        }
         let check_leaks = |data: &[u8]| -> Option<Leak> {
-            let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
-            #[cfg(windows)]
-            let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
-            if embeds_target {
+            if target_needles.iter().any(|n| contains(data, n)) {
                 Some(Leak::Target)
             } else if let Some(leak) = ws_scanner.as_ref().and_then(|s| s.classify(data)) {
                 match leak {
@@ -8158,7 +9290,12 @@ impl Unit<'_> {
                 None
             }
         };
+        // An output that names the installation of rustc is not the one an
+        // identical installation would write.
+        let installation = self.ctx.installation.as_deref().filter(|_| why_not.is_none());
+        let names_installation = |data: &[u8]| installation.is_some_and(|i| i.named_in(data));
         struct PipelinedMeta {
+            names_installation: bool,
             sha: String,
             size: u64,
             stamp: String,
@@ -8171,13 +9308,14 @@ impl Unit<'_> {
         let output_hashes = std::sync::atomic::AtomicUsize::new(0);
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: write its id BEFORE forwarding the line, then run
-        // leak scanning AFTER forwarding so dependents start immediately.
+        // leak scanning and the display-only provenance note AFTER
+        // forwarding so dependents start immediately.
         // Warm-incremental units skip content hashing and instead write a
         // lightweight `v4` record and stamp-only sidecars (1 stat + cached
         // `loads_manifest_reader`/`loads_impure_macro` evaluation on the first
         // metadata line, zero output hashing) before forwarding so pipelined
         // consumers stay off the dylib scan fallback.
-        let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, String, SystemTime)> {
+        let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, Option<String>, SystemTime)> {
             if skip_outputs {
                 return None;
             }
@@ -8200,7 +9338,7 @@ impl Unit<'_> {
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
                 write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
-                return stamp.map(|stamp| (path, hashed, stamp, read_started));
+                return Some((path, hashed, stamp, read_started));
             }
             None
         };
@@ -8209,9 +9347,12 @@ impl Unit<'_> {
         // within a bounded memory budget.
         const MAX_BUFFERED_INGEST_BYTES: usize = 64 << 20;
         let buffer_outputs = self.store.prefers_buffered_ingest(self.inv.out_dir);
-        let after_line = |pending: Option<(PathBuf, store::HashedBytes, String, SystemTime)>| {
+        let after_line = |pending: Option<(PathBuf, store::HashedBytes, Option<String>, SystemTime)>| {
             if let Some((path, hashed, stamp, read_started)) = pending {
+                note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
+                let Some(stamp) = stamp else { return };
                 let leak = if why_not.is_none() { check_leaks(hashed.bytes()) } else { None };
+                let named = names_installation(hashed.bytes());
                 let sha = hashed.sha().to_owned();
                 let size = hashed.len() as u64;
                 let data = (buffer_outputs
@@ -8219,13 +9360,23 @@ impl Unit<'_> {
                     && why_not.is_none()
                     && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
                     .then_some(hashed);
-                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
+                pipelined.borrow_mut().insert(path, PipelinedMeta { names_installation: named, sha, size, stamp, read_started, leak, data });
             }
         };
+        // What to drop if rustc crashes on the session the store restored
+        // for it ([`forget_restored`]).
+        let mut restored = None;
+        // The session itself, if it is in this call's private directory.
+        #[cfg(unix)]
+        let mut restored_session = None;
         if self.incr.materialize_pending
             && let Some(real_dir) = self.incr.cargo_dir
         {
-            materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem());
+            let restoring = Instant::now();
+            restored = materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem());
+            if restored.is_some() {
+                session_log(self.ctx, PACK_EVENT, self.inv, 0, restoring.elapsed().as_millis() as u64, PACK_RESTORED);
+            }
         }
         // Even a unit rejected by the store can warm Cargo's local session.
         let fresh_incr = if self.incr.fresh_on_miss
@@ -8235,6 +9386,25 @@ impl Unit<'_> {
         } else {
             None
         };
+        #[cfg(unix)]
+        if why_not.is_none()
+            && self.incr.store_session
+            && let Some(fresh) = &fresh_incr
+        {
+            let restoring = Instant::now();
+            if let Some((reference, session)) = snapshot::restore(self, fresh) {
+                restored = Some(reference);
+                restored_session = Some(session);
+                session_log(
+                    self.ctx,
+                    PACK_EVENT,
+                    self.inv,
+                    0,
+                    restoring.elapsed().as_millis() as u64,
+                    PACK_RESTORED,
+                );
+            }
+        }
         let mut compile_extra_buf;
         let compile_extra: &[String] = if let Some(fresh) = &fresh_incr {
             compile_extra_buf = Vec::with_capacity(extra.len() + 2);
@@ -8247,7 +9417,22 @@ impl Unit<'_> {
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
-        let mut forward = Forward { hold_failure: self.inline_retry || linker_fallback.is_some(), ..Forward::default() };
+        let first_stderr: Vec<u8>;
+        let mut forward = Forward {
+            hold_failure: self.inline_retry || restored.is_some() || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
+            hold_metadata: restored.is_some() && self.survives_restored_crash(),
+            ..Forward::default()
+        };
+        // A check restores no session (see `can_warm`), so running rustc again
+        // without one changes nothing here.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let check_session = if !self.inv.is_check() || self.ctx.no_store || user_asks_incremental() {
+            None
+        } else {
+            cargo_incremental_dir(args, self.inv.out_dir).and_then(|incr| {
+                crate::cache_disk::CheckSession::before(&incr, self.inv.crate_name, self.inv.out_dir, &self.inv.output_stem())
+            })
+        };
         let mut run = run_rustc(
             compiler,
             args,
@@ -8261,10 +9446,41 @@ impl Unit<'_> {
             &before_line,
             &after_line,
         );
-        if let Ok((exit, stderr, _)) = &run
-            && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
-        {
+        let confirm = run.as_ref().is_ok_and(|(exit, stderr, _)| crash_to_confirm(self.ctx, self.inv, *exit, stderr, started));
+        let mut again = confirm;
+        let mut crashed_on_restored = None;
+        if let (Some(path), Ok((exit, stderr, _))) = (&restored, &run) {
+            crashed_on_restored = restored_crash(*exit, stderr);
+            if let Some(crash) = &mut crashed_on_restored {
+                crash.kept = !forget_restored(path);
+                // rustc would crash again on a session that is still there,
+                // and that crash would count. A snapshot was restored to a
+                // directory of this call, whatever became of the reference.
+                let clean = match &fresh_incr {
+                    Some(fresh) => fresh.reset().is_ok(),
+                    None => !crash.kept,
+                };
+                again = clean && (confirm || self.runs_again_without_session());
+            }
+        }
+        if again && let Ok((exit, stderr, _)) = &run {
             let first = *exit;
+            let first_report = crashed_on_restored.as_ref().and_then(|_| ice_report(stderr));
+            if crashed_on_restored.is_some() {
+                // Cargo does not get twice what it got before the crash.
+                first_stderr = stderr.clone();
+                let held = forward.held.take().unwrap_or(Held { from: first_stderr.len(), passed: Vec::new() });
+                for line in held.told(&first_stderr) {
+                    *forward.seen.entry(line).or_default() += 1;
+                }
+                remove_partial_outputs(self.inv);
+                // The second run has no such session: cargo gets its
+                // metadata as it comes.
+                forward.hold_metadata = false;
+            }
+            if let Some(report) = self.report {
+                report.reset();
+            }
             pipelined.borrow_mut().clear();
             pipelined_fast.borrow_mut().clear();
             if warm_incr_fast && !skip_outputs {
@@ -8273,6 +9489,8 @@ impl Unit<'_> {
             if let Some(fresh) = &fresh_incr {
                 let _ = fresh.reset();
             }
+            // This one starts from nothing: how it fails counts.
+            let first_crash = crashed_on_restored.take();
             run = run_rustc(
                 compiler,
                 args,
@@ -8286,7 +9504,13 @@ impl Unit<'_> {
                 &before_line,
                 &after_line,
             );
-            if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
+            let compiled = run.as_ref().is_ok_and(|r| r.0.code == Some(0));
+            if compiled && let Some(report) = first_report {
+                let _ = fs::remove_file(report);
+            }
+            if let Some(crash) = first_crash.filter(|_| !confirm) {
+                session_log(self.ctx, RESTORED_RETRY, self.inv, 0, 0, &crash.reason);
+            } else if compiled {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
         }
@@ -8315,7 +9539,26 @@ impl Unit<'_> {
                 rel_out_dir: self.incr.rel_out_dir,
             };
             let mut linker_handled = false;
-            if let Some(fb) = linker_fallback
+            if let Some(fb) = dev_dylib_fallback
+                && crate::dev_dylib::is_dev_dylib_failure(&stderr_all)
+                && backend_failure_reason(exit.code, &stderr_all).is_none()
+                && !host_may_be_to_blame(self.ctx, self.inv, exit, &stderr_all, started)
+            {
+                let all_told = Held { from: stderr_all.len(), passed: Vec::new() };
+                let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                match retry_with_dev_dylib_fallback(self.ctx, self.inv, &rerun, fb, linker_fallback, &stderr_all, held_back, started) {
+                    Retry::Compiled => {
+                        linker_retried = true;
+                        linker_handled = true;
+                    }
+                    Retry::Failed => {
+                        return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
+                    }
+                    Retry::NotRun => {}
+                }
+            }
+            if !linker_handled
+                && let Some(fb) = linker_fallback
                 && is_linker_failure(&stderr_all)
                 && backend_failure_reason(exit.code, &stderr_all).is_none()
                 && !host_may_be_to_blame(self.ctx, self.inv, exit, &stderr_all, started)
@@ -8335,7 +9578,7 @@ impl Unit<'_> {
             }
             if !linker_handled {
                 let retry = self.inline_retry.then_some(&rerun);
-                if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
+                if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry, crashed_on_restored.as_ref()) {
                     return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
                 }
                 retried = true;
@@ -8366,17 +9609,60 @@ impl Unit<'_> {
             }
         }
         if retried {
-            session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
+            record_rlib_graph_for_unit(self.ctx, self.inv);
+            session_log(self.ctx, "miss", self.inv, 0, ms, if crashed_on_restored.is_some() {
+                "compiled with LLVM: rustc crashed on a restored session"
+            } else {
+                "compiled with LLVM: the Forge backend failed"
+            });
             return (UnitResult { code: 0, backend: UnitBackend::Llvm }, store::InflightOutcome::Unshareable);
         }
         if linker_retried {
             return (UnitResult { code: 0, backend: initial_backend }, store::InflightOutcome::Unshareable);
+        }
+        let report = self.report.map(UnitReport::read).unwrap_or_default();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if fresh_incr.is_none() {
+            if let (Some(witness), Some(incr)) = (&report.incremental, self.incr.cargo_dir) {
+                witness.record(incr, self.inv.crate_name);
+            } else if let Some(check) = check_session {
+                check.record();
+            }
+        }
+        for (source, module) in &report.reused {
+            session_log(self.ctx, BACKEND_REUSE_EVENT, self.inv, 0, 0, &format!("{source} {module}"));
+        }
+        if !report.reused.is_empty() {
+            self.store.log_stat(BACKEND_REUSE_EVENT, 0, ms, store::Method::Copy);
+        }
+        if self.guarded && why_not.is_none() {
+            why_not = match &report.guard {
+                GuardVerdict::Clean => None,
+                GuardVerdict::DylibLoaded(_) => Some(IMPURE_MACRO_RAN),
+                GuardVerdict::Unproven => Some(IMPURE_MACRO_UNPROVEN),
+            };
+        }
+        if self.ctx.explain && !warm_incr_fast && self.inv.loads_impure_macro().is_impure() {
+            let outcome = match (&report.guard, self.guarded) {
+                (_, false) => "the dylib guard does not cover this unit".to_owned(),
+                (GuardVerdict::Clean, true) => "rustc loaded no host dylib".to_owned(),
+                (GuardVerdict::DylibLoaded(path), true) => {
+                    format!("rustc loaded {}", Path::new(path).file_name().map_or(Cow::Borrowed(path.as_str()), |n| n.to_string_lossy()))
+                }
+                (GuardVerdict::Unproven, true) => "the dylib guard proved nothing".to_owned(),
+            };
+            let who = self.inv.impure_provenance().map_or_else(|| "an impure proc-macro".to_owned(), Provenance::describe);
+            session_log(self.ctx, IMPURE_EVENT, self.inv, 0, 0, &format!("{who}\x1f{}", outcome.replace(['\t', '\n', '\r'], " ")));
         }
         if why_not.is_none()
             && let Some(snap) = &side_effect_snapshot
             && snap.detect_mutations()
         {
             why_not = Some("proc-macro wrote untracked side-effect files");
+        }
+        #[cfg(unix)]
+        if let Some(session) = &restored_session {
+            drop_restored_session(session);
         }
         let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
@@ -8385,6 +9671,9 @@ impl Unit<'_> {
             }
             set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
             session_log(self.ctx, "miss", self.inv, 0, ms, reason);
+            if self.incr.fresh_on_miss {
+                log_pack_skipped(self.ctx, self.inv, &format!("the crate is not stored ({reason})"));
+            }
             return (UnitResult { code: 0, backend }, store::InflightOutcome::Unshareable);
         }
         if let Some(reason) = why_not && warm_incr_fast {
@@ -8433,6 +9722,7 @@ impl Unit<'_> {
                     }
                     let stamp = id.as_ref().map(store::FileIdentity::stamp_string);
                     write_warm_incr_records(self.inv, path, stamp.as_deref());
+                    crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, path);
                 }
             }
             if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
@@ -8470,6 +9760,7 @@ impl Unit<'_> {
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
         let mut workspace_leaked = false;
+        let mut installation_named = false;
         let mut record_leak = |leak: Option<Leak>, why_not: &mut Option<&'static str>| match leak {
             Some(Leak::Target) => *why_not = why_not.or(Some("output embeds the target directory")),
             Some(Leak::WorkspaceHard) => *why_not = why_not.or(Some("output embeds the workspace path")),
@@ -8482,6 +9773,7 @@ impl Unit<'_> {
                 && settled_extern_stamp(&path, meta.read_started).as_deref() == Some(meta.stamp.as_str())
             {
                 record_leak(meta.leak, &mut why_not);
+                installation_named |= meta.names_installation;
                 bytes += meta.size;
                 recorded.push(RecordedOutput {
                     path,
@@ -8493,31 +9785,33 @@ impl Unit<'_> {
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>)> {
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>, bool)> {
             let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
             output_hashes.fetch_add(1, Ordering::Relaxed);
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
             write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+            note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
-            let (leak, kept) = if need_leak_check {
+            let (leak, named, kept) = if need_leak_check {
                 // A compressed IR body can still name the old target directory.
                 // Its content address covers the exact on-disk bytes.
                 if path.extension().is_some_and(|ext| ext == "forge-lto") {
                     let decoded = forge::ir::sidecar::decode(hashed.into_bytes()).ok()?;
-                    (check_leaks(&decoded), None)
+                    (check_leaks(&decoded), names_installation(&decoded), None)
                 } else {
                     let leak = check_leaks(hashed.bytes());
+                    let named = names_installation(hashed.bytes());
                     let kept = (buffer_outputs
                         && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
                         && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
                         .then_some(hashed);
-                    (leak, kept)
+                    (leak, named, kept)
                 }
             } else {
-                (None, None)
+                (None, false, None)
             };
             Some((
                 RecordedOutput {
@@ -8527,34 +9821,50 @@ impl Unit<'_> {
                     expected_md,
                 },
                 leak,
+                named,
             ))
         };
         let workers = pending_outputs.len().min(4);
-        for (rec, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+        for (rec, leak, named) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
             record_leak(leak, &mut why_not);
+            installation_named |= named;
             bytes += rec.output.size;
             recorded.push(rec);
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
         }
+        if self.ctx.dev_dylib {
+            for rec in &recorded {
+                crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, &rec.path);
+            }
+        }
+        let mut pack_refused = None;
         let pending_incremental = if why_not.is_none()
             && self.incr.store_session
-            && let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session)
+            && let Some(fresh) = &fresh_incr
         {
-            collect_incremental_session_for_store(
-                self.store,
-                crate_dir,
-                session_dir,
-                session_path,
-                &fresh.tmp,
-                self.incr.max_bytes,
-                max_leak_needle_len,
-                |data| check_leaks(data).is_some(),
-            )
+            let pack = match &located_session {
+                Some((crate_dir, session_dir, session_path)) => match SessionLeakScanner::for_unit(self.paths, &fresh.tmp) {
+                    Some(leaks) => {
+                        let key = self.stored_under(&String::from_utf8_lossy(&stderr_all));
+                        collect_incremental_session_for_store(self.store, &key, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
+                    }
+                    None => Err("a directory the session may name cannot be resolved".to_owned()),
+                },
+                None => Err("rustc left no finished session".to_owned()),
+            };
+            pack.map_err(|why| pack_refused = Some(why)).ok()
         } else {
             None
         };
+        // The session goes where the unit goes.
+        if !installation_named
+            && pending_incremental.is_some()
+            && let (Some(installation), Some((_, _, session))) = (&self.ctx.installation, &located_session)
+        {
+            installation_named = session_names(session, installation);
+        }
         let stored = match why_not {
             Some(reason) => Err(reason),
             None => self.put(
@@ -8565,12 +9875,14 @@ impl Unit<'_> {
                 &stdout_all,
                 prev_hashes,
                 workspace_leaked,
+                installation_named,
                 pending_incremental,
             ),
         };
         if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
             install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
         }
+        let stored_err = stored.as_ref().err().copied();
         let outcome = match stored {
             Ok((method, shared)) => {
                 self.store.log_stat("put", bytes, ms, method);
@@ -8582,6 +9894,13 @@ impl Unit<'_> {
                 store::InflightOutcome::Unshareable
             }
         };
+        if self.incr.fresh_on_miss
+            && let Some(why) = stored_err.map(|why| format!("the crate is not stored ({why})"))
+                .or(self.incr.local_only.map(str::to_owned))
+                .or(pack_refused)
+        {
+            log_pack_skipped(self.ctx, self.inv, &why);
+        }
         set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
         (UnitResult { code: 0, backend }, outcome)
     }
@@ -8593,11 +9912,17 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
+        mut outputs: Vec<(
+            PathBuf,
+            Output,
+            Option<store::HashedBytes>,
+            Option<fs::Metadata>,
+        )>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
+        installation_named: bool,
         mut pending_incremental: Option<store::StagedIncrementalPack>,
     ) -> Result<(Method, bool), &'static str> {
         // Without `forge`'s file to take them (`forge_ir::time`), the
@@ -8677,6 +10002,18 @@ impl Unit<'_> {
             }
         } else if workspace_leaked {
             return Err("output embeds the workspace path");
+        }
+        if let Some(installation) = &self.ctx.installation {
+            // The key says what the front-end found in the installation.
+            if !installation.unchanged() {
+                return Err("the toolchain changed during the build");
+            }
+            if installation_named
+                || may_hide_paths(self.inv)
+                || [stderr, stdout, dep_text.as_bytes()].iter().any(|text| installation.named_in(text))
+            {
+                env.push(("__FORGE_SYSROOT".to_owned(), Some(installation.root().to_str().ok_or("a path that is not UTF-8")?.to_owned())));
+            }
         }
         let k2 = level2_key(&self.k1, &inputs, &env);
         let key = self.stored_under(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?);
@@ -8765,6 +10102,7 @@ impl Unit<'_> {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
                         write_impure_macro_with_stamp(path, loads_impure, &o.sha, Some(&stamp), None);
+                        note_impure_provenance(path, self.inv, None);
                     }
                 }
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
@@ -8777,14 +10115,22 @@ impl Unit<'_> {
         } else {
             Method::Clone
         };
-        // Optional solid-zstd portable incremental pack staged outside all
+        // Optional portable incremental pack staged outside all
         // locks and published under non-blocking shared `v2/incr.lock` (fixed
         // lock order: `v2/gc.lock` -> `v2/incr.lock`) BEFORE publishing
         // `v2/units/<ab>/<key>/<k2>`. If incremental GC holds exclusive
         // `v2/incr.lock`, silently skip without stalling the build.
         let mut wrote_incr_pack = false;
         if let Some(staged) = pending_incremental.take() {
-            wrote_incr_pack = self.store.write_incremental_pack(&key, &k2, staged).unwrap_or(false);
+            let bytes = staged.pack.compressed_bytes;
+            match self.store.write_incremental_pack(&key, &k2, staged) {
+                Ok(true) => {
+                    wrote_incr_pack = true;
+                    session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
+                }
+                Ok(false) => log_pack_skipped(self.ctx, self.inv, "the incremental store lock is busy"),
+                Err(e) => log_pack_skipped(self.ctx, self.inv, &format!("cannot publish incremental pack: {e}")),
+            }
         }
         let m = Manifest {
             crate_name: self.inv.crate_name.to_owned(),
@@ -8802,6 +10148,10 @@ impl Unit<'_> {
         self.record_key(&key, &k2, &m);
         drop(_lock);
         if wrote_incr_pack {
+            #[cfg(unix)]
+            if shared && self.complete && let Some(incr_dir) = self.incr.cargo_dir {
+                snapshot::record(self.store, incr_dir, &key, &k2);
+            }
             self.store.maybe_gc_incremental(self.incr.max_bytes);
         }
         self.upload_s3(&key, &k2, &m);
@@ -8837,6 +10187,33 @@ impl Unit<'_> {
         } else {
             session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
         }
+    }
+
+    /// [`Unit::try_fetch_s3`] under the key of the unit, then under the one
+    /// that names the path of the installation. The unit keeps the key it is
+    /// found under.
+    fn try_fetch_s3_by_either_key(
+        &mut self,
+        hashes: &mut HashMap<String, Option<HashedInput>>,
+        check_static_link: bool,
+        by_path: Option<&(String, &'a Ctx)>,
+    ) -> bool {
+        if self.try_fetch_s3(hashes, check_static_link) {
+            return true;
+        }
+        let Some((path_key, path_ctx)) = by_path else { return false };
+        let session = self.ctx.session.as_deref();
+        if self.resolve_s3_client().is_none() || !remote_has_path_keys(session, None) {
+            return false;
+        }
+        let shared = (std::mem::replace(&mut self.k1, path_key.clone()), self.ctx);
+        self.ctx = path_ctx;
+        let hit = self.try_fetch_s3(hashes, check_static_link);
+        remote_has_path_keys(session, Some(hit));
+        if !hit {
+            (self.k1, self.ctx) = shared;
+        }
+        hit
     }
 
     /// Queries the S3 remote cache (L2) on a local L1 miss. Downloads only
@@ -9077,7 +10454,7 @@ impl Unit<'_> {
 
 /// A crate of the standard library's build (`cargo -Zbuild-std` passes
 /// `-Z force-unstable-if-unmarked` to those, and to nothing else).
-fn is_sysroot_crate(args: &[String]) -> bool {
+pub(crate) fn is_sysroot_crate(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "-Z" && same_flag_name(&w[1], "force-unstable-if-unmarked"))
         || args.iter().any(|a| a.strip_prefix("-Z").is_some_and(|v| same_flag_name(v, "force-unstable-if-unmarked")))
 }
@@ -9322,11 +10699,22 @@ fn undirect_rustc_mismatched(rustc: &str) -> bool {
     vh.hex() != expected_hash
 }
 
+/// `FORGE_PGO_GEN`: a proc-macro can link a library that has counters, as
+/// the program links it too ([`Invocation::pgo_host_code`]). The rustc that
+/// loads it must not write a profile when it exits.
+fn drop_build_time_profiles() {
+    if std::env::var_os(PGO_GEN_ENV).is_some_and(|v| !v.is_empty()) {
+        // SAFETY: the wrapper has one thread.
+        unsafe { std::env::set_var(PGO_GEN_OUT_ENV, PGO_NOWHERE) };
+    }
+}
+
 /// Entry point: `args` is `<rustc> <rustc args...>`, or a
 /// `RUSTC_WORKSPACE_WRAPPER` chain `<wrapper> <rustc> <rustc args...>`, as
 /// cargo runs a `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
+    drop_build_time_profiles();
     let Some(mut ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
     let undirect_mismatch = compiler.last().is_some_and(|rustc| undirect_rustc_mismatched(rustc));
     if undirect_mismatch || opaque_wrapper(compiler) {
@@ -9359,6 +10747,14 @@ pub fn run(args: &[String]) -> i32 {
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
+    // Native PGO is for the program. Before the unit's key is made, so that
+    // host code is the same unit of the store with and without PGO.
+    if inv.pgo_host_code(&ctx, std::env::var_os("CARGO_BIN_NAME").is_some(), std::env::var(PGO_HOST_ENV).ok().as_deref()) {
+        for name in PGO_ENV {
+            // SAFETY: the wrapper has one thread.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
@@ -9366,7 +10762,7 @@ pub fn run(args: &[String]) -> i32 {
     // store entry so `target/debug/incremental/` is populated on cold builds,
     // while shareable crates still populate and hit the store across checkouts.
     let is_response_file = !std::ptr::eq(expanded, rargs);
-    let user_asks_incremental = std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()));
+    let user_asks_incremental = user_asks_incremental();
     let lib_env = std::env::var_os("LIB");
     let whole_args;
     let mut cargo_incr_dir = None;
@@ -9425,6 +10821,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     code
+}
+
+/// Do the user's flags in the environment name an incremental directory?
+fn user_asks_incremental() -> bool {
+    std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
 }
 
 /// Does this environment variable hold flags of the user's with an
@@ -9934,6 +11335,58 @@ fn single_flight_enabled() -> bool {
     std::env::var("FORGE_SINGLE_FLIGHT").ok().as_deref() != Some("0")
 }
 
+/// The installation of rustc, if this unit is compiled by it alone and an
+/// identical one would compile it the same way. Host code only: the record
+/// says nothing of the other targets. Not clippy, whose driver has its own
+/// key, a wrapper, another sysroot, or `-Zbuild-std` (its sources are in the
+/// installation).
+fn shared_installation(ctx: &Ctx, inv: &Invocation, compiler: &[String], expanded: &[String], clippy: bool) -> Option<Installation> {
+    let [rustc] = compiler else { return None };
+    if clippy
+        || inv.target.is_some_and(|target| target != ctx.host)
+        || inv.hashed.iter().any(|(flag, _)| *flag == "--sysroot")
+        || is_sysroot_crate(expanded)
+    {
+        return None;
+    }
+    let installation = Installation::read(ctx.rustc_contents.as_deref()?)?;
+    (installation.rustc() == Path::new(rustc) && !installation.loader_overridden(|name| std::env::var_os(name))).then_some(installation)
+}
+
+/// Can the outputs of this unit hold the path of its installation where a
+/// search of their bytes does not find it? Compressed debug sections, and
+/// the pages of a PDB. A Mach-O image has no debug sections, only the paths
+/// of the objects that do. What is not linked never holds the path (see
+/// `toolchain_id`).
+fn may_hide_paths(inv: &Invocation) -> bool {
+    inv.is_link() && (cfg!(windows) || (!cfg!(target_os = "macos") && inv.has_debuginfo()))
+}
+
+/// How many units in a row the remote cache did not have under the keys of
+/// earlier Forge versions before a build stops asking for them.
+const PATH_KEY_MISSES: u64 = 8;
+
+/// See [`PATH_KEY_MISSES`]. `hit` is the last answer; None asks whether to
+/// go on.
+fn remote_has_path_keys(session: Option<&Path>, hit: Option<bool>) -> bool {
+    let Some(file) = session.map(|s| memo_dir(s).join("path-key-misses")) else { return true };
+    match hit {
+        None => fs::metadata(&file).map_or(0, |md| md.len()) < PATH_KEY_MISSES,
+        Some(true) => {
+            let _ = fs::remove_file(&file);
+            true
+        }
+        Some(false) => {
+            let append = || fs::File::options().append(true).create(true).open(&file)?.write_all(b".");
+            if append().is_err() {
+                let _ = file.parent().map(fs::create_dir_all);
+                let _ = append();
+            }
+            false
+        }
+    }
+}
+
 /// Computes the cross-worktree single-flight lock key for a compilation unit.
 ///
 /// For workspace crates, hashes the root source file's bytes (if readable and
@@ -10081,43 +11534,63 @@ fn run_unit(
     // info out of the store. Name the objects as if from a fixed directory.
     // (rustc applies the last mapping that matches: an `OUT_DIR` below
     // the output directory keeps its own, given after this one.)
-    let before_remaps = extra.len();
+    let mut local_only = None;
     if !ctx.no_store {
-        let mappings = checkout_remaps(inv, build_out.as_ref(), workspace.is_some() || warm_session, env.contains_key("CARGO_PRIMARY_PACKAGE"));
+        let primary = env.contains_key("CARGO_PRIMARY_PACKAGE");
+        let mappings = checkout_remaps(inv, build_out.as_ref(), workspace.is_some() || warm_session, primary, uses_forge);
+        local_only = local_session_reason(cfg!(windows), inv.effective_target(), portable, &mappings);
         extra.extend(mappings.into_iter().flatten());
     }
-    // Portable `v2/incr-packs/` stay Unix-only until Windows GNU is covered by CI.
-    let candidate_cwd_remap = if !cfg!(unix) || !portable || extra.len() != before_remaps {
-        None
-    } else if cold_session {
-        workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
+    // The cold build of a session and its warm edits decide alike: rustc
+    // throws a session away when they differ.
+    let session_workspace = if cold_session {
+        workspace.as_ref()
     } else if warm_session {
-        warm_workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
+        warm_workspace.as_ref()
     } else {
         None
     };
+    if portable && ctx.cold && !ctx.no_store && !clippy && !inv.is_check() && !cold_session {
+        if inv.uncacheable == Some("incremental") {
+            let lib = std::env::var_os("LIB");
+            log_pack_skipped(ctx, inv, inv.kept_incremental_reason(lib.as_deref(), is_response_file, user_asks_incremental()));
+        } else if cargo_incr_dir.is_some() {
+            let why = if workspace.is_none() {
+                "the crate cannot be shared between checkouts"
+            } else if !ctx.can_use_remap_cwd_prefix(uses_forge) {
+                "a stable rustc compiles it with LLVM"
+            } else {
+                "its link-time optimization or inputs do not allow it"
+            };
+            log_pack_skipped(ctx, inv, why);
+        }
+    }
+    let cwd_remap_arg = session_workspace.filter(|_| local_only.is_none()).and_then(|ws| ws.remap_cwd_arg(&cwd_path));
+    if cwd_remap_arg.is_none() {
+        local_only = local_only.or(Some("the working directory cannot be mapped"));
+    }
     let out_dir = inv.out_dir.to_string_lossy().into_owned();
     let rewritten_args;
     let mut rel_out_str: Option<String> = None;
-    let mut cwd_remap_arg: Option<(String, bool)> = None;
-    // Only enable portable incremental (and `-Zremap-cwd-prefix`) when `--out-dir`
-    // is workspace-relative (`rel_out_str.is_some()`); skip when `CARGO_TARGET_DIR`
-    // lies outside the workspace. A cold miss there still warms this
-    // checkout's own session (`IncrementalPlan::fresh_on_miss`), which is
-    // never stored.
-    let rargs = if let Some(cwd_flag) = candidate_cwd_remap
+    // A portable session works with any `--out-dir`: rustc fingerprints the
+    // directory (`output_filenames`) and compiles again what depends on it.
+    // That is nothing for Forge, and every codegen unit for LLVM. So give
+    // rustc the name all checkouts share, where there is one: a target
+    // directory in the workspace, relative to it. One outside of it
+    // (`CARGO_TARGET_DIR`) keeps its absolute path, and so do all on Windows,
+    // where only LLVM without debug info would gain from a relative one.
+    let rargs = if cfg!(unix)
+        && cwd_remap_arg.is_some()
         && !is_response_file
         && let Some(rel) = relative_out_dir(&cwd_path, inv.out_dir)
         && let Some(new_args) = rewrite_out_dir_arg(rargs, &rel)
     {
         rel_out_str = Some(rel);
-        cwd_remap_arg = Some(cwd_flag);
         rewritten_args = new_args;
         &rewritten_args[..]
     } else {
         rargs
     };
-    let use_cwd_remap = cwd_remap_arg.is_some() && rel_out_str.is_some();
     // The standard library of `-Zbuild-std` names its sources where the
     // toolchain is installed (in panic locations, `file!()`): the prebuilt
     // one says `/rustc/<commit>/library`. Say the same, so that no home
@@ -10129,12 +11602,7 @@ fn run_unit(
     {
         extra.push(format!("--remap-path-prefix={src}=/rustc/{commit}"));
     }
-    // A dylib records its own path as its install name. rustc loads a
-    // proc-macro by path and nothing links against it, so give it a fixed
-    // name: the same proc-macro is then byte-identical in every project.
-    if inv.crate_types.contains(&"proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
-        extra.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()));
-    }
+    extra.extend(macos_install_name(inv, ctx.no_store));
     // The standard library (`-Zbuild-std`; cargo marks its crates) at -O2
     // when Forge compiles it: what stays in its objects is mostly cold
     // (the backtrace symbolizer), and Forge's -O3 inlining makes that 7%
@@ -10242,6 +11710,39 @@ fn run_unit(
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
     let cache_dir = store::forge_home().join("cache");
+    let mut dev_dylib_fallback: Option<crate::dev_dylib::DevDylibFallback> = None;
+    if ctx.dev_dylib {
+        match crate::dev_dylib::prepare_link(
+            ctx,
+            inv,
+            compiler,
+            expanded,
+            &extra,
+            sdkroot,
+            uses_forge,
+            bootstrap,
+            clippy,
+            &cache_dir,
+        ) {
+            crate::dev_dylib::PrepareOutcome::Inactive => {}
+            crate::dev_dylib::PrepareOutcome::SkippedWithNote { note, detail } => {
+                eprintln!("{note}");
+                session_log(ctx, "dev-dylib-skip", inv, 0, 0, &detail);
+            }
+            crate::dev_dylib::PrepareOutcome::Ready { fallback, dylib_built, member_count } => {
+                extra.extend(fallback.injected_flags.iter().cloned());
+                session_log(
+                    ctx,
+                    if dylib_built { "dev-dylib-build" } else { "dev-dylib-hit" },
+                    inv,
+                    0,
+                    0,
+                    &format!("{}:{member_count}", fallback.dylib_hash),
+                );
+                dev_dylib_fallback = Some(fallback);
+            }
+        }
+    }
     if ctx.no_store {
         unlink_readonly_or_shared_outputs(inv.out_dir, &inv.output_stem());
         let linker_fallback = linker_fallback_spec.and_then(|spec| {
@@ -10250,11 +11751,15 @@ fn run_unit(
         });
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() {
-            return UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend };
+        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() {
+            let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
+            if code == 0 {
+                record_rlib_graph_for_unit(ctx, inv);
+            }
+            return UnitResult { code, backend: initial_backend };
         }
         let started = SystemTime::now();
-        let mut forward = Forward { hold_failure: inline_retry || linker_fallback.is_some(), ..Forward::default() };
+        let mut forward = Forward { hold_failure: inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(), ..Forward::default() };
         let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
@@ -10268,10 +11773,24 @@ fn run_unit(
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, _)) => {
                 release_held(&stderr, forward.held.as_ref());
+                record_rlib_graph_for_unit(ctx, inv);
                 UnitResult { code: 0, backend: initial_backend }
             }
             Ok((exit, stderr, _)) => {
                 let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
+                if let Some(fb) = &dev_dylib_fallback
+                    && crate::dev_dylib::is_dev_dylib_failure(&stderr)
+                    && backend_failure_reason(exit.code, &stderr).is_none()
+                    && !host_may_be_to_blame(ctx, inv, exit, &stderr, started)
+                {
+                    let all_told = Held { from: stderr.len(), passed: Vec::new() };
+                    let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                    match retry_with_dev_dylib_fallback(ctx, inv, &rerun, fb, linker_fallback.as_ref(), &stderr, held_back, started) {
+                        Retry::Compiled => return UnitResult { code: 0, backend: initial_backend },
+                        Retry::Failed => return UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend },
+                        Retry::NotRun => {}
+                    }
+                }
                 if let Some(fb) = &linker_fallback
                     && is_linker_failure(&stderr)
                     && backend_failure_reason(exit.code, &stderr).is_none()
@@ -10286,21 +11805,42 @@ fn run_unit(
                     }
                 }
                 let retry = inline_retry.then_some(&rerun);
-                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) {
+                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry, None) {
+                    record_rlib_graph_for_unit(ctx, inv);
                     UnitResult { code: 0, backend: UnitBackend::Llvm }
                 } else {
                     UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }
                 }
             }
-            Err(_) => UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend },
+            Err(_) => {
+                let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
+                if code == 0 {
+                    record_rlib_graph_for_unit(ctx, inv);
+                }
+                UnitResult { code, backend: initial_backend }
+            }
         };
     }
 
     reset_hash_counts();
     let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
+    if dev_dylib_fallback.is_some() {
+        why_not = why_not.or(Some("dev-dylib"));
+    }
     let warm_incr_fast = why_not == Some("incremental") && !ctx.cold;
-    if !warm_incr_fast && inv.loads_impure_macro().is_impure() {
+    // A unit that can see an impure proc-macro: the macro's exposure stays
+    // what it was (its outputs are marked for the units built on them), and
+    // whether the unit itself is stored depends on what its compile did. The
+    // dylib guard proves when rustc loaded no host dylib, so that no macro
+    // ran; such units are stored under keys of their own. Otherwise the
+    // unit bypasses the store, and still reuses backend outputs.
+    let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
+    let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
+    if exposed && !guarded {
         why_not = why_not.or(Some("loads impure proc-macro"));
+    }
+    if guarded {
+        hashed_extra.push(DYLIB_GUARD_KEY.to_owned());
     }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -10316,6 +11856,15 @@ fn run_unit(
         why_not = why_not.or(Some("special characters in the target path"));
     }
     let skip_store_work = (why_not.is_some() && !inv.can_be_extern()) || warm_incr_fast;
+    let unit_ctx;
+    let installation = if skip_store_work { None } else { shared_installation(ctx, inv, compiler, expanded, clippy) };
+    let ctx = match installation {
+        Some(installation) => {
+            unit_ctx = Ctx { installation: Some(std::sync::Arc::new(installation)), ..ctx.clone() };
+            &unit_ctx
+        }
+        None => ctx,
+    };
     let mut resolved = None;
     let (mut k1, mut complete, mut build_script) = if skip_store_work {
         (String::new(), false, None)
@@ -10353,9 +11902,24 @@ fn run_unit(
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
     // their IR. Rustc still generates metadata specific to each checkout.
-    let local_library = inv.crate_types.iter().any(|ty| matches!(*ty, "lib" | "rlib"))
-        && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
-    if uses_forge && (inv.is_link() || local_library) {
+    let library = inv.crate_types.iter().any(|ty| matches!(*ty, "lib" | "rlib"));
+    let local_library = library && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
+    // A library the store may not keep, wherever its sources are: the
+    // backend keeps a self-contained local record of its optimized object
+    // and IR, keyed on the lowered IR, the options and the compiler, so
+    // that a build that runs its macros again can skip optimization and
+    // code generation when they expand to the same code. Incremental units
+    // are left alone: they would pay for the record on every edit.
+    let local_records = uses_forge && library && inv.uncacheable != Some("incremental") && (why_not.is_some() || guarded);
+    // SAFETY: the wrapper has one thread.
+    unsafe {
+        if local_records {
+            std::env::set_var("__FORGE_LTO_LOCAL", "1");
+        } else {
+            std::env::remove_var("__FORGE_LTO_LOCAL");
+        }
+    }
+    if uses_forge && (inv.is_link() || local_library || local_records) {
         let mut h = Hasher::derive_key("forge store v2 lto cache");
         h.field(&ctx.rustc_id);
         h.field(&ctx.backend_id);
@@ -10375,19 +11939,30 @@ fn run_unit(
         cargo_incr_dir,
         cold_session,
         warm_session,
-        use_cwd_remap,
+        local_only,
         incr_max_size,
         rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
     );
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
-    let unit = Unit { llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts };
+    // The plugin's report on this rustc: the dylib guard, and reused
+    // backend outputs.
+    let report = if uses_forge { UnitReport::new(&store) } else { None };
+    match &report {
+        Some(report) => report.export(),
+        None => UnitReport::unexport(),
+    }
+    let path_ctx = ctx.installation.is_some().then(|| Ctx { installation: None, ..ctx.clone() });
+    let mut unit = Unit {
+        llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts,
+        report: report.as_ref(), guarded,
+    };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
     if why_not.is_none() {
-        let try_restore = |hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
+        let try_restore = |unit: &Unit, hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
             let mut try_key = |key: &str| -> bool {
                 for (path, m) in store.manifests(key) {
                     if let Some(parts) = &unit.key_parts {
@@ -10423,9 +11998,22 @@ fn run_unit(
             try_key(&rkey)
         };
         // Fast path: check local L1 store first with zero lock or network overhead.
-        if try_restore(&mut hashes) {
+        if try_restore(&unit, &mut hashes) {
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
+        }
+        // What earlier Forge versions stored for this installation is under
+        // its path. It is no proof for another one: a unit found there keeps
+        // that key, and so do the ones built on it.
+        let by_path = path_ctx.as_ref().map(|path_ctx| (level1_key(path_ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge).0, path_ctx));
+        if let Some((path_key, path_ctx)) = &by_path {
+            let shared_key = std::mem::replace(&mut unit.k1, path_key.clone());
+            unit.ctx = path_ctx;
+            if try_restore(&unit, &mut hashes) {
+                log_hash_stats(ctx, inv, 0, extern_hashes);
+                return UnitResult { code: 0, backend: initial_backend };
+            }
+            (unit.k1, unit.ctx) = (shared_key, ctx);
         }
         // Cross-worktree single-flight deduplication: acquired BEFORE any
         // scheduler slot so waiting worktrees never hold CPU or memory slots.
@@ -10436,18 +12024,18 @@ fn run_unit(
                     Ok(store::InflightLock::Leader(guard)) => {
                         // Re-check local L1 once after acquiring exclusive lock in
                         // case a previous leader finished right before us.
-                        if try_restore(&mut hashes) {
+                        if try_restore(&unit, &mut hashes) {
                             guard.finish(store::InflightOutcome::Shared);
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
                         // Query L2 S3 remote cache (populates L1 atomically on hit).
-                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                        if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
                             guard.finish(store::InflightOutcome::Shared);
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
-                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref());
+                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref(), dev_dylib_fallback.as_ref());
                         guard.finish(outcome);
                         if res.code == 0 {
                             log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
@@ -10463,7 +12051,7 @@ fn run_unit(
                             store::WaitResult::Finished(outcome) => {
                                 if outcome != store::InflightOutcome::Failed {
                                     hashes.clear();
-                                    if try_restore(&mut hashes) {
+                                    if try_restore(&unit, &mut hashes) {
                                         log_hash_stats(ctx, inv, 0, extern_hashes);
                                         return UnitResult { code: 0, backend: initial_backend };
                                     }
@@ -10481,7 +12069,7 @@ fn run_unit(
                             }
                             store::WaitResult::LeaderCrashed => {
                                 hashes.clear();
-                                if try_restore(&mut hashes) {
+                                if try_restore(&unit, &mut hashes) {
                                     log_hash_stats(ctx, inv, 0, extern_hashes);
                                     return UnitResult { code: 0, backend: initial_backend };
                                 }
@@ -10496,7 +12084,7 @@ fn run_unit(
                     // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
                     // degrade gracefully without single-flight.
                     Err(_) => {
-                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                        if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
@@ -10504,12 +12092,12 @@ fn run_unit(
                     }
                 }
             }
-        } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
+        } else if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
         }
     }
-    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref()).0;
+    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref(), dev_dylib_fallback.as_ref()).0;
     if res.code == 0 {
         log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
     }
@@ -10871,6 +12459,19 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// The rustc of the toolchain that built the tests.
+    fn test_rustc() -> PathBuf {
+        option_env!("RUSTC")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+                let sibling = Path::new(env!("CARGO")).parent()?.join(exe);
+                sibling.is_file().then_some(sibling)
+            })
+            .unwrap_or_else(|| PathBuf::from("rustc"))
+    }
+
     impl Fixture {
         fn new(name: &str) -> Fixture {
             let dir = store::test_dir(name);
@@ -10884,6 +12485,7 @@ mod tests {
                     store_root: dir.join("store"),
                     no_store: false,
                     rustc_id: "rustc 1.0".into(),
+                    rustc_version_digest: String::new(),
                     backend: Some("/plugin.dylib".into()),
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
@@ -10903,8 +12505,14 @@ mod tests {
                     sysroot: None,
                     no_lld: NoLld::Off,
                     linker: ForgeLinker::Default,
+                    keep_host_linker: false,
                     no_llvm_fallback: false,
+                    llvm_asked: false,
                     explain: false,
+                    dev_dylib: false,
+                    no_relocate: false,
+                    rustc_contents: None,
+                    installation: None,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -10932,6 +12540,34 @@ mod tests {
             let forge = inv.uses_forge(&self.ctx);
             level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_target_directory_is_looked_for_by_both_paths() {
+        let f = Fixture::new("target-needles");
+        let root = f.dir.canonicalize().unwrap();
+        let (real, link) = (root.join("real/target"), root.join("link"));
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        let bytes = |path: &Path| path.to_str().unwrap().as_bytes().to_vec();
+        // Nothing more to look for without a link.
+        let needles = |target: &Path| target_leak_needles(target, [target.join("debug/examples"), target.join("debug/deps")].iter().map(PathBuf::as_path));
+        assert_eq!(needles(&real), [bytes(&real)]);
+        let spelled = link.join("target");
+        assert_eq!(needles(&spelled), [bytes(&spelled), bytes(&real)]);
+        let missing = link.join("missing");
+        assert_eq!(needles(&missing), [bytes(&missing)]);
+        // Links below it, on the way to any of the directories.
+        let (debug, deps) = (root.join("elsewhere"), root.join("libraries"));
+        for dir in [&debug, &deps] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&debug, real.join("debug")).unwrap();
+        assert_eq!(needles(&real), [bytes(&real), bytes(&debug)]);
+        std::os::unix::fs::symlink(&deps, debug.join("deps")).unwrap();
+        assert_eq!(needles(&real), [bytes(&real), bytes(&debug), bytes(&deps)]);
+        assert_eq!(needles(&spelled), [bytes(&spelled), bytes(&real), bytes(&debug), bytes(&deps)]);
     }
 
     #[test]
@@ -11880,7 +13516,7 @@ mod tests {
                 sdkroot: None,
                 clippy: false,
                 incr: IncrementalPlan::default(),
-                key_parts: None,
+                key_parts: None, report: None, guarded: false,
             };
             let (compiler, args) = sh(script);
             let code = unit.compile(&compiler, &args, extra, None, &HashMap::new());
@@ -12016,6 +13652,119 @@ mod tests {
         let mac = c.f.cmdline().replace("-C panic=abort ", "").replace("--crate-type lib", "--crate-type proc-macro");
         let mac = parse_invocation(&mac).unwrap();
         assert!(mac.host_code(&host) && retries_inline(&c.f.ctx, &mac, true) && !retries_inline(&host, &mac, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_on_a_restored_session_is_held_against_nobody() {
+        const ICE: &[u8] = b"thread 'rustc' (7) panicked at compiler/a.rs:1:2:\nMemDecoder exhausted\nerror: the compiler unexpectedly panicked. this is a bug.\n";
+        let ice = Exit { code: Some(101), signal: None };
+        let RestoredCrash { reason, .. } = restored_crash(ice, ICE).unwrap();
+        assert_eq!(reason, format!("{RESTORED_REASON}panicked at compiler/a.rs:1:2: MemDecoder exhausted"));
+        assert_eq!(restored_crash(Exit { code: None, signal: Some(libc::SIGSEGV) }, b"").unwrap().reason, format!("{RESTORED_REASON}was killed by signal {}", libc::SIGSEGV));
+        // An error, what the backend does not support, somebody's Ctrl-C.
+        let error = Exit { code: Some(1), signal: None };
+        assert_eq!(restored_crash(error, b"error[E0308]: mismatched types\n"), None);
+        assert_eq!(restored_crash(error, UNSUPPORTED.as_bytes()), None);
+        assert_eq!(restored_crash(Exit { code: None, signal: Some(libc::SIGINT) }, b""), None);
+        // The unit compiled, whatever its warnings say.
+        for text in [&b"warning: use of deprecated function `old`: internal compiler error\n"[..], ICE] {
+            assert_eq!(restored_crash(Exit { code: Some(0), signal: None }, text), None);
+            assert!(restored_crash(error, text).is_some());
+        }
+
+        // A crate that loads a proc-macro of Forge's, and crashed before
+        // macro expansion was over. Without an inline retry, too.
+        let mut c = RetryCase::new("restored-crash");
+        c.f.ctx.host_macros = true;
+        let mac = host_cmdline(&c.f, "mac", "proc-macro", &[]);
+        let mac = parse_invocation(&mac).unwrap();
+        host_unit(&c.f, &mac);
+        let user = format!(
+            "{} --extern mac={}/release/build/mac/out/libmac-1.{}",
+            c.f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            c.f.paths.target_dir,
+            std::env::consts::DLL_EXTENSION
+        );
+        let user = parse_invocation(&user).unwrap();
+        assert_eq!(host_macros_in_reach(&user).len(), 1);
+        let marker = llvm_only_marker(&c.f.ctx, &user);
+        let fails = |restored: Option<&RestoredCrash>| after_failure(&c.f.ctx, &user, Some(&marker), ice, ICE, None, SystemTime::now(), None, restored);
+        for kept in [false, true] {
+            assert!(!fails(Some(&RestoredCrash { reason: reason.clone(), kept })));
+        }
+        assert_eq!(c.log(), format!("{RESTORED_CRASH}\tuser\t0\t0\t{reason}\n{RESTORED_KEPT}\tuser\t0\t0\t{reason}\n"));
+        assert!(!marker.exists() && !llvm_only_marker(&c.f.ctx, &mac).exists());
+        assert!(!host_state(&c.f.ctx, &user, "pending").exists());
+        // The same crash on nothing restored: the proc-macro is a suspect.
+        assert!(!fails(None));
+        assert!(llvm_only_marker(&c.f.ctx, &mac).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustc_runs_again_without_a_session_where_llvm_does_not_take_over() {
+        let mut c = RetryCase::new("restored-again");
+        c.f.ctx.host_macros = true;
+        let strict = Ctx { no_llvm_fallback: true, ..c.f.ctx.clone() };
+        let (lib, mac) = (c.f.cmdline(), host_cmdline(&c.f, "mac", "proc-macro", &[]));
+        let (lib, mac) = (parse_invocation(&lib).unwrap(), parse_invocation(&mac).unwrap());
+        let store = Store::new(&c.f.ctx.store_root);
+        let again = |ctx: &Ctx, inv: &Invocation, uses_forge: bool| {
+            let unit = Unit {
+                llvm_only_marker: None, uses_forge, inline_retry: retries_inline(ctx, inv, uses_forge), build_script: None, ctx, inv,
+                paths: &c.f.paths, store: &store, k1: String::new(), complete: true, sdkroot: None, clippy: false,
+                incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false,
+            };
+            unit.runs_again_without_session()
+        };
+        assert!(!again(&c.f.ctx, &lib, true), "LLVM compiles it inline");
+        assert!(again(&c.f.ctx, &mac, true));
+        // LLVM's by a marker, or as host code.
+        assert!(again(&c.f.ctx, &lib, false) && again(&c.f.ctx, &mac, false));
+        // Whoever compiles, the build was to use one backend.
+        let llvm = Ctx { backend: None, llvm_asked: true, ..c.f.ctx.clone() };
+        for ctx in [&strict, &llvm] {
+            assert!(!again(ctx, &mac, false) && !again(ctx, &lib, false));
+        }
+        assert!(!again(&strict, &mac, true) && !again(&strict, &lib, true));
+        // LLVM because no plugin fits the toolchain: nobody asked for it.
+        assert!(again(&Ctx { llvm_asked: false, ..llvm }, &lib, false));
+    }
+
+    /// Cargo hears of the metadata of a unit that may crash on its session
+    /// once rustc has compiled it, and then as of any other: its id is
+    /// written first (`before_line`).
+    #[cfg(unix)]
+    #[test]
+    fn the_metadata_of_a_restored_session_waits_for_rustc_to_end() {
+        let metadata = r#"{"$message_type":"artifact","artifact":"x.rmeta","emit":"metadata"}"#;
+        let warning = |n: u32| format!(r#"{{"$message_type":"diagnostic","message":"w{n}","code":null,"level":"warning"}}"#);
+        let (one, two) = (warning(1), warning(2));
+        let dir = Fixture::new("held-metadata");
+        let done = dir.dir.join("done");
+        let run = |end: &str| {
+            let (compiler, args) = sh(&format!("printf '%s\\n' '{one}' '{metadata}' '{two}' >&2; sleep 0.2; {end}"));
+            let mut forward = Forward { hold_failure: true, hold_metadata: true, ..Forward::default() };
+            let mut told = Vec::new();
+            let before = |line: &[u8]| told.push((String::from_utf8_lossy(line).trim_end().to_owned(), done.exists()));
+            let (exit, stderr, _) = run_rustc(&compiler, &args, &[], None, false, None, None, None, &mut forward, before, |()| {}).unwrap();
+            assert_eq!(String::from_utf8_lossy(&stderr).lines().take(3).collect::<Vec<_>>(), [one.as_str(), metadata, &two]);
+            (exit, told, forward.held, stderr)
+        };
+        let (exit, told, held, _) = run(&format!(": > {}", done.display()));
+        assert_eq!((exit.code, held), (Some(0), None));
+        assert_eq!(told, [(one.clone(), false), (metadata.to_owned(), true), (two.clone(), true)]);
+        fs::remove_file(&done).unwrap();
+        // A crash: cargo has the first warning alone.
+        for end in ["echo \"thread 'rustc' (7) panicked at a.rs:1:2:\" >&2; exit 101", "kill -ABRT $$"] {
+            let (exit, told, held, stderr) = run(end);
+            assert!(restored_crash(exit, &stderr).is_some(), "{end}");
+            assert_eq!(told, [(one.clone(), false)], "{end}");
+            let held = held.unwrap();
+            assert_eq!(held.told(&stderr).collect::<Vec<_>>(), [format!("{one}\n").as_bytes()], "{end}");
+            assert!(held.passed.is_empty() && held.kept(&stderr).starts_with(metadata.as_bytes()), "{end}");
+        }
     }
 
     #[cfg(unix)]
@@ -12467,7 +14216,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -13937,6 +15686,19 @@ mod tests {
         f.env.insert("CARGO_PKG_VERSION".into(), "1.2.3".into());
         f.ctx.rustc_id = "rustc 1.1".into();
         assert_eq!(changed(&items_of(&f, &base)), one("toolchain", "rustc changed"));
+        // What `rustc -vV` printed is in the record, and not in the key.
+        let key = f.key_of(&base);
+        f.ctx.rustc_version_digest = "vv-1".into();
+        assert_eq!(f.key_of(&base), key);
+        let known = items_of(&f, &base);
+        // `before` does not have it, as records of older versions.
+        assert_eq!(changed(&known), one("toolchain", "rustc changed"));
+        f.ctx.rustc_id = "rustc 1.1 elsewhere".into();
+        assert_ne!(f.key_of(&base), key);
+        let of_known = |now: &explain::KeyRecord| explain::diff(now, &known).into_iter().map(|c| (c.dim, c.what)).collect::<Vec<_>>();
+        assert_eq!(of_known(&items_of(&f, &base)), one("toolchain", "rustc path or launcher changed (`rustc -vV` output is the same)"));
+        f.ctx.rustc_version_digest = "vv-2".into();
+        assert_eq!(of_known(&items_of(&f, &base)), one("toolchain", "rustc changed"));
         // Values are shown for settings, never for what may be a path or a secret.
         let leaky = [
             "-C link-arg=/home/me/secret.ld",
@@ -15026,7 +16788,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
         assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
@@ -15061,7 +16823,7 @@ mod tests {
             let started = SystemTime::now() + std::time::Duration::from_secs(5);
             fs::write(&lib, bytes).unwrap();
             let output = Output { rel: "libfoo-abc.rlib".into(), sha: hash::hex_of(bytes), size: bytes.len() as u64, exec: false };
-            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, None)
+            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, false, None)
         };
         let changed = "build script inputs changed during the build";
         let added = nested.join("0043_events.sql");
@@ -15174,7 +16936,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
         let (_, m) = store.manifests(&k1).next().unwrap();
@@ -15221,7 +16983,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
         let (_, um) = u_store.manifests(&u_k1).next().unwrap();
@@ -15267,7 +17029,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         let unit = make_unit(&store);
 
@@ -15386,7 +17148,7 @@ mod tests {
             assert!(complete && reason.is_none() && build_script.is_some());
             Unit {
                 llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &self.f.ctx, inv, paths: &self.f.paths, store,
-                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None,
+                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false,
             }
         }
 
@@ -15410,7 +17172,7 @@ mod tests {
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
             let (k1, complete, reason, build_script) = level1_key(&ctx, &inv, self.root.to_str().unwrap(), &self.f.paths, &self.f.env, &[], false);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], reason, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
@@ -15434,7 +17196,7 @@ mod tests {
             let cwd = self.root.to_str().unwrap();
             let key_parts = key_known.map(|known| KeyParts { cwd, env: &self.f.env, extra: &[], key_known: AtomicBool::new(known) });
             let k1 = self.key_in(&self.cmd, &self.root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts, report: None, guarded: false };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             let log = fs::read_to_string(session).unwrap();
             assert!(log.lines().any(|l| l.starts_with("miss\t") && l.ends_with("\tstored")), "{log}");
@@ -15480,7 +17242,7 @@ mod tests {
         let inv = parse_invocation(&c.cmd).unwrap();
         let ctx = Ctx { explain: true, ..c.f.ctx.clone() };
         let key_parts = Some(KeyParts { cwd: c.root.to_str().unwrap(), env: &c.f.env, extra: &[], key_known: AtomicBool::new(true) });
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts, report: None, guarded: false };
 
         // What `forge store gc` holds while it collects: the unit does not
         // wait for it, and records nothing.
@@ -15587,6 +17349,63 @@ mod tests {
         assert_eq!(key(None), key(Some(("FORGE_TIME", "1"))));
         assert_eq!(key(None), key(Some(("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"))));
         assert_ne!(key(None), key(Some(("FORGE_OPT", "1"))));
+    }
+
+    /// Native PGO is for the program: what the build runs, and the libraries
+    /// only that links, are compiled without it (#1574).
+    #[test]
+    fn pgo_leaves_host_code_alone() {
+        let f = Fixture::new("pgo-host");
+        let mut ctx = f.ctx.clone();
+        ctx.backend = Some("/plugin".into());
+        ctx.host_macros = true;
+        ctx.unwind = true;
+        ctx.cross = false;
+        let t = &f.paths.target_dir;
+        let host = |ctx: &Ctx, name: &str, args: &str, bin_name: bool, hint: Option<&str>| {
+            let args = format!("--crate-name {name} src/lib.rs --emit=dep-info,link --out-dir {t}/release/deps {args}");
+            let args: Vec<&str> = args.split_whitespace().collect();
+            Invocation::parse(args.iter().copied()).unwrap().pgo_host_code(ctx, bin_name, hint)
+        };
+        let lib = "--crate-type lib";
+        let optimized = "--crate-type lib -C opt-level=3";
+        for hint in [None, Some(PGO_HOST_NO_OPT), Some(PGO_HOST_NO_TARGET)] {
+            // What the build runs, however it is compiled.
+            assert!(host(&ctx, "mac", "--crate-type proc-macro", false, hint), "{hint:?}");
+            assert!(host(&ctx, "mac", "--crate-type proc-macro -C opt-level=3", false, hint), "{hint:?}");
+            assert!(host(&ctx, "build_script_build", "--crate-type bin", false, hint), "{hint:?}");
+            // A program of that name, programs and tests.
+            assert!(!host(&ctx, "build_script_build", "--crate-type bin -C opt-level=3", true, hint), "{hint:?}");
+            assert!(!host(&ctx, "app", "--crate-type bin", true, hint), "{hint:?}");
+            assert!(!host(&ctx, "mac", "--test", false, hint), "{hint:?}");
+            assert!(!host(&ctx, "x", &format!("{lib} --target aarch64-apple-darwin"), false, hint), "{hint:?}");
+        }
+        // A library, for this machine: nothing tells, then its `opt-level`,
+        // then that it has no `--target`.
+        assert!(!host(&ctx, "x", lib, false, None));
+        assert!(host(&ctx, "x", lib, false, Some(PGO_HOST_NO_OPT)));
+        assert!(host(&ctx, "x", "--crate-type lib -C opt-level=3 -C opt-level=0", false, Some(PGO_HOST_NO_OPT)));
+        assert!(!host(&ctx, "x", optimized, false, Some(PGO_HOST_NO_OPT)));
+        assert!(!host(&ctx, "x", "--crate-type lib -C opt-level=s", false, Some(PGO_HOST_NO_OPT)));
+        assert!(host(&ctx, "x", optimized, false, Some(PGO_HOST_NO_TARGET)));
+        // The host side the wrapper knows by itself.
+        ctx.cross = true;
+        assert!(host(&ctx, "x", optimized, false, None));
+        ctx.cross = false;
+        ctx.unwind = false;
+        assert!(host(&ctx, "x", optimized, false, None));
+        assert!(!host(&ctx, "x", &format!("{optimized} -C panic=abort"), false, None));
+    }
+
+    /// The contents of a PGO profile are in the key. Where a program with
+    /// counters writes them when it runs is not.
+    #[test]
+    fn pgo_profiles_reach_the_key_by_their_contents() {
+        for name in PGO_ENV {
+            assert!(keys_env(name), "{name}");
+        }
+        assert!(!tracks_env(PGO_GEN_OUT_ENV) && !keys_env(PGO_GEN_OUT_ENV));
+        assert!(!keys_env(PGO_HOST_ENV));
     }
 
     /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,
@@ -15781,7 +17600,7 @@ mod tests {
         let inv = parse_invocation(&inv_line).unwrap();
         let store = Store::open(&f.ctx.store_root).unwrap();
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         let (out, source) = (inv.out_dir.display(), source.display());
         let compiler = vec!["/bin/sh".to_string()];
         let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
@@ -15896,7 +17715,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         #[cfg(unix)]
         let (compiler, args) = {
@@ -16022,7 +17841,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
 
@@ -16045,7 +17864,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert!(unit_b.restore(&rkey, &manifest_path, &manifest).unwrap());
         let restored = b.paths.expand_template(&stored_stderr).unwrap();
@@ -16125,7 +17944,6 @@ mod tests {
         assert_eq!(win_ws.relative(r"C:\work\with space-other\src\lib.rs"), None);
 
         // `contains_root` / `leaks_into` catches raw, JSON, forward-slash, and UTF-16LE spellings.
-        assert!(win_ws.leak_scanner().max_len() >= win_utf16le(&win_ws.real).len());
         assert!(win_ws.leaks_into(br"C:\work\with space\src\lib.rs"));
         assert!(win_ws.leaks_into(br"C:\\work\\with space\\src\\lib.rs"));
         assert!(win_ws.leaks_into(b"C:/work/with space/src/lib.rs"));
@@ -16278,7 +18096,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         assert!(unit.restore(&unit.k1, &path, &m).unwrap());
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -16872,7 +18690,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn msvc_host_links_write_no_pdb_and_reproducible_stamps() {
+    fn msvc_host_links_get_the_flags_of_their_linker() {
         let f = Fixture::new("msvc-host-link");
         let step = |cmdline: &str| {
             let args = args(cmdline);
@@ -16895,14 +18713,227 @@ mod tests {
         for linker in ["-C linker=rust-lld.exe", "-Clinker=C:/VS/bin/link.exe", "-C linker=lld-link", "-C linker-flavor=msvc"] {
             assert_eq!(step(&format!("{script} {linker}")), flags, "{linker}");
         }
-        // Debug info asked for, a library, an executable that ships, another linker.
-        assert_eq!(step(&script.replace(" -C strip=debuginfo", " -C debuginfo=2")), "");
+        // Debug info asked for: the PDB stays, named without its directory.
+        let debug = script.replace(" -C strip=debuginfo", " -C debuginfo=2");
+        assert_eq!(step(&debug), "-Clink-arg=/PDBALTPATH:%_PDB% -Clink-arg=/Brepro");
+        assert_eq!(step(&(debug + " -Clink-arg=/PDBALTPATH:mine.pdb")), "-Clink-arg=/Brepro");
+        // A library, an executable that ships, another linker.
         assert_eq!(step(&lib), "");
         assert_eq!(step(&script.replace("build_script_build", "app")), "");
         for linker in ["-C linker=x86_64-w64-mingw32-gcc", "-C linker-flavor=gnu-lld", "-Clinker=C:/tools/my-linker.exe"] {
             assert_eq!(step(&format!("{script} {linker}")), "", "{linker}");
         }
         assert_eq!(step(&format!("{script} --target x86_64-pc-windows-gnu")), "");
+    }
+
+    #[test]
+    fn msvc_linker_is_the_last_one_named() {
+        let f = Fixture::new("msvc-linker-name");
+        let linker = |options: &str| msvc_linker(parse_invocation(&format!("{} {options}", f.cmdline())).unwrap().hashed.iter().copied());
+        for known in [
+            "", "-C linker=rust-lld.exe", "-Clinker=C:/VS/bin/link.exe", "-Clinker=C:/VS17.2/link.bat", r"-Clinker=C:\VS\bin\LINK.EXE", "-C linker=lld-link",
+            "-C linker-flavor=msvc", "-Clinker=radlink.exe -Clinker=link.exe", "-Clinker=lld-link -Clinker_flavor=lld-link",
+        ] {
+            assert_eq!(linker(known), MsvcLinker::Known, "{known}");
+        }
+        for custom in [
+            "-Clinker=radlink.exe", r"-Clinker=C:\tools\radlink.exe", "-C linker=C:/tools/my-linker.bat", "-Clinker=radlink",
+            "-Clinker=link.exe -Clinker=radlink.exe", "-Clinker=radlink.exe -Clinker-flavor=msvc",
+        ] {
+            assert_eq!(linker(custom), MsvcLinker::Custom, "{custom}");
+        }
+        for foreign in ["-Clinker-flavor=gnu-lld", "-Clinker=radlink.exe -Clinker-flavor=gnu-cc"] {
+            assert_eq!(linker(foreign), MsvcLinker::Foreign, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn msvc_host_tool_link_args_follow_the_debug_info() {
+        let f = Fixture::new("msvc-host-tool-args");
+        let lib = f.cmdline();
+        for tool in [
+            lib.replace("--crate-type lib", "--crate-type proc-macro"),
+            lib.replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build"),
+        ] {
+            let args = |options: &str| msvc_host_tool_link_args(&parse_invocation(&format!("{tool} -Clinker=link.exe {options}")).unwrap());
+            for strip in ["-C strip=debuginfo", "-Cstrip=symbols", "-C debuginfo=1 -C strip=none -C strip=debuginfo"] {
+                assert_eq!(args(strip), ["-Clink-arg=/DEBUG:NONE", "-Clink-arg=/Brepro"], "{strip}");
+            }
+            // Debug info is kept: so is the PDB, named without its directory,
+            // unless the user said how to name it.
+            for kept in ["", "-C debuginfo=line-tables-only", "-C strip=debuginfo -C strip=none", "-C link-arg=/PDB:mine.pdb"] {
+                assert_eq!(args(kept), ["-Clink-arg=/PDBALTPATH:%_PDB%", "-Clink-arg=/Brepro"], "{kept}");
+            }
+            for named in [
+                "-Clink-arg=/PDBALTPATH:mine.pdb", "-C link-arg=-pdbaltpath:mine.pdb", "-Clink-args=/PdbAltPath:%_PDB%",
+                "-Zpre-link-arg=/PDBALTPATH:mine.pdb",
+            ] {
+                assert_eq!(args(named), ["-Clink-arg=/Brepro"], "{named}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_msvc_host_tools_replace_a_custom_linker() {
+        let f = Fixture::new("windows-msvc-host-linker");
+        let sysroot = f.dir.join("sysroot");
+        let ctx = Ctx { host: WINDOWS_MSVC.into(), sysroot: Some(sysroot.clone()), ..f.ctx.clone() };
+        let keep = Ctx { keep_host_linker: true, ..ctx.clone() };
+        let lib = f.cmdline() + " -Clinker=radlink.exe";
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let script = bin.replace("--crate-name foo", "--crate-name build_script_build");
+        let proc_macro = lib.replace("--crate-type lib", "--crate-type proc-macro");
+        let select = |ctx: &Ctx, cmdline: &str| select_msvc_host_tool_linker(ctx, &parse_invocation(cmdline).unwrap(), None, false);
+        let flags = |cmdline: &str| select(&ctx, cmdline).map(|sel| sel.flags.join(" ")).unwrap_or_default();
+
+        // Without the bundled `rust-lld`, the configured linker stays.
+        let stripped = format!("{proc_macro} -C strip=debuginfo");
+        assert_eq!(select(&ctx, &stripped), None);
+        let bin_dir = sysroot.join("lib").join("rustlib").join(WINDOWS_MSVC).join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("rust-lld.exe"), b"fake rust-lld").unwrap();
+
+        for tool in [&script, &proc_macro] {
+            assert_eq!(flags(&format!("{tool} -C strip=debuginfo")), "-Clinker=rust-lld -Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro");
+            assert_eq!(flags(&format!("{tool} -C debuginfo=1")), "-Clinker=rust-lld -Clink-arg=/PDBALTPATH:%_PDB% -Clink-arg=/Brepro");
+            assert_eq!(flags(&format!("{tool} -C debuginfo=1 -Clink-arg=/PDBALTPATH:a.pdb")), "-Clinker=rust-lld -Clink-arg=/Brepro");
+            // rustc would run `rust-lld` as `link.exe` with the user's flavor.
+            assert_eq!(
+                flags(&format!("{tool} -C linker-flavor=msvc -C strip=debuginfo")),
+                "-Clinker=rust-lld -Clinker-flavor=lld-link -Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro"
+            );
+            // `FORGE_LINKER=lld` leaves a configured linker alone; its build tools still change.
+            let lld = Ctx { linker: ForgeLinker::Lld, ..ctx.clone() };
+            assert_eq!(select_host_linker(&lld, &parse_invocation(tool).unwrap(), None), select(&ctx, tool));
+            // Kept on request, or when there is no store to share with.
+            let system = Ctx { linker: ForgeLinker::System { disable_rustc_lld: false }, ..ctx.clone() };
+            let no_lld = Ctx { no_lld: NoLld::SkipForge, ..ctx.clone() };
+            let no_store = Ctx { no_store: true, ..ctx.clone() };
+            for kept in [&keep, &system, &no_lld, &no_store] {
+                assert_eq!(select(kept, tool), None);
+                assert_eq!(select_host_linker(kept, &parse_invocation(tool).unwrap(), None), None);
+            }
+            // Kept for a linker that takes the flags already, for another
+            // flavor, without lld, and on or for another system.
+            for other in [
+                "-Clinker=link.exe", "-Clinker=C:/VS/lld-link.exe", "-Clinker=rust-lld", "-Clinker-flavor=gnu-lld",
+                "-Clinker-features=-lld", "--target=x86_64-unknown-linux-gnu", "--target=x86_64-pc-windows-gnu",
+            ] {
+                assert_eq!(flags(&format!("{tool} {other}")), "", "{other}");
+            }
+            let linux = Ctx { host: "x86_64-unknown-linux-gnu".into(), ..ctx.clone() };
+            assert_eq!(select(&linux, tool), None);
+        }
+        assert_eq!(flags(&script.replace(" -Clinker=radlink.exe", "")), "", "default linker");
+
+        // A retry runs the user's own link: none of Forge's flags is left.
+        let sel = select(&ctx, &stripped).unwrap();
+        let fallback = sel.fallback.unwrap();
+        assert_eq!(fallback.primary_flags, sel.flags);
+        assert!(fallback.fallback_flags.is_empty());
+        assert_eq!((sel.tag.as_str(), fallback.fallback_tag), ("forge:windows-host-linker=rust-lld", None));
+
+        // What the build ships or tests keeps the configured linker: an
+        // executable (even one named like a build script), a test harness, a
+        // dynamic library. A library does not link.
+        for shipped in [
+            bin.clone(), lib.clone(), format!("{script} --test"), format!("{proc_macro} --test"),
+            lib.replace("--crate-type lib", "--crate-type cdylib"), lib.replace("--crate-type lib", "--crate-type dylib"),
+        ] {
+            assert_eq!(flags(&shipped), "", "{shipped}");
+        }
+        assert_eq!(select_msvc_host_tool_linker(&ctx, &parse_invocation(&script).unwrap(), None, true), None);
+
+        // The choice is in the key of the units it is made for, and of no other.
+        let key = |ctx: &Ctx, cmdline: &str| {
+            let inv = parse_invocation(cmdline).unwrap();
+            let tag: Vec<String> = select_host_linker(ctx, &inv, None).map(|sel| sel.tag).into_iter().collect();
+            level1_key(ctx, &inv, "/p", &f.paths, &f.env, &tag, true).0
+        };
+        let system = Ctx { linker: ForgeLinker::System { disable_rustc_lld: false }, ..ctx.clone() };
+        for tool in [&script, &proc_macro] {
+            assert_ne!(key(&ctx, tool), key(&keep, tool));
+            // Two ways to ask for the same link.
+            assert_eq!(key(&system, tool), key(&keep, tool));
+        }
+        for other in [&bin, &lib] {
+            assert_eq!(key(&ctx, other), key(&keep, other));
+            assert_eq!(key(&ctx, other), key(&system, other));
+        }
+    }
+
+    #[test]
+    fn host_linker_setting_stays_out_of_the_keys() {
+        for (raw, keep) in [("keep", Some(true)), (" KEEP ", Some(true)), ("auto", Some(false)), ("", Some(false)), ("1", None), ("link.exe", None)] {
+            assert_eq!(parse_keep_host_linker(raw), keep, "{raw}");
+        }
+        assert!(FRONT_END_ONLY_ENV.contains(&HOST_LINKER_ENV));
+        for name in [HOST_LINKER_ENV, INTERNAL_HOST_LINKER_ENV] {
+            assert!(!tracks_env(name) && !keys_env(name), "{name}");
+        }
+    }
+
+    /// A real proc-macro, linked by rustc in two target directories.
+    #[test]
+    #[cfg(windows)]
+    fn msvc_proc_macro_links_do_not_depend_on_the_target_directory() {
+        if !HOST_TARGET.ends_with("-windows-msvc") {
+            return;
+        }
+        let dir = store::test_dir("msvc-real-host-link");
+        let src = dir.join("lib.rs");
+        fs::write(
+            &src,
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn same(input: TokenStream) -> TokenStream {\n    \
+             input.to_string().parse().unwrap()\n}\n",
+        )
+        .unwrap();
+        let rustc = test_rustc();
+        let sysroot = std::process::Command::new(&rustc).args(["--print", "sysroot"]).output().unwrap().stdout;
+        let ctx = Ctx {
+            host: HOST_TARGET.into(),
+            sysroot: Some(PathBuf::from(String::from_utf8(sysroot).unwrap().trim())),
+            ..Fixture::new("msvc-real-host-link-ctx").ctx.clone()
+        };
+        // The image, and what Forge added to the link.
+        let link = |target: &str, options: &[&str]| {
+            let out = dir.join(target);
+            fs::create_dir_all(&out).unwrap();
+            let mut args = vec!["--crate-name", "same", src.to_str().unwrap(), "--crate-type", "proc-macro", "--emit=dep-info,link"];
+            args.extend(["--out-dir", out.to_str().unwrap(), "-C", "extra-filename=-abc"]);
+            args.extend(options);
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+            let mut extra: Vec<String> = select_host_linker(&ctx, &inv, None).map(|sel| sel.flags).unwrap_or_default();
+            assert_eq!(link_step(&ctx, &inv, &args, &mut extra), None);
+            extra.push(msvc_object_dir_remap(&inv, true).unwrap());
+            let run = std::process::Command::new(&rustc).args(&args).args(&extra).output().unwrap();
+            assert!(run.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&run.stderr));
+            // Neither the image nor its import library names the directory.
+            // `link.exe` also writes an export file, which does.
+            let lld = args.iter().chain(&extra).any(|arg| arg == "-Clinker=rust-lld");
+            let needle = out.to_str().unwrap();
+            for entry in fs::read_dir(&out).unwrap().flatten() {
+                let path = entry.path();
+                if !path.extension().is_some_and(|ext| ext == "d" || ext == "pdb" || (ext == "exp" && !lld)) {
+                    let data = fs::read(&path).unwrap();
+                    assert!(!contains(&data, needle.as_bytes()) && !contains(&data, &win_utf16le(needle)), "{}", path.display());
+                }
+            }
+            (fs::read(out.join("same-abc.dll")).unwrap(), extra.join(" "))
+        };
+        // No such linker is installed: these only link because it is replaced.
+        for linker in ["-Clinker=forge-no-such-linker.exe", "-Clinker=rust-lld", "-Cmetadata=default-linker"] {
+            let (a, flags) = link("a", &[linker, "-Cstrip=debuginfo"]);
+            let (b, _) = link("b", &[linker, "-Cstrip=debuginfo"]);
+            assert!(a == b, "{linker}: the target directory changes the image");
+            assert!(!crate::macro_scan::dylib_is_impure(&a), "{linker}");
+            assert_eq!(flags.contains("-Clinker=rust-lld"), linker.contains("no-such"), "{linker}: {flags}");
+            // With debug info, only the image is checked (in `link`).
+            let (image, _) = link("debug", &[linker, "-Cdebuginfo=1"]);
+            assert!(!crate::macro_scan::dylib_is_impure(&image), "{linker}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16956,6 +18987,9 @@ mod tests {
         assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // A direct linker rejects the driver's `-Wl,-S`. Keep Cargo's strip setting.
+        assert_eq!(step(&f, &(script.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
+        assert_eq!(step(&f, &(mac.clone() + " -Clinker-flavor=ld64.lld")), (String::new(), sdk.clone()));
         // The user's linker stays, and so does another target's.
         assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
@@ -17172,7 +19206,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -17715,6 +19749,10 @@ mod tests {
             assert_eq!(ForgeLinker::parse_env(bad), None, "{bad}");
         }
         assert!(!tracks_env("FORGE_LINKER"));
+        assert!(!tracks_env("FORGE_TURBO") && !keys_env("FORGE_TURBO"));
+        assert!(FRONT_END_ONLY_ENV.contains(&"FORGE_TURBO"));
+        assert!(!tracks_env("FORGE_CGU_CACHE") && !keys_env("FORGE_CGU_CACHE"));
+        assert!(!FRONT_END_ONLY_ENV.contains(&"FORGE_CGU_CACHE"));
     }
 
     #[test]
@@ -17969,7 +20007,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
 
         // 1. Linux GNU `wild` fails at link time -> retries once with `rust-lld` -> succeeds & writes marker.
@@ -17999,6 +20037,7 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&wild_fb),
+            None,
         );
         assert_eq!(res.code, 0);
         assert_eq!(outcome, store::InflightOutcome::Unshareable);
@@ -18021,7 +20060,7 @@ mod tests {
         assert!(next_fb.is_none());
         assert_eq!(next_extra, wild_fb.spec.fallback_flags);
         assert_eq!(next_hashed, vec!["forge:linux-rust-lld".to_string()]);
-        let (res, _) = unit.compile_with_outcome(&compiler, &[], &next_extra, Some("test"), &HashMap::new(), next_fb.as_ref());
+        let (res, _) = unit.compile_with_outcome(&compiler, &[], &next_extra, Some("test"), &HashMap::new(), next_fb.as_ref(), None);
         assert_eq!(res.code, 0);
         let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
         assert_eq!(lines.len(), 1);
@@ -18060,6 +20099,7 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&win_fb),
+            None,
         );
         assert_eq!(res.code, 0);
         assert!(has_fresh_linker_fallback_marker(&win_marker));
@@ -18079,6 +20119,7 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&compile_fb),
+            None,
         );
         assert_eq!(res.code, 1);
         assert_eq!(outcome, store::InflightOutcome::Failed);
@@ -18104,10 +20145,281 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&persist_fb),
+            None,
         );
         assert_eq!(res.code, 1);
         assert_eq!(outcome, store::InflightOutcome::Failed);
         assert!(!persist_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_host_tool_link_is_retried_with_the_configured_linker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new("host-linker-retry");
+        let cache_dir = f.dir.join("cache");
+        let log_file = f.dir.join("invocations.log");
+        let rustc = f.dir.join("fake-rustc.sh");
+        // Mock rustc: the last `-Clinker` counts, and `rust-lld` fails.
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nlinker=\nfor a in \"$@\"; do case \"$a\" in -Clinker=*) linker=\"$a\";; esac; done\n\
+             if [ \"$linker\" = -Clinker=rust-lld ]; then echo 'error: linking with `rust-lld` failed: exit code: 1' >&2; exit 1; fi\n",
+            log_file.display()
+        );
+        fs::write(&rustc, script).unwrap();
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sysroot = f.dir.join("sysroot");
+        let bin_dir = sysroot.join("lib").join("rustlib").join(WINDOWS_MSVC).join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("rust-lld.exe"), b"fake rust-lld").unwrap();
+        let ctx = Ctx { host: WINDOWS_MSVC.into(), sysroot: Some(sysroot), ..f.ctx.clone() };
+        let cmdline = f.cmdline().replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build")
+            + " -C strip=debuginfo -Clinker=radlink.exe";
+        let inv = parse_invocation(&cmdline).unwrap();
+        let sel = select_msvc_host_tool_linker(&ctx, &inv, None, false).unwrap();
+        let (tag, spec) = (sel.tag, sel.fallback.unwrap());
+        let marker = linker_fallback_marker_path(&cache_dir, &ctx, &inv, &tag);
+
+        let store = Store::new(&ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            inline_retry: false,
+            ctx: &ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            complete: true,
+            build_script: None,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan::default(),
+            key_parts: None, report: None, guarded: false,
+        };
+        let compiler = [rustc.to_string_lossy().into_owned()];
+        let user_args = ["-Clinker=radlink.exe".to_string()];
+        let compile = |extra: &[String], fallback: Option<&LinkerFallback>| {
+            let _ = fs::remove_file(&log_file);
+            let (res, outcome) = unit.compile_with_outcome(&compiler, &user_args, extra, None, &HashMap::new(), fallback, None);
+            assert_eq!(res.code, 0);
+            (fs::read_to_string(&log_file).unwrap().lines().map(str::to_owned).collect::<Vec<_>>(), outcome)
+        };
+
+        // The replaced linker fails: one retry, exactly as the user asked,
+        // and nothing is stored under the key of the replaced linker.
+        let mut extra = sel.flags.clone();
+        let mut hashed = vec![tag.clone()];
+        let fallback = apply_linker_fallback_if_cached(spec.clone(), marker.clone(), &mut extra, Some(&mut hashed)).unwrap();
+        let (runs, outcome) = compile(&extra, Some(&fallback));
+        assert_eq!(runs, ["-Clinker=radlink.exe -Clinker=rust-lld -Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro", "-Clinker=radlink.exe"]);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert_eq!(linker_fallback_note(&spec), "forge: rust-lld link failed, retried with the configured linker");
+
+        // The next build goes straight to the configured linker, under its key.
+        assert!(has_fresh_linker_fallback_marker(&marker));
+        assert_eq!(apply_linker_fallback_if_cached(spec, marker.clone(), &mut extra, Some(&mut hashed)), None);
+        assert!(extra.is_empty() && hashed.is_empty());
+        assert_eq!(compile(&extra, None).0, ["-Clinker=radlink.exe"]);
+
+        // Another package's build script, of the same crate name, still tries.
+        let other = cmdline.replace("extra-filename=-abc", "extra-filename=-def");
+        assert_ne!(linker_fallback_marker_path(&cache_dir, &ctx, &parse_invocation(&other).unwrap(), &tag), marker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_dylib_env_exclusion_and_fallback_retry_and_negative_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(!tracks_env("FORGE_DEV_DYLIB"));
+        assert!(!keys_env("FORGE_DEV_DYLIB"));
+        assert!(FRONT_END_ONLY_ENV.contains(&"FORGE_DEV_DYLIB"));
+
+        let f = Fixture::new("dev-dylib-fallback");
+        let log_file = f.dir.join("invocations.log");
+        let script = f.dir.join("fake-rustc.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \" $* \" in\n\
+               *\" --fail-compile \"*)\n\
+                 echo 'error[E0308]: mismatched types' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *\" --fail-always-link \"*)\n\
+                 echo 'error: linking with `cc` failed: exit status: 1' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *\" --fail-compile-static \"*)\n\
+                 case \" $* \" in\n\
+                   *\"force:forge_devdeps=\"*) echo 'error: cannot satisfy dependencies so `foo` only shows up once' >&2 ;;\n\
+                   *) echo 'error[E0308]: mismatched types' >&2 ;;\n\
+                 esac\n\
+                 exit 1\n\
+                 ;;\n\
+               *\" -Clink-arg=-B/shim-wild \"*)\n\
+                 echo 'error: linking with `cc` failed: exit status: 1' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *\"force:forge_devdeps=\"*)\n\
+                 echo 'error: cannot satisfy dependencies so `foo` only shows up once' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n\
+             exit 0\n",
+            log_file.display()
+        );
+        fs::write(&script, &body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let args = [
+            "--crate-name", "app", "src/main.rs", "--crate-type", "bin",
+            "--emit=dep-info,link", "--out-dir", &f.paths.out_dir,
+        ];
+        let inv = Invocation::parse(args).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            inline_retry: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: String::new(),
+            complete: false,
+            build_script: None,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan::default(),
+            key_parts: None, report: None, guarded: false,
+        };
+        let compiler = vec![script.to_string_lossy().into_owned()];
+        let cache_dir = f.dir.join("cache");
+        let injected = vec![
+            "-Zunstable-options".to_string(),
+            "--extern=force:forge_devdeps=/tmp/libforge_devdeps-0123456789abcdef.dylib".to_string(),
+            "-Clink-arg=-Wl,-rpath,@loader_path".to_string(),
+        ];
+
+        // 1. Dependency-format conflict -> retries once statically, succeeds, writes negative cache marker.
+        let marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "0123456789abcdef0123456789abcdef");
+        let fb = crate::dev_dylib::DevDylibFallback {
+            injected_flags: injected.clone(),
+            marker_path: marker.clone(),
+            dylib_hash: "0123456789abcdef".to_string(),
+        };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &[],
+            &injected,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            None,
+            Some(&fb),
+        );
+        assert_eq!(res.code, 0);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert!(crate::dev_dylib::has_fresh_fallback_marker(&marker));
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("force:forge_devdeps="));
+        assert!(!lines[1].contains("force:forge_devdeps="));
+
+        // 2. User type error -> NO retry and NO negative cache marker.
+        let _ = fs::remove_file(&log_file);
+        let compile_marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let compile_fb = crate::dev_dylib::DevDylibFallback { marker_path: compile_marker.clone(), ..fb.clone() };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-compile".into()],
+            &injected,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            None,
+            Some(&compile_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!compile_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+
+        // 3. Persistent link error (fails in both dylib and static) -> retries once, fails, writes NO marker.
+        let _ = fs::remove_file(&log_file);
+        let persist_marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let persist_fb = crate::dev_dylib::DevDylibFallback { marker_path: persist_marker.clone(), ..fb };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-always-link".into()],
+            &injected,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            None,
+            Some(&persist_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!persist_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
+
+        // 4. `FORGE_DEV_DYLIB=1` with `FORGE_LINKER=wild`: the dylib link and its static retry both fail
+        //    in `wild`, so the static flags get the `rust-lld` fallback, which links. The linker
+        //    marker is written; the dev-dylib one is not (the static link with `wild` failed too).
+        let _ = fs::remove_file(&log_file);
+        let chain_marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "cccccccccccccccccccccccccccccccc");
+        let chain_fb = crate::dev_dylib::DevDylibFallback { marker_path: chain_marker.clone(), ..persist_fb };
+        let wild_marker = linker_fallback_marker_path(&cache_dir, &f.ctx, &inv, "forge:linux-linker=wild:0.4");
+        let wild_fb = LinkerFallback {
+            spec: LinkerFallbackSpec {
+                primary_name: "wild",
+                fallback_name: "rust-lld",
+                primary_flags: vec!["-Clinker-features=-lld".into(), "-Clink-arg=-B/shim-wild".into()],
+                fallback_flags: vec!["-Clink-arg=-B/sysroot/gcc-ld".into(), "-Clink-arg=-fuse-ld=lld".into()],
+                primary_tag: "forge:linux-linker=wild:0.4".into(),
+                fallback_tag: Some("forge:linux-rust-lld"),
+            },
+            marker_path: wild_marker.clone(),
+        };
+        let chain_extra: Vec<String> = wild_fb.spec.primary_flags.iter().chain(&injected).cloned().collect();
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &[],
+            &chain_extra,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            Some(&wild_fb),
+            Some(&chain_fb),
+        );
+        assert_eq!(res.code, 0);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert!(has_fresh_linker_fallback_marker(&wild_marker));
+        assert!(!chain_marker.exists());
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("force:forge_devdeps=") && lines[0].contains("-B/shim-wild"));
+        assert!(!lines[1].contains("force:forge_devdeps=") && lines[1].contains("-B/shim-wild"));
+        assert!(!lines[2].contains("force:forge_devdeps=") && !lines[2].contains("-B/shim-wild"));
+        assert!(lines[2].contains("-Clink-arg=-fuse-ld=lld"));
+
+        // 5. Same flags, but the static retry fails to compile: no linker retry, no marker, the unit fails.
+        let _ = fs::remove_file(&log_file);
+        let _ = fs::remove_file(&wild_marker);
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-compile-static".into()],
+            &chain_extra,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            Some(&wild_fb),
+            Some(&chain_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!wild_marker.exists());
+        assert!(!chain_marker.exists());
         assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
     }
 
@@ -18269,45 +20581,142 @@ mod tests {
         assert_eq!(run(&nightly, &big, true), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
     }
 
-    /// #1346: with `FORGE_STORE_INCREMENTAL=1` and `CARGO_TARGET_DIR` outside
-    /// the workspace (no relative `--out-dir`, so no `-Zremap-cwd-prefix`), a
-    /// cold miss still warms the checkout's own incremental directory, and
-    /// nothing of that session (which names the checkout) enters the store.
+    /// #1546: a session is stored wherever the target directory is. One that
+    /// is not portable (`local_only`) still warms the checkout's own
+    /// incremental directory (#1346).
     #[test]
-    fn incremental_plan_warms_a_local_session_with_an_outside_target_dir() {
+    fn incremental_plan_stores_portable_sessions_with_any_target_dir() {
         let incr = Path::new("/shared/target/debug/incremental");
         let budget = store::DEFAULT_INCR_MAX_BYTES;
-        let outside = IncrementalPlan::new(Some(incr), true, false, false, budget, None);
-        assert_eq!(outside.cargo_dir, Some(incr));
-        assert!(outside.fresh_on_miss);
-        assert!(!outside.store_session && !outside.stage_pending && !outside.materialize_pending);
-        assert!(outside.rel_out_dir.is_none());
-
-        // A workspace-relative `--out-dir`: the portable session as before.
+        // Relative `--out-dir` in the workspace, absolute outside of it.
         let rel = Some(("target/debug/deps", "/ws/target/debug/deps"));
-        let inside = IncrementalPlan::new(Some(incr), true, false, true, budget, rel);
-        assert!(inside.fresh_on_miss && inside.store_session && inside.stage_pending);
-        assert!(!inside.materialize_pending);
-        assert_eq!(inside.rel_out_dir, rel);
+        for rel_out_dir in [rel, None] {
+            let cold = IncrementalPlan::new(Some(incr), true, false, None, budget, rel_out_dir);
+            assert_eq!(cold.cargo_dir, Some(incr));
+            assert!(cold.fresh_on_miss && cold.store_session && cold.stage_pending);
+            assert!(!cold.materialize_pending);
+            assert_eq!((cold.rel_out_dir, cold.local_only), (rel_out_dir, None));
 
-        // Zero incremental budget disables pack caching and pending pointers while preserving local warming.
-        let zero_budget = IncrementalPlan::new(Some(incr), true, false, true, 0, rel);
-        assert!(zero_budget.fresh_on_miss);
-        assert!(!zero_budget.store_session && !zero_budget.stage_pending && !zero_budget.materialize_pending);
+            // Warm edits only consume pointers a portable session staged.
+            let warm = IncrementalPlan::new(Some(incr), false, true, None, budget, rel_out_dir);
+            assert!(warm.materialize_pending);
+            assert!(!warm.fresh_on_miss && !warm.store_session && !warm.stage_pending);
 
-        // Warm edits only consume pointers a portable session staged.
-        let warm_inside = IncrementalPlan::new(Some(incr), false, true, true, budget, rel);
-        assert!(warm_inside.materialize_pending);
-        assert!(!warm_inside.fresh_on_miss && !warm_inside.store_session && !warm_inside.stage_pending);
-        let warm_outside = IncrementalPlan::new(Some(incr), false, true, false, budget, None);
-        assert!(!warm_outside.materialize_pending && !warm_outside.fresh_on_miss);
-        assert!(!warm_outside.store_session && !warm_outside.stage_pending);
+            // A zero budget turns packs and pointers off, not the local warming.
+            let zero_budget = IncrementalPlan::new(Some(incr), true, false, None, 0, rel_out_dir);
+            assert!(zero_budget.fresh_on_miss);
+            assert!(!zero_budget.store_session && !zero_budget.stage_pending && !zero_budget.materialize_pending);
+        }
+
+        let why = Some("its sessions are local");
+        let cold = IncrementalPlan::new(Some(incr), true, false, why, budget, None);
+        assert!(cold.fresh_on_miss && cold.local_only == why);
+        assert!(!cold.store_session && !cold.stage_pending && !cold.materialize_pending);
+        let warm = IncrementalPlan::new(Some(incr), false, true, why, budget, None);
+        assert!(!warm.materialize_pending && !warm.fresh_on_miss && warm.local_only.is_none());
+        assert!(!warm.store_session && !warm.stage_pending);
 
         // `FORGE_STORE_INCREMENTAL=0`: no unit takes part, wherever the
         // target directory is.
-        for (use_cwd_remap, rel_out_dir) in [(false, None), (true, rel)] {
-            let off = IncrementalPlan::new(Some(incr), false, false, use_cwd_remap, budget, rel_out_dir);
+        for (local_only, rel_out_dir) in [(why, None), (None, None), (None, rel)] {
+            let off = IncrementalPlan::new(Some(incr), false, false, local_only, budget, rel_out_dir);
             assert!(!off.fresh_on_miss && !off.store_session && !off.stage_pending && !off.materialize_pending);
+        }
+    }
+
+    /// Which units have portable sessions, on every host and target.
+    #[test]
+    fn sessions_are_portable_unless_a_mapping_names_the_target_directory() {
+        const MSVC: &str = "x86_64-pc-windows-msvc";
+        const GNU: &str = "x86_64-pc-windows-gnu";
+        const LINUX: &str = "x86_64-unknown-linux-gnu";
+        let none = [None, None];
+        let map = || Some("--remap-path-prefix=/t/debug/deps=/mapped".to_owned());
+        for (windows_host, target) in [(false, LINUX), (false, MSVC), (false, GNU), (true, MSVC)] {
+            assert_eq!(local_session_reason(windows_host, target, true, &none), None, "{windows_host} {target}");
+            assert!(local_session_reason(windows_host, target, false, &none).unwrap().contains("incr_max_size"));
+            assert!(local_session_reason(windows_host, target, true, &[map(), None]).unwrap().contains("LLVM"));
+            assert!(local_session_reason(windows_host, target, true, &[None, map()]).unwrap().contains("OUT_DIR"));
+        }
+        assert!(local_session_reason(true, GNU, true, &none).unwrap().contains("MSVC"));
+    }
+
+    /// Every spelling of a Windows directory is found, on any host.
+    #[test]
+    fn session_leak_scanner_folds_windows_spellings() {
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let scanner = SessionLeakScanner::new([r"D:\Temp\Forge-Target-1".to_owned(), r"\\?\C:\Users\Me\Game".to_owned()], true);
+        for hit in [
+            r"D:\Temp\Forge-Target-1",
+            r"d:\temp\forge-target-1\debug\deps",
+            r"D:/Temp/Forge-Target-1/debug",
+            r"d:/temp\forge-target-1",
+            r"\\?\D:\Temp\Forge-Target-1\debug",
+            r"{'path':'D:\\Temp\\Forge-Target-1\\debug'}",
+        ] {
+            let text = format!("\0prefix {hit} suffix");
+            assert_eq!(scanner.find(text.as_bytes()), Some(r"D:\Temp\Forge-Target-1"), "{hit}");
+            assert_eq!(scanner.find(&utf16(&text)), Some(r"D:\Temp\Forge-Target-1"), "UTF-16 {hit}");
+        }
+        for hit in [r"c:\users\me\game\src", "C:/Users/me/game", r"\\?\C:\Users\Me\Game\src"] {
+            assert_eq!(scanner.find(hit.as_bytes()), Some(r"\\?\C:\Users\Me\Game"), "{hit}");
+        }
+        for clean in [r".\crates\game\src\lib.rs", r"D:\Temp\forge-target", r"C:\Users\Me\.cargo\registry", "/rustc/abc/library/core"] {
+            assert_eq!(scanner.find(clean.as_bytes()), None, "{clean}");
+            assert_eq!(scanner.find(&utf16(clean)), None, "UTF-16 {clean}");
+        }
+        // The chunks of a file overlap by the longest spelling.
+        assert_eq!(scanner.max_len(), utf16(r"D:\\Temp\\Forge-Target-1").len());
+
+        // Network shares, and letters whose UTF-16 bytes look like ASCII ones.
+        let share = SessionLeakScanner::new([r"\\?\UNC\Server\Share\target\".to_owned(), "E:\\\u{4142}\u{2f2f}".to_owned()], true);
+        for hit in [r"\\server\share\target\debug", "//SERVER/share/target", r"\\?\unc\server\Share\target"] {
+            assert!(share.find(hit.as_bytes()).is_some() && share.find(&utf16(hit)).is_some(), "{hit}");
+        }
+        for hit in ["e:\\\u{4142}\u{2f2f}\\debug", "E:/\u{4142}\u{2f2f}"] {
+            assert!(share.find(hit.as_bytes()).is_some() && share.find(&utf16(hit)).is_some(), "{hit}");
+        }
+    }
+
+    /// Elsewhere a path has one spelling, and case and `\\` mean something.
+    #[test]
+    fn session_leak_scanner_takes_unix_paths_as_they_are() {
+        let roots = ["/ext/Target", "/ext/Target/debug/incremental/.forge-fresh-1-0", "", "/ws"].map(str::to_owned);
+        let scanner = SessionLeakScanner::new(roots, false);
+        assert_eq!(scanner.find(b"\0/ext/Target/debug/incremental/.forge-fresh-1-0/x"), Some("/ext/Target"));
+        assert_eq!(scanner.find(b"/ws/src/lib.rs"), Some("/ws"));
+        assert_eq!(scanner.find(b"/ext/target /EXT/Target \\ext\\Target ./src/lib.rs"), None);
+        // A directory below another is found with that one.
+        assert_eq!(scanner.max_len(), "/ext/Target".len());
+        assert_eq!(SessionLeakScanner::new([String::new()], false).find(b"anything"), None);
+    }
+
+    /// A target directory behind a link is looked for under both names: rustc
+    /// resolves some of the paths it is given.
+    #[test]
+    #[cfg(unix)]
+    fn session_leak_scanner_knows_the_real_target_directory() {
+        let f = Fixture::new("leak-real-target");
+        let real = f.dir.join("real-target");
+        fs::create_dir_all(real.join("debug/deps")).unwrap();
+        let link = f.dir.join("linked-target");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let paths = Paths {
+            target_dir: link.to_str().unwrap().to_owned(),
+            out_dir: link.join("debug/deps").to_str().unwrap().to_owned(),
+            build_out: None,
+            workspace: None,
+            unmap_workspace: None,
+        };
+        let session = link.join("debug/incremental/.forge-fresh-1-0");
+        // A directory with no known real path: nothing is stored.
+        assert!(SessionLeakScanner::for_unit(&paths, &session).is_none());
+        fs::create_dir_all(&session).unwrap();
+        let scanner = SessionLeakScanner::for_unit(&paths, &session).unwrap();
+        let real = real.canonicalize().unwrap();
+        for dir in [&link, &real] {
+            let text = format!("\0{}/debug/deps/foo.o\0", dir.display());
+            assert!(scanner.find(text.as_bytes()).is_some(), "{}", dir.display());
         }
     }
 
@@ -18404,6 +20813,48 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    fn macos_proc_macro_flags_follow_the_driver() {
+        let f = Fixture::new("macos-proc-macro-flags");
+        let mac = f.cmdline().replace("--crate-type lib", "--crate-type proc-macro");
+        let check = |option: &str, driver: bool, oso: bool| {
+            let a = args(&format!("{mac} -C strip=debuginfo {option}"));
+            let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+            let mut extra = Vec::new();
+            link_step(&f.ctx, &inv, &a, &mut extra);
+            let strip = if driver { "-Cstrip=none -Clink-arg=-Wl,-S" } else { "" };
+            assert_eq!(extra.join(" "), strip, "{option}");
+            let install = driver.then_some("-Clink-arg=-Wl,-install_name,@rpath/libfoo-abc.dylib");
+            assert_eq!(macos_install_name(&inv, false).as_deref(), install, "{option}");
+            assert_eq!(macos_install_name(&inv, true), None, "{option}");
+            let prefix = macos_oso_prefix(&inv, false, Some(&f.paths.target_dir), None, &f.dir, None);
+            assert_eq!(prefix, oso.then(|| ("-Clink-arg=-Wl,-oso_prefix,.".into(), None)), "{option}");
+        };
+        for option in [
+            "", "-Clinker=gcc-15", "-Clinker=clang-21", "-Clinker=aarch64-apple-darwin-clang",
+            "-Clinker=zig -C linker=/usr/bin/clang", "-Clinker-flavor=darwin-lld-cc",
+            "--codegen=linker_features=+lld", "-Clink-arg=-fuse-ld=lld",
+            "-Clink-arg=-fuse-ld=/opt/ld64.lld", "-C link_args=--ld-path=/opt/ld64.lld",
+            "-Zpre-link-arg=-fuse-ld=lld", "-Clinker-flavor=ld -Clinker-flavor=gcc",
+        ] {
+            check(option, true, true);
+        }
+        for option in [
+            "-Clinker=/tmp/zigcc-aarch64-apple-darwin-aeba.sh", "-C linker=zig",
+            "-Clinker=zig-cc", "-Clinker=zig_cc.sh", "-Clinker=cargo-zigbuild",
+        ] {
+            check(option, true, false);
+        }
+        for option in [
+            "-Clinker=/usr/bin/ld", "-Clinker=rust-lld", "-Clinker=ld64.lld", "-Clinker=lld",
+            "-Clinker=aarch64-apple-darwin-ld", "-Clinker=ld-21", "-Clinker=clang -Clinker-flavor=ld64.lld",
+            "-Clinker-flavor=darwin-lld", "-Clinker-flavor=gcc -Clinker-flavor=ld",
+        ] {
+            check(option, false, false);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn macos_oso_prefix_keeps_target_dir_for_in_workspace_links_and_omits_warm() {
         let dir = std::env::temp_dir().join(format!("forge-macos-oso-prefix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -18427,32 +20878,32 @@ mod tests {
             target_in.display()
         );
         let debug_bin = parse_invocation(&debug_bin_line).unwrap();
-        // In-workspace target at root: strips `.`, keys `forge:oso-rel=target`.
+        // In-workspace target at root: strips `.`, keys `forge:oso-paths="target"`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
-        // Custom in-workspace target-alt: distinct `forge:oso-rel=target-alt` key.
+        // Custom in-workspace target-alt: a key of its own.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_alt.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target-alt".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target-alt\"".into())))
         );
         // Subdirectory CWD: strips canonical workspace root explicitly.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &subdir, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-rel=target".into())))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-paths=\"target\"".into())))
         );
         // Non-relocated build (workspace=None) with target inside cwd: strips `.`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), None, &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
-        // External CARGO_TARGET_DIR: strips target_dir with no oso-rel key tag.
+        // External CARGO_TARGET_DIR: strips target_dir, and the key does not say which it is.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), Some("forge:oso-paths=\"\"".into())))
         );
-        // Stripped --release link: strips `.` without oso-rel key tag so it shares across external targets.
+        // Stripped --release link: strips `.` without a key tag so it shares across external targets.
         let release_bin_line = format!(
             "--crate-name app --crate-type bin --emit=dep-info,link -C opt-level=3 -C strip=debuginfo --out-dir {}/release/deps src/main.rs",
             target_in.display()
@@ -18474,19 +20925,115 @@ mod tests {
             macos_oso_prefix(&warm_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
             None
         );
-        // Non-link rlib and proc-macro: omitted.
+        // Non-link rlib: omitted.
         let rlib_line = format!(
             "--crate-name base --crate-type lib --emit=dep-info,metadata,link -C debuginfo=2 --out-dir {}/debug/deps src/lib.rs",
             target_in.display()
         );
         let rlib = parse_invocation(&rlib_line).unwrap();
         assert_eq!(macos_oso_prefix(&rlib, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        // A proc-macro with debug info: like an executable, in and out of the workspace.
         let proc_macro_line = format!(
-            "--crate-name pm --crate-type proc-macro --emit=dep-info,link --out-dir {}/debug/deps src/lib.rs",
+            "--crate-name pm --crate-type proc-macro --emit=dep-info,link -C debuginfo=2 --out-dir {}/debug/deps src/lib.rs",
             target_in.display()
         );
         let proc_macro = parse_invocation(&proc_macro_line).unwrap();
-        assert_eq!(macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        assert_eq!(
+            macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
+        );
+        assert_eq!(
+            macos_oso_prefix(&proc_macro, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), Some("forge:oso-paths=\"\"".into())))
+        );
+        // Without the store: keeps absolute N_OSO paths.
+        assert_eq!(macos_oso_prefix(&proc_macro, true, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        // Without debug info (cargo's default for a dependency): the same key as before.
+        let stripped_line = format!(
+            "--crate-name pm --crate-type proc-macro --emit=dep-info,link -C strip=debuginfo --out-dir {}/debug/deps src/lib.rs",
+            target_in.display()
+        );
+        let stripped = parse_invocation(&stripped_line).unwrap();
+        assert_eq!(
+            macos_oso_prefix(&stripped, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), None))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A debug map has relative names that go through the links below the
+    /// target directory: where they lead to a library is part of the key.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_key_of_a_link_has_the_links_its_debug_map_goes_through() {
+        use std::os::unix::fs::symlink;
+        let dir = store::test_dir("oso-paths").canonicalize().unwrap();
+        let (root, other, outside) = (dir.join("ws"), dir.join("spelled"), dir.join("outside"));
+        let target = root.join("target");
+        for dir in ["target", "out-one", "out-two", "named"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::create_dir_all(outside.join("debug")).unwrap();
+        fs::create_dir_all(outside.join("out")).unwrap();
+        symlink(&root, &other).unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let ws = Workspace { real: root.to_str().unwrap().into(), spelled: other.to_str().unwrap().into(), manifest_dir: root.to_str().unwrap().into() };
+        // A program in `out`, and its library, in one directory of the older
+        // layout of Cargo or each in its own.
+        let line = |target: &Path, out: &str, options: &str| {
+            let t = target.display();
+            format!("--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 {options} --out-dir {t}/debug/{out} src/main.rs").replace("$T", &t.to_string())
+        };
+        let library = "--extern dep=$T/debug/deps/libdep-1.rlib -L dependency=$T/debug/deps";
+        let tag_of = |target: &Path, workspace: Option<&Workspace>, rel_out: Option<&str>, line: &str| {
+            let inv = parse_invocation(line).unwrap();
+            macos_oso_prefix(&inv, false, target.to_str(), workspace, &root, rel_out).unwrap().1
+        };
+        let tag = |target: &Path, options: &str| tag_of(target, Some(&ws), None, &line(target, "examples", options)).unwrap();
+        let debug = |to: &Path| {
+            let _ = fs::remove_file(target.join("debug"));
+            symlink(to, target.join("debug")).unwrap();
+        };
+
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target""#);
+        debug(&root.join("out-one"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+        assert_eq!(tag_of(&target, None, None, &line(&target, "deps", library)).unwrap(), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+        debug(&root.join("out-two"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-two""#);
+        // Without a library, all is named as the target directory is spelled:
+        // the older layout has `-L dependency=` even then.
+        for options in ["", "-L dependency=$T/debug/deps", "--extern proc_macro -L dependency=$T/debug/deps"] {
+            assert_eq!(tag(&target, options), r#"forge:oso-paths="target""#, "{options}");
+        }
+        // Unless rustc is given a directory that is spelled otherwise.
+        let own = line(&target, "deps", "");
+        assert_eq!(tag_of(&target, Some(&ws), Some("target/debug/deps"), &own).unwrap(), r#"forge:oso-paths="target""#);
+        assert_eq!(tag_of(&target, Some(&ws), Some("out-two/deps"), &own).unwrap(), r#"forge:oso-paths="target", "debug" -> "out-two""#);
+        // A native library, and one that is only searched for.
+        for options in ["-L native=$T/debug/build/x/out", "--extern dep=/other/libdep.rlib -L dependency=$T/debug/deps"] {
+            assert_eq!(tag(&target, options), r#"forge:oso-paths="target", "debug" -> "out-two""#, "{options}");
+        }
+        // Links to only some of the directories, and one through another.
+        symlink(root.join("named"), root.join("out-two/deps")).unwrap();
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-two", "debug/deps" -> "named""#);
+        // Not in the workspace: the name stays absolute, and the program is
+        // not stored (`target_leak_needles`).
+        debug(&outside.join("out"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target""#);
+        // Without debug information there is no debug map.
+        debug(&root.join("out-one"));
+        assert_eq!(tag_of(&target, Some(&ws), None, &line(&target, "deps", &format!("-C strip=debuginfo {library}"))), None);
+
+        // The target directory itself through a link in the workspace.
+        assert_eq!(tag(&root.join("link"), library), r#"forge:oso-paths="target", "link", "debug" -> "out-one""#);
+        assert_eq!(tag(&other.join("target"), library), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+
+        // One outside of the workspace, with a link in it.
+        assert_eq!(tag(&outside, library), r#"forge:oso-paths="""#);
+        fs::remove_dir(outside.join("debug")).unwrap();
+        symlink(outside.join("out"), outside.join("debug")).unwrap();
+        assert_eq!(tag(&outside, library), r#"forge:oso-paths="", "debug" -> "out""#);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -18498,30 +21045,42 @@ mod tests {
             "--crate-name", "foo", "--target", "x86_64-unknown-linux-gnu", "--out-dir", out_dir, "src/lib.rs",
         ];
         let unix_inv = Invocation::parse(unix_args).unwrap();
-        let msvc_args = [
-            "--crate-name", "foo", "--target", "x86_64-pc-windows-msvc", "--out-dir", out_dir, "src/lib.rs",
-        ];
-        let msvc_inv = Invocation::parse(msvc_args).unwrap();
+        let msvc = |flags: &[&'static str]| {
+            let mut args = vec!["--crate-name", "foo", "--target", "x86_64-pc-windows-msvc", "--out-dir", out_dir, "src/lib.rs"];
+            args.extend(flags);
+            Invocation::parse(args).unwrap()
+        };
+        let msvc_inv = msvc(&["-C", "debuginfo=2"]);
         let safe_out = (out_dir.to_string(), "/forge-out-dir/foo".to_string());
 
         // Warm primary package with template-safe `OUT_DIR` (`build.rs`) is gated off just like cold.
-        assert!(checkout_remaps(&unix_inv, Some(&safe_out), true, true)[1].is_some());
+        assert!(checkout_remaps(&unix_inv, Some(&safe_out), true, true, false)[1].is_some());
         // Non-workspace dependency with spaces in `OUT_DIR` still remaps `OUT_DIR`.
         let spaced_out = (format!("{out_dir} with space"), "/forge-out-dir/foo".to_string());
         assert_eq!(
-            checkout_remaps(&unix_inv, Some(&spaced_out), false, false)[1].as_deref(),
+            checkout_remaps(&unix_inv, Some(&spaced_out), false, false, false)[1].as_deref(),
             Some(format!("--remap-path-prefix={out_dir} with space=/forge-out-dir/foo").as_str())
         );
         // Template-unsafe `OUT_DIR` is not remapped on cold builds, so it does not gate warm either.
         for bad in ["$bad", "#bad", "\"bad", ": bad"] {
             let unsafe_out = (format!("{out_dir}{bad}"), "/forge-out-dir/foo".to_string());
-            assert_eq!(checkout_remaps(&unix_inv, Some(&unsafe_out), true, true), [None, None]);
+            assert_eq!(checkout_remaps(&unix_inv, Some(&unsafe_out), true, true, false), [None, None]);
         }
-        // Warm primary package on MSVC is gated off just like cold.
-        assert!(checkout_remaps(&msvc_inv, None, true, true)[0].is_some());
+        // LLVM names its MSVC objects by path, on warm edits as on cold builds.
+        // Forge does not, and needs no mapping.
+        assert!(checkout_remaps(&msvc_inv, None, true, true, false)[0].is_some());
+        assert_eq!(checkout_remaps(&msvc_inv, None, true, true, true), [None, None]);
+        for flags in [&["-g"][..], &["-Cdebuginfo=line-tables-only"], &["-C", "debuginfo=0", "-C", "debuginfo=1"]] {
+            assert!(checkout_remaps(&msvc(flags), None, true, true, false)[0].is_some(), "{flags:?}");
+        }
+        // Without debug info, LLVM does not name them either.
+        for flags in [&[][..], &["-C", "debuginfo=0"], &["-Cdebuginfo=none"]] {
+            assert_eq!(checkout_remaps(&msvc(flags), None, true, true, false), [None, None], "{flags:?}");
+        }
+        assert!(checkout_remaps(&msvc_inv, Some(&safe_out), true, true, true)[1].is_some());
         // Plain warm primary package without `OUT_DIR` on Unix stays eligible.
-        assert_eq!(checkout_remaps(&unix_inv, None, true, true), [None, None]);
-        assert_eq!(checkout_remaps(&msvc_inv, Some(&safe_out), false, true), [None, None]);
+        assert_eq!(checkout_remaps(&unix_inv, None, true, true, false), [None, None]);
+        assert_eq!(checkout_remaps(&msvc_inv, Some(&safe_out), false, true, false), [None, None]);
     }
 
     #[test]
@@ -18585,17 +21144,20 @@ mod tests {
         assert_eq!(found_path, session_path);
 
         let store = Store::open(&dir.join("store")).unwrap();
-        let captured = collect_incremental_session_for_store(
-            &store,
-            &found_crate,
-            &found_session,
-            &found_path,
-            &fresh,
-            store::DEFAULT_INCR_MAX_BYTES,
-            0,
-            |_| false,
-        )
-        .unwrap();
+        let collect = |budget: u64, roots: &[&str]| {
+            let leaks = SessionLeakScanner::new(roots.iter().map(|r| r.to_string()), cfg!(windows));
+            collect_incremental_session_for_store(
+                &store,
+                &"1".repeat(64),
+                &found_crate,
+                &found_session,
+                &found_path,
+                budget,
+                &leaks,
+            )
+        };
+        let budget = store::DEFAULT_INCR_MAX_BYTES;
+        let captured = collect(budget, &["/ext/target", "/ws"]).unwrap();
         assert_eq!(captured.pack.file_count, 2);
         assert_eq!(
             captured.pack.raw_bytes,
@@ -18603,20 +21165,30 @@ mod tests {
         );
         drop(captured);
 
-        // A path leak in any session file rejects storing the incremental session.
-        assert!(
-            collect_incremental_session_for_store(
-                &store,
-                &found_crate,
-                &found_session,
-                &found_path,
-                &fresh,
-                store::DEFAULT_INCR_MAX_BYTES,
-                b"clean-query".len(),
-                |data| contains(data, b"clean-query"),
-            )
-            .is_none()
+        // A path leak in any session file rejects storing the incremental
+        // session, and the reason names the directory.
+        let cache = session_path.join("query-cache.bin");
+        for file in [&cache, &session_path.join("dep-graph.bin")] {
+            let clean = fs::read(file).unwrap();
+            fs::write(file, b"clean \0/ext/target/debug/deps/foo.o\0").unwrap();
+            assert_eq!(collect(budget, &["/ws", "/ext/target"]).err().as_deref(), Some("the session names /ext/target"));
+            fs::write(file, clean).unwrap();
+        }
+        // So do the limits on a session and on a pack.
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_len(store::MAX_INCREMENTAL_RAW_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            collect(budget, &[]).err().as_deref(),
+            Some("the session has 1.0 GiB, over the limit of 1.0 GiB")
         );
+        fs::write(&cache, b"clean-query-cache").unwrap();
+        assert!(collect(budget, &[]).is_ok());
+        assert!(collect(0, &[]).is_err());
+        assert_eq!(fs::read_dir(dir.join("store/v2/tmp")).map_or(0, Iterator::count), 0);
 
         // Installing moves the session into real_incr_dir with its empty .lock file.
         let real_incr = dir.join("real-incr");
@@ -18632,6 +21204,82 @@ mod tests {
         assert!(!real_incr.join(crate_dir).join("s-3000-4000-fedcba").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// rustc 1.99 leaves the session it started from next to the new one, and
+    /// the files both have are the same.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_restored_session_is_dropped_before_the_new_one_is_located() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = store::test_dir("drop-restored");
+        let krate = dir.join("foo-1abc");
+        let session = |name: &str| {
+            let path = krate.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("dep-graph.bin"), name).unwrap();
+            path
+        };
+        let restored = session("s-1-2-old");
+        fs::write(restored.join("a.o"), b"object").unwrap();
+        let new = session("s-3-4-new");
+        fs::hard_link(restored.join("a.o"), new.join("a.o")).unwrap();
+        // Nothing says which one is this compile's.
+        assert!(locate_finalized_session(&dir).is_none());
+        drop_restored_session(&restored);
+        let (_, name, path) = locate_finalized_session(&dir).unwrap();
+        assert_eq!((name.as_str(), &path), ("s-3-4-new", &new));
+        assert_eq!(fs::read(new.join("a.o")).unwrap(), b"object");
+        assert_eq!(fs::metadata(new.join("a.o")).unwrap().nlink(), 1);
+        // rustc removed it already.
+        drop_restored_session(&restored);
+        assert!(locate_finalized_session(&dir).is_some());
+
+        // A third one is not explained by the restore.
+        let restored = session("s-1-2-old");
+        let other = session("s-5-6-other");
+        drop_restored_session(&restored);
+        assert!(new.is_dir() && other.is_dir());
+        assert!(locate_finalized_session(&dir).is_none());
+
+        // rustc finished none: the restored one is not taken for it.
+        fs::remove_dir_all(&krate).unwrap();
+        drop_restored_session(&session("s-1-2-old"));
+        assert!(locate_finalized_session(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_automatic_chunks_and_cold_fallback() {
+        let f = Fixture::new("incr-chunks");
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let source = f.dir.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("dep-graph.bin"), vec![7; 8 << 20]).unwrap();
+        let leaks = SessionLeakScanner::new(std::iter::empty(), cfg!(windows));
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
+        let staged = collect_incremental_session_for_store(
+            &store,
+            &k1,
+            "demo-1abc",
+            "s-1-2-abc",
+            &source,
+            store::DEFAULT_INCR_MAX_BYTES,
+            &leaks,
+        )
+        .unwrap();
+        assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+        let session = store.read_incremental(&k1, &k2).unwrap();
+        assert!(matches!(session.payload, store::IncrementalPayload::V3(..)));
+        let target = f.dir.join("target-incr");
+        stage_pending_incremental(&store, &target, "demo", &k1, &k2);
+        assert!(pending_ptr_path(&target, "demo").unwrap().is_file());
+        fs::remove_dir_all(f.ctx.store_root.join("v2/incr-packs")).unwrap();
+        assert!(materialize_pending_incremental(&store, &target, "demo").is_none());
+        assert!(!store::has_finalized_incremental_session(
+            &target.join("demo-1abc")
+        ));
+        assert!(!pending_ptr_path(&target, "demo").unwrap().exists());
     }
 
     #[test]
@@ -18683,7 +21331,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan { cargo_dir: Some(&incr_dir), stage_pending: true, ..IncrementalPlan::default() },
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         // 1. Cold store hit restores compiled output and stages ONLY a tiny pointer file (lazy).
         assert!(unit.restore(&k1, &manifest_path, &m).unwrap());
@@ -18693,7 +21341,7 @@ mod tests {
         assert!(ptr_path.is_file(), "expected lazy pending pointer at {}", ptr_path.display());
 
         // 2. Warm edit consumes pointer and materializes the finalized session + sibling .lock.
-        assert!(materialize_pending_incremental(&store, &incr_dir, &inv.output_stem()));
+        assert_eq!(materialize_pending_incremental(&store, &incr_dir, &inv.output_stem()), Some(incr_dir.join("foo-1abc")));
         assert!(!ptr_path.exists(), "pointer must be consumed on warm edit");
         assert!(store::has_finalized_incremental_session(&incr_dir.join("foo-1abc")));
         assert!(incr_dir.join("foo-1abc/s-1000-2000.lock").is_file());
@@ -18720,7 +21368,7 @@ mod tests {
         };
         assert!(unit2.restore(&k1, &bad_manifest_path, &m).unwrap());
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
-        assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
+        assert_eq!(materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()), None);
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
 
         // 4. V2 solid-zstd pack lazy restore touches v2/incr/ mtime on BOTH HIT and Edit 1.
@@ -18728,6 +21376,7 @@ mod tests {
         fs::write(&src_file, b"v2-solid-zstd-dep-graph-data").unwrap();
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "foo-v2",
                 "s-2000-3000-abcdef",
                 &[("dep-graph.bin".into(), src_file, 28)],
@@ -18757,7 +21406,7 @@ mod tests {
 
         // Backdate again before Edit 1 materialization and verify materialize refreshes mtime too.
         fs::File::options().write(true).open(&v2_incr_record).unwrap().set_modified(old_time).unwrap();
-        assert!(materialize_pending_incremental(&store, &incr_dir3, &inv.output_stem()));
+        assert_eq!(materialize_pending_incremental(&store, &incr_dir3, &inv.output_stem()), Some(incr_dir3.join("foo-v2")));
         let edit_mtime = fs::metadata(&v2_incr_record).unwrap().modified().unwrap();
         assert!(edit_mtime > old_time, "Edit 1 materialization must refresh v2/incr/ LRU mtime");
         assert_eq!(
@@ -18957,6 +21606,212 @@ mod tests {
         // Unknown rlib without Forge sidecar falls back conservatively to FallbackImpure.
         assert_eq!(eval(&[format!("unknown_lib={}", unknown_lib.display())]), ImpureDep::FallbackImpure);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The guard is clean only on exact proof from this invocation: its
+    /// token armed first, one `clean`, no `dylib` line anywhere, nothing
+    /// unknown. Reuse lines are read either way.
+    #[test]
+    fn unit_report_guard_needs_an_exact_clean_proof() {
+        let t = "ab".repeat(16);
+        let other = "cd".repeat(16);
+        let parse = |text: String| parse_unit_report(&text, &t);
+        assert_eq!(parse(format!("armed {t}\nclean {t}\n")).guard, GuardVerdict::Clean);
+        let both = parse(format!("armed {t}\nreuse library local app.x-cgu.0\nreuse library store dep.y-cgu.0\nclean {t}\n"));
+        assert_eq!(both.guard, GuardVerdict::Clean);
+        assert_eq!(both.reused, [("local".to_owned(), "app.x-cgu.0".to_owned()), ("store".to_owned(), "dep.y-cgu.0".to_owned())]);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let session = format!("incremental {t} 1 2 demo-123 s-abc-123");
+            let valid = parse(format!("armed {t}\n{session}\nclean {t}\n"));
+            assert_eq!(valid.guard, GuardVerdict::Clean);
+            assert!(valid.incremental.is_some());
+            for text in [
+                format!("{session}\n"),
+                format!("armed {other}\n{session}\n"),
+                format!("armed {t}\n{session}\n{session}\n"),
+                format!("armed {t}\nincremental {other} 1 2 demo-123 s-abc-123\n"),
+            ] {
+                assert!(parse(text).incremental.is_none());
+            }
+        }
+        // A dylib query vetoes wherever it is, and a `clean` cannot undo it.
+        for text in [format!("armed {t}\ndylib\t/d/libm.so\nclean {t}\n"), format!("armed {t}\nclean {t}\ndylib\t/d/libm.so\n"), "dylib\t/d/libm.so\n".to_owned()] {
+            assert_eq!(parse(text).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()));
+        }
+        for text in [
+            String::new(),
+            format!("armed {t}\n"),
+            format!("clean {t}\n"),
+            format!("armed {t}\nclean {t}\nclean {t}\n"),
+            format!("armed {other}\nclean {other}\n"),
+            format!("armed {t}\nclean {other}\n"),
+            format!("armed {t}\narmed {t}\nclean {t}\n"),
+            format!("reuse library local m\narmed {t}\nclean {t}\n"),
+            format!("armed {t}\nclean {t}\nsomething else\n"),
+            format!("armed {t}\nreuse library remote m\nclean {t}\n"),
+        ] {
+            assert_eq!(parse(text.clone()).guard, GuardVerdict::Unproven, "{text:?}");
+        }
+    }
+
+    /// A unit that can see an impure proc-macro is stored only on a clean
+    /// report from its own compile: a lost or unarmed report, another
+    /// invocation's token or any dylib query keeps it out of the store.
+    /// Reused backend code is logged apart from store hits either way.
+    #[test]
+    #[cfg(unix)]
+    fn guarded_units_are_stored_only_on_a_clean_report() {
+        let c = Checkout::new("dylib-guard");
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let out = &c.f.paths.out_dir;
+        let source = c.root.join("crates/foo/src/lib.rs");
+        let run = |report_body: Option<&str>| {
+            let session = c.f.dir.join("session");
+            let _ = fs::remove_file(&session);
+            fs::File::create_new(&session).unwrap();
+            let ctx = Ctx { session: Some(session.clone()), ..c.f.ctx.clone() };
+            let store = Store::new(&ctx.store_root);
+            let report = UnitReport::new(&store).unwrap();
+            let mut script = format!(
+                "printf '%s' 'rlib' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' > {out}/foo-abc.d",
+                src = source.display()
+            );
+            if let Some(body) = report_body {
+                script += &format!("; printf '{}' > '{}'", body.replace("TOKEN", &report.token), report.path.display());
+            }
+            let _ = fs::remove_file(Path::new(out).join("libfoo-abc.rlib"));
+            let extra = [DYLIB_GUARD_KEY.to_owned()];
+            let (k1, complete, reason, build_script) = level1_key(&ctx, &inv, c.root.to_str().unwrap(), &c.f.paths, &c.f.env, &extra, false);
+            let unit = Unit {
+                llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store,
+                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None,
+                report: Some(&report), guarded: true,
+            };
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], reason, &HashMap::new()), 0);
+            assert!(!report.path.exists() || report_body.is_some());
+            let log = fs::read_to_string(session).unwrap();
+            let outcome = log.lines().find_map(|l| l.strip_prefix("miss\t")).unwrap().rsplit('\t').next().unwrap().to_owned();
+            (outcome, log)
+        };
+        assert_eq!(run(None).0, IMPURE_MACRO_UNPROVEN, "a lost report");
+        assert_eq!(run(Some("clean TOKEN\\n")).0, IMPURE_MACRO_UNPROVEN, "an unarmed guard");
+        assert_eq!(run(Some("armed 0123456789abcdef0123456789abcdef\\nclean 0123456789abcdef0123456789abcdef\\n")).0, IMPURE_MACRO_UNPROVEN);
+        let (outcome, log) = run(Some("armed TOKEN\\ndylib\\t/d/libwriter_mac.so\\nreuse library local foo.abc-cgu.0\\nclean TOKEN\\n"));
+        assert_eq!(outcome, IMPURE_MACRO_RAN);
+        assert!(log.lines().any(|l| l == format!("{BACKEND_REUSE_EVENT}\tfoo\t0\t0\tlocal foo.abc-cgu.0")), "{log}");
+        assert!(!log.lines().any(|l| l.starts_with("hit\t")), "{log}");
+        assert_eq!(run(Some("armed TOKEN\\nclean TOKEN\\n")).0, "stored");
+    }
+
+    /// The report file is fresh for each unit and gone once read.
+    #[test]
+    fn unit_report_is_fresh_and_removed() {
+        let dir = store::test_dir("unit-report");
+        let store = Store::new(&dir.join("store"));
+        let report = UnitReport::new(&store).unwrap();
+        assert!(!report.path.exists());
+        assert_ne!(UnitReport::new(&store).unwrap().path, report.path);
+        assert_eq!(report.read(), ReportOutcome::default());
+        fs::write(&report.path, format!("armed {}\nclean {}\n", report.token, report.token)).unwrap();
+        assert_eq!(report.read().guard, GuardVerdict::Clean);
+        report.reset();
+        assert_eq!(report.read().guard, GuardVerdict::Unproven);
+        fs::write(&report.path, "armed x\n").unwrap();
+        let path = report.path.clone();
+        drop(report);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The guard decides for plain libraries the plugin compiles; anything
+    /// that links, clippy, test harnesses, wasm and LLVM units keep
+    /// bypassing the store.
+    #[test]
+    fn dylib_guard_covers_plain_forge_libraries_only() {
+        fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
+            let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
+            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
+            cmd.extend_from_slice(extra);
+            cmd.push("src/lib.rs");
+            Invocation::parse(cmd).unwrap()
+        }
+        let lib = parse(&["--crate-type", "lib"]);
+        assert!(dylib_guard_applies(&lib, true, false));
+        assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
+        assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
+        assert!(!dylib_guard_applies(&lib, true, true), "clippy");
+        for extra in [
+            &["--crate-type", "bin"][..],
+            &["--test"],
+            &["--crate-type", "proc-macro"],
+            &["--crate-type", "lib", "--crate-type", "cdylib"],
+            &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
+        ] {
+            assert!(!dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        }
+    }
+
+    /// `--explain-misses` names the provider of an impure macro, the
+    /// dependencies that lead to it and what matched, from the notes the
+    /// impure outputs keep, one dependency further at each step.
+    #[test]
+    fn impure_provenance_follows_the_dependency_chain() {
+        let p = Provenance {
+            provider: "writer_mac".to_owned(),
+            digest: "0123456789abcdef0123".to_owned(),
+            symbols: vec!["mkdir".to_owned(), "std::fs::write".to_owned()],
+            chain: vec!["writer_mac".to_owned()],
+        };
+        assert_eq!(Provenance::parse(&p.to_record()), Some(p.clone()));
+        assert_eq!(Provenance::parse("1\t\t-\t\t\n"), None);
+        assert_eq!(Provenance::parse("2\twriter_mac\t-\t\t\n"), None);
+        let odd = Provenance { provider: "a,b\tc".to_owned(), ..p.clone() };
+        assert_eq!(Provenance::parse(&odd.to_record()).unwrap().provider, "a_b_c");
+        let via = p.clone().via("wrapper_lib");
+        assert_eq!(via.chain, ["wrapper_lib", "writer_mac"]);
+        assert_eq!(via.describe(), "writer_mac (blake3 0123456789abcdef) via wrapper_lib -> writer_mac, matched mkdir, std::fs::write");
+
+        let dir = store::test_dir("impure-provenance");
+        let deps = dir.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let wrapper = deps.join("libwrapper_lib-1.rlib");
+        fs::write(&wrapper, b"wrapper rlib").unwrap();
+        write_impure_macro_with_stamp(&wrapper, ImpureDep::VerifiedImpure, &hash::hex_of(b"wrapper rlib"), None, None);
+        write_artifact_record(&impure_why_file(&wrapper), &p.to_record()).unwrap();
+        let clean = deps.join("libclean-1.rlib");
+        fs::write(&clean, b"clean rlib").unwrap();
+        write_impure_macro_with_stamp(&clean, ImpureDep::Clean, &hash::hex_of(b"clean rlib"), None, None);
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let args = [
+            "--crate-name".to_owned(),
+            "quiet2".to_owned(),
+            "--crate-type".to_owned(),
+            "lib".to_owned(),
+            "--emit=dep-info,metadata,link".to_owned(),
+            "--out-dir".to_owned(),
+            out_dir.display().to_string(),
+            "--extern".to_owned(),
+            format!("clean={}", clean.display()),
+            "--extern".to_owned(),
+            format!("wrapper_lib={}", wrapper.display()),
+            "src/lib.rs".to_owned(),
+        ];
+        let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+        assert_eq!(inv.loads_impure_macro(), ImpureDep::VerifiedImpure);
+        assert_eq!(inv.impure_provenance(), Some(&via));
+        // Its own outputs pass it on: one dependency further for whoever
+        // builds on them.
+        let rlib = out_dir.join("libquiet2-1.rlib");
+        fs::write(&rlib, b"quiet2 rlib").unwrap();
+        write_impure_macro_with_stamp(&rlib, inv.loads_impure_macro(), &hash::hex_of(b"quiet2 rlib"), None, None);
+        note_impure_provenance(&rlib, &inv, None);
+        assert_eq!(read_impure_why(&rlib), Some(via.clone()));
+        assert_eq!(read_impure_why(&rlib).unwrap().via("quiet2").chain, ["quiet2", "wrapper_lib", "writer_mac"]);
+        retire_artifact_records(&rlib);
+        assert!(!impure_why_file(&rlib).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -19182,16 +22037,7 @@ mod tests {
         let dir = store::test_dir("rustc-forge-config-lint");
         let src = dir.join("lib.rs");
         fs::write(&src, "#![forbid(warnings)]\n#![deny(unknown_lints)]\npub fn answer() -> u32 { 42 }\n").unwrap();
-        let rustc = option_env!("RUSTC")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
-                let sibling = Path::new(env!("CARGO")).parent()?.join(exe);
-                sibling.is_file().then_some(sibling)
-            })
-            .unwrap_or_else(|| PathBuf::from("rustc"));
-        let out = std::process::Command::new(rustc)
+        let out = std::process::Command::new(test_rustc())
             .args([
                 "--crate-type=lib",
                 "--edition=2021",
@@ -19241,7 +22087,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
 
         let seed_stale = || {

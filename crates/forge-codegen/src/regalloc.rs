@@ -22,8 +22,10 @@
 //!   possible (move hints first, caller-saved before callee-saved);
 //!   otherwise the interval is split where the register stops being free.
 //!   When no register is free, the interval whose next use is farthest away
-//!   (around a loop: on its next turn) is split and spilled. Every use gets a register; spilled pieces are
-//!   reloaded by moves before their next use.
+//!   (around a loop: on its next turn) is split and spilled, or inside a
+//!   loop first the one whose spill costs the fewest loads and stores per
+//!   turn (see [`RegAllocator::set_loop_spill_costs`]). Every use gets a
+//!   register; spilled pieces are reloaded by moves before their next use.
 //!   A piece whose next use is in a loop that begins after the place where
 //!   it lost its register starts at the header of the outermost such loop,
 //!   so that edge resolution reloads it on the edges entering the loop and
@@ -327,6 +329,10 @@ const PREG_TAG: u32 = 1 << 31;
 /// How many affinities of a vreg (and of each neighbour, for the second
 /// step) [`RegAllocator::affinity_hints`] looks at: keeps it linear.
 const MAX_HINT_NEIGHBORS: usize = 24;
+
+/// A loop with a block of more successors than this dispatches: a turn runs
+/// few of its blocks, so block weights say little about the cost of a spill.
+const MAX_TURN_ARMS: usize = 4;
 /// How much more a copy to or from a fixed register weighs, among the
 /// copies [`RegAllocator::affinity_hints`] tries to save, than one between
 /// two vregs.
@@ -356,6 +362,43 @@ pub fn scale_pgo_weight(cnt: u64, max_cnt: u64) -> u32 {
 fn forward_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
+}
+
+/// How a register is freed when every one is taken
+/// ([`RegAllocator::set_evict_policy`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvictPolicy {
+    /// By how hot the occupants are, then (in loops) the cost of their
+    /// spill, then the distance to their next use.
+    #[default]
+    NextUse,
+    /// By the stores and reloads each choice costs, at the weights of the
+    /// blocks they happen in: those of the occupants, or those of the new
+    /// interval waiting in its slot until its first use.
+    Cost,
+}
+
+/// Opt-in allocator choices that a backend takes from its configuration
+/// ([`RegAllocator::set_options`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaOptions {
+    /// See [`RegAllocator::set_reforward`].
+    pub reforward: bool,
+    /// See [`RegAllocator::set_evict_policy`].
+    pub evict: EvictPolicy,
+}
+
+impl RaOptions {
+    /// `FORGE_RA_REFORWARD=1` sets `reforward`, `FORGE_RA_EVICT=cost`
+    /// selects [`EvictPolicy::Cost`].
+    pub fn from_env() -> Self {
+        let evict = if std::env::var("FORGE_RA_EVICT").is_ok_and(|v| v == "cost") { EvictPolicy::Cost } else { EvictPolicy::NextUse };
+        RaOptions { reforward: std::env::var_os("FORGE_RA_REFORWARD").is_some(), evict }
+    }
+
+    pub fn cache_bits(self) -> u64 {
+        u64::from(self.reforward) | u64::from(self.evict == EvictPolicy::Cost) << 1
+    }
 }
 
 /// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
@@ -2964,6 +3007,9 @@ pub struct RegAllocator {
     /// or more distinct non-cold in-loop successors (e.g. a switch / parser /
     /// VM dispatch loop where individual arms run less often than the header).
     loop_branching: Vec<bool>,
+    /// Per loop header: whether a block of the loop, or of one around or
+    /// inside it, has more than [`MAX_TURN_ARMS`] successors.
+    loop_dispatch: Vec<bool>,
     /// Per block: true for a loop header and the linear chain of single-pred
     /// non-cold blocks directly reached from it before any in-loop branch
     /// (e.g. a VM dispatch header spine that runs on every turn).
@@ -3089,6 +3135,12 @@ pub struct RegAllocator {
     vector_scratch: bool,
     /// See [`RegAllocator::set_branching_loop_heuristics`].
     branching_loop_heuristics: bool,
+    /// See [`RegAllocator::set_loop_spill_costs`].
+    loop_spill_costs: bool,
+    /// See [`RegAllocator::set_reforward`].
+    reforward: bool,
+    /// See [`RegAllocator::set_evict_policy`].
+    evict_policy: EvictPolicy,
 
     unhandled: BinaryHeap<Reverse<u64>>,
     unhandled_init: Vec<u64>,
@@ -3194,6 +3246,10 @@ impl RegAllocator {
         const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
         if out.num_spill_slots > if self.fast { FAST_SPILL_COLOR_THRESHOLD } else { 0 } {
             color_spill_slots(f, env, &self.block_weight, out);
+            if self.reforward && !self.fast && forward_enabled() && self.has_spills {
+                let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
+                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), None, !self.callee_pairs.is_empty(), out);
+            }
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
         if edit_stats_enabled() {
@@ -3226,6 +3282,22 @@ impl RegAllocator {
         Ok(())
     }
 
+    /// Total weight of the loads and stores of integer spill slots that the
+    /// last [`RegAllocator::run`], which filled `out`, left inside loops.
+    pub fn int_loop_spill_weight(&self, out: &RaOutput) -> u64 {
+        if !self.has_loops || !self.has_spills {
+            return 0;
+        }
+        let slot = |l: Loc| matches!(l, Loc::Stack(_));
+        out.edits
+            .iter()
+            .filter(|e| e.class == RegClass::Int && e.from != e.to && (slot(e.from) || slot(e.to)))
+            .map(|e| self.inst_block[e.gap as usize] as usize)
+            .filter(|&b| self.loop_inner[b] != NONE)
+            .map(|b| u64::from(self.block_weight[b]))
+            .sum()
+    }
+
     // ------------------------------------------------------------ prepare
 
     fn find_loops(&mut self, f: &RaFunc, env: &RegEnv) {
@@ -3240,6 +3312,8 @@ impl RegAllocator {
         self.loop_parent.resize(nb, NONE);
         self.loop_branching.clear();
         self.loop_branching.resize(nb, false);
+        self.loop_dispatch.clear();
+        self.loop_dispatch.resize(nb, false);
         self.block_start.clear();
         self.block_start.extend(f.blocks.iter().map(|b| 2 * b.inst_start));
         self.block_weight.clear();
@@ -3316,6 +3390,13 @@ impl RegAllocator {
         }
         for b in 0..nb {
             let h = self.loop_inner[b];
+            if h != NONE && f.block_succs(b).len() > MAX_TURN_ARMS {
+                let mut q = h;
+                while q != NONE {
+                    self.loop_dispatch[q as usize] = true;
+                    q = self.loop_parent[q as usize];
+                }
+            }
             if h != NONE && !self.loop_branching[h as usize] {
                 let end = self.loop_end[h as usize];
                 let mut first_s = NONE;
@@ -3329,6 +3410,13 @@ impl RegAllocator {
                         }
                     }
                 }
+            }
+        }
+        // The loops inside a dispatch loop run in some of its arms only.
+        for h in 0..nb {
+            let p = self.loop_parent[h];
+            if self.loop_end[h] != NONE && p != NONE && self.loop_dispatch[p as usize] {
+                self.loop_dispatch[h] = true;
             }
         }
         if self.branching_loop_heuristics {
@@ -4806,6 +4894,35 @@ impl RegAllocator {
         self.branching_loop_heuristics = on;
     }
 
+    /// Inside loops, whether to evict the value whose spill costs the fewest
+    /// memory accesses per turn, and only among equals the one used again
+    /// last. A value from outside the loop is stored once, before it, and
+    /// only reloaded on each turn, whereas a loop-carried one is stored on
+    /// each turn too. Not in a loop that dispatches to many arms, nor in the
+    /// loops around it or in its arms: the costs count every arm as run on
+    /// each turn, and would keep the values of rare arms over those of the
+    /// dispatch itself.
+    pub fn set_loop_spill_costs(&mut self, on: bool) {
+        self.loop_spill_costs = on;
+    }
+
+    /// Whether to forward reloads again after spill-slot coloring: a block
+    /// parameter and its arguments, or values whose lives do not overlap,
+    /// may now name one slot, and a register that holds the value of that
+    /// slot needs no reload under the other name. Off by default.
+    pub fn set_reforward(&mut self, on: bool) {
+        self.reforward = on;
+    }
+
+    pub fn set_evict_policy(&mut self, policy: EvictPolicy) {
+        self.evict_policy = policy;
+    }
+
+    pub fn set_options(&mut self, options: RaOptions) {
+        self.set_reforward(options.reforward);
+        self.set_evict_policy(options.evict);
+    }
+
     pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)], env: &RegEnv) {
         let mut seen = PRegSet::EMPTY;
         for reg in pairs.iter().flat_map(|&(a, b)| [a, b]) {
@@ -5725,7 +5842,10 @@ impl RegAllocator {
     /// its end) by its distance from the header. Without this the value
     /// that a loop reads on every turn is the first one evicted in it, and
     /// every back edge reloads it.
-    fn next_use_around(&self, it: &Interval, start: u32) -> (u32, bool) {
+    ///
+    /// Also whether the piece is used in the innermost loop around `start`,
+    /// and the weight of the block of that next use (0 without one).
+    fn next_use_around(&self, it: &Interval, start: u32) -> (u32, bool, u32) {
         debug_assert!(self.vreg_weights_ready);
         let mut u = it.next_reg_use(&self.uses, start).unwrap_or(u32::MAX);
         let b = self.inst_block[(start / 2) as usize] as usize;
@@ -5757,6 +5877,7 @@ impl RegAllocator {
                 }
             }
         }
+        let weight_at = |p: u32| if p == u32::MAX { 0 } else { self.block_weight[self.inst_block[(p / 2) as usize] as usize] };
         let mut used_in_cur_loop = cur_loop != NONE && u < cur_end;
         let mut h = cur_loop;
         let mut back = if h != NONE { self.back_pos[b] } else { NONE };
@@ -5776,12 +5897,29 @@ impl RegAllocator {
                     if h == cur_loop {
                         used_in_cur_loop = true;
                     }
-                    return (u.min(he.saturating_add((x >> 1) - hs)), used_in_cur_loop);
+                    let around = he.saturating_add((x >> 1) - hs);
+                    return if around < u { (around, used_in_cur_loop, weight_at(x >> 1)) } else { (u, used_in_cur_loop, weight_at(u)) };
                 }
             }
             h = self.loop_parent[h as usize];
         }
-        (u, used_in_cur_loop)
+        (u, used_in_cur_loop, weight_at(u))
+    }
+
+    /// Weight of the store that evicting `vreg` adds after its definition: 0
+    /// for a value that already has a slot. A value that does not outlive
+    /// the turn of a loop always counts it: all are stored at most once, and
+    /// in a long body (the rounds of a hash) sparing the others would evict
+    /// the few already stored over and over, however soon they are used.
+    fn spill_store_weight(&self, vreg: u32) -> u32 {
+        let v = vreg as usize;
+        if self.spill_slot[v] != NONE && self.vreg_hot_flags[v] & VREG_LOOP_CARRIED != 0 {
+            return 0;
+        }
+        match self.def_block[v] {
+            NONE => 0,
+            b => self.block_weight[b as usize],
+        }
     }
 
     /// Populates per-vreg hotness summaries lazily on the first spill eviction
@@ -5955,6 +6093,14 @@ impl RegAllocator {
         let mut reg_has_vreg = [false; PREG_LIMIT as usize];
         let mut reg_max_weight = [0u32; PREG_LIMIT as usize];
         let mut reg_use_weight = [0u32; PREG_LIMIT as usize];
+        // Weight of the store and the reload that evicting the occupant of
+        // the register costs (see `set_loop_spill_costs`).
+        let mut reg_spill_cost = [0u32; PREG_LIMIT as usize];
+        // What evicting the occupants of the register costs under
+        // `EvictPolicy::Cost`: the stores they still need and their
+        // reloads, at the weights of the blocks they happen in.
+        let mut reg_evict_cost = [0u32; PREG_LIMIT as usize];
+        let by_cost = self.evict_policy == EvictPolicy::Cost;
         let (start, end, first_use, vreg, class) = {
             let cur = &self.intervals[id as usize];
             (cur.start(), cur.end(), cur.next_reg_use(&self.uses, cur.start()), cur.vreg, cur.class)
@@ -5962,6 +6108,8 @@ impl RegAllocator {
         let cur_b = self.inst_block[(start / 2) as usize] as usize;
         let w_cur = self.block_weight[cur_b];
         let cur_loop = self.loop_inner[cur_b];
+        let spill_costs = self.loop_spill_costs && cur_loop != NONE && !self.loop_dispatch[cur_loop as usize];
+        let cur_cost = self.spill_store_weight(vreg).saturating_add(w_cur);
         // Check uses from `start & !1` so an active interval used at the same
         // instruction as an odd `Def` (`2i + 1`) is never evicted and forced
         // back to `2i` in a ping-pong loop.
@@ -5971,10 +6119,18 @@ impl RegAllocator {
             for a in self.active.iter().map(|e| e.id).chain(self.inactive.iter().map(|e| e.id)) {
                 let it = &self.intervals[a as usize];
                 if next_intersection_hinted(&it.ranges, it.scan, &cur.ranges, start, u32::MAX).is_some() {
-                    let (u, used_in_cur_loop) = self.next_use_around(it, use_from);
+                    let (u, used_in_cur_loop, reload_weight) = self.next_use_around(it, use_from);
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
                     reg_has_vreg[r] = true;
+                    if by_cost {
+                        let store = if self.is_remat(it.vreg) { 0 } else { self.spill_store_weight(it.vreg) };
+                        reg_evict_cost[r] = reg_evict_cost[r].saturating_add(store.saturating_add(reload_weight));
+                    }
+                    if spill_costs && !self.is_remat(it.vreg) {
+                        let cost = self.spill_store_weight(it.vreg).saturating_add(reload_weight);
+                        reg_spill_cost[r] = reg_spill_cost[r].max(cost);
+                    }
                     let tier = if u == u32::MAX {
                         0
                     } else {
@@ -6019,6 +6175,10 @@ impl RegAllocator {
             if (!reg_has_vreg[ri] || block_pos[ri] < end) && reg_tier[ri] < 1 {
                 reg_tier[ri] = 1;
             }
+            // Such a register also sends `cur` itself through the stack.
+            if spill_costs && block_pos[ri] < end {
+                reg_spill_cost[ri] = reg_spill_cost[ri].saturating_add(cur_cost);
+            }
         }
         let Some(fu) = first_use else {
             // No use needs a register: spill the whole interval.
@@ -6037,14 +6197,17 @@ impl RegAllocator {
             }
             let tier = reg_tier[ri];
             let (t2_mw, t2_uw) = if tier >= 2 { (reg_max_weight[ri], reg_use_weight[ri]) } else { (0, 0) };
-            let key = (tier, t2_mw, t2_uw, Reverse(up), Some(r) != hint);
+            // In tier 0 the loop either does not read the value or computes it
+            // again (a constant), which is cheap but not free: only distance.
+            let cost = if tier >= 1 { reg_spill_cost[ri] } else { 0 };
+            let key = (tier, t2_mw, t2_uw, cost, Reverse(up), Some(r) != hint);
             if best.is_none_or(|(_, bk)| key < bk) {
                 best = Some((r, key));
             }
         }
-        let spill_cur = match best {
+        let mut spill_cur = match best {
             None => true,
-            Some((reg, (best_tier, _, _, _, _))) if (fu & !1) > start => {
+            Some((reg, (best_tier, _, _, _, _, _))) if (fu & !1) > start => {
                 let ri = reg.index();
                 if w_cur == 0 && best_tier >= 2 {
                     // Cold block: never evict a hot/loop interval when `cur`
@@ -6080,6 +6243,30 @@ impl RegAllocator {
             }
             Some(_) => false,
         };
+        let mut best = best.map(|(r, _)| r);
+        if by_cost {
+            // The cheapest register to free, against `cur` waiting in its
+            // slot until its first use. A tie keeps the choice above.
+            let cur_wait = if (fu & !1) > start {
+                let fu_w = self.block_weight[self.inst_block[(fu / 2) as usize] as usize];
+                (if self.is_remat(vreg) { 0 } else { self.spill_store_weight(vreg) }).saturating_add(fu_w)
+            } else {
+                u32::MAX
+            };
+            let cheapest = regs
+                .iter()
+                .copied()
+                .filter(|r| use_pos[r.index()] > fu)
+                .min_by_key(|&r| (reg_evict_cost[r.index()], Reverse(use_pos[r.index()]), Some(r) != hint));
+            if let Some(r) = cheapest {
+                let c = reg_evict_cost[r.index()];
+                if c < cur_wait {
+                    (best, spill_cur) = (Some(r), false);
+                } else if c > cur_wait {
+                    spill_cur = true;
+                }
+            }
+        }
         if spill_cur {
             // Every register is needed before `cur` needs one, or every
             // candidate is hotter than `cur` and `cur` can wait in a spill
@@ -6100,7 +6287,7 @@ impl RegAllocator {
             }
             return Ok(());
         }
-        let reg = best.unwrap().0;
+        let reg = best.unwrap();
         self.assign(id, reg, env);
         if block_pos[reg.index()] < end {
             let child = self.split(id, block_pos[reg.index()] & !1);
@@ -8592,6 +8779,7 @@ mod hotness_eviction_tests {
 
         let mut ra = RegAllocator::new();
         let mut out = RaOutput::default();
+        ra.set_evict_policy(EvictPolicy::NextUse);
         ra.run(&f, &int_env(4), &mut out).unwrap();
 
         assert_eq!(ra.spill_slot[ip.index()], NONE, "`ip` must stay in register:\n{}", ra.dump());
@@ -8602,6 +8790,22 @@ mod hotness_eviction_tests {
             let blk = ra.inst_block[e.gap as usize];
             assert_eq!(blk, 5, "unexpected spill/reload outside rare arm B5: {e:?} (block {blk})");
         }
+        let next_use_weight = ra.int_loop_spill_weight(&out);
+
+        // By cost, `t0` costs a store and a reload in B5, `ip` only the
+        // reload: it was stored once, before the loop.
+        ra.set_evict_policy(EvictPolicy::Cost);
+        ra.run(&f, &int_env(4), &mut out).unwrap();
+        assert_eq!(ra.spill_slot[t0.index()], NONE, "`t0` keeps its register:\n{}", ra.dump());
+        assert_ne!(ra.spill_slot[ip.index()], NONE, "`ip` waits in its slot:\n{}", ra.dump());
+        assert_eq!(ra.spill_slot[sp.index()], NONE, "{}", ra.dump());
+        assert_eq!(ra.spill_slot[vm.index()], NONE, "{}", ra.dump());
+        for e in &out.edits {
+            let blk = ra.inst_block[e.gap as usize] as usize;
+            let reload_in_b5 = blk == 5 && matches!(e.from, Loc::Stack(_));
+            assert!(reload_in_b5 || ra.loop_inner[blk] == NONE, "store or reload in the loop: {e:?} (block {blk})\n{:?}", out.edits);
+        }
+        assert!(ra.int_loop_spill_weight(&out) < next_use_weight, "{:?}", out.edits);
     }
 
     #[test]
@@ -8653,11 +8857,22 @@ mod hotness_eviction_tests {
 
         let mut ra = RegAllocator::new();
         let mut out = RaOutput::default();
+        ra.set_evict_policy(EvictPolicy::NextUse);
         ra.run(&f, &int_env(3), &mut out).unwrap();
 
         assert_eq!(ra.spill_slot[h0.index()], NONE, "hottest loop reg `h0` must not be evicted:\n{}", ra.dump());
         assert_eq!(ra.spill_slot[h1.index()], NONE, "medium-hot loop reg `h1` must not be evicted:\n{}", ra.dump());
         assert_ne!(ra.spill_slot[h2.index()], NONE, "lowest-weight tier-2 reg `h2` should be evicted:\n{}", ra.dump());
+        let next_use_weight = ra.int_loop_spill_weight(&out);
+
+        // By cost, `h1` and `h2` cost the same (stored before the loop,
+        // reloaded on the way out of B4): either may go, never `h0`.
+        ra.set_evict_policy(EvictPolicy::Cost);
+        ra.run(&f, &int_env(3), &mut out).unwrap();
+        assert_eq!(ra.spill_slot[h0.index()], NONE, "{}", ra.dump());
+        let spilled = [h1, h2].iter().filter(|v| ra.spill_slot[v.index()] != NONE).count();
+        assert_eq!(spilled, 1, "{}", ra.dump());
+        assert_eq!(ra.int_loop_spill_weight(&out), next_use_weight, "{:?}", out.edits);
     }
 
     #[test]
@@ -10447,6 +10662,158 @@ mod hotness_eviction_tests {
             "`past` (no remaining reg use, only block-arg copy) should be evicted\n{}",
             ra.dump()
         );
+    }
+
+    /// Spill stores and reloads that `f` gets in block `b`.
+    fn spill_moves_in(f: &RaFunc, out: &RaOutput, b: usize) -> (usize, usize) {
+        let bl = &f.blocks[b];
+        let count = |store: bool| {
+            let slot = |e: &&Edit| matches!(if store { e.to } else { e.from }, Loc::Stack(_));
+            out.edits.iter().filter(|e| (bl.inst_start..bl.inst_end).contains(&e.gap)).filter(slot).count()
+        };
+        (count(true), count(false))
+    }
+
+    /// A loop of three loop-carried values and two invariants, which fill
+    /// five registers when its header needs two more. The carried values are
+    /// the ones used again last, but they change on every turn: spilled, each
+    /// costs a store and a reload per turn, an invariant only the reload.
+    /// The header ends in a branch to `arms` blocks that start the next turn.
+    fn carried_and_invariant_loop(arms: usize) -> RaFunc {
+        let mut f = RaFunc::default();
+        let vs: Vec<VReg> = (0..13).map(|_| f.new_vreg(RegClass::Int)).collect();
+        let [x, y, a0, b0, c0, a, b, c, t, u, a1, b1, c1] = vs[..] else { unreachable!() };
+        f.begin_block();
+        for v in [x, y, a0, b0, c0] {
+            inst(&mut f, &[(v.into(), Def)]);
+        }
+        inst(&mut f, &[]);
+        f.add_succ(1);
+        for v in [a0, b0, c0] {
+            f.add_arg(v);
+        }
+        f.begin_block();
+        for v in [a, b, c] {
+            f.add_param(v);
+        }
+        inst(&mut f, &[(t.into(), Def)]);
+        inst(&mut f, &[(u.into(), Def), (t.into(), Use)]);
+        inst(&mut f, &[(t.into(), Use), (u.into(), Use)]);
+        inst(&mut f, &[(x.into(), Use)]);
+        inst(&mut f, &[(y.into(), Use)]);
+        for (new, old) in [(a1, a), (b1, b), (c1, c)] {
+            inst(&mut f, &[(new.into(), Def), (old.into(), Use)]);
+        }
+        inst(&mut f, &[]);
+        for k in 0..=arms {
+            f.add_succ(2 + k as u32);
+        }
+        for _ in 0..arms {
+            f.begin_block();
+            inst(&mut f, &[]);
+            f.add_succ(1);
+            for v in [a1, b1, c1] {
+                f.add_arg(v);
+            }
+        }
+        f.begin_block();
+        inst(&mut f, &[(a1.into(), Use), (b1.into(), Use), (c1.into(), Use)]);
+        f
+    }
+
+    #[test]
+    fn loop_spill_costs_evict_invariants_before_loop_carried_values() {
+        let f = carried_and_invariant_loop(1);
+        let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
+        let mut turn = |costs: bool| {
+            ra.set_evict_policy(EvictPolicy::NextUse);
+            ra.set_loop_spill_costs(costs);
+            ra.run(&f, &int_env(5), &mut out).unwrap();
+            let ((s1, r1), (s2, r2)) = (spill_moves_in(&f, &out, 1), spill_moves_in(&f, &out, 2));
+            assert_eq!(ra.int_loop_spill_weight(&out), 4 * (s1 + r1 + s2 + r2) as u64, "{:?}", out.edits);
+            (s1 + s2, r1 + r2, ra.dump())
+        };
+        let (stores, _, dump) = turn(false);
+        assert!(stores > 0, "the loop should need the costs to keep its stores out:\n{dump}");
+        let (stores, reloads, dump) = turn(true);
+        assert_eq!(stores, 0, "no store on each turn:\n{dump}");
+        assert_eq!(reloads, 2, "one per invariant:\n{dump}");
+    }
+
+    #[test]
+    fn cost_eviction_keeps_loop_carried_values_with_or_without_loop_costs() {
+        // The invariants go: each costs one reload per turn, a carried value
+        // a store and a reload. Also in a loop with many arms, where the
+        // loop costs are off: whichever arm runs, the reloads are the same.
+        let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
+        ra.set_evict_policy(EvictPolicy::Cost);
+        for arms in [1, MAX_TURN_ARMS - 1, MAX_TURN_ARMS, 2 * MAX_TURN_ARMS] {
+            let f = carried_and_invariant_loop(arms);
+            for costs in [false, true] {
+                ra.set_loop_spill_costs(costs);
+                ra.run(&f, &int_env(5), &mut out).unwrap();
+                let moves: Vec<_> = (1..2 + arms).map(|b| spill_moves_in(&f, &out, b)).collect();
+                let stores: usize = moves.iter().map(|m| m.0).sum();
+                let reloads: usize = moves.iter().map(|m| m.1).sum();
+                assert_eq!((stores, reloads), (0, 2), "{arms} arms, costs {costs}: {moves:?}\n{}", ra.dump());
+            }
+        }
+    }
+
+    #[test]
+    fn loop_spill_costs_keep_constants_that_the_loop_reads() {
+        // `t` and `u` need one register more than there is. `o` is not read
+        // before the end of the loop, so it goes, not the constant `k`, even
+        // though `k` needs no slot: each turn would have to compute it again.
+        let mut f = RaFunc::default();
+        let vs: Vec<VReg> = (0..7).map(|_| f.new_vreg(RegClass::Int)).collect();
+        let [k, o, p0, p, t, u, p1] = vs[..] else { unreachable!() };
+        f.remat = vec![false; 7];
+        f.remat[k.index()] = true;
+        f.begin_block();
+        for v in [k, o, p0] {
+            inst(&mut f, &[(v.into(), Def)]);
+        }
+        inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_arg(p0);
+        f.begin_block();
+        f.add_param(p);
+        inst(&mut f, &[(t.into(), Def), (p.into(), Use)]);
+        inst(&mut f, &[(u.into(), Def), (t.into(), Use)]);
+        inst(&mut f, &[(t.into(), Use), (u.into(), Use)]);
+        inst(&mut f, &[(k.into(), Use)]);
+        inst(&mut f, &[(p1.into(), Def), (p.into(), Use)]);
+        f.add_succ(2);
+        f.add_succ(3);
+        f.begin_block();
+        inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_arg(p1);
+        f.begin_block();
+        inst(&mut f, &[(o.into(), Use)]);
+
+        let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
+        ra.set_loop_spill_costs(true);
+        ra.run(&f, &int_env(4), &mut out).unwrap();
+        let in_loop = f.blocks[1].inst_start..f.blocks[2].inst_end;
+        assert!(!out.edits.iter().any(|e| in_loop.contains(&e.gap) && e.from != e.to), "{:?}\n{}", out.edits, ra.dump());
+    }
+
+    #[test]
+    fn loop_spill_costs_leave_dispatch_loops_alone() {
+        // With many arms the weight of an arm says nothing about how often it
+        // runs: the costs must not change what the loop spills.
+        let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
+        let mut loop_moves = |arms: usize, costs: bool| {
+            let f = carried_and_invariant_loop(arms);
+            ra.set_evict_policy(EvictPolicy::NextUse);
+            ra.set_loop_spill_costs(costs);
+            ra.run(&f, &int_env(5), &mut out).unwrap();
+            (1..2 + arms).map(|b| spill_moves_in(&f, &out, b)).collect::<Vec<_>>()
+        };
+        assert_ne!(loop_moves(MAX_TURN_ARMS - 1, false), loop_moves(MAX_TURN_ARMS - 1, true));
+        assert_eq!(loop_moves(MAX_TURN_ARMS, false), loop_moves(MAX_TURN_ARMS, true));
     }
 
     #[test]

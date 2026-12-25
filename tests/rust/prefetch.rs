@@ -1,6 +1,6 @@
-#![feature(link_llvm_intrinsics)]
+#![feature(link_llvm_intrinsics, core_intrinsics, hint_prefetch)]
 #![allow(internal_features)]
-use std::hint::black_box;
+use std::hint::{self, Locality, black_box};
 unsafe extern "llvm-intrinsic" {
     #[link_name = "llvm.prefetch.p0"]
     fn prefetch(p: *const u8, write: i32, locality: i32, cache: i32);
@@ -12,6 +12,23 @@ unsafe fn hints(p: *const u8) {
         prefetch(p,$w,2,$c); prefetch(p,$w,3,$c);
     }; }
     all!(0,0); all!(0,1); all!(1,1);
+    macro_rules! core_all { ($f:ident) => {
+        core::intrinsics::$f::<u8, 0>(p);
+        core::intrinsics::$f::<u8, 1>(p);
+        core::intrinsics::$f::<u8, 2>(p);
+        core::intrinsics::$f::<u8, 3>(p);
+    }; }
+    core_all!(prefetch_read_data);
+    core_all!(prefetch_write_data);
+    core_all!(prefetch_read_instruction);
+    core_all!(prefetch_write_instruction);
+    for loc in [Locality::L3, Locality::L2, Locality::L1] {
+        hint::prefetch_read(p, loc);
+        hint::prefetch_read_non_temporal(p, loc);
+        hint::prefetch_write(p.cast_mut(), loc);
+        hint::prefetch_write_non_temporal(p, loc);
+        hint::prefetch_read_instruction(p, loc);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::_mm_prefetch;

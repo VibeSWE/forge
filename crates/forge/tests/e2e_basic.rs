@@ -1189,3 +1189,61 @@ int main(void) {
     // 3, 1: 4 + 3 * 11999.
     assert_eq!(common::run("farnear", &ir, c), "8 5 12002 36001\n");
 }
+
+/// Truncation can leave the whole input in the register. A shift by zero
+/// (including a count equal to the width) can pass those bits on to a mask.
+#[test]
+fn narrow_logic_zero_extends_dirty_inputs() {
+    require_cc!();
+    use forge::OptLevel::{O0, O1, O2, O3};
+    let mut ir = String::new();
+    let mut c = String::from(
+        "#include <stdint.h>
+#include <assert.h>
+int main(void) {
+  uint64_t inputs[] = {0xfffff, 0x1234567887654321ULL, 0xffffffff00000000ULL, UINT64_MAX};
+  for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+    uint64_t a = inputs[i];\n",
+    );
+    for bits in [8, 16, 32] {
+        let shifted = format!("(uint{bits}_t)a >> 1");
+        for (name, expr, want) in [
+            ("mask", "band s, ones", "a"),
+            ("swapped", "band ones, t", "a"),
+            // Exhaust the bounded search for bits set in the register.
+            ("nested", "band deep, ones", "a"),
+            ("clear", "band s, zero", "0"),
+            ("shift", "ushr x, zero", "a"),
+            ("right", "ushr x, one", shifted.as_str()),
+            ("or", "bor s, zero", "a"),
+            ("xor", "bxor s, zero", "a"),
+            ("set", "bor s, ones", "UINT64_MAX"),
+            ("invert", "bxor s, ones", "~a"),
+        ] {
+            let f = format!("{name}{bits}");
+            ir += &format!(
+                "func @{f}(i64) -> i64 export {{
+block0(a: i64):
+  x = trunc.i{bits} a
+  zero = iconst.i{bits} 0
+  one = iconst.i{bits} 1
+  ones = iconst.i{bits} -1
+  width = iconst.i{bits} {bits}
+  s = ushr x, zero
+  t = ushr s, width
+  s2 = ushr t, zero
+  deep = ushr s2, zero
+  w = {expr}
+  u = uext.i64 w
+  return u
+}}
+"
+            );
+            c += &format!("    uint64_t {f}(uint64_t);\n    assert({f}(a) == (uint{bits}_t)({want}));\n");
+        }
+    }
+    c += "  }\n  return 0;\n}\n";
+    for opt in [O0, O1, O2, O3] {
+        assert_eq!(common::run_opt("narrow_logic", &ir, &c, opt), "", "{opt:?}");
+    }
+}

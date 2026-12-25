@@ -209,7 +209,7 @@ pub fn run(m: &mut Module, level: OptLevel) {
             replace(f, b, i, state, id, poly);
         }
         f.resolve_all_aliases();
-        let cx = PassCtx { decls: &m.decls, level, attrs: None };
+        let cx = PassCtx { decls: &m.decls, level: crate::capped(level, f), attrs: None };
         // Through `run_pass`: the pool-ownership checks see what `replace`
         // and `dce` leave before the next pass rewrites it.
         crate::run_pass("dce", f, &cx);

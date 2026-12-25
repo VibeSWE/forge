@@ -295,6 +295,7 @@ pub fn vex_vsib(
     }
 }
 
+
 /// VEX register-register form with an `is4` 4th register operand in bits `[7:4]`
 /// of the trailing immediate byte (e.g. `vblendvps`/`vblendvpd`/`vpblendvb`).
 #[inline]

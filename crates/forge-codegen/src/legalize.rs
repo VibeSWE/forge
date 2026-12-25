@@ -140,6 +140,51 @@ struct Legalizer<'a> {
 
 type R<T> = Result<T, String>;
 
+/// The split of a constant i128 expression can expose constants to ordinary
+/// scalar operations which were not constant in the original function.
+/// Fold these while rebuilding the function, using the IR's bit patterns
+/// and modulo-width shift amounts. No trapping or floating-point operation
+/// is evaluated here.
+fn scalar_const_bin(op: BinaryOp, ty: Type, a: i64, b: i64) -> Option<i64> {
+    use BinaryOp::*;
+    if !ty.is_int() || ty == Type::I128 {
+        return None;
+    }
+    let w = ty.bits();
+    let mask = ty.mask();
+    let (a, b) = (a as u64 & mask, b as u64 & mask);
+    let n = b % u64::from(w);
+    let r = match op {
+        Iadd => a.wrapping_add(b),
+        Isub => a.wrapping_sub(b),
+        Imul => a.wrapping_mul(b),
+        Band => a & b,
+        Bor => a | b,
+        Bxor => a ^ b,
+        Ishl => a << n,
+        Ushr => a >> n,
+        Sshr => ((((a << (64 - w)) as i64) >> (64 - w)) >> n) as u64,
+        _ => return None,
+    };
+    Some((r & mask) as i64)
+}
+
+fn scalar_const_un(op: UnaryOp, from: Type, to: Type, x: i64) -> Option<i64> {
+    use UnaryOp::*;
+    if !from.is_int() || !to.is_int() || from == Type::I128 || to == Type::I128 {
+        return None;
+    }
+    let x = x as u64 & from.mask();
+    let r = match op {
+        Uext | Trunc => x,
+        Sext => (((x << (64 - from.bits())) as i64) >> (64 - from.bits())) as u64,
+        Ineg => x.wrapping_neg(),
+        Bnot => !x,
+        _ => return None,
+    };
+    Some((r & to.mask()) as i64)
+}
+
 impl Legalizer<'_> {
     fn run(&mut self) -> R<()> {
         let old = self.old;
@@ -323,6 +368,11 @@ impl Legalizer<'_> {
     fn un(&mut self, b: Block, op: UnaryOp, ty: Type, x: Value) -> Value {
         use UnaryOp::*;
         let from = self.new.value_type(x);
+        if let Some(c) = self.new.iconst_value(x)
+            && let Some(k) = scalar_const_un(op, from, ty, c)
+        {
+            return self.iconst(b, ty, k);
+        }
         if ty == Type::I64 && let Some(c) = self.new.iconst_value(x) {
             let k = match op {
                 Uext => (c as u64 & from.mask()) as i64,
@@ -693,6 +743,26 @@ impl Legalizer<'_> {
             // Plain copy with remapped operands.
             let mut nd = d;
             self.remap_simple(&mut nd)?;
+            // Scalar users of legalized i128 expressions may now have two
+            // constant halves as operands (e.g. the XOR of a constant
+            // widening product's low and high words). Previously the copy
+            // path emitted their arithmetic even when every input was known.
+            if let [r] = res.as_slice() {
+                let ty = old.value_type(*r);
+                let folded = match nd {
+                    InstData::Binary { op, args: [x, y] } => self.new.iconst_value(x)
+                        .zip(self.new.iconst_value(y))
+                        .and_then(|(a, b)| scalar_const_bin(op, ty, a, b)),
+                    InstData::Unary { op, arg, .. } => self.new.iconst_value(arg)
+                        .and_then(|x| scalar_const_un(op, self.new.value_type(arg), ty, x)),
+                    _ => None,
+                };
+                if let Some(imm) = folded {
+                    let v = self.iconst(b, ty, imm);
+                    self.set(*r, v);
+                    return Ok(());
+                }
+            }
             let tys: SmallVec<[Type; 2]> = res.iter().map(|&r| old.value_type(r)).collect();
             let i = self.add(b, nd, &tys);
             for (k, &r) in res.iter().enumerate() {
@@ -1738,6 +1808,99 @@ block2:
             let other = l.iconst(b, Type::I64, !(x >> 63));
             assert!(!l.is_sign_of(other, lo), "{x}");
         }
+    }
+    #[test]
+    fn widened_constant_product_folds_scalar_hash_and_filter_users() {
+        // Both halves of a widening multiply become known in the legalizer.
+        // The subsequent ordinary i64/i32 instructions must fold too.
+        let f = legalized(r#"
+func @f() -> i32, i64 export {
+block0:
+  a = iconst.i64 6148914690680631345
+  b = iconst.i64 3689348815080343125
+  ax = uext.i128 a
+  bx = uext.i128 b
+  p = imul ax, bx
+  n64 = iconst.i128 64
+  hi128 = ushr p, n64
+  lo = trunc.i64 p
+  hi = trunc.i64 hi128
+  mix = bxor lo, hi
+  n32 = iconst.i64 32
+  hhi = ushr mix, n32
+  hh = bxor mix, hhi
+  hash = trunc.i32 hh
+  c6 = iconst.i32 6
+  c63 = iconst.i32 63
+  hp = ushr hash, c6
+  b0 = band hash, c63
+  b1 = band hp, c63
+  bi0 = uext.i64 b0
+  bi1 = uext.i64 b1
+  one = iconst.i64 1
+  m0 = ishl one, bi0
+  m1 = ishl one, bi1
+  mask = bor m0, m1
+  return hash, mask
+}
+"#);
+        let a = 6148914690680631345u128;
+        let b = 3689348815080343125u128;
+        let p = a * b;
+        let mix = p as u64 ^ (p >> 64) as u64;
+        let hash = (mix ^ (mix >> 32)) as u32;
+        let mask = (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63));
+        assert_eq!(f.iconst_value(returned(&f)[0]), Some(i64::from(hash)));
+        assert_eq!(f.iconst_value(returned(&f)[1]), Some(mask as i64));
+        assert!(!f.insts.iter().any(|i| matches!(i, InstData::Binary { .. } | InstData::Unary { .. })));
+    }
+
+    #[test]
+    fn scalar_const_bits_sign_extension_and_modulo_shifts() {
+        use forge_ir::BinaryOp::*;
+        use forge_ir::UnaryOp::*;
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            let w = ty.bits();
+            let mask = ty.mask();
+            let sign = (1u64 << (w - 1)) as i64;
+            for n in [0, 1, w - 1, w, w + 1, 2 * w, 255] {
+                let k = n % w;
+                assert_eq!(scalar_const_bin(Ishl, ty, 1, i64::from(n)), Some((1u64 << k) as i64));
+                assert_eq!(scalar_const_bin(Ushr, ty, -1, i64::from(n)), Some((mask >> k) as i64));
+                let expected = (((sign << (64 - w)) >> (64 - w) >> k) as u64 & mask) as i64;
+                assert_eq!(scalar_const_bin(Sshr, ty, sign, i64::from(n)), Some(expected));
+            }
+            assert_eq!(scalar_const_bin(Iadd, ty, -1, 1), Some(0));
+            assert_eq!(scalar_const_bin(Isub, ty, 0, 1), Some(mask as i64));
+            assert_eq!(scalar_const_bin(Imul, ty, -1, -1), Some(1));
+            assert_eq!(scalar_const_un(Uext, ty, Type::I64, -1), Some(mask as i64));
+            assert_eq!(scalar_const_un(Sext, ty, Type::I64, sign), Some((sign << (64 - w)) >> (64 - w)));
+            assert_eq!(scalar_const_un(Trunc, Type::I64, ty, -1), Some(mask as i64));
+            assert_eq!(scalar_const_bin(Udiv, ty, 1, 0), None);
+            assert_eq!(scalar_const_bin(Sdiv, ty, sign, -1), None);
+            assert_eq!(scalar_const_bin(Urem, ty, 1, 0), None);
+        }
+        assert_eq!(scalar_const_bin(Fadd, Type::F64, 0, 0), None);
+        assert_eq!(scalar_const_un(Bitcast, Type::I64, Type::F64, 0), None);
+    }
+
+    #[test]
+    fn nonconstant_scalar_users_stay_instructions() {
+        let f = legalized(r#"
+func @f(i64) -> i32 export {
+block0(arg: i64):
+  a = uext.i128 arg
+  k = iconst.i128 5
+  p = imul a, k
+  lo = trunc.i64 p
+  c = iconst.i64 3
+  h = bxor lo, c
+  narrow = trunc.i32 h
+  return narrow
+}
+"#);
+        assert!(matches!(f.value_inst_data(returned(&f)[0]), Some(InstData::Unary { op: UnaryOp::Trunc, .. })));
+        assert!(f.insts.iter().any(|i| matches!(i, InstData::Binary { op: BinaryOp::Bxor, .. })));
     }
 }
 

@@ -48,6 +48,51 @@ fn parse_print_roundtrip() {
     assert_eq!(s1, s2);
 }
 
+#[test]
+fn vbitrev_requires_i8x16_shape_and_matching_types() {
+    let good = "func @ok(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vbitrev.i8x16 v0\n  return v1\n}\n";
+    let m = parse_module(good).unwrap();
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    assert!(text.contains("vbitrev.i8x16"), "{text}");
+    let reparsed = parse_module(&text).unwrap();
+    verify_module(&reparsed).unwrap();
+    assert_eq!(module_to_string(&reparsed), text);
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&decoded).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+
+    for shape in ["i16x8", "i32x4", "i64x2", "f32x4", "f64x2"] {
+        let src = format!(
+            "func @f(v128) -> v128 export {{\nblock0(v0: v128):\n  v1 = vbitrev.{shape} v0\n  return v1\n}}\n"
+        );
+        let m = parse_module(&src).unwrap();
+        let err = verify_module(&m).unwrap_err();
+        assert!(err.msg.contains("invalid"), "{shape}: {}", err.msg);
+    }
+    let wide = "func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vbitrev.i8x32 v0\n  return v1\n}\n";
+    let err = verify_module(&parse_module(wide).unwrap()).unwrap_err();
+    assert!(err.msg.contains("invalid"), "{wide}: {}", err.msg);
+
+    // Operand and result must both be v128 for the i8x16 shape.
+    let bad_operand = "func @f(v256) -> v128 export {\nblock0(v0: v256):\n  v1 = vbitrev.i8x16 v0\n  return v1\n}\n";
+    let err = verify_module(&parse_module(bad_operand).unwrap()).unwrap_err();
+    assert!(err.msg.contains("operand/result must be v128"), "{}", err.msg);
+
+    let mut f = Function::new("bad", Signature::new(&[Type::V128], &[Type::V256]));
+    let b = f.append_block();
+    let p = f.append_block_param(b, Type::V128);
+    let v = f.make_inst(InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, arg: p }, &[Type::V256]);
+    f.append_inst(b, v);
+    let r = f.first_result(v);
+    let args = f.make_list(&[r]);
+    let ret = f.make_inst(InstData::Return { args }, &[]);
+    f.append_inst(b, ret);
+    let err = crate::verify::verify_function(&f, None).unwrap_err();
+    assert!(err.msg.contains("expected v128"), "{}", err.msg);
+}
+
 /// The example at the top of [`crate::print`] is the text format users
 /// copy: it must parse, verify, and be what the printer writes. Read from
 /// the source so it cannot go stale.
@@ -720,6 +765,9 @@ fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
     m.decls.no_builtins = true;
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("no_builtins"));
     let mut m = parse_module(source).unwrap();
+    m.decls.unordered_float_zeros = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("unordered_float_zeros"));
+    let mut m = parse_module(source).unwrap();
     m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
     for (feature, name, _) in crate::WasmFeatures::ALL {
@@ -907,6 +955,18 @@ fn stack_protector_mode_roundtrips_through_text_and_wire() {
 }
 
 #[test]
+fn block_hints_round_trip_through_text_and_wire() {
+    let src = "func @f() export {\nblock0:\n  jump block1\nblock1: cold\n  jump block2\nblock2: aside\n  jump block3\nblock3: cold aside\n  return\n}\n";
+    let hints = |m: &Module| m.bodies[0].as_ref().unwrap().blocks.iter().map(|b| (b.cold, b.aside)).collect::<Vec<_>>();
+    let want = [(false, false), (true, false), (false, true), (true, true)];
+    let m = parse_module(src).unwrap();
+    assert_eq!(hints(&m), want);
+    assert_eq!(hints(&parse_module(&crate::print::module_to_string(&m)).unwrap()), want);
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert_eq!(hints(&crate::sidecar::decode_wire_module(&payload).unwrap()), want);
+}
+
+#[test]
 fn win64_call_conv_round_trips_through_text_and_wire() {
     let mut sig = Signature::new(&[Type::I64], &[Type::I32]);
     sig.call_conv = CallConv::Win64;
@@ -979,6 +1039,32 @@ fn no_builtins_roundtrips_through_text_wire_merge_and_cache() {
     assert!(!crate::try_merge_modules(vec![other, plain.clone()]).unwrap().decls.no_builtins);
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&plain));
+}
+
+#[test]
+fn unordered_float_zeros_roundtrips_through_text_wire_merge_and_cache() {
+    assert!(!crate::ModuleDecls::default().unordered_float_zeros);
+    let src = "unordered_float_zeros\nfunc @f(f32, f32) -> f32 export {\nblock0(a: f32, b: f32):\n  c = fmin a, b\n  return c\n}\n";
+    let relaxed = parse_module(src).unwrap();
+    let strict = parse_module(&src.replace("unordered_float_zeros\n", "")).unwrap();
+    for (m, want) in [(&relaxed, true), (&strict, false)] {
+        assert_eq!(m.decls.unordered_float_zeros, want);
+        assert!(!m.decls.commute_float_nans);
+        assert_eq!(parse_module(&module_to_string(m)).unwrap().decls.unordered_float_zeros, want);
+        let payload = crate::sidecar::encode_wire_module(m).unwrap();
+        let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+        assert_eq!(decoded.decls.unordered_float_zeros, want);
+        assert!(!decoded.decls.commute_float_nans);
+    }
+
+    // A merge keeps the order unless every module gives it up.
+    let g = parse_module(&src.replace("@f", "@g")).unwrap();
+    assert!(crate::try_merge_modules(vec![relaxed.clone(), g.clone()]).unwrap().decls.unordered_float_zeros);
+    assert!(!crate::try_merge_modules(vec![strict.clone(), g.clone()]).unwrap().decls.unordered_float_zeros);
+    assert!(!crate::try_merge_modules(vec![g, strict.clone()]).unwrap().decls.unordered_float_zeros);
+
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&relaxed), digest(&strict));
 }
 
 #[test]
@@ -2079,6 +2165,146 @@ fn merge_keeps_one_symbol_for_a_mangled_local_instance() {
     let m = crate::merge_modules(vec![body(), body()]);
     let id = m.decls.func_by_name("_Rfoo").unwrap();
     assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
+}
+
+/// Merges declarations of `@f` (each a linkage and its attributes, with a
+/// body when the linkage ends in `body`) of modules where calls unwind, and
+/// returns whether calls of `@f` still may.
+fn merged_f_may_unwind(copies: &[&str]) -> bool {
+    use crate::parse::parse_module;
+    let mods = copies
+        .iter()
+        .map(|copy| {
+            let src = match copy.split_once(" body") {
+                Some((linkage, attrs)) => format!("unwind\nfunc @f() {linkage}{attrs} {{\nblock0:\n  return\n}}\n"),
+                None => format!("unwind\ndecl @f() {copy}\n"),
+            };
+            parse_module(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+        })
+        .collect();
+    let m = crate::try_merge_modules(mods).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    m.decls.may_unwind(m.decls.func_by_name("f").unwrap())
+}
+
+/// An `extern "C"` declaration (`nounwind`) in one crate promises nothing
+/// about the calls of a crate that declares the same symbol
+/// `extern "C-unwind"`: those may unwind, into landing pads that run
+/// destructors or catch the panic.
+#[test]
+fn merge_keeps_an_import_that_may_unwind() {
+    for (copies, may_unwind) in [
+        (&["import nounwind", "import"][..], true),
+        (&["import", "import nounwind"], true),
+        (&["import nounwind", "import nounwind"], false),
+        (&["import", "import"], true),
+        // A third crate does not bring the promise back.
+        (&["import nounwind", "import", "import nounwind"], true),
+        // A weak reference is a declaration like any other, whichever
+        // linkage the merged symbol takes.
+        (&["weak_import", "import nounwind"], true),
+        (&["import nounwind", "weak_import"], true),
+        (&["weak_import nounwind", "import nounwind"], false),
+    ] {
+        assert_eq!(merged_f_may_unwind(copies), may_unwind, "{copies:?}");
+    }
+}
+
+/// A strong definition knows its body: what it says stands, whatever the
+/// other modules declare and in either order. Without one, a weak definition
+/// included (the linker may prefer another), every copy has to agree.
+#[test]
+fn merge_takes_nounwind_from_a_strong_definition_only() {
+    let check = |a: &str, b: &str, may_unwind: bool| {
+        assert_eq!(merged_f_may_unwind(&[a, b]), may_unwind, "{a} then {b}");
+        assert_eq!(merged_f_may_unwind(&[b, a]), may_unwind, "{b} then {a}");
+    };
+    for strong in ["export body", "hidden body"] {
+        let quiet = format!("{strong} nounwind");
+        for other in ["import", "import nounwind", "weak_import", "weak body", "weak body nounwind"] {
+            check(strong, other, true);
+            check(&quiet, other, false);
+        }
+    }
+    for other in ["import", "weak", "weak body"] {
+        check("weak body nounwind", other, true);
+        check("weak body nounwind", &format!("{other} nounwind"), false);
+        check("weak body", &format!("{other} nounwind"), true);
+    }
+    // A strong declaration without a body leaves the weak one in place.
+    check("export nounwind", "weak body", true);
+    check("export", "weak body nounwind", true);
+    check("export nounwind", "weak body nounwind", false);
+    // The strong definition decides, also last of three.
+    assert!(!merged_f_may_unwind(&["import", "weak body", "export body nounwind"]));
+    assert!(merged_f_may_unwind(&["import nounwind", "weak body nounwind", "export body"]));
+}
+
+/// `noreturn` is merged the same way: a crate may declare `-> !` a function
+/// it only calls where that function exits, while the calls of another crate
+/// return and what they wrote is read.
+#[test]
+fn merge_keeps_a_declaration_that_may_return() {
+    use crate::parse::parse_module;
+    let body = "{\nblock0:\n  return\n}";
+    let check = |a: &str, b: &str, noreturn: bool| {
+        for (first, second) in [(a, b), (b, a)] {
+            let part = |copy: &str| {
+                let src = match copy.split_once(" body") {
+                    Some((linkage, attrs)) => format!("func @f() {linkage}{attrs} {body}\n"),
+                    None => format!("decl @f() {copy}\n"),
+                };
+                parse_module(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+            };
+            let m = crate::try_merge_modules(vec![part(first), part(second)]).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            assert_eq!(m.decls.func(id).noreturn, noreturn, "{first} then {second}");
+        }
+    };
+    check("import noreturn", "import", false);
+    check("import noreturn", "import noreturn", true);
+    check("import noreturn", "export body", false);
+    check("import", "export body noreturn", true);
+    check("import noreturn", "weak body", false);
+    check("import", "weak body noreturn", false);
+    check("weak body noreturn", "weak body", false);
+    check("weak body", "hidden body noreturn", true);
+}
+
+/// The body of a mangled local instance decides for its declarations.
+#[test]
+fn merge_takes_nounwind_from_the_body_of_a_local_instance() {
+    use crate::parse::parse_module;
+    let body = |attr: &str| parse_module(&format!("unwind\nfunc @_Rfoo() local{attr} {{\nblock0:\n  return\n}}\n")).unwrap();
+    let decl = |attr: &str| parse_module(&format!("unwind\ndecl @_Rfoo() local{attr}\n")).unwrap();
+    for (of_body, of_decl, nounwind) in [("", " nounwind", false), (" nounwind", "", true)] {
+        for mods in [vec![body(of_body), decl(of_decl)], vec![decl(of_decl), body(of_body)]] {
+            let m = crate::try_merge_modules(mods).unwrap();
+            let id = m.decls.func_by_name("_Rfoo").unwrap();
+            assert_eq!(m.decls.func(id).nounwind, nounwind, "body{of_body}, declaration{of_decl}");
+        }
+    }
+}
+
+/// Modules where calls do not unwind (`panic=abort`) leave `nounwind` unset
+/// on most declarations: that is no claim that calls may unwind, and must
+/// not take the attribute from a module that does set it.
+#[test]
+fn merge_ignores_unset_nounwind_where_calls_do_not_unwind() {
+    use crate::parse::parse_module;
+    let import = |header: &str, attr: &str| parse_module(&format!("{header}decl @logf(f32) -> f32 import{attr}\n")).unwrap();
+    for (first, second, nounwind) in [
+        (("", ""), ("", " nounwind"), true),
+        (("", " nounwind"), ("", ""), true),
+        (("", ""), ("unwind\n", " nounwind"), true),
+        (("unwind\n", " nounwind"), ("", ""), true),
+        (("unwind\n", ""), ("", " nounwind"), false),
+        (("", " nounwind"), ("unwind\n", ""), false),
+    ] {
+        let m = crate::try_merge_modules(vec![import(first.0, first.1), import(second.0, second.1)]).unwrap();
+        let id = m.decls.func_by_name("logf").unwrap();
+        assert_eq!(m.decls.func(id).nounwind, nounwind, "{first:?} then {second:?}");
+    }
 }
 
 #[test]

@@ -74,7 +74,7 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 | `lto = true` / `"fat"` / `"thin"` in the profile | `FORGE_LTO=1` (rustc itself is told nothing) |
 | `lto = false` | Off |
 | `lto = "off"` | Off, and rustc gets `-C lto=off`, so it skips the per-crate merge of an optimized crate's codegen units too (each is optimized alone): larger binaries. `forge` warns unless `FORGE_LTO` is set |
-| `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
+| `FORGE_LTO=0` / `local` / `1` / `auto` | Overrides the profile. `0` turns whole-program mode off (preserving `lto = "off"` when set in the profile). `local` keeps whole-program mode off while overriding `lto = "off"` to Cargo's `lto = false` so Forge keeps its per-crate CGU merge (sharing store keys with `lto = false`, without affecting plain `cargo` or `--llvm`). `1` and `auto` enable whole-program mode and also override `lto = "off"` so rustc omits `-C lto=off` |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |
 | `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows every Rust `dylib` crate in the build to comma-separated exact canonical symbol names or trailing-`*` prefixes (without Mach-O's leading `_`, e.g. `__rustc_codegen_backend,rust_metadata_*`), restricting both the LTO export contract and linker exports across normal, cached, fallback, and `-Zno-link`/`-Zlink-only` split builds while preserving `#[used]` constructors and unmerged dependencies |
@@ -114,13 +114,14 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_NO_WIDE_SIMD=1` | Emulate vectors wider than 128 bits lane by lane |
 | `FORGE_X86_EXPOSE=<groups>` | x86-64: expose only these groups of CPU features to run-time detection (`avx`, `avx2`, `fma`, `avx512`, `ext`, or `none`); unset exposes all of them. See [x86-64 CPU features](x86-64-cpu-features.md) |
 | `FORGE_NO_V256=1` / `FORGE_NO_V512=1` | x86-64: no `v256` / `v512` instructions inside function bodies (128-bit, resp. 128/256-bit, lowering instead); the `ymm` / `zmm` ABI is kept |
+| `FORGE_X86_QRED_ZMM=1` | x86-64 O3: opt into a 512-bit tier for simple contiguous qword min/max scans in AVX512F+VL functions, entered at 128 or more elements. Shorter scans use the YMM/scalar loops, though vector register copies can still use the function's ZMM-sized frame. Off by default; `FORGE_NO_V512` takes priority. |
 | `FORGE_NO_CRATE_OPT=1` | Optimize each CGU alone |
 | `FORGE_NO_TAIL_CALLS=1` | No tail calls |
 | `FORGE_INLINE_THRESHOLD=<n>` | Inliner threshold |
 | `FORGE_UNWIND_CALL_COST=<n>` | Extra inlining cost per call that may unwind |
 | `FORGE_NO_UNWIND=1` | Compile without unwinding: no cleanup pads or LSDAs |
 | `FORGE_NO_DEBUGINFO=1` | No DWARF even with `-Cdebuginfo` |
-| `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`), and no merging of duplicate function bodies in `forge-opt` (which `-Z merge-functions=disabled` keeps) |
+| `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`), and no merging of duplicate function bodies in `forge-opt` (which `-Z merge-functions=disabled` keeps). Without it, functions fold from `opt-level=2` on (and at `s` and `z`), as with LLVM, and constants from `opt-level=1` |
 | `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
 | `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |

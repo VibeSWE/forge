@@ -898,8 +898,50 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Lower the loop vectorizer's f32-to-u8 saturating cast:
+    /// four u32-saturating casts, clamp to 255, then pack the low bytes.
+    fn try_pack_f32_to_u8(&mut self, inst: Inst, args: [Value; 2], idx: [u8; 16], rd: Reg) -> bool {
+        use crate::encode::VecLen::L128;
+        use crate::evex::{VCVTTPS2UDQ, VMAXPS, VPMOVUSDB};
+        if !VPMOVUSDB.enabled(L128, &self.c.features)
+            || crate::no_v512()
+            || idx[..4] != [0, 4, 8, 12]
+            || idx[4..].iter().any(|&i| i < 16)
+            || self.zero_vector(args[1]) != Some(Type::V128)
+        {
+            return false;
+        }
+        let Some(clamp) = self.fusable(args[0], inst) else { return false };
+        let InstData::VBinary { op: BinaryOp::Umin, shape: VecShape::I32x4, args: [a, b] } = *self.f.inst(clamp) else {
+            return false;
+        };
+        let cap = |v| self.const_qwords(v).is_some_and(|q| q.as_slice() == [0x0000_00ff_0000_00ff; 2]);
+        let (cast, cap) = if cap(b) { (a, b) } else if cap(a) { (b, a) } else { return false };
+        let Some(cvt) = self.fusable(cast, clamp) else { return false };
+        let InstData::VUnary { op: UnaryOp::FToUSat, shape: VecShape::I32x4, arg } = *self.f.inst(cvt) else { return false };
+        self.fuse(clamp);
+        self.fuse(cvt);
+        self.consume(cap);
+
+        // x86 MAXPS returns its second operand for a NaN or equal operands,
+        // so use +0 as the second operand. CVTTPS2UDQ truncates positive
+        // inputs and returns UINT32_MAX on overflow (+infinity included).
+        // VPMOVUSDB saturates to 255 and clears the twelve unused bytes.
+        let x = self.reg(arg);
+        let zero = self.reg(args[1]);
+        let positive = self.new_vec();
+        let wide = self.new_vec();
+        self.emit(MInst::Evex { op: &VMAXPS, ll: L128, rd: positive, rn: x, rm: zero, imm: 0 });
+        self.emit(MInst::Evex { op: &VCVTTPS2UDQ, ll: L128, rd: wide, rn: positive, rm: positive, imm: 0 });
+        self.emit(MInst::Evex { op: &VPMOVUSDB, ll: L128, rd, rn: wide, rm: wide, imm: 0 });
+        true
+    }
+
     /// Lowers 128-bit `InstData::Shuffle { args, idx }`.
     pub(super) fn lower_shuffle128(&mut self, inst: Inst, args: [Value; 2], idx: [u8; 16], rd: Reg) {
+        if self.try_pack_f32_to_u8(inst, args, idx, rd) {
+            return;
+        }
         // Keep the specialized `widen_low_dwords` (`LoadOp::Z32x2` fusion) path.
         if self.widens_low_dwords(args, idx) {
             self.consume(args[1]);

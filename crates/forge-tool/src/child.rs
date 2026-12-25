@@ -5,7 +5,8 @@
 //! one leads its own process group, so one signal reaches cargo, rustc and
 //! whatever a test spawned. That takes the children out of the terminal's
 //! foreground group: Ctrl-C no longer reaches them, and [`catch_interrupts`]
-//! lets the caller stop them itself.
+//! lets the caller stop them itself. On Windows a job object holds each
+//! tree from before its leader starts until the group is stopped.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output};
@@ -75,10 +76,9 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 const RUNNING_GROUPS: usize = 128;
 
-/// How long to wait for SIGKILL to finish ending a process group before giving
-/// up (for example, a task stuck in uninterruptible sleep).
-#[cfg(unix)]
-const KILL_WAIT: Duration = Duration::from_secs(1);
+/// How long to wait for SIGKILL or Windows job termination to finish.
+#[cfg(any(unix, windows))]
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// The process groups running now, by leader id (0: free). A slot is taken
 /// when a group starts and freed just before its leader is reaped, while
@@ -223,16 +223,18 @@ fn group_runs(group: i32) -> Option<bool> {
     Some(false)
 }
 
-/// A child that leads its own process group (Unix), and the group with it.
+/// A child and its process group (Unix) or job object (Windows).
 ///
-/// A group is signalled by the id of its leader, and that id is only the
+/// On Unix a group is signalled by the id of its leader, which is only the
 /// group's for as long as the leader was not reaped: afterwards the system
 /// may give it to a process that has nothing to do with this one. So the
 /// leader is watched without being reaped ([`Group::leader_exited`]), and
 /// [`Group::stop`] reaps it once the last signal was sent.
 pub struct Group {
     child: Child,
-    /// The leader's status, once it was reaped: nothing is signalled anymore.
+    #[cfg(windows)]
+    job: Option<crate::child_job::GroupJob>,
+    /// The leader's status, once it was reaped.
     status: Option<ExitStatus>,
 }
 
@@ -240,15 +242,23 @@ impl Group {
     /// Starts `cmd` as the leader of a new process group.
     pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
         own_group(cmd);
+        #[cfg(windows)]
+        let (child, job) = crate::child_job::GroupJob::spawn(cmd)?;
+        #[cfg(not(windows))]
         let child = spawn(cmd)?;
         #[cfg(unix)]
         if let Ok(pid) = i32::try_from(child.id()) {
             keep_group(pid);
         }
-        Ok(Group { child, status: None })
+        Ok(Group {
+            child,
+            #[cfg(windows)]
+            job,
+            status: None,
+        })
     }
 
-    /// Whether the leader ended. It stays a zombie until [`Group::stop`],
+    /// Whether the leader ended. On Unix it stays a zombie until [`Group::stop`],
     /// which keeps the group's id.
     pub fn leader_exited(&mut self) -> bool {
         if self.status.is_some() {
@@ -299,10 +309,40 @@ impl Group {
         }
     }
 
+    /// Finish a watch step whose leader exited on its own. On Windows, let
+    /// shared linker servers survive, as the build scheduler does. Test
+    /// binaries use `stop` instead to clean up leaked children.
+    pub fn finish_step(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        #[cfg(windows)]
+        if let Some(status) = self.status {
+            if let Some(job) = self.job.take() {
+                job.finish()?;
+            }
+            return Ok(status);
+        }
+        self.stop(grace)
+    }
+
     /// Stops what still runs in the group (SIGTERM, then SIGKILL for what
     /// is still there after `grace`; nothing for a group that is gone),
     /// then reaps the leader. Returns the leader's status.
     pub fn stop(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        // On Windows try_wait may already have reaped the leader. Its
+        // descendants still belong to the job, so stop them first.
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            let stopped = job.terminate();
+            // Descendant cleanup cannot invalidate a reaped leader's status.
+            if let Some(status) = self.status {
+                return Ok(status);
+            }
+            stopped?;
+            // The leader was among the processes waited on. Never start a
+            // second, unbounded wait after the job's deadline.
+            let status = self.child.try_wait()?.ok_or(io::ErrorKind::TimedOut)?;
+            self.status = Some(status);
+            return Ok(status);
+        }
         if let Some(status) = self.status {
             return Ok(status);
         }
@@ -370,8 +410,14 @@ impl Group {
 }
 
 impl Drop for Group {
-    /// Nothing of the group outlives its handle.
     fn drop(&mut self) {
+        // Closing an unfinished job kills its tree. Avoid an unbounded
+        // child.wait() here if explicit termination hit its deadline.
+        #[cfg(windows)]
+        if self.job.is_none() && self.status.is_none() {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(windows))]
         let _ = self.stop(Duration::ZERO);
     }
 }

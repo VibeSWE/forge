@@ -40,7 +40,7 @@ The script downloads the release archive and `SHA256SUMS.txt`, checks the archiv
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --version v0.1.0   # a pinned release
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # built from main every day
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # latest nightly from main
 ```
 
 `FORGE_VERSION` (`v0.1.0`, `latest`, `nightly`), `FORGE_HOME` (default `~/.forge`) and `FORGE_REPO` do the same from the environment. Later:
@@ -83,11 +83,11 @@ wsl -e sh -c "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubuserconten
 
 ```powershell
 irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Version v0.1.10   # or -Nightly when a nightly release publishes a Windows asset
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Version v0.1.10   # or -Nightly for the latest nightly build
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 ```
 
-`install.ps1` does what `install.sh` does, with Windows' own `curl.exe` and `tar.exe`: it checks the archive's SHA-256, unpacks `forge.exe` and the prebuilt backends into `%USERPROFILE%\.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` command. It replaces a `forge.exe` that is running by renaming it aside first. `forge self-update` on Windows is supported starting with the next release after `v0.1.10` (re-run `install.ps1` to upgrade `v0.1.10`), and `-Nightly` works only when a `nightly` release publishes a Windows asset.
+`install.ps1` does what `install.sh` does, with Windows' own `curl.exe` and `tar.exe`: it checks the archive's SHA-256, unpacks `forge.exe` and the prebuilt backends into `%USERPROFILE%\.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` command. It replaces a `forge.exe` that is running by renaming it aside first. `forge self-update` on Windows is supported starting with the next release after `v0.1.10` (re-run `install.ps1` to upgrade `v0.1.10`), and `-Nightly` requires a nightly with a Windows archive.
 
 **Native Windows x64 MSVC (experimental, from source):** with rustup's default `x86_64-pc-windows-msvc` toolchain and the Visual Studio C++ build tools, nothing else to install. From PowerShell:
 
@@ -172,6 +172,24 @@ forge watch                    # re-runs `forge check` whenever a source file ch
 
 Every other Cargo command works too (`forge run`, `forge clippy`, `forge doc`, `forge install`, ...). See the [CLI reference](docs/cli.md).
 
+Profile-guided optimization is built in: build with `FORGE_PGO_GEN=<dir>`, run the program, then build again with `FORGE_PGO_USE=<dir>`. See [Profile-guided optimization](docs/cli.md#profile-guided-optimization-pgo).
+
+### Turbo mode (`FORGE_TURBO=true`)
+
+Set `FORGE_TURBO=true` (or `1`) to opt into Forge's preview speedups with one switch. These features are being hardened to become default-on in a future release, and any individual variable can still override `FORGE_TURBO` (for example, `FORGE_TURBO=true FORGE_FAST_NOOP=0`).
+
+```sh
+FORGE_TURBO=true forge build --release
+```
+
+| Flag | Values | What it enables |
+|---|---|---|
+| `FORGE_FAST_NOOP` | `1` \| `shadow` \| `0` | Direct no-op build seal: skips spawning Cargo when a build/check is provably clean (`shadow` runs Cargo and logs any disagreement) |
+| `FORGE_CGU_CACHE` | `1` \| `verify` \| `0` | Per-CGU function opt/codegen cache at `O1+`: reuses unchanged function bodies on incremental edits (`verify` checks byte-for-byte parity) |
+| `FORGE_LINKER` | `auto` \| `wild` \| `mold` \| `lld` \| `system` | Fast linker selection with automatic fallback (`auto` tries `wild`, then `mold`, then `rust-lld` on Linux GNU; explicit `FORGE_LINKER`, `FORGE_NO_LLD=1`, and `[build] linker` in `config.toml` take precedence over `FORGE_TURBO`) |
+
+See [CLI reference -> Environment variables](docs/cli.md#environment-variables) for full precedence and troubleshooting details (`forge doctor` shows the active `turbo` state).
+
 ## Why Forge?
 
 - **Native Rust backend, no libLLVM.** Forge lowers rustc's MIR to its own SSA IR, optimizes it, and emits AArch64, x86-64 and WebAssembly machine code directly. The plugin links 0 MB of `libLLVM`.
@@ -197,6 +215,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [`forge unused`](docs/cli.md#forge-unused) / [`outdated`](docs/cli.md#forge-outdated) | Finds unused dependencies and newer releases on crates.io | `cargo-machete`, `cargo-outdated` |
 | [`forge dist`](docs/cli.md#forge-dist) / [`cross`](docs/cli.md#forge-cross) | Builds reproducible release archives with `SHA256SUMS` for many targets in one command | `cargo-dist`, `cross` |
 | [`forge store`](docs/cli.md#forge-store) `verify` / `gc` / `s3 check` | Rehashes and quarantines damaged store entries, prunes old ones, and checks S3 remote cache connectivity | `sccache` |
+| [`forge cache doctor`](docs/cli.md#forge-cache-doctor) | Reports workspace incremental storage and previews optional local budgets on Linux and macOS | — |
 | [`forge du`](docs/cli.md#forge-du) | Shows how much disk space a `target/` really uses, counting shared clones once | — |
 | [`forge doctor`](docs/cli.md#forge-doctor) | Checks the installation and says how to fix each problem | — |
 

@@ -765,6 +765,9 @@ fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
     let ok = match op {
         Ineg | Bnot => !shape.is_float(),
         Popcnt => matches!(shape, VecShape::I8x16 | VecShape::I8x32),
+        Clz => matches!(shape, VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4),
+        // Bitrev reverses bits within each byte: only meaningful byte-wise.
+        Bitrev => shape == VecShape::I8x16,
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => shape.is_float(),
         SToF | UToF => shape.is_float(),
         FToSSat | FToUSat => matches!(shape.half(), VecShape::I32x4 | VecShape::I64x2),

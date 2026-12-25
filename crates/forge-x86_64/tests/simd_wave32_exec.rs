@@ -21,6 +21,8 @@
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
+mod common;
+
 use forge_codegen::{CodegenContext, TargetIsa, Triple};
 use forge_x86_64::X64Isa;
 
@@ -53,13 +55,14 @@ impl Jit {
         let mut ctx = CodegenContext::default();
         let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
         assert!(cf.relocs.is_empty(), "the function must be self-contained: {:?}\n{ir}", cf.relocs);
-        let len = cf.code.len().next_multiple_of(PAGE);
+        let code = common::image(&cf);
+        let len = code.len().next_multiple_of(PAGE);
         // SAFETY: a fresh private anonymous mapping, written before it is
         // made executable and never written after.
         unsafe {
             let page = mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             assert!(!page.is_null() && page as isize != -1, "mmap failed");
-            std::ptr::copy_nonoverlapping(cf.code.as_ptr(), page, cf.code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
             assert_eq!(mprotect(page, len, PROT_READ | PROT_EXEC), 0, "mprotect failed");
             Jit { page, len }
         }

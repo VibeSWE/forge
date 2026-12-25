@@ -1,6 +1,6 @@
 //! Arithmetic, comparisons and numeric casts.
 
-use forge_ir::{BinaryOp, FloatCC, IntCC, OverflowOp, Type, UnaryOp, Value};
+use forge_ir::{BinaryOp, FloatCC, InstData, IntCC, OverflowOp, Type, UnaryOp, Value};
 use rustc_middle::mir::BinOp;
 use rustc_middle::ty::{self, Ty};
 
@@ -271,6 +271,60 @@ pub(crate) fn quad_binop<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: BinOp, lhs
     }
 }
 
+/// Lower `x % (±2^-k)` for small fractional powers of two. The range
+/// [2^-k, 2^(precision - 1 - k)) is the only finite interval that needs
+/// arithmetic: smaller magnitudes are unchanged, and larger ones are
+/// exact multiples (their smallest ulp is already 2^-k).
+fn rem_fractional_power_of_two(fx: &mut FunctionCx<'_, '_, '_>, ty: Type, x: Value, divisor: Value) -> Option<Value> {
+    if !crate::simd::fn_has_avx2(fx) && !crate::simd::has_a64_feature(fx, "neon") {
+        return None;
+    }
+    let (ity, frac, bias) = match ty {
+        Type::F32 => (Type::I32, 23u32, 127u64),
+        Type::F64 => (Type::I64, 52u32, 1023u64),
+        _ => return None,
+    };
+    let InstData::Fconst { bits, .. } = *fx.bcx.func.value_inst_data(fx.bcx.func.resolve(divisor))? else { return None };
+    let magnitude_mask = (1u64 << (ty.bits() - 1)) - 1;
+    let d = bits & magnitude_mask;
+    let k = bias.checked_sub(d >> frac)?;
+    if !(1..=15).contains(&k) || d & ((1 << frac) - 1) != 0 {
+        return None;
+    }
+    let limit = (bias + u64::from(frac) - k) << frac;
+    let inf = (2 * bias + 1) << frac;
+
+    let bits = fx.bcx.unary(UnaryOp::Bitcast, ity, x);
+    let abs = fx.bcx.band_imm(bits, magnitude_mask as i64);
+    let dlo = fx.bcx.iconst(ity, d as i64);
+    let delta = fx.bcx.isub(abs, dlo);
+    let active = fx.bcx.icmp_imm(IntCC::Ult, delta, (limit - d) as i64);
+    let zero = fx.bcx.fconst_bits(ty, 0);
+    let bounded = fx.bcx.select(active, x, zero);
+
+    // Only finite normal inputs reach the arithmetic. Power-of-two
+    // scaling is exact in this bounded range; subtraction is exact by
+    // Sterbenz (the truncated multiple lies between |x|/2 and |x|).
+    let scale = fx.bcx.fconst_bits(ty, (bias + k) << frac);
+    let dfloat = fx.bcx.fconst_bits(ty, d);
+    let scaled = fx.bcx.binary(BinaryOp::Fmul, bounded, scale);
+    let whole = fx.bcx.unary(UnaryOp::FTrunc, ty, scaled);
+    let multiple = fx.bcx.binary(BinaryOp::Fmul, whole, dfloat);
+    let r = fx.bcx.binary(BinaryOp::Fsub, bounded, multiple);
+    let signed = fx.bcx.binary(BinaryOp::Fcopysign, r, x);
+
+    // Return the original bits below the divisor (including subnormals
+    // and negative zero). Nonfinite inputs become quiet NaNs without
+    // ever being included in the floating-point computation above.
+    let small = fx.bcx.icmp_imm(IntCC::Ult, abs, d as i64);
+    let finite_r = fx.bcx.select(small, x, signed);
+    let special = fx.bcx.icmp_imm(IntCC::Uge, abs, inf as i64);
+    let quiet = fx.bcx.iconst(ity, (1u64 << (frac - 1)) as i64);
+    let nan_bits = fx.bcx.bor(bits, quiet);
+    let nan = fx.bcx.unary(UnaryOp::Bitcast, ty, nan_bits);
+    Some(fx.bcx.select(special, nan, finite_r))
+}
+
 pub(crate) fn codegen_float_binop<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     bin_op: BinOp,
@@ -294,6 +348,9 @@ pub(crate) fn codegen_float_binop<'tcx>(
                 let b = fx.bcx.unary(UnaryOp::FPromote, Type::F32, b);
                 let v = fx.lib_call("fmodf", &[Type::F32, Type::F32], &[Type::F32], &[a, b])[0];
                 let v = fx.bcx.unary(UnaryOp::FDemote, Type::F16, v);
+                return CValue::by_val(v, lhs.layout());
+            }
+            if let Some(v) = rem_fractional_power_of_two(fx, ty, a, b) {
                 return CValue::by_val(v, lhs.layout());
             }
             let name = if ty == Type::F32 { "fmodf" } else { "fmod" };

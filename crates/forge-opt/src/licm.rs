@@ -20,7 +20,10 @@
 //!   in a loop over `&mut self` that only writes the table's elements);
 //! * one in-bounds scalar load from a private stack slot in the header of
 //!   a loop whose calls cannot write its bytes (the slot never escapes, so
-//!   a call cannot reach it).
+//!   a call cannot reach it);
+//! * on x86-64, one invariant pointer-sized load guaranteed on the first
+//!   trip of a read-only, call-free outermost loop, when the result can
+//!   replace its address in the set of values live around the loop.
 
 use forge_ir::analysis::{Cfg, LoopInfo};
 use forge_ir::*;
@@ -28,6 +31,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
+use crate::pgo::PGO_COUNT_UNKNOWN;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -49,6 +53,51 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
         // front, even when its uses are cold; it is pure for CSE, not LICM.
         InstData::TlsAddr { .. } => false,
         _ => d.is_pure(),
+    }
+}
+
+/// Scalar operations that take at most a short integer instruction sequence
+/// without an expensive division, multiplication, or memory access.
+fn cheap_scalar_calc(d: &InstData) -> bool {
+    matches!(d,
+        InstData::Icmp { .. }
+        | InstData::Binary {
+            op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub
+                | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr,
+            ..
+        }
+        | InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. }
+    )
+}
+
+/// A profiled arm that runs on at least half of the loop's iterations is
+/// worth the usual LICM profitability tradeoff. Without block counts use the
+/// conservative structural rule for speculative motion.
+fn profile_hot_arm(f: &Function, h: Block, b: Block) -> bool {
+    match (f.pgo_block_counts.get(h.index()), f.pgo_block_counts.get(b.index())) {
+        (Some(&header), Some(&arm)) if header != 0 && header != PGO_COUNT_UNKNOWN && arm != PGO_COUNT_UNKNOWN => {
+            arm >= header.div_ceil(2)
+        }
+        _ => false,
+    }
+}
+
+/// Follow only address arithmetic and a nonnull annotation, not arbitrary
+/// computations or loads, to identify a vector group using this metadata.
+fn probe_address_uses(f: &Function, addr: Value, metadata: Value, depth: u8) -> bool {
+    let addr = f.resolve(addr);
+    if addr == metadata {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    match f.value_inst_data(addr) {
+        Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => probe_address_uses(f, *arg, metadata, depth - 1),
+        Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args }) => {
+            args.iter().any(|&v| probe_address_uses(f, v, metadata, depth - 1))
+        }
+        _ => false,
     }
 }
 
@@ -249,6 +298,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     let mut block_pos = vec![usize::MAX; f.blocks.len()];
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
+        let outermost = l.parent.is_none();
         in_loop.clear();
         for &b in &l.blocks {
             in_loop.insert(b.index());
@@ -281,13 +331,20 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         let mut sync = false;
         let mut has_call = false;
         let mut has_non_math_call = false;
+        // Restrict the pressure-neutral header-load case further than
+        // regular LICM: even relaxed atomics, volatile reads and TLS
+        // resolution may be observable barriers to this optimization.
+        let mut header_load_barrier = false;
         // Calls that may write memory: each load is asked about them (a
         // callee cannot reach what only a `noalias` argument it was not
         // handed points to: the `&mut W` behind a `&mut &mut W`).
         let mut calls: SmallVec<[Inst; 8]> = SmallVec::new();
         for &b in &l.blocks {
             for &i in f.block_insts(b) {
-                match *f.inst(i) {
+                let d = *f.inst(i);
+                header_load_barrier |= matches!(d, InstData::AtomicLoad { .. } | InstData::TlsAddr { .. })
+                    || matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE));
+                match d {
                     InstData::Store { addr, offset, value, .. } => {
                         if !opaque && writes.len() <= 64 {
                             writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
@@ -383,6 +440,16 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
+        // On x86-64 and AArch64, hoisting many inexpensive scalar expressions from a
+        // large conditional loop with calls makes the results compete for
+        // the few callee-saved registers throughout the loop. Recompute
+        // cheap expressions only on paths that actually use them instead.
+        let pressure_sensitive = (cx.decls.x86_64 || (cx.decls.aarch64 && !f.ptr_32))
+            && cx.level == crate::OptLevel::O3
+            && f.opt_size == OptSize::None
+            && has_call
+            && blocks.len() >= 32;
+        let latches: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
         let mut hoisted_set = BitSet::new(f.insts.len());
@@ -390,7 +457,11 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // avoid adding liveness across a call.
         let mut stack_hoisted = false;
         let mut guaranteed_hoisted = 0usize;
+        let mut header_load_hoisted = false;
         for &b in &blocks {
+            // A header exit can skip the body entirely, but a block dominating
+            // every latch runs on every completed trip. This only affects cost.
+            let every_trip = pressure_sensitive && !latches.is_empty() && latches.iter().all(|&t| dt.dominates(b, t));
             let n = f.blocks[b.index()].insts.len();
             let mut prefix_safe = must_exec.contains(b.index());
             let mut prefix_no_write = must_exec_no_write.contains(b.index());
@@ -402,10 +473,14 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 prefix_safe &= transfer_safe_inst(f, cx, &d);
                 prefix_no_write &= transfer_no_write_inst(f, cx, &d);
                 let is_load = matches!(d, InstData::Load { .. });
+                let mut header_load = false;
                 if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b)) && !guaranteed {
                     continue;
                 }
                 let mut used_guaranteed_load = false;
+                if pressure_sensitive && !guaranteed && !every_trip && cheap_scalar_calc(&d) && !profile_hot_arm(f, h, b) {
+                    continue;
+                }
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
                     false
                 } else if let InstData::Call { callee, .. } = d
@@ -457,6 +532,55 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                         && (!has_non_math_call || guaranteed_hoisted < 2);
                     let need_stack_proof = if in_arg || in_slot_notrap || guaranteed_load || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
                         used_guaranteed_load = guaranteed_load && !in_arg && !in_slot_notrap;
+                        false
+                    } else if cx.decls.x86_64
+                        && cx.level == crate::OptLevel::O3
+                        && f.opt_size == OptSize::None
+                        && outermost
+                        && b == h
+                        && guaranteed
+                        && !header_load_hoisted
+                        && !has_call
+                        && !sync
+                        && !header_load_barrier
+                        && writes.is_empty()
+                        && ty == Type::I64
+                        && flags.contains(MemFlags::NOTRAP)
+                        && {
+                            // Focus on group probes: removing a metadata
+                            // dereference from the vector-load critical path
+                            // avoids repeatedly serializing the next group.
+                            // Ordinary scalar search loops can instead lose
+                            // from changed register assignment and layout.
+                            let result = f.first_result(i);
+                            f.block_insts(h).iter().skip(k + 1).any(|&j| {
+                                matches!(*f.inst(j), InstData::Load { ty, addr, .. } if ty.is_vector()
+                                    && probe_address_uses(f, addr, result, 3))
+                            })
+                        }
+                        && {
+                            // The preheader edge always reaches this load
+                            // before any operation that could stop execution.
+                            // The loop has no writes, calls, sync or opaque
+                            // accesses, so repeated non-volatile loads read
+                            // one value. Avoid adding register pressure: the
+                            // address has no other uses except in blocks
+                            // dominating the preheader. Its live-through-loop
+                            // register can instead hold this pointer-sized
+                            // result (e.g. the metadata of a hash probe).
+                            let addr = f.resolve(addr);
+                            matches!(f.value_def(addr), ValueDef::Result(..))
+                                && f.layout_insts().all(|(ub, ui)| {
+                                    if ui == i || dt.dominates(ub, ph) {
+                                        return true;
+                                    }
+                                    let mut uses_addr = false;
+                                    f.for_each_arg(ui, |v| uses_addr |= f.resolve(v) == addr);
+                                    !uses_addr
+                                })
+                        }
+                    {
+                        header_load = true;
                         false
                     } else {
                         if b != h || stack_hoisted || !calls.is_empty() {
@@ -551,6 +675,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 if used_guaranteed_load {
                     guaranteed_hoisted += 1;
                 }
+                header_load_hoisted |= header_load;
             }
         }
         // Wave 17.2: Split `load(select(c, pa, pb))` into `select(c, load pa, load pb)`
@@ -782,6 +907,255 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Four conditional arms, each with a chain of blocks, model a large
+    /// dispatcher. Calls make values live over the loop particularly costly.
+    fn dispatch_loop(chain: u32, calls: bool) -> String {
+        let latch = 3 + 4 * chain;
+        let exit = latch + 1;
+        let mut src = format!(r#"
+decl @use(i64, i64) import
+func @f(i64, i64, i64) -> i64 export {{
+block0(flags: i64, key: i64, end: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  done = icmp eq i, end
+  brif done, block{exit}, block2
+block2:
+  three = iconst.i64 3
+  kind = band i, three
+  switch kind, block3 [1: block{}, 2: block{}, 3: block{}]
+"#, 3 + chain, 3 + 2 * chain, 3 + 3 * chain);
+        for arm in 0..4 {
+            let start = 3 + arm * chain;
+            src.push_str(&format!("block{start}:\n  mask{arm} = iconst.i64 {}\n  bit{arm} = band flags, mask{arm}\n  expensive{arm} = imul key, mask{arm}\n", 1 << (arm+4)));
+            if calls {
+                src.push_str(&format!("  call @use(bit{arm}, expensive{arm})\n"));
+            }
+            for step in 1..chain {
+                let next = start + step;
+                src.push_str(&format!("  jump block{next}\nblock{next}:\n"));
+            }
+            src.push_str(&format!("  jump block{latch}\n"));
+        }
+        src.push_str(&format!("block{latch}:\n  one = iconst.i64 1\n  next = iadd i, one\n  jump block1(next)\nblock{exit}:\n  return i\n}}\n"));
+        src
+    }
+
+    #[test]
+    fn large_while_loop_hoists_only_scalars_shared_by_both_latches() {
+        // The header can exit immediately. On each trip the body computes
+        // the key, then takes one of two backedges with its own mask.
+        let mut src = String::from(r#"
+decl @use(i64, i64) import
+func @f(i64, i64, i64) -> i64 export {
+block0(flags: i64, seed: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block33
+block2:
+  key = bxor flags, seed
+  next = iadd i, one
+  first = icmp ult i, seed
+  brif first, block3, block32
+"#);
+        // Reach the 32-block pressure threshold.
+        for b in 3..31 {
+            src.push_str(&format!("block{b}:\n  jump block{}\n", b + 1));
+        }
+        src.push_str(r#"
+block31:
+  a = band flags, seed
+  call @use(key, a)
+  jump block1(next)
+block32:
+  b = bor flags, seed
+  call @use(key, b)
+  jump block1(next)
+block33:
+  return i
+}
+"#);
+        for x86 in [true, false] {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.x86_64 = x86;
+            m.decls.aarch64 = !x86;
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let has = |block, op| f.block_insts(f.layout[block]).iter().any(|&i| {
+                matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)
+            });
+            assert!(has(0, BinaryOp::Bxor), "{f}");
+            assert!(has(31, BinaryOp::Band), "{f}");
+            assert!(has(32, BinaryOp::Bor), "{f}");
+        }
+    }
+
+    #[test]
+    fn unknown_profile_counts_never_make_an_arm_hot() {
+        use crate::pgo::PGO_COUNT_MAX;
+        let mut f = Function::default();
+        let h = f.append_block();
+        let b = f.append_block();
+        for (header, arm) in [
+            (100, PGO_COUNT_UNKNOWN),
+            (PGO_COUNT_UNKNOWN, PGO_COUNT_MAX),
+            (PGO_COUNT_UNKNOWN, PGO_COUNT_UNKNOWN),
+        ] {
+            f.pgo_block_counts = vec![header, arm];
+            assert!(!profile_hot_arm(&f, h, b), "header={header}, arm={arm}");
+        }
+    }
+
+    #[test]
+    fn aarch64_dispatch_pressure_respects_profile_and_call_thresholds() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        for (chain, calls, header, arm, hoist) in [
+            (7, true, 0, 0, true), // 31 blocks
+            (8, false, 0, 0, true),
+            (8, true, 0, 0, false),
+            (8, true, 101, 50, false),
+            (8, true, 101, 51, true),
+            (8, true, 100, 50, true),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&dispatch_loop(chain, calls)).unwrap();
+            m.decls.x86_64 = false;
+            m.decls.aarch64 = true;
+            let orig = m.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_block_counts.resize(f.blocks.len(), arm);
+            f.pgo_block_counts[f.layout[1].index()] = header;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let count = |op| f.block_insts(f.entry_block().unwrap()).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)).count();
+            assert_eq!(count(BinaryOp::Band), if hoist { 4 } else { 0 }, "{f}");
+            assert_eq!(count(BinaryOp::Imul), 4);
+            for n in [0, 1, 4, 17] {
+                let args = [Val::i64(0x50), Val::i64(-7), Val::i64(n)];
+                let before = run_outcome(&orig, id, &args, 10000);
+                assert!(before.result.is_ok(), "{:?}", before.result);
+                check_refines(&before, &run_outcome(&m, id, &args, 10000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn large_x86_call_loop_leaves_cheap_speculation_in_its_arms() {
+        for (chain, calls, x86, level, opt_size, hot_profile, expect_hoisted) in [
+            (9, true, true, crate::OptLevel::O3, OptSize::None, false, false),
+            (9, true, true, crate::OptLevel::O3, OptSize::None, true, true),
+            (9, true, true, crate::OptLevel::O2, OptSize::None, false, true),
+            (9, true, true, crate::OptLevel::O3, OptSize::Size, false, true),
+            (9, true, false, crate::OptLevel::O3, OptSize::None, false, true),
+            (3, true, true, crate::OptLevel::O3, OptSize::None, false, true),
+            (9, false, true, crate::OptLevel::O3, OptSize::None, false, true),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&dispatch_loop(chain, calls)).unwrap();
+            m.decls.x86_64 = x86;
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            f.opt_size = opt_size;
+            if hot_profile {
+                f.pgo_block_counts.resize(f.blocks.len(), 1000);
+            }
+            let cx = PassCtx { decls: &m.decls, level, attrs: None };
+            assert!(licm(f, &cx));
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let entry = f.entry_block().unwrap();
+            let count = |op| f.block_insts(entry).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)).count();
+            assert_eq!(count(BinaryOp::Band), if expect_hoisted { 4 } else { 0 }, "{f}");
+            assert_eq!(count(BinaryOp::Imul), 4, "{f}");
+        }
+    }
+
+    #[test]
+    fn invariant_probe_metadata_load_replaces_its_base_only_on_entering_the_loop() {
+        // Model the SymbolMap hash probe: the entry reads the next field,
+        // which is not a proof that base itself is readable. The second
+        // pointer load was the first instruction of every outer iteration,
+        // even for a one-iteration lookup. It can move to the explicit
+        // preheader, but must not move above the zero-trip entry guard.
+        // Any load that is sure to run first may move there, whatever reads it;
+        // relaxed and volatile loads in the loop order nothing against it.
+        for (flags, prefix, body, end, conditional, group, expected) in [
+            ("notrap aligned", "", "", "return final_val", false, true, true),
+            ("notrap aligned", "", "", "return final_val", false, false, true),
+            ("notrap aligned volatile", "", "", "return final_val", false, true, false),
+            ("aligned", "", "", "return final_val", false, true, true),
+            ("notrap aligned", "fault = load.i64 obj+16", "", "return final_val", false, true, false),
+            ("notrap aligned", "", "store result, obj+16", "return final_val", false, true, false),
+            ("notrap aligned", "", "call @touch(i)", "return final_val", false, true, false),
+            ("notrap aligned", "", "fence acquire", "return final_val", false, true, false),
+            ("notrap aligned", "", "q = atomic_load.i64 relaxed obj", "return final_val", false, true, true),
+            ("notrap aligned", "", "q = load.i64 volatile notrap obj+16", "return final_val", false, true, true),
+            ("notrap aligned", "", "", "return base", false, true, true),
+            ("notrap aligned", "", "", "return final_val", true, true, false),
+        ] {
+            // In the conditional form, a zero bypasses the load, so it is
+            // not guaranteed even when the loop is entered.
+            let group_load = if group { "group = load.v128 notrap ptr" } else { "" };
+            let probe = format!("  {prefix}\n  ptr = load.i64 {flags} base\n  {group_load}\n  val = load.i64 notrap ptr\n  jump block3(val)\n");
+            let header = if conditional {
+                format!("block2(i: i64):\n  brif i, block6, block3(zero)\nblock6:\n{probe}")
+            } else {
+                format!("block2(i: i64):\n{probe}")
+            };
+            let src = format!(r#"
+decl @touch(i64) import
+func @f(i64, i64) -> i64 export {{
+block0(obj: i64, n: i64):
+  base = load.i64 notrap obj
+  zero = iconst.i64 0
+  brif n, block1, block5
+block1:
+  len = load.i64 notrap aligned base+8
+  jump block2(zero)
+{header}
+block3(result: i64):
+  {body}
+  one = iconst.i64 1
+  next = iadd i, one
+  done = icmp uge next, len
+  brif done, block4(result), block2(next)
+block4(final_val: i64):
+  {end}
+block5:
+  return zero
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}: {src}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            m.decls.x86_64 = true;
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            // Use the actual SSA value's definition to identify the one
+            // load rather than other valid motion performed by LICM.
+            let entry = f.entry_block().unwrap();
+            let load = f.layout_insts().find_map(|(_, i)| {
+                if let InstData::Load { offset: 0, addr, .. } = *f.inst(i)
+                    && f.value_inst(addr).is_some_and(|d| matches!(f.inst(d), InstData::Load { .. }))
+                    && f.block_insts(entry).iter().any(|&d| f.value_inst(addr) == Some(d))
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            }).unwrap();
+            let preheader = f.layout[1];
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            assert_eq!(f.block_insts(preheader).contains(&load), expected, "{src}
+{f}");
+            assert!(!f.block_insts(entry).contains(&load), "zero-trip path must not read the table base: {f}");
+        }
+    }
 
     #[test]
     fn plain_stack_load_hoisting_checks_clobbers_bounds_and_pressure() {

@@ -410,17 +410,16 @@ block0:
 }
 "#;
     let cf = compile_named("x86_64-unknown-linux-gnu", ir, "const256").unwrap();
-    assert_eq!(cf.align, 32, "32-byte literal pool requires 32-byte function alignment");
     let expected: [u8; 32] = [
         0x44, 0x44, 0x33, 0x33, 0x22, 0x22, 0x11, 0x11,
         0x88, 0x88, 0x77, 0x77, 0x66, 0x66, 0x55, 0x55,
         0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa, 0x99, 0x99,
         0x00, 0x00, 0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd,
     ];
-    let pos = cf.code.windows(32).position(|w| w == expected).expect("32-byte literal not found in code");
-    assert_eq!(pos % 32, 0, "32-byte literal at {pos} is not 32-byte aligned");
+    let [c] = &cf.constants[..] else { panic!("{:?}", cf.constants) };
+    assert_eq!((&c.bytes[..], c.align, c.refs.len()), (&expected[..], 32, 1));
     // Returning v256 in ymm0 skips vzeroupper.
-    assert_eq!(count_vzeroupper(&cf.code[..pos]), 0);
+    assert_eq!(count_vzeroupper(&cf.code), 0);
 }
 
 #[test]

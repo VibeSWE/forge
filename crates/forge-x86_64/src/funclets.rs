@@ -19,7 +19,7 @@
 
 use forge_codegen::wineh::{FuncletKind, Outlined};
 use forge_codegen::{
-    CodegenError, CompiledFunction, CxxFuncInfo, CxxHandler, CxxTryBlock, CxxUnwindEntry, Reloc, RelocKind, RelocTarget, UnwindInfo,
+    CodegenError, CompiledFunction, Constant, CxxFuncInfo, CxxHandler, CxxTryBlock, CxxUnwindEntry, Reloc, RelocKind, RelocTarget, UnwindInfo,
     Win64Range,
 };
 use forge_ir::{DataId, FuncId};
@@ -50,6 +50,7 @@ pub(crate) fn assemble(
 ) -> Result<CompiledFunction, CodegenError> {
     let mut code: Vec<u8> = Vec::new();
     let mut relocs: Vec<Reloc> = Vec::new();
+    let mut constants: Vec<Constant> = Vec::new();
     let mut lines = Vec::new();
     let mut num_insts = 0;
     let mut base = Vec::with_capacity(pieces.len());
@@ -69,6 +70,11 @@ pub(crate) fn assemble(
         let r0 = relocs.len();
         relocs.extend(cf.relocs.iter().map(|r| Reloc { offset: r.offset + b, ..*r }));
         reloc_range.push(r0..relocs.len());
+        constants.extend(cf.constants.iter().map(|c| Constant {
+            refs: c.refs.iter().map(|at| at + b).collect(),
+            imm8_refs: c.imm8_refs.iter().map(|at| at + b).collect(),
+            ..c.clone()
+        }));
         lines.extend(cf.lines.iter().map(|&(at, loc)| (at + b, loc)));
         num_insts += cf.num_insts;
         let UnwindInfo::WindowsX64 { record: r, .. } = &cf.unwind else { return err("a funclet piece without a Win64 frame") };
@@ -215,5 +221,6 @@ pub(crate) fn assemble(
         debug_frame_base,
         debug_slots,
         jump_tables: Vec::new(),
+        constants,
     })
 }

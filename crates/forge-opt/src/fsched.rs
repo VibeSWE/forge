@@ -68,7 +68,7 @@ fn recycle_scratch(sc: FschedScratch) {
 const CAP: usize = 6;
 const MAX_INSTS: usize = 2000;
 
-fn expensive(d: &InstData) -> bool {
+pub(crate) fn expensive(d: &InstData) -> bool {
     matches!(
         d,
         InstData::Binary { op: BinaryOp::Fdiv, .. }
@@ -187,6 +187,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = sink_constants(f, &mut sc);
     changed |= sink_increments(f, &mut sc);
     changed |= sink_slack(f);
+    changed |= crate::regpress::run(f, cx);
     changed |= schedule_blocks(f);
     recycle_scratch(sc);
     changed

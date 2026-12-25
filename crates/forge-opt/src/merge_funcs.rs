@@ -4,7 +4,8 @@
 //! keeping only bodies whose `opt_cap`, `opt_size`, `pre_opt` and argument
 //! facts agree while summing PGO counts into the representative, so duplicates
 //! are optimized and codegen'd once; `run_sized` merges them again after that
-//! pipeline, where those facts no longer block a match.
+//! pipeline, where those facts no longer block a match and the shared body
+//! keeps the argument facts all its members have.
 //! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
 //! point. A body specialized on one callee can also be shared through
 //! wrappers that bind that callee to an extra pointer argument (on wasm32
@@ -12,7 +13,8 @@
 //! differ in a few constants or symbol addresses share one that takes them as
 //! arguments. `FORGE_NO_PARAM_MERGE=1` turns off both kinds of shared body.
 //! A function that leaves with a guaranteed tail call keeps its body
-//! ([`MustTail`]).
+//! ([`MustTail`]), and so does one of an `opt-level=1` crate
+//! ([`keeps_identity`]).
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
 
@@ -44,6 +46,14 @@ impl MustTail {
     fn in_body(self, f: &Function) -> bool {
         self.0.is_some_and(|marker| f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == marker)))
     }
+}
+
+/// Whether `f` comes from an `opt-level=1` crate that LTO put in a module
+/// optimized at a higher level (no function is merged in an O1 module).
+/// Such a function keeps its own body, so that backtraces name it, as they
+/// do without LTO.
+fn keeps_identity(f: &Function) -> bool {
+    f.opt_cap == 1
 }
 
 /// Deduplicate identical local anonymous read-only data allocations
@@ -171,6 +181,22 @@ fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
         && f.deref_args == g.deref_args
         && f.ro_slices == g.ro_slices
         && f.ro_slice_loads == g.ro_slice_loads
+}
+
+/// Keeps in `f` only the argument facts `g` has too: a body the callers of
+/// both share may not rely on what only the callers of one promise. Later
+/// passes (`sret_promote`'s cleanup on wasm32) and the backends read them.
+fn keep_shared_arg_facts(f: &mut Function, g: &Function) {
+    let keep = |facts: &mut Vec<(u32, u32)>, other: &[(u32, u32)]| {
+        facts.retain_mut(|(arg, bytes)| {
+            let shared = other.iter().find(|o| o.0 == *arg);
+            *bytes = shared.map_or(0, |o| o.1.min(*bytes));
+            shared.is_some()
+        });
+    };
+    keep(&mut f.ro_args, &g.ro_args);
+    keep(&mut f.deref_args, &g.deref_args);
+    f.noalias_args.retain(|arg| g.noalias_args.contains(arg));
 }
 
 /// Deterministic DFS preorder of `f`'s blocks starting from `entry_block()`,
@@ -417,6 +443,7 @@ fn merge_pgo_counts(
                     .copied()
                     .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
                 rep.pgo_block_counts[rb] = add_pgo_block_count(a, b);
+                rep.blocks[rb].pgo_trust = rep.blocks[rb].pgo_trust.max(dup.blocks[db].pgo_trust);
             }
         }
         (true, false) => {
@@ -432,6 +459,7 @@ fn merge_pgo_counts(
                         .get(db)
                         .copied()
                         .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                    rep.blocks[rb].pgo_trust = dup.blocks[db].pgo_trust;
                 }
                 rep.pgo_block_counts = mapped;
             }
@@ -501,6 +529,255 @@ fn same_insts_modulo(f: &Function, g: &Function, class: &[u32]) -> bool {
             }
             a == b
         })
+}
+
+/// The candidates that the members of the merge groups call, in instruction
+/// order and once per call. The members of a group make the same number of them.
+#[derive(Default)]
+struct CandidateCallees {
+    list: Vec<FuncId>,
+    /// The range in `list` of each member, in the order of the groups.
+    of_member: Vec<(u32, u32)>,
+}
+
+impl CandidateCallees {
+    /// Add the callees of the next member, whose body is `f`.
+    fn push(&mut self, f: &Function, is_cand: &[bool]) {
+        self.extend(f.insts.iter().filter_map(|d| match *d {
+            InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
+            _ => None,
+        }));
+    }
+
+    fn extend(&mut self, callees: impl Iterator<Item = FuncId>) {
+        let start = self.list.len() as u32;
+        self.list.extend(callees);
+        self.of_member.push((start, self.list.len() as u32));
+    }
+}
+
+/// A function of a merge group and the range of its callees in
+/// [`CandidateCallees`].
+#[derive(Clone, Copy)]
+struct Member {
+    id: FuncId,
+    callees: (u32, u32),
+}
+
+/// Groups of functions, each a run of `members`. A split cuts a run in place,
+/// so the runs always follow each other in group order. A run of one is a
+/// function with no duplicate.
+struct GroupRuns<'a> {
+    callees: &'a [FuncId],
+    members: Vec<Member>,
+    /// The length of the run that starts at each position.
+    len: Vec<u32>,
+    next_class: u32,
+    /// The runs split off in this round, with the class each one gets.
+    fresh: Vec<(u32, u32)>,
+}
+
+impl GroupRuns<'_> {
+    fn run(&self, start: usize) -> &[Member] {
+        &self.members[start..start + self.len[start] as usize]
+    }
+
+    fn callees(&self, m: Member) -> &[FuncId] {
+        &self.callees[m.callees.0 as usize..m.callees.1 as usize]
+    }
+
+    /// The start of every run between two run boundaries.
+    fn starts(&self, from: usize, to: usize) -> impl Iterator<Item = usize> {
+        let mut next = from;
+        std::iter::from_fn(move || {
+            let start = next;
+            (start < to).then(|| {
+                next += self.len[start] as usize;
+                start
+            })
+        })
+    }
+
+    /// Cut the run at `start` into one run per distinct list of callee
+    /// classes, in the order the lists first occur. The first run keeps its
+    /// class. Returns whether there was more than one list.
+    fn split(&mut self, start: usize, class: &[u32]) -> bool {
+        let callees = self.callees;
+        let run = &mut self.members[start..start + self.len[start] as usize];
+        let first = run[0];
+        if first.callees.0 == first.callees.1 {
+            return false;
+        }
+        let classes = |m: Member| callees[m.callees.0 as usize..m.callees.1 as usize].iter().map(|c| class[c.index()]);
+        let Some(odd) = run[1..].iter().position(|&m| !classes(m).eq(classes(first))) else {
+            return false;
+        };
+        let odd = odd + 1;
+        let mut lens: SmallVec<[u32; 8]> = SmallVec::from_slice(&[odd as u32, 1]);
+        if odd + 1 < run.len() {
+            let mut index: FxHashMap<SmallVec<[u32; 4]>, usize> = FxHashMap::default();
+            index.insert(classes(first).collect(), 0);
+            let mut parts: Vec<SmallVec<[Member; 2]>> = vec![SmallVec::from_slice(&run[..odd])];
+            let mut list: Vec<u32> = Vec::new();
+            for &m in &run[odd..] {
+                list.clear();
+                list.extend(classes(m));
+                if let Some(&k) = index.get(list.as_slice()) {
+                    parts[k].push(m);
+                } else {
+                    index.insert(SmallVec::from_slice(&list), parts.len());
+                    parts.push(SmallVec::from_slice(&[m]));
+                }
+            }
+            lens = parts.iter().map(|p| p.len() as u32).collect();
+            for (slot, m) in run.iter_mut().zip(parts.into_iter().flatten()) {
+                *slot = m;
+            }
+        }
+        let mut at = start;
+        for (k, len) in lens.into_iter().enumerate() {
+            self.len[at] = len;
+            if k > 0 {
+                self.fresh.push((at as u32, self.next_class));
+                self.next_class += 1;
+            }
+            at += len as usize;
+        }
+        true
+    }
+
+    /// End a round: every split in it saw the classes from before the round.
+    fn commit(&self, class: &mut [u32]) {
+        for &(start, cid) in &self.fresh {
+            for m in self.run(start as usize) {
+                class[m.id.index()] = cid;
+            }
+        }
+    }
+}
+
+/// Rounds of [`refine_groups`] that visit every group. Most modules need no
+/// more than this, and then never pay for the lists of callers, which cost
+/// more than a few rounds over a small number of groups.
+const FULL_ROUNDS: usize = 4;
+
+/// Split `multi` until the members of each group call the same classes in the
+/// same order, and return the groups that still have more than one member.
+/// `callees` lists the callees of the members in the order of `multi`.
+///
+/// Every round uses the classes the previous one left, numbers the new ones in
+/// group order and keeps the members of a group in order. After `FULL_ROUNDS`,
+/// a round only visits the groups that call a function whose class the previous
+/// round changed: no other group can split, as its members already agreed and
+/// their callees kept their classes.
+fn refine_groups(
+    multi: Vec<SmallVec<[FuncId; 2]>>,
+    callees: &CandidateCallees,
+    class: &mut [u32],
+    next_class: u32,
+) -> Vec<SmallVec<[FuncId; 2]>> {
+    if callees.list.is_empty() {
+        return multi;
+    }
+    let total = multi.iter().map(|g| g.len()).sum();
+    debug_assert_eq!(callees.of_member.len(), total);
+    let mut groups = GroupRuns {
+        callees: &callees.list,
+        members: Vec::with_capacity(total),
+        len: vec![0; total],
+        next_class,
+        fresh: Vec::new(),
+    };
+    let mut ranges = callees.of_member.iter();
+    for g in &multi {
+        groups.len[groups.members.len()] = g.len() as u32;
+        groups.members.extend(g.iter().zip(&mut ranges).map(|(&id, &callees)| Member { id, callees }));
+    }
+    let collect = |groups: &GroupRuns| {
+        let runs = groups.starts(0, total).map(|p| groups.run(p)).filter(|r| r.len() > 1);
+        runs.map(|r| r.iter().map(|m| m.id).collect()).collect()
+    };
+    let mut first_fresh = next_class;
+    for _ in 0..FULL_ROUNDS {
+        first_fresh = groups.next_class;
+        groups.fresh.clear();
+        let mut p = 0;
+        while p < total {
+            let next = p + groups.len[p] as usize;
+            groups.split(p, class);
+            p = next;
+        }
+        groups.commit(class);
+        if groups.fresh.is_empty() {
+            return collect(&groups);
+        }
+    }
+
+    // The functions that still have a possible duplicate, with the start of
+    // their run plus one. Zero is none here and below: these are the only
+    // arrays as long as the module, and zeroed pages cost nothing until used.
+    let mut owner = vec![0u32; class.len()];
+    for p in groups.starts(0, total).filter(|&p| groups.len[p] > 1) {
+        for m in groups.run(p) {
+            owner[m.id.index()] = p as u32 + 1;
+        }
+    }
+    // The callers of each of them that also have one, as linked lists: the
+    // last entry for each callee, and for each entry its caller and the
+    // entry before it. Entry 0 ends every list.
+    let mut last_call = vec![0u32; class.len()];
+    let mut calls = vec![(FuncId::INVALID, 0u32)];
+    let mut dirty: Vec<u32> = Vec::new();
+    for p in groups.starts(0, total).filter(|&p| groups.len[p] > 1) {
+        let mut changed = false;
+        for &m in groups.run(p) {
+            for c in groups.callees(m) {
+                changed |= class[c.index()] >= first_fresh;
+                let last = &mut last_call[c.index()];
+                if owner[c.index()] != 0 && calls[*last as usize].0 != m.id {
+                    calls.push((m.id, *last));
+                    *last = calls.len() as u32 - 1;
+                }
+            }
+        }
+        if changed {
+            dirty.push(p as u32);
+        }
+    }
+    let mut marked = vec![false; total];
+    while !dirty.is_empty() {
+        groups.fresh.clear();
+        for p in dirty.drain(..) {
+            let p = p as usize;
+            marked[p] = false;
+            let end = p + groups.len[p] as usize;
+            if groups.split(p, class) {
+                for q in groups.starts(p, end) {
+                    let run = groups.run(q);
+                    for m in run {
+                        owner[m.id.index()] = if run.len() > 1 { q as u32 + 1 } else { 0 };
+                    }
+                }
+            }
+        }
+        groups.commit(class);
+        for &(start, _) in &groups.fresh {
+            for m in groups.run(start as usize) {
+                let mut call = last_call[m.id.index()];
+                while call != 0 {
+                    let (caller, before) = calls[call as usize];
+                    if let Some(p) = owner[caller.index()].checked_sub(1)
+                        && !std::mem::replace(&mut marked[p as usize], true)
+                    {
+                        dirty.push(p);
+                    }
+                    call = before;
+                }
+            }
+        }
+        dirty.sort_unstable();
+    }
+    collect(&groups)
 }
 
 /// An unused trailing ABI argument can keep two monomorphizations from
@@ -708,6 +985,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             // to tiny forwarding thunks so their addresses stay distinct.
             && (allow_thunks || (!address_taken.contains(id.index()) && decl.inline != InlineHint::Never))
             && !decl.name.starts_with("__forge_")
+            && !keeps_identity(f)
             && decl.sig == f.sig).then_some(id)
     }).collect();
     if candidates.len() < 2 {
@@ -736,9 +1014,9 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
     let all_same: Vec<u32> = is_cand.iter().map(|&c| if c { CAND_PLACEHOLDER } else { NOT_CAND }).collect();
     let mut class: Vec<u32> = vec![NOT_CAND; nf];
     let mut multi: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
-    let mut callees: FxHashMap<FuncId, SmallVec<[FuncId; 4]>> = FxHashMap::default();
+    let mut callees = CandidateCallees::default();
     let mut canon_blocks: FxHashMap<FuncId, Vec<Block>> = FxHashMap::default();
-    let mut next_class: u32;
+    let next_class: u32;
 
     if !module_has_pgo {
         let hashes: Vec<u64> = if threads <= 1 {
@@ -812,16 +1090,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
         // (guaranteed to align 1:1 across members of the same structural group).
         for grp in &multi {
             for &id in grp {
-                let f = m.body(id).unwrap();
-                let list: SmallVec<[FuncId; 4]> = f
-                    .insts
-                    .iter()
-                    .filter_map(|d| match *d {
-                        InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
-                        _ => None,
-                    })
-                    .collect();
-                callees.insert(id, list);
+                callees.push(m.body(id).unwrap(), &is_cand);
             }
         }
     } else {
@@ -960,15 +1229,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
                         let id = cgrp[idx];
                         grp.push(id);
                         let f = views[idx].as_ref().map_or_else(|| m.body(id).unwrap(), |(f, _)| f);
-                        let list: SmallVec<[FuncId; 4]> = f
-                            .insts
-                            .iter()
-                            .filter_map(|d| match *d {
-                                InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
-                                _ => None,
-                            })
-                            .collect();
-                        callees.insert(id, list);
+                        callees.push(f, &is_cand);
                         if let Some((_, order)) = views[idx].take() {
                             canon_blocks.insert(id, order);
                         }
@@ -984,57 +1245,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
     }
     // Step 2: partition refinement (bisimulation) to fixpoint. Handles
     // self-recursion, mutual recursion, and arbitrarily deep call chains.
-    loop {
-        let mut split_any = false;
-        let mut next_multi: Vec<SmallVec<[FuncId; 2]>> = Vec::with_capacity(multi.len());
-        let mut reclass: Vec<(FuncId, u32)> = Vec::new();
-        for grp in multi {
-            let first_callees = &callees[&grp[0]];
-            if first_callees.is_empty() {
-                next_multi.push(grp);
-                continue;
-            }
-            let mut sub: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
-            let mut sig_to_sub: FxHashMap<SmallVec<[u32; 4]>, usize> = FxHashMap::default();
-            for &id in &grp {
-                let sig: SmallVec<[u32; 4]> = callees[&id].iter().map(|c| class[c.index()]).collect();
-                match sig_to_sub.entry(sig) {
-                    std::collections::hash_map::Entry::Occupied(e) => {
-                        sub[*e.get()].push(id);
-                    }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let idx = sub.len();
-                        e.insert(idx);
-                        sub.push(SmallVec::from_slice(&[id]));
-                    }
-                }
-            }
-            if sub.len() == 1 {
-                next_multi.push(grp);
-            } else {
-                split_any = true;
-                for (idx, members) in sub.into_iter().enumerate() {
-                    if idx > 0 {
-                        let cid = next_class;
-                        next_class += 1;
-                        for &id in &members {
-                            reclass.push((id, cid));
-                        }
-                    }
-                    if members.len() > 1 {
-                        next_multi.push(members);
-                    }
-                }
-            }
-        }
-        for (id, cid) in reclass {
-            class[id.index()] = cid;
-        }
-        multi = next_multi;
-        if !split_any || multi.is_empty() {
-            break;
-        }
-    }
+    multi = refine_groups(multi, &callees, &mut class, next_class);
     // Leave small groups to the normal merge: they may still qualify for
     // the inliner's few-site budget. Only count groups after refinement.
     if let Some(h) = helpers {
@@ -1089,10 +1300,12 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             let dup_canon = canon_blocks.get(&dup).map(Vec::as_slice);
             let dup_block = |k: usize| dup_canon.map_or(Block::new(k), |c| c[k]);
             let dup_body = m.body(dup).unwrap();
-            // Do not let a size-optimized duplicate (e.g. a cold `-Oz` copy)
+            // Do not let a size-optimized or capped duplicate (e.g. a cold `-Oz` copy)
             // downgrade a speed-optimized peer before `pgo_split` / codegen.
-            if !pre_late && dup_body.opt_size < rep_body.opt_size {
-                rep_body.opt_size = dup_body.opt_size;
+            if !pre_late {
+                (rep_body.opt_cap, rep_body.opt_size) = crate::util::combine_opt_meta([&rep_body, dup_body]);
+                // (Before the late passes, members have the same facts.)
+                keep_shared_arg_facts(&mut rep_body, dup_body);
             }
             for k in 0..nb {
                 let c = dup_body.blocks[dup_block(k).index()].cold;
@@ -1311,6 +1524,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 || f.sig.params.len() >= 7
                 || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
                 || decl.linkage != Linkage::Local
+                || keeps_identity(f)
                 // Every member becomes a thunk.
                 || musttail.in_body(f)
             {
@@ -1507,15 +1721,13 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
     for (members, call_slots, const_slots) in plans {
         let (rep, rep_sk) = (members[0].0, &members[0].1);
         let mut body = m.body(rep).unwrap().clone();
+        (body.opt_cap, body.opt_size) = crate::util::combine_opt_meta(members.iter().filter_map(|(id, _)| m.body(*id)));
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
         body.ro_slices.clear();
         body.ro_slice_loads.clear();
-        body.name = format!("forge.shared.{}", rep.0);
-        while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
-            body.name.push('_');
-        }
+        body.name = merged_name(m, "forge.shared.", rep);
         let entry = body.entry_block().unwrap();
         // Reserve callee parameters first to match the thunk argument order.
         let mut indirect = Vec::new();
@@ -1587,6 +1799,10 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             let d = m.decls.func(id);
             let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
             (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
+            if let Some(old) = m.body(id) {
+                thunk.opt_cap = old.opt_cap;
+                thunk.opt_size = old.opt_size;
+            }
             let b = thunk.append_block();
             let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
             let ptr_ty = thunk.ptr_ty();
@@ -2436,6 +2652,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 || f.sig.call_conv != CallConv::default()
                 || f.sig.params.len() >= MAX_REG_ARGS
                 || f.entry_block().is_none()
+                || keeps_identity(f)
                 // A member whose address escapes becomes a thunk.
                 || musttail.in_body(f)
             {
@@ -2645,10 +2862,11 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
             }
         }
     }
-    for (id, helper, extra_args, returns, fp16) in deferred_thunks {
+    for (id, helper, extra_args, returns, fp16, opt_meta) in deferred_thunks {
         let d = m.decls.func(id);
         let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
         (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
+        (thunk.opt_cap, thunk.opt_size) = opt_meta;
         let b = thunk.append_block();
         let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
         for &(a, ty) in &extra_args {
@@ -2668,8 +2886,22 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
     (changed, uses)
 }
 
+/// A free name for a function made from the body of `rep`: `prefix` and a
+/// hash of `rep`'s name. Not its ID: a function added or removed elsewhere
+/// moves the IDs, and the name would then change, and with it every cached
+/// result that covers the function.
+fn merged_name(m: &Module, prefix: &str, rep: FuncId) -> String {
+    // FNV-1a: the same on every host.
+    let hash = m.decls.func(rep).name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let mut name = format!("{prefix}{hash:016x}");
+    while m.decls.func_by_name(&name).is_some() || m.decls.data_by_name(&name).is_some() {
+        name.push('_');
+    }
+    name
+}
+
 type ParamArgs = SmallVec<[(InstData, Type); MAX_EXTRA]>;
-type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector));
+type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector), (u8, OptSize));
 
 fn prepare_parameterized(
     m: &mut Module,
@@ -2688,16 +2920,14 @@ fn prepare_parameterized(
         .map(|(_, sk)| param_slots.iter().map(|slots| (sk.consts[slots[0]].2, sk.consts[slots[0]].3)).collect())
         .collect();
     let mut body = m.body(rep).unwrap().clone();
+    (body.opt_cap, body.opt_size) = crate::util::combine_opt_meta(group.iter().filter_map(|&id| m.body(id)));
     // Facts about one member's arguments need not hold for the others'.
     body.ro_args.clear();
     body.noalias_args.clear();
     body.deref_args.clear();
     body.ro_slices.clear();
     body.ro_slice_loads.clear();
-    body.name = format!("forge.param.{}", rep.0);
-    while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
-        body.name.push('_');
-    }
+    body.name = merged_name(m, "forge.param.", rep);
     let entry = body.entry_block().unwrap();
     // Map `(inst, arg_idx_within_inst) -> new block param`.
     let mut rewrites: FxHashMap<(Inst, u32), Value> = FxHashMap::default();
@@ -2737,7 +2967,8 @@ fn prepare_parameterized(
     m.define_func(helper, body);
     for (&id, extra_args) in group.iter().zip(args) {
         if referenced.contains(id.index()) {
-            deferred_thunks.push((id, helper, extra_args.clone(), returns.clone(), fp16));
+            let opt_meta = m.body(id).map_or((0, OptSize::None), |old| (old.opt_cap, old.opt_size));
+            deferred_thunks.push((id, helper, extra_args.clone(), returns.clone(), fp16, opt_meta));
         } else {
             m.bodies[id.index()] = None;
         }
@@ -3732,6 +3963,50 @@ block0:
         assert_eq!(Interpreter::new(&m).call("caller", &[Val::i64(5)]).unwrap(), before);
     }
 
+    /// Functions of an `opt-level=1` crate (`opt_cap 1`) keep their bodies
+    /// in an LTO module optimized at O3, with each kind of merging. The same
+    /// functions without the cap, or capped at O2, do merge.
+    #[test]
+    fn functions_capped_at_o1_are_not_merged() {
+        // `twin_*` are identical, `param_*` differ in a constant, and
+        // `callee_*` in the function they call.
+        let src = |cap: &str| {
+            let mut s = String::from("decl @ext_a(i64) -> i64 import\ndecl @ext_b(i64) -> i64 import\n");
+            for (name, k, callee) in
+                [("twin_a", 7, "ext_a"), ("twin_b", 7, "ext_a"), ("param_a", 1001, "ext_a"), ("param_b", 2002, "ext_a"), ("callee_a", 5, "ext_a"), ("callee_b", 5, "ext_b")]
+            {
+                s.push_str(&format!("func @{name}(i64) -> i64 local noinline cold {{\n{cap}block0(x: i64):\n  v0 = iadd x, x\n"));
+                let family = name.len() as i64;
+                for i in 0..24 {
+                    s.push_str(&format!("  k{i} = iconst.i64 {}\n  t{i} = imul v{i}, k{i}\n  v{} = bxor t{i}, x\n", 1000 * family + 2 * i + 3, i + 1));
+                }
+                s.push_str(&format!("  c = iconst.i64 {k}\n  r = iadd v24, c\n  z = call @{callee}(r)\n  return z\n}}\n"));
+            }
+            s.push_str("func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = call @twin_a(x)\n  b = call @twin_b(a)\n  c = call @param_a(b)\n  d = call @param_b(c)\n  e = call @callee_a(d)\n  f = call @callee_b(e)\n  return f\n}\n");
+            s
+        };
+        let names = ["twin_a", "twin_b", "param_a", "param_b", "callee_a", "callee_b"];
+        // How many functions still have the body they started with.
+        let kept = |cap: &str, pre_late: bool| {
+            let mut m = forge_ir::parse::parse_module(&src(cap)).unwrap();
+            m.decls.whole_program = true;
+            let size = |m: &Module, name: &str| m.body(m.decls.func_by_name(name).unwrap()).map(|f| f.layout_insts().count());
+            let before = names.map(|n| size(&m, n));
+            if pre_late {
+                merge_direct_duplicates_pre_late(&mut m);
+            }
+            run_sized(&mut m, 0);
+            forge_ir::verify::verify_module(&m).unwrap();
+            names.iter().zip(before).filter(|&(n, old)| size(&m, n) == old).count()
+        };
+        for pre_late in [false, true] {
+            assert_eq!(kept("  opt_cap 1\n", pre_late), names.len(), "pre_late={pre_late}: an O1 function was merged");
+            for cap in ["", "  opt_cap 2\n"] {
+                assert!(kept(cap, pre_late) <= 1, "pre_late={pre_late} {cap:?}: {} bodies left", kept(cap, pre_late));
+            }
+        }
+    }
+
     #[test]
     fn pre_late_merges_direct_duplicates_and_respects_opt_cap() {
         let src = r#"
@@ -3799,6 +4074,124 @@ block0(x: i64):
         assert!(m.body(f2).is_none(), "post-late should merge identical bodies across opt_cap");
         assert!(m.body(f3).is_none(), "post-late should merge identical bodies across pre-late arg facts");
         assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(10)]).unwrap(), before);
+    }
+
+    /// Every pass and backend after the merge may rely on the facts of the
+    /// body it keeps, so they must hold for the callers of each member,
+    /// whichever one is kept.
+    #[test]
+    fn a_late_merge_keeps_only_the_argument_facts_all_members_share() {
+        let body = |name: &str, facts: &str| format!(r#"
+func @{name}(i64, i64, i64) -> i64 local {{
+{facts}
+block0(x: i64, y: i64, z: i64):
+  a = imul x, y
+  b = iadd a, z
+  return b
+}}
+"#);
+        let members = [
+            "  ro_args 0 16 1 8\n  deref_args 0 16 1 8 2 0\n  noalias_args 0 1 2",
+            "  ro_args 1 8 0 4\n  deref_args 2 24 1 8 0 4\n  noalias_args 2 0",
+            "  ro_args 0 8\n  deref_args 0 8 2 8\n  noalias_args 1 2",
+        ];
+        let sorted = |v: &[(u32, u32)]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v
+        };
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut src: String = order.iter().map(|&k| body(&format!("f{k}"), members[k])).collect();
+            src.push_str("func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = call @f0(x, x, x)\n  b = call @f1(a, x, x)\n  c = call @f2(b, x, x)\n  return c\n}\n");
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            merge_direct_duplicates_pre_late(&mut m);
+            assert_eq!(m.defined_funcs().count(), 4, "members with different facts merged before the late passes");
+            merge_direct_duplicates(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let kept: Vec<_> = m.defined_funcs().filter(|(_, f)| f.name != "driver").map(|(_, f)| f).collect();
+            assert_eq!(kept.len(), 1, "{m}");
+            assert_eq!(sorted(&kept[0].ro_args), [(0, 4)], "{order:?}\n{m}");
+            // Zero bytes still says that the argument is never zero.
+            assert_eq!(sorted(&kept[0].deref_args), [(0, 4), (2, 0)], "{order:?}\n{m}");
+            assert_eq!(kept[0].noalias_args, [2], "{order:?}\n{m}");
+        }
+    }
+
+    /// `x != null && x == p`, with a first store to the result between the
+    /// two tests, for a `p` declared nonzero (`@by_ref`) and one that is not
+    /// (`@by_ptr`). The final merge shares one body. On wasm32,
+    /// `sret_promote` then removes the store and `cfg_simplify` runs again:
+    /// it must not drop the zero test, which `@by_ptr(0, 0)` needs.
+    #[test]
+    fn a_merged_body_keeps_the_zero_test_that_one_member_needs() {
+        let body = |name: &str, facts: &str| format!(r#"
+func @{name}(i32 sret, i32, i32) local noinline {{
+{facts}
+block0(out: i32, x: i32, p: i32):
+  brif x, block1, block2
+block1:
+  one = iconst.i32 1
+  store notrap aligned one, out
+  c = icmp eq x, p
+  brif c, block3, block2
+block2:
+  two = iconst.i32 2
+  store notrap aligned two, out
+  three = iconst.i32 3
+  store notrap aligned three, out+4
+  five = iconst.i32 5
+  store notrap aligned five, out+8
+  return
+block3:
+  zero = iconst.i32 0
+  store notrap aligned zero, out+4
+  store notrap aligned zero, out+8
+  return
+}}
+"#);
+        let by_ref = body("by_ref", "  ro_args 2 4\n  deref_args 0 12 2 4\n  noalias_args 0 2");
+        let by_ptr = body("by_ptr", "  deref_args 0 12\n  noalias_args 0");
+        let entry = |name: &str| format!(r#"
+func @call_{name}(i32, i32) -> i32 export {{
+  ss0 = slot 12 align 4
+block0(x: i32, p: i32):
+  out = stack_addr ss0
+  call @{name}(out, x, p)
+  tag = load.i32 notrap stack out
+  a = load.i32 notrap stack out+4
+  b = load.i32 notrap stack out+8
+  ten = iconst.i32 10
+  t = imul tag, ten
+  u = iadd t, a
+  v = imul u, ten
+  w = iadd v, b
+  return w
+}}
+"#);
+        for bodies in [[&by_ref, &by_ptr], [&by_ptr, &by_ref]] {
+            let src = format!("ptr32\n{}{}{}{}", bodies[0], bodies[1], entry("by_ref"), entry("by_ptr"));
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = forge_ir::parse::parse_module(&src).unwrap();
+                m.decls.whole_program = true;
+                crate::optimize_module(&mut m, level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let kept: Vec<_> = m.defined_funcs().filter(|(_, f)| f.name.starts_with("by_")).map(|(_, f)| f).collect();
+                assert_eq!(kept.len(), 1, "the two bodies no longer merge\n{m}");
+                assert_eq!(kept[0].sig.returns.len(), 3, "the result is no longer promoted\n{m}");
+                // (`@by_ref` is never called with a zero `p`.)
+                for (name, x, p, want) in [
+                    ("call_by_ptr", 0, 0, 235),
+                    ("call_by_ptr", 0, 64, 235),
+                    ("call_by_ptr", 64, 0, 235),
+                    ("call_by_ptr", 64, 64, 100),
+                    ("call_by_ref", 0, 64, 235),
+                    ("call_by_ref", 64, 64, 100),
+                ] {
+                    let got = Interpreter::new(&m).call(name, &[Val::i32(x), Val::i32(p)]).unwrap();
+                    assert_eq!(got, [Val::i32(want)], "{level:?}: {name}({x}, {p})\n{m}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4127,6 +4520,239 @@ block0(n: i64):
         forge_ir::verify::verify_module(&m).unwrap();
         // Every leaf and wrapper is distinct, so none may merge.
         assert_eq!(m.defined_funcs().count(), 2 * k);
+    }
+
+    /// The refinement [`refine_groups`] must agree with: every round visits
+    /// every group. Also returns how many rounds split a group.
+    fn refine_by_full_scans(
+        mut multi: Vec<SmallVec<[FuncId; 2]>>,
+        calls: &[Vec<usize>],
+        class: &mut [u32],
+        mut next_class: u32,
+    ) -> (Vec<SmallVec<[FuncId; 2]>>, usize) {
+        let mut rounds = 0;
+        loop {
+            let mut next_multi = Vec::new();
+            let mut reclass = Vec::new();
+            for grp in multi {
+                let mut sub: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
+                let mut index = FxHashMap::<Vec<u32>, usize>::default();
+                for &id in &grp {
+                    let classes = calls[id.index()].iter().map(|&c| class[c]).collect();
+                    let k = *index.entry(classes).or_insert(sub.len());
+                    if k == sub.len() {
+                        sub.push(SmallVec::new());
+                    }
+                    sub[k].push(id);
+                }
+                for (k, members) in sub.into_iter().enumerate() {
+                    if k > 0 {
+                        reclass.extend(members.iter().map(|&id| (id, next_class)));
+                        next_class += 1;
+                    }
+                    if members.len() > 1 {
+                        next_multi.push(members);
+                    }
+                }
+            }
+            multi = next_multi;
+            if reclass.is_empty() {
+                return (multi, rounds);
+            }
+            rounds += 1;
+            for (id, cid) in reclass {
+                class[id.index()] = cid;
+            }
+        }
+    }
+
+    /// Refine `groups` of functions, where function `i` calls `calls[i]`, and
+    /// check the groups left, their order and every class against
+    /// [`refine_by_full_scans`]. Returns the groups left and the rounds it took.
+    fn check_refinement(groups: &[Vec<usize>], calls: &[Vec<usize>]) -> (Vec<Vec<usize>>, usize) {
+        let mut class = vec![NOT_CAND; calls.len()];
+        let mut callees = CandidateCallees::default();
+        for (k, g) in groups.iter().enumerate() {
+            for &i in g {
+                class[i] = k as u32;
+                if g.len() > 1 {
+                    callees.extend(calls[i].iter().copied().map(FuncId::new));
+                }
+            }
+        }
+        let multi: Vec<SmallVec<[FuncId; 2]>> =
+            groups.iter().filter(|g| g.len() > 1).map(|g| g.iter().copied().map(FuncId::new).collect()).collect();
+        let mut full_class = class.clone();
+        let (full, rounds) = refine_by_full_scans(multi.clone(), calls, &mut full_class, groups.len() as u32);
+        let refined = refine_groups(multi, &callees, &mut class, groups.len() as u32);
+        assert_eq!(refined, full, "groups {groups:?} calls {calls:?}");
+        assert_eq!(class, full_class, "groups {groups:?} calls {calls:?}");
+        (refined.iter().map(|g| g.iter().map(|id| id.index()).collect()).collect(), rounds)
+    }
+
+    #[test]
+    fn refinement_of_call_chains_matches_full_scans() {
+        // Functions 0 and 1 are different leaves. Each level has three copies
+        // that call their own copy one level down. The first and the last
+        // chain end in the same leaf, so they stay duplicates, and the
+        // middle one leaves one level per round.
+        for depth in [1, 2, FULL_ROUNDS - 1, FULL_ROUNDS, FULL_ROUNDS + 1, 8, 64, 256, 1024] {
+            for callers_first in [false, true] {
+                let mut groups = vec![vec![0], vec![1]];
+                let mut calls = vec![vec![], vec![]];
+                for level in 0..depth {
+                    let i = 2 + 3 * level;
+                    groups.push(vec![i, i + 1, i + 2]);
+                    for (copy, leaf) in [0, 1, 0].into_iter().enumerate() {
+                        calls.push(vec![if level == 0 { leaf } else { i - 3 + copy }]);
+                    }
+                }
+                let mut expected: Vec<_> = (0..depth).map(|level| vec![2 + 3 * level, 4 + 3 * level]).collect();
+                if callers_first {
+                    groups.reverse();
+                    expected.reverse();
+                }
+                assert_eq!(check_refinement(&groups, &calls), (expected, depth));
+            }
+        }
+    }
+
+    #[test]
+    fn refinement_of_cycles_and_dense_graphs_matches_full_scans() {
+        let pairs = |n: usize| (0..n).map(|k| vec![2 * k, 2 * k + 1]).collect::<Vec<_>>();
+
+        // No call, and calls that all agree.
+        assert_eq!(check_refinement(&pairs(3), &vec![vec![]; 6]), (pairs(3), 0));
+        assert_eq!(check_refinement(&[], &[]), (vec![], 0));
+        assert_eq!(check_refinement(&pairs(2), &[vec![2, 2], vec![2, 2], vec![], vec![]]), (pairs(2), 0));
+        // The same callees in another order.
+        let swapped = [vec![], vec![], vec![0, 1], vec![1, 0]];
+        assert_eq!(check_refinement(&[vec![0], vec![1], vec![2, 3]], &swapped), (vec![], 1));
+        // Self-recursion, then two rings of mutual recursion.
+        assert_eq!(check_refinement(&pairs(1), &[vec![0], vec![1]]), (pairs(1), 0));
+        let ring = |n: usize| (0..2 * n).map(|i| vec![(i + 2) % (2 * n)]).collect::<Vec<_>>();
+        assert_eq!(check_refinement(&pairs(50), &ring(50)), (pairs(50), 0));
+        // One ring also calls another leaf at one place, which separates the
+        // two rings around the whole cycle.
+        let mut groups = pairs(50);
+        let mut calls = ring(50);
+        groups.extend([vec![100], vec![101]]);
+        calls.extend([vec![], vec![]]);
+        calls[0].push(100);
+        calls[1].push(101);
+        assert_eq!(check_refinement(&groups, &calls), (vec![], 50));
+
+        // One group whose first member leaves in every round, so that all the
+        // others change their class.
+        let calls: Vec<_> = (0..300usize).map(|i| vec![i.saturating_sub(1); 3]).collect();
+        assert_eq!(check_refinement(&[vec![0], (1..300).collect()], &calls), (vec![], 298));
+
+        // Every pair calls all the others, so each round that splits one pair
+        // affects the rest, and its own copy of the pair before it.
+        let n = 60;
+        let calls: Vec<_> = (0..2 * n)
+            .map(|i| {
+                let others = (2..2 * n).filter(|c| c / 2 != i / 2);
+                others.chain((i >= 2).then(|| i - 2)).collect()
+            })
+            .collect();
+        let mut groups = pairs(n);
+        groups.splice(0..1, [vec![0], vec![1]]);
+        assert_eq!(check_refinement(&groups, &calls), (vec![], n - 1));
+    }
+
+    #[test]
+    fn refinement_of_random_call_graphs_matches_full_scans() {
+        let mut most_rounds = 0;
+        let mut past_full_rounds = 0;
+        let mut with_duplicates = 0;
+        for seed in 0..2_000u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut below = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 32) as usize) % n
+            };
+            let mut groups;
+            let mut calls = Vec::new();
+            if seed % 2 == 0 {
+                // Members of random groups that call anything.
+                let n = 1 + below(120);
+                groups = vec![Vec::new(); 1 + below(n)];
+                let arity: Vec<usize> = groups.iter().map(|_| below(5)).collect();
+                for i in 0..n {
+                    let g = below(groups.len());
+                    groups[g].push(i);
+                    calls.push((0..arity[g]).map(|_| below(n)).collect::<Vec<_>>());
+                }
+                groups.retain(|g| !g.is_empty());
+            } else {
+                // Copies of one random graph, with a few calls that go to
+                // another copy or another function.
+                let copies = 2 + below(5);
+                let n = 1 + below(40);
+                groups = (0..n).map(|g| (g * copies..(g + 1) * copies).collect()).collect();
+                for g in 0..n {
+                    let callees: Vec<usize> = (0..1 + below(3)).map(|_| (g + n - 1 - below(n.min(3))) % n).collect();
+                    for copy in 0..copies {
+                        calls.push(
+                            callees
+                                .iter()
+                                .map(|c| if below(60) == 0 { below(n * copies) } else { c * copies + copy })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            let (left, rounds) = check_refinement(&groups, &calls);
+            most_rounds = most_rounds.max(rounds);
+            past_full_rounds += usize::from(rounds > FULL_ROUNDS);
+            with_duplicates += usize::from(!left.is_empty());
+        }
+        // The graphs have to reach the rounds that only visit some groups.
+        assert!(past_full_rounds > 500 && with_duplicates > 500 && most_rounds > 16);
+    }
+
+    #[test]
+    fn deep_call_chains_merge_only_with_their_duplicates() {
+        use std::fmt::Write;
+        for depth in [8, 64, 256, 1024] {
+            let mut src = String::new();
+            for (chain, c) in [("a", 11), ("b", 29), ("c", 11)] {
+                writeln!(
+                    src,
+                    "func @{chain}_0(i64) -> i64 local {{\nblock0(x: i64):\n  c = iconst.i64 {c}\n  y = imul x, c\n  return y\n}}"
+                ).unwrap();
+                for i in 1..=depth {
+                    writeln!(
+                        src,
+                        "func @{chain}_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  c = iconst.i64 {i}\n  y = iadd x, c\n  r = call @{chain}_{}(y)\n  return r\n}}",
+                        i - 1
+                    ).unwrap();
+                }
+            }
+            writeln!(
+                src,
+                "func @driver(i64) -> i64 export {{\nblock0(x: i64):\n  a = call @a_{depth}(x)\n  b = call @b_{depth}(x)\n  c = call @c_{depth}(x)\n  s = isub a, b\n  r = iadd s, c\n  return r\n}}"
+            ).unwrap();
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.whole_program = true;
+            merge_direct_duplicates(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+
+            let defined = |name: String| m.body(m.decls.func_by_name(&name).unwrap()).is_some();
+            for i in 0..=depth {
+                assert!(defined(format!("a_{i}")) && defined(format!("b_{i}")), "depth {depth} level {i}");
+                assert!(!defined(format!("c_{i}")), "depth {depth} level {i}");
+            }
+            // The interpreter's stack is not deep enough for the longer chains.
+            if depth <= 64 {
+                let sum = depth * (depth + 1) / 2;
+                let result = Interpreter::new(&m).call("driver", &[Val::i64(5)]).unwrap();
+                assert_eq!(result, [Val::i64((5 + sum) * (11 - 29 + 11))]);
+            }
+        }
     }
 
     #[test]
@@ -5273,6 +5899,8 @@ block0(x: i64):
                 let fb = m.bodies[b.index()].as_mut().unwrap();
                 fb.pgo_entry_count = Some(300);
                 fb.pgo_block_counts = vec![300, 50, 250];
+                fb.blocks[2].pgo_trust = PgoTrust::Guess;
+                m.bodies[a.index()].as_mut().unwrap().blocks[1].pgo_trust = PgoTrust::Rounded;
             }
             let before = [0, 5, 9].map(|x| eval(&m, x));
             if pre_late {
@@ -5286,6 +5914,8 @@ block0(x: i64):
             let rep = m.body(surviving[0]).unwrap();
             assert_eq!(rep.pgo_entry_count, Some(1000), "pre_late={pre_late}");
             assert_eq!(rep.pgo_block_counts, vec![1000, 650, 350], "pre_late={pre_late}");
+            let trust: Vec<_> = rep.blocks.iter().map(|b| b.pgo_trust).collect();
+            assert_eq!(trust, [PgoTrust::Exact, PgoTrust::Rounded, PgoTrust::Guess], "pre_late={pre_late}");
             assert_eq!([0, 5, 9].map(|x| eval(&m, x)), before);
         }
 
@@ -5380,6 +6010,7 @@ block0(x: i64):
             crate::compact::compact(fb);
             fb.pgo_entry_count = Some(400);
             fb.pgo_block_counts = vec![400, 120, 280];
+            fb.blocks[1].pgo_trust = PgoTrust::Guess;
             merge_direct_duplicates_pre_late(&mut m);
             forge_ir::verify::verify_module(&m).unwrap();
             let rep_id = [a, b].into_iter().find(|&id| m.body(id).is_some()).unwrap();
@@ -5389,6 +6020,9 @@ block0(x: i64):
                 assert_eq!(rep.pgo_block_counts, vec![400, 120, 280]);
             } else {
                 assert_eq!(rep.pgo_block_counts, vec![400, 280, 120]);
+            }
+            for (b, &count) in rep.blocks.iter().zip(&rep.pgo_block_counts) {
+                assert_eq!(b.pgo_trust == PgoTrust::Guess, count == 120);
             }
         }
     }
@@ -5916,5 +6550,180 @@ block0(x: i64):
         assert_eq!(cold_helpers, 1, "upgraded representative should still split via pgo_split:\n{m}");
         let c3 = crate::pgo::compute_c3_layout(&m);
         assert!(!c3.is_cold[f_cold_oz.index()]);
+    }
+
+    /// A function added in front moves every ID. The helpers that merging
+    /// makes keep their names, which caches see.
+    #[test]
+    fn merged_helper_names_do_not_depend_on_function_ids() {
+        let mut ops = String::new();
+        for i in 0..42 {
+            let _ = std::fmt::Write::write_fmt(&mut ops, format_args!("  v{} = iadd v{i}, k\n", i + 1));
+        }
+        let helpers = |pad: bool| {
+            let mut ir = String::new();
+            if pad {
+                ir.push_str("func @pad() export {\nblock0:\n  return\n}\n");
+            }
+            ir += &format!(
+                r#"
+data @vtable_param local rodata align 8 zero 16 reloc 0 @p_a reloc 8 @p_b
+decl @leaf_a(i64) -> i64 import
+decl @leaf_b(i64) -> i64 import
+func @p_a(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 11
+{ops}  return v42
+}}
+func @p_b(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 13
+{ops}  return v42
+}}
+func @s_a(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{ops}  r = call @leaf_a(v42)
+  return r
+}}
+func @s_b(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{ops}  r = call @leaf_b(v42)
+  return r
+}}
+func @driver(i64) -> i64 export {{
+block0(x: i64):
+  a = call @s_a(x)
+  b = call @s_b(a)
+  return b
+}}
+func @use_param() -> ptr export {{
+block0:
+  p = symbol_addr @vtable_param
+  return p
+}}
+"#
+            );
+            let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+            m.decls.whole_program = true;
+            run_sized(&mut m, 0);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let mut names: Vec<(String, u32)> = m
+                .defined_funcs()
+                .map(|(id, _)| (m.decls.func(id).name.clone(), id.0))
+                .filter(|(name, _)| name.starts_with("forge."))
+                .collect();
+            names.sort();
+            names
+        };
+        let (before, after) = (helpers(false), helpers(true));
+        assert!(before.iter().any(|(n, _)| n.starts_with("forge.param.")), "{before:?}");
+        assert!(before.iter().any(|(n, _)| n.starts_with("forge.shared.")), "{before:?}");
+        let names = |h: &[(String, u32)]| h.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&before), names(&after));
+        assert_ne!(before, after, "the IDs move");
+    }
+
+    #[test]
+    fn merged_helpers_and_thunks_preserve_opt_size_and_opt_cap() {
+        // 1. Parameterized merge with escaping vtable entries under size_level = 0
+        //    (mixed-profile Default policy): both `forge.param.*` and member thunks
+        //    keep `opt_cap = 2` and `opt_size = MinSize`.
+        let mut param_ops = String::new();
+        for i in 0..20 {
+            let _ = std::fmt::Write::write_fmt(&mut param_ops, format_args!("  v{} = iadd v{i}, c\n", i + 1));
+        }
+        let mut m_param = forge_ir::parse::parse_module(&format!(
+            r#"
+data @vtable_param local rodata align 8 zero 16 reloc 0 @p_a reloc 8 @p_b
+func @p_a(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  c = iconst.i64 11
+{param_ops}  return v20
+}}
+func @p_b(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  c = iconst.i64 13
+{param_ops}  return v20
+}}
+func @use_param() -> ptr export {{
+block0:
+  p = symbol_addr @vtable_param
+  return p
+}}
+"#
+        ))
+        .unwrap();
+        m_param.decls.whole_program = true;
+        run_sized(&mut m_param, 0);
+        forge_ir::verify::verify_module(&m_param).unwrap();
+        let param_helper = m_param
+            .defined_funcs()
+            .find(|(id, _)| m_param.decls.func(*id).name.starts_with("forge.param."))
+            .map(|(_, f)| (f.opt_cap, f.opt_size))
+            .expect("expected parameterized merge helper");
+        assert_eq!(param_helper, (2, OptSize::MinSize));
+        for name in ["p_a", "p_b"] {
+            let f = m_param.body(m_param.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!((f.opt_cap, f.opt_size), (2, OptSize::MinSize), "param thunk {name} lost opt_size/opt_cap");
+        }
+
+        // 2. Shared-callee merge under size_level = 0 (mixed-profile Default policy):
+        //    both `forge.shared.*` and member thunks keep `opt_cap = 2` and `opt_size = MinSize`.
+        let mut shared_ops = String::new();
+        for i in 0..42 {
+            let _ = std::fmt::Write::write_fmt(&mut shared_ops, format_args!("  v{} = iadd v{i}, k\n", i + 1));
+        }
+        let mut m_shared = forge_ir::parse::parse_module(&format!(
+            r#"
+decl @leaf_a(i64) -> i64 import
+decl @leaf_b(i64) -> i64 import
+func @s_a(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{shared_ops}  r = call @leaf_a(v42)
+  return r
+}}
+func @s_b(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{shared_ops}  r = call @leaf_b(v42)
+  return r
+}}
+func @driver(i64) -> i64 export {{
+block0(x: i64):
+  a = call @s_a(x)
+  b = call @s_b(a)
+  return b
+}}
+"#
+        ))
+        .unwrap();
+        m_shared.decls.whole_program = true;
+        run_sized(&mut m_shared, 0);
+        forge_ir::verify::verify_module(&m_shared).unwrap();
+        let shared_helper = m_shared
+            .defined_funcs()
+            .find(|(id, _)| m_shared.decls.func(*id).name.starts_with("forge.shared."))
+            .map(|(_, f)| (f.opt_cap, f.opt_size))
+            .expect("expected shared-callee merge helper");
+        assert_eq!(shared_helper, (2, OptSize::MinSize));
+        for name in ["s_a", "s_b"] {
+            let f = m_shared.body(m_shared.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!((f.opt_cap, f.opt_size), (2, OptSize::MinSize), "shared thunk {name} lost opt_size/opt_cap");
+        }
     }
 }

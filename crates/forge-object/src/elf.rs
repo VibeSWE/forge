@@ -11,6 +11,9 @@
 //!   `object` crate leaves relocation sections out of groups, which GNU ld
 //!   rejects): the linker binds every reference to one copy and garbage
 //!   collection drops the sections of the others.
+//! * The constants x86-64 code reads are in `.rodata.cst4` to
+//!   `.rodata.cst64`, mergeable by the linker, or in `.rodata.<name>` (see
+//!   `constants.rs`).
 //! * Symbols carry no prefix. `Import` declarations only become undefined
 //!   symbols when a relocation refers to them (`symbols.rs`).
 //! * Unwind information is `.eh_frame` (see [`eh_frame`]). Functions with
@@ -80,6 +83,7 @@ fn build<'a>(
         _ => return Err(ObjectError(format!("ELF for {:?} is not supported yet", triple.arch))),
     };
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let min_func_align = crate::min_func_align(arch);
     let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     // `SHF_GNU_RETAIN` (set on a `#[used]` static below) is a GNU extension:
@@ -96,10 +100,16 @@ fn build<'a>(
     // keeping each representative at the max alignment of its class and hot
     // whenever any member is hot (so cold copies share the already-hot body
     // instead of duplicating machine code and `.eh_frame` FDEs).
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[], &[]);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, opts.keep_functions, &[], &[]);
     let (rep_func_align, rep_cold) = func_rep_props(funcs, &fcanon);
     let rep_data_align = data_rep_align(decls, &dcanon);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
+    // The linker keeps the local symbols of each object together, after its
+    // `STT_FILE` symbol. When several objects have a local `f` (one copy per
+    // codegen unit), BOLT needs it to find which one `f.cold.N` is from.
+    if local_names.has_split() {
+        all_syms.insert(obj.add_file_symbol(b"forge".to_vec()));
+    }
     // The suffix of a per-symbol section name (`.text.<name>`); empty names
     // the section after its kind alone (`.text`).
     // Without function sections every symbol of a kind shares one section,
@@ -129,7 +139,7 @@ fn build<'a>(
             // address, as the linker's ICF does; otherwise the
             // representative's symbol is private too and can be reused.
             if decls.func(funcs[rep].0).linkage == Linkage::Export {
-                let raw_name = crate::parse_symbol_name(&d.name).0;
+                let raw_name = crate::parse_symbol_name(local_names.name(*id, d)).0;
                 let sym = obj.add_symbol(Symbol {
                     name: raw_name.as_bytes().to_vec(),
                     value: 0,
@@ -154,7 +164,7 @@ fn build<'a>(
             continue;
         }
         let (scope, weak) = scope_of(d.linkage);
-        let raw_name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0;
+        let raw_name = crate::parse_symbol_name(local_names.name(*id, d)).0;
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
             value: 0,
@@ -174,7 +184,7 @@ fn build<'a>(
             func_off.push(func_off[rep]);
             continue;
         }
-        let align = rep_func_align[k].max(if x86 { 1 } else { 4 }) as u64;
+        let align = u64::from(rep_func_align[k].max(min_func_align));
         let (sec, off) = if split {
             let sec = if rep_cold[k] {
                 let mut name = b".text.unlikely.".to_vec();
@@ -496,6 +506,62 @@ fn build<'a>(
         }
     }
 
+    // The constants of the code. A relocation to a mergeable section must
+    // name a symbol in it: a linker finds the merged entry from the symbol's
+    // value, and from the addend, which here includes the -4 of the
+    // displacement, for a section symbol. Linkers leave `.L` symbols of
+    // mergeable sections out of the linked symbol table.
+    let constants = crate::constants::collect(funcs, &fcanon);
+    let mut merge_sec: [Option<SectionId>; 7] = [None; 7];
+    merge_sec[2..6].copy_from_slice(&rodata_cst);
+    let mut constant_at: Vec<(SymbolId, i64)> = Vec::with_capacity(constants.entries.len());
+    for (n, c) in constants.entries.iter().enumerate() {
+        let at = if let Some(size) = c.literal_size() {
+            let sec = *merge_sec[size.trailing_zeros() as usize].get_or_insert_with(|| {
+                let sec = obj.add_section(Vec::new(), format!(".rodata.cst{size}").into_bytes(), SectionKind::ReadOnlyData);
+                // `set_merge_entsize` adds the entry size.
+                obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_MERGE) };
+                sec
+            });
+            let value = obj.append_section_data(sec, c.bytes, size);
+            let sym = obj.add_symbol(Symbol {
+                name: format!(".LCPI{n}").into_bytes(),
+                value,
+                size: 0,
+                kind: SymbolKind::Label,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(sec),
+                flags: SymbolFlags::None,
+            });
+            (sym, 0)
+        } else {
+            let sec = if split {
+                let owner = &decls.func(funcs[c.owner].0).name;
+                obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(owner).0.as_bytes()))
+            } else {
+                obj.section_id(StandardSection::ReadOnlyData)
+            };
+            let off = obj.append_section_data(sec, c.bytes, u64::from(c.align));
+            (obj.section_symbol(sec), off as i64)
+        };
+        all_syms.insert(at.0);
+        constant_at.push(at);
+    }
+    for &(k, at, n, trail) in &constants.refs {
+        let (symbol, off) = constant_at[n];
+        obj.add_relocation(
+            func_sec[k],
+            Relocation {
+                offset: func_off[k] + u64::from(at),
+                symbol,
+                addend: off - 4 - i64::from(trail),
+                flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 },
+            },
+        )
+        .map_err(|e| ObjectError(e.to_string()))?;
+    }
+
     // Symbols whose address is observed by non-call code relocations or
     // data relocations (for `.llvm_addrsig`, consumed by `lld --icf=safe`).
     let mut addrsig_syms: rustc_hash::FxHashSet<SymbolId> = Default::default();
@@ -636,6 +702,7 @@ fn build<'a>(
                         addend: off,
                         size,
                         func: f,
+                        linkage_name: local_names.renamed(f.func).unwrap_or(&f.linkage_name),
                         rows: &funcs[k].1.lines,
                         frame_base: funcs[k].1.debug_frame_base,
                         slots: &funcs[k].1.debug_slots,
@@ -660,6 +727,7 @@ fn build<'a>(
                         addend: 0,
                         size: funcs[k].1.code.len() as u64,
                         func: f,
+                        linkage_name: local_names.renamed(f.func).unwrap_or(&f.linkage_name),
                         rows: &funcs[k].1.lines,
                         frame_base: funcs[k].1.debug_frame_base,
                         slots: &funcs[k].1.debug_slots,
@@ -910,7 +978,7 @@ impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
         }
         let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
         let mut shdrs = self.shdrs;
-        patch_merge_cst_entsize(&mut shdrs, shnum);
+        set_merge_entsize(&mut shdrs);
         let hdr = addrsig_idx * SHDR_SIZE;
         if self.payload.is_empty() {
             shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
@@ -1014,23 +1082,14 @@ impl<W: std::io::Write> WritableBuffer for ElfAddrsigStream<'_, W> {
     }
 }
 
-/// Patches `sh_entsize = sh_addralign` on `.rodata.cst{4,8,16,32}`
-/// (`SHT_PROGBITS`, `SHF_ALLOC | SHF_MERGE`, `sh_entsize == 0`) because
-/// `object::write` 0.37 writes `sh_entsize = 0` for `SectionKind::ReadOnlyData`.
-fn patch_merge_cst_entsize(shdrs: &mut [u8], shnum: usize) {
-    const SHDR_SIZE: usize = 64;
-    for idx in 0..shnum {
-        let hdr = idx * SHDR_SIZE;
-        let sh_type = u32::from_le_bytes(shdrs[hdr + 4..hdr + 8].try_into().unwrap());
-        let sh_flags = u64::from_le_bytes(shdrs[hdr + 8..hdr + 16].try_into().unwrap());
-        let sh_addralign = u64::from_le_bytes(shdrs[hdr + 48..hdr + 56].try_into().unwrap());
-        let sh_entsize = u64::from_le_bytes(shdrs[hdr + 56..hdr + 64].try_into().unwrap());
-        if sh_type == elf::SHT_PROGBITS
-            && sh_flags == u64::from(elf::SHF_ALLOC | elf::SHF_MERGE)
-            && sh_entsize == 0
-            && matches!(sh_addralign, 4 | 8 | 16 | 32)
-        {
-            shdrs[hdr + 56..hdr + 64].copy_from_slice(&sh_addralign.to_le_bytes());
+/// Sets the entry size of the `SHF_MERGE` sections in the ELF64 section
+/// header table `shdrs`, which `object::write` leaves at 0 (it has no field
+/// for it): the writer gives each one its entry size as alignment.
+fn set_merge_entsize(shdrs: &mut [u8]) {
+    for hdr in shdrs.as_chunks_mut::<64>().0 {
+        let sh_flags = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if sh_flags & u64::from(elf::SHF_MERGE) != 0 && hdr[56..64] == [0; 8] {
+            hdr.copy_within(48..56, 56);
         }
     }
 }
@@ -1080,6 +1139,7 @@ fn populate_addrsig(
         return Err(ObjectError("ELF64 section header table out of bounds".into()));
     }
 
+    set_merge_entsize(&mut bytes[e_shoff..shdrs_end]);
     let mut symtab_idx: Option<usize> = None;
     let mut addrsig_idx: Option<usize> = None;
     for idx in 0..shnum {
@@ -1093,7 +1153,7 @@ fn populate_addrsig(
     let symtab_idx = symtab_idx.ok_or_else(|| ObjectError("missing ELF64 .symtab section".into()))?;
     let addrsig_idx = addrsig_idx.ok_or_else(|| ObjectError("missing ELF64 .llvm_addrsig section".into()))?;
     let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
-    patch_merge_cst_entsize(&mut bytes[e_shoff..shdrs_end], shnum);
+    set_merge_entsize(&mut bytes[e_shoff..shdrs_end]);
 
     let mut payload = Vec::new();
     if !wanted.is_empty() {
@@ -4590,5 +4650,116 @@ block0:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x86_64_function_align_floor_is_1_and_aarch64_stays_4() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        // x86-64 per-function sections: align 1, 4, 8, 16 and cold align 1.
+        let mut m = forge_ir::Module::default();
+        let f1 = m.declare_func("f_align1", Default::default(), Linkage::Export);
+        let f1_dup = m.declare_func("f_align1_dup", Default::default(), Linkage::Export);
+        let f1_cold = m.declare_func("f_cold1", Default::default(), Linkage::Export);
+        let f4 = m.declare_func("f_align4", Default::default(), Linkage::Export);
+        let f8 = m.declare_func("f_align8", Default::default(), Linkage::Export);
+        let f16 = m.declare_func("f_align16", Default::default(), Linkage::Export);
+        let f16_same_code = m.declare_func("f_align16_same", Default::default(), Linkage::Export);
+        let funcs = vec![
+            (f1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (f1_dup, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (f1_cold, CompiledFunction { code: vec![0x0F, 0x0B], align: 1, cold: true, ..Default::default() }),
+            (f4, CompiledFunction { code: vec![0xC3], align: 4, ..Default::default() }),
+            (f8, CompiledFunction { code: vec![0x90, 0xC3], align: 8, ..Default::default() }),
+            (f16, CompiledFunction { code: vec![0x55, 0x5D, 0xC3], align: 16, ..Default::default() }),
+            // Identical code to f16, but looser alignment: folding keeps the stricter one.
+            (f16_same_code, CompiledFunction { code: vec![0x55, 0x5D, 0xC3], align: 4, ..Default::default() }),
+        ];
+        let x86_triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(
+            &x86_triple,
+            &m.decls,
+            &funcs,
+            &ObjectOptions { unwind_info: true, fold_identical: true, function_sections: true, ..Default::default() },
+        )
+        .unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.section_by_name(".text.f_align1").unwrap().align(), 1);
+        assert_eq!(obj.section_by_name(".text.unlikely.f_cold1").unwrap().align(), 1);
+        assert_eq!(obj.section_by_name(".text.f_align4").unwrap().align(), 4);
+        assert_eq!(obj.section_by_name(".text.f_align8").unwrap().align(), 8);
+        assert_eq!(obj.section_by_name(".text.f_align16").unwrap().align(), 16);
+        // f_align1_dup folded into .text.f_align1, f_align16_same into .text.f_align16.
+        assert!(obj.section_by_name(".text.f_align16_same").is_none());
+        assert!(obj.section_by_name(".text.f_align1_dup").is_none());
+        let s1 = obj.symbol_by_name("f_align1").unwrap();
+        let s1_dup = obj.symbol_by_name("f_align1_dup").unwrap();
+        let s16_same = obj.symbol_by_name("f_align16_same").unwrap();
+        assert_eq!(s1.section_index(), s1_dup.section_index());
+        assert_ne!(s1.section_index(), s16_same.section_index());
+        assert_eq!(obj.symbol_by_name("f_align16").unwrap().section_index(), s16_same.section_index());
+
+        // x86-64 shared .text (function_sections = false): odd-length align-1 functions pack tightly.
+        let mut ms = forge_ir::Module::default();
+        let sa = ms.declare_func("sa", Default::default(), Linkage::Export);
+        let sb = ms.declare_func("sb", Default::default(), Linkage::Export);
+        let sc = ms.declare_func("sc", Default::default(), Linkage::Export);
+        let shared_only1 = vec![
+            (sa, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (sb, CompiledFunction { code: vec![0x50, 0x58, 0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+        ];
+        let bytes_s1 = write(
+            &x86_triple,
+            &ms.decls,
+            &shared_only1,
+            &ObjectOptions { unwind_info: false, fold_identical: false, function_sections: false, ..Default::default() },
+        )
+        .unwrap();
+        let obj_s1 = object::File::parse(&*bytes_s1).unwrap();
+        let text_s1 = obj_s1.section_by_name(".text").unwrap();
+        assert_eq!(text_s1.align(), 1);
+        assert_eq!(text_s1.data().unwrap().len(), 8);
+        assert_eq!(obj_s1.symbol_by_name("sa").unwrap().address(), 0);
+        assert_eq!(obj_s1.symbol_by_name("sb").unwrap().address(), 3);
+
+        // Adding an align-16 function pads from 8 to 16 with int3 and raises .text sh_addralign to 16.
+        let mut shared_mixed = shared_only1;
+        shared_mixed.push((sc, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }));
+        let bytes_sm = write(
+            &x86_triple,
+            &ms.decls,
+            &shared_mixed,
+            &ObjectOptions { unwind_info: false, fold_identical: false, function_sections: false, ..Default::default() },
+        )
+        .unwrap();
+        let obj_sm = object::File::parse(&*bytes_sm).unwrap();
+        let text_sm = obj_sm.section_by_name(".text").unwrap();
+        assert_eq!(text_sm.align(), 16);
+        assert_eq!(obj_sm.symbol_by_name("sc").unwrap().address(), 16);
+        assert!(text_sm.data().unwrap()[8..16].iter().all(|&b| b == 0xCC));
+
+        // AArch64: align 0 and align 1 are still clamped to 4 bytes.
+        let mut ma = forge_ir::Module::default();
+        let a0 = ma.declare_func("a_align0", Default::default(), Linkage::Export);
+        let a1 = ma.declare_func("a_align1", Default::default(), Linkage::Export);
+        let a1_cold = ma.declare_func("a_cold1", Default::default(), Linkage::Export);
+        let ret_arm = 0xD65F_03C0u32.to_le_bytes().to_vec();
+        let arm_funcs = vec![
+            (a0, CompiledFunction { code: ret_arm.clone(), align: 0, ..Default::default() }),
+            (a1, CompiledFunction { code: ret_arm.clone(), align: 1, ..Default::default() }),
+            (a1_cold, CompiledFunction { code: ret_arm, align: 1, cold: true, ..Default::default() }),
+        ];
+        let arm_triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let arm_bytes = write(
+            &arm_triple,
+            &ma.decls,
+            &arm_funcs,
+            &ObjectOptions { unwind_info: false, fold_identical: false, function_sections: true, ..Default::default() },
+        )
+        .unwrap();
+        let arm_obj = object::File::parse(&*arm_bytes).unwrap();
+        assert_eq!(arm_obj.section_by_name(".text.a_align0").unwrap().align(), 4);
+        assert_eq!(arm_obj.section_by_name(".text.a_align1").unwrap().align(), 4);
+        assert_eq!(arm_obj.section_by_name(".text.unlikely.a_cold1").unwrap().align(), 4);
     }
 }

@@ -166,6 +166,9 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.commute_float_nans {
         writeln!(out, "commute_float_nans")?;
     }
+    if d.unordered_float_zeros {
+        writeln!(out, "unordered_float_zeros")?;
+    }
     if d.whole_program {
         writeln!(out, "whole_program")?;
     }
@@ -369,6 +372,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         out.push(':');
         if f.blocks[b.index()].cold {
             out.push_str(" cold");
+        }
+        if f.blocks[b.index()].aside {
+            out.push_str(" aside");
         }
         out.push('\n');
         for &inst in f.block_insts(b) {

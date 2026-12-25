@@ -10,7 +10,7 @@ use forge_ir::{
 };
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::AllocId;
@@ -24,7 +24,7 @@ use rustc_middle::ty::layout::{
 #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
-use rustc_span::{BytePos, SourceFile, Span, Spanned};
+use rustc_span::{BytePos, SourceFile, Span, Spanned, Symbol};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
@@ -36,6 +36,43 @@ use crate::place::{CPlace, CValue, Pointer, PointerBase, bug};
 pub(crate) enum TodoItem {
     Alloc(AllocId),
     Static(rustc_hir::def_id::DefId),
+}
+
+/// `__rust_alloc` and friends. An allocator must not unwind (`GlobalAlloc`):
+/// `alloc` declares them `#[rustc_nounwind]`, but the definitions that
+/// `#[global_allocator]` generates do not carry that attribute.
+const ALLOCATOR_FLAGS: CodegenFnAttrFlags = CodegenFnAttrFlags::ALLOCATOR
+    .union(CodegenFnAttrFlags::DEALLOCATOR)
+    .union(CodegenFnAttrFlags::REALLOCATOR)
+    .union(CodegenFnAttrFlags::ALLOCATOR_ZEROED);
+
+/// On Forge targets the features visible to asm are the session baseline
+/// plus the function attributes. Read them directly: after a backend upgrade
+/// changes CPU defaults, rustc can still mark the old asm_target_features
+/// query green and reject its recomputed fingerprint (#1650).
+pub(crate) fn target_features<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: Option<rustc_hir::def_id::DefId>,
+) -> impl Iterator<Item = &'tcx str> {
+    let local = def_id.into_iter().flat_map(move |did| {
+        tcx.codegen_fn_attrs(did).target_features.iter().map(|feature| feature.name.as_str())
+    });
+    tcx.sess.internal_target_features.iter().map(Symbol::as_str).chain(local)
+}
+
+/// IR declarations carry features beyond the baseline and the session x86
+/// features that the x86 backend needs even on unannotated functions.
+fn declaration_target_features(
+    baseline: &FxIndexSet<Symbol>,
+    features: impl Iterator<Item = Symbol>,
+    session_x86: Option<&forge_ir::TargetFeatures>,
+) -> Option<Box<forge_ir::TargetFeatures>> {
+    let list = features
+        .filter(|f| !baseline.contains(f))
+        .map(|f| f.as_str().to_string())
+        .chain(session_x86.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
+        .collect();
+    forge_ir::TargetFeatures::new(list)
 }
 
 /// Per-CGU state: the Forge module being built plus caches.
@@ -68,9 +105,9 @@ pub(crate) struct ModuleCx<'tcx> {
     cold_return_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
     /// Whether each crate whose code this CGU compiles is `#![no_builtins]`.
     no_builtins_crates: FxHashMap<rustc_hir::def_id::CrateNum, bool>,
-    /// Session-wide x86 AVX-family features (`-Ctarget-feature=+avx/+avx2/+fma`),
-    /// if any, so `forge-x86_64` sees AVX/FMA even on functions without `#[target_feature]`.
-    sess_x86_avx_feats: Option<Box<forge_ir::TargetFeatures>>,
+    /// Session-wide x86 features used by instruction selection, so the backend
+    /// sees them even on functions without `#[target_feature]`.
+    sess_x86_codegen_feats: Option<Box<forge_ir::TargetFeatures>>,
     /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
     pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
@@ -162,6 +199,7 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.no_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
             || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins);
         module.decls.commute_float_nans = true;
+        module.decls.unordered_float_zeros = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
         if !crate::env_flag("FORGE_NO_DEBUGINFO") {
             let level = match tcx.sess.opts.debuginfo {
                 rustc_session::config::DebugInfo::None => None,
@@ -182,19 +220,22 @@ impl<'tcx> ModuleCx<'tcx> {
                 }));
             }
         }
-        let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
-            let list: Vec<String> = tcx
-                .asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id())
+        let sess_x86_codegen_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+            let mut list: Vec<String> = tcx.sess.internal_target_features
                 .iter()
                 .map(|f| f.as_str())
                 .filter(|f| {
                     matches!(
                         *f,
-                        "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma" | "bmi1" | "bmi2" | "lzcnt" | "movbe"
+                        "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
+                        | "avx512vpopcntdq" | "avx512bf16" | "movbe"
                     )
                 })
                 .map(str::to_string)
                 .collect();
+            if crate::simd::x86_cd_cli(tcx.sess) {
+                list.push("avx512cd".to_string());
+            }
             forge_ir::TargetFeatures::new(list)
         } else {
             None
@@ -224,7 +265,7 @@ impl<'tcx> ModuleCx<'tcx> {
             target_feature_defs: FxHashMap::default(),
             cold_return_defs: FxHashMap::default(),
             no_builtins_crates: FxHashMap::default(),
-            sess_x86_avx_feats,
+            sess_x86_codegen_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
@@ -316,28 +357,22 @@ impl<'tcx> ModuleCx<'tcx> {
         let name = crate::instance_symbol_name(tcx, instance);
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
+        let declared = self.module.decls.funcs.len();
         let id = self.module.declare_func(name, sig, linkage);
         let has_explicit_target_features = !attrs.target_features.is_empty();
         let target_features = if has_explicit_target_features {
-            let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
-            let sess_avx = self.sess_x86_avx_feats.as_deref();
             self.target_feature_defs
                 .entry(instance.def_id())
                 .or_insert_with(|| {
-                    let list: Vec<String> = tcx
-                        .asm_target_features(instance.def_id())
-                        .iter()
-                        .copied()
-                        .chain(attrs.target_features.iter().map(|f| f.name))
-                        .filter(|f| !sess_feats.contains(f))
-                        .map(|f| f.as_str().to_string())
-                        .chain(sess_avx.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
-                        .collect();
-                    forge_ir::TargetFeatures::new(list)
+                    declaration_target_features(
+                        &tcx.sess.internal_target_features,
+                        attrs.target_features.iter().map(|f| f.name),
+                        self.sess_x86_codegen_feats.as_deref(),
+                    )
                 })
                 .clone()
         } else {
-            self.sess_x86_avx_feats.clone()
+            self.sess_x86_codegen_feats.clone()
         };
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
@@ -371,6 +406,14 @@ impl<'tcx> ModuleCx<'tcx> {
             is_cold = mir_returns_through_cold_def(tcx, &mut self.cold_return_defs, def_id, 0);
         }
         let decl = &mut self.module.decls.funcs[id.index()];
+        // The unit may declare a symbol twice, say `extern "C"` and
+        // `extern "C-unwind"`, or with and without `-> !`. As when modules
+        // are merged (`try_merge_modules`), a strong definition settles what
+        // holds for every call; else all the declarations must agree.
+        let (first, defines, defined) = (id.index() >= declared, linkage.is_strong_definition(), decl.linkage.is_strong_definition());
+        let agreed = |before: bool, now: bool| {
+            if first || defines { now } else { before && (now || defined) }
+        };
         decl.cold = is_cold;
         decl.drop_glue = matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)));
         if let Some(align) = attrs.alignment {
@@ -385,9 +428,12 @@ impl<'tcx> ModuleCx<'tcx> {
             // landing pads: `noreturn` (nothing of the caller runs after
             // the call) does not hold.
             decl.cold |= fn_abi.ret.layout.is_uninhabited();
-            decl.nounwind = !fn_abi.can_unwind || std_leaf_never_unwinds(tcx, instance);
+            let nounwind = !fn_abi.can_unwind
+                || attrs.flags.intersects(ALLOCATOR_FLAGS)
+                || std_leaf_never_unwinds(tcx, instance);
+            decl.nounwind = agreed(decl.nounwind, nounwind);
         } else {
-            decl.noreturn = fn_abi.ret.layout.is_uninhabited();
+            decl.noreturn = agreed(decl.noreturn, fn_abi.ret.layout.is_uninhabited());
         }
         self.instances.insert(instance, id);
         id
@@ -441,6 +487,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub caller_location: Option<CValue<'tcx>>,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
+    /// Last explicit MIR assume in the current MIR block, normalized to
+    /// an SSA value being nonzero (or zero). Never carries across blocks.
+    assumed_condition: Option<(Value, bool)>,
     /// Where a call of the terminator being translated unwinds to.
     pub unwind_dest: Option<Block>,
     /// Landing pad per MIR cleanup block.
@@ -597,6 +646,10 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
 }
 
 impl<'tcx> FunctionCx<'_, '_, 'tcx> {
+    pub(crate) fn target_features(&self) -> impl Iterator<Item = &'tcx str> {
+        target_features(self.tcx, Some(self.instance.def_id()))
+    }
+
     #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
         self.mcx.layout_of(ty)
@@ -1174,7 +1227,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             None => *mcx
                 .fp16_defs
                 .entry(instance.def_id())
-                .or_insert_with(|| tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16")),
+                .or_insert_with(|| target_features(tcx, Some(instance.def_id())).any(|f| f == "fp16")),
         };
         func.aarch64_fp16 = Some(fp16);
     }
@@ -1210,6 +1263,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             local_map: IndexVec::with_capacity(mir.local_decls.len()),
             caller_location: None,
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            assumed_condition: None,
             unwind_dest: None,
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
@@ -1285,6 +1339,29 @@ fn mark_pointer_params<'tcx>(
     crate::abi::for_each_ro_slice(tcx, fn_abi, num_params, |ptr_idx, len_idx, elem_bytes| {
         func.ro_slices.push((ptr_idx, len_idx, elem_bytes));
     });
+    // An argument that the prelude marks `nonnull` (`NonZero*`, `Box`, ..) is
+    // nonzero for the whole call. Record it now: once passes have moved such
+    // markers above guards, their place proves nothing. (Only as far as every
+    // call gets: a marker below something that may not return is no promise.)
+    use forge_ir::{InstData, ValueDef};
+    let nonzero: smallvec::SmallVec<[u32; 4]> = func
+        .block_insts(entry)
+        .iter()
+        .map(|&i| func.inst(i))
+        .take_while(|d| d.is_removable_if_unused() || matches!(d, InstData::Store { flags, .. } if !flags.contains(MemFlags::VOLATILE)))
+        .filter_map(|d| match *d {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => match func.value_def(arg) {
+                ValueDef::Param(b, idx) if b == entry => Some(u32::from(idx)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for idx in nonzero {
+        if !func.deref_args.iter().any(|&(k, _)| k == idx) {
+            func.deref_args.push((idx, 0));
+        }
+    }
 }
 
 /// Returns true when `def_id`'s optimized MIR is small (`<= 32` blocks) and
@@ -1649,6 +1726,48 @@ fn assumes_false<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) ->
     }
 }
 
+/// True only for integer SSA expressions known to represent 0 or 1.
+fn is_boolean_ssa(f: &forge_ir::Function, value: Value, budget: u8) -> bool {
+    use forge_ir::InstData;
+    if budget == 0 { return false; }
+    match f.value_inst_data(value) {
+        Some(InstData::Icmp { .. } | InstData::Fcmp { .. }) => true,
+        Some(InstData::Iconst { imm: 0 | 1, .. }) => true,
+        Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => is_boolean_ssa(f, *arg, budget - 1),
+        _ => false,
+    }
+}
+
+/// A boolean test expressed in terms of whether an SSA value is nonzero.
+/// Strip only predicates with equivalent truth, never arbitrary equality
+/// against 1: that is equivalent to a nonzero test only for a boolean.
+fn condition_truth(f: &forge_ir::Function, mut value: Value, mut nonzero: bool) -> (Value, bool) {
+    use forge_ir::InstData;
+    for _ in 0..8 {
+        value = f.resolve(value);
+        match f.value_inst_data(value) {
+            Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => value = *arg,
+            Some(InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a,b] }) => {
+                let (inner, constant) = if let Some(k) = f.iconst_value(*b) {
+                    (*a, k)
+                } else if let Some(k) = f.iconst_value(*a) {
+                    (*b, k)
+                } else { break; };
+                if constant == 0 {
+                    nonzero ^= *cc == IntCC::Eq;
+                } else if constant == 1 && is_boolean_ssa(f, inner, 8) {
+                    nonzero ^= *cc == IntCC::Ne;
+                } else {
+                    break;
+                }
+                value = inner;
+            }
+            _ => break,
+        }
+    }
+    (f.resolve(value), nonzero)
+}
+
 fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
     // Entry block params = function params.
     for i in 0..fx.bcx.func.sig.params.len() {
@@ -1678,6 +1797,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
     let predecessors = fx.mir.basic_blocks.predecessors();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
+        fx.assumed_condition = None;
         let block = fx.get_block(bb);
         fx.bcx.switch_to_block(block);
         // Lowering an incoming MIR edge can introduce intermediate Forge
@@ -1943,6 +2063,22 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             let discr = codegen_operand(fx, discr);
             let switch_ty = discr.layout().ty;
             let discr = discr.load_scalar(fx);
+            // Rust's NonZero::new_unchecked emits assume(discriminant ==
+            // Some) followed by a second discriminant switch. Since both
+            // refer to the same SSA value in this block, the switch already
+            // has a known result. Do not add a runtime assertion.
+            if let Some((assumed, assumed_nonzero)) = fx.assumed_condition
+                && (switch_ty == fx.tcx.types.bool || is_boolean_ssa(fx.bcx.func, discr, 8))
+            {
+                let (source, nonzero) = condition_truth(fx.bcx.func, discr, true);
+                if source == assumed {
+                    let known = u128::from(nonzero == assumed_nonzero);
+                    let target = targets.iter().find_map(|(v, b)| (v == known).then_some(b)).unwrap_or(targets.otherwise());
+                    let target = fx.get_block(target);
+                    fx.bcx.jump(target, &[]);
+                    return;
+                }
+            }
             let otherwise = fx.get_block(targets.otherwise());
             let n = targets.iter().count();
             if n == 1 {
@@ -2078,7 +2214,17 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
         | StatementKind::AscribeUserType(..)
         | StatementKind::Coverage(..) => {}
         StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
-            NonDivergingIntrinsic::Assume(_) => {}
+            NonDivergingIntrinsic::Assume(operand) => {
+                // Only record a direct by-value local. A later reread of
+                // mutable memory is not the same assumption, and should not
+                // acquire an extra load solely for this optimization.
+                if fx.emit_nonnull
+                    && matches!(operand, Operand::Move(p) | Operand::Copy(p) if p.as_local().is_some())
+                    && let Some(value) = codegen_operand(fx, operand).try_scalar()
+                {
+                    fx.assumed_condition = Some(condition_truth(fx.bcx.func, value, true));
+                }
+            }
             NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) => {
                 let dst = codegen_operand(fx, dst);
                 let pointee = dst.layout().ty.builtin_deref(true).unwrap();
@@ -2465,7 +2611,18 @@ pub(crate) fn codegen_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operand: 
     match operand {
         Operand::Move(place) | Operand::Copy(place) => {
             let cplace = codegen_place(fx, *place);
-            cplace.to_cvalue(fx)
+            let value = cplace.to_cvalue(fx);
+            // Preserve nonzero validity on a computed 32-bit handle as it
+            // crosses a typed by-value wrapper. Avoid marking every copied
+            // pointer (which inflates the inliner's instruction budget).
+            if let Some(v) = value.try_scalar()
+                && fx.bcx.ty(v) == Type::I32
+                && matches!(fx.bcx.func.value_inst_data(v), Some(forge_ir::InstData::Binary { op: forge_ir::BinaryOp::Iadd, .. }))
+            {
+                fx.mark_value(value)
+            } else {
+                value
+            }
         }
         Operand::Constant(const_) => crate::constant::codegen_constant_operand(fx, const_),
         Operand::RuntimeChecks(checks) => {
@@ -3004,5 +3161,65 @@ fn leave_inline_asm<'tcx>(
             fx.bcx.jump(b, &[]);
         }
         (_, None) => fx.bcx.trap(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assume_truth_only_strips_tests_of_zero_or_boolean_one() {
+        let m = forge_ir::parse::parse_module(r#"
+func @f(i32) -> i8 export {
+block0(x: i32):
+  z = iconst.i32 0
+  c = icmp ne x, z
+  d = uext.i64 c
+  one = iconst.i64 1
+  assumed = icmp eq d, one
+  invert = icmp eq x, z
+  arbitrary = iconst.i32 1
+  exact = icmp eq x, arbitrary
+  return assumed
+}
+"#).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let block = f.entry_block().unwrap();
+        let x = f.block_params(block)[0];
+        let insts = f.block_insts(block);
+        let d = f.first_result(insts[2]);
+        let assumed = f.first_result(insts[4]);
+        let invert = f.first_result(insts[5]);
+        let exact = f.first_result(insts[7]);
+        assert!(is_boolean_ssa(f, d, 8));
+        assert!(!is_boolean_ssa(f, x, 8));
+        assert_eq!(condition_truth(f, assumed, true), (x, true));
+        assert_eq!(condition_truth(f, d, true), (x, true));
+        assert_eq!(condition_truth(f, invert, true), (x, false));
+        assert_eq!(condition_truth(f, exact, true), (exact, true));
+    }
+
+    #[test]
+    fn declaration_features_keep_function_additions_and_session_x86() {
+        rustc_span::create_default_session_globals_then(|| {
+            let baseline = FxIndexSet::from_iter(["neon", "fp16"].map(Symbol::intern));
+            let features = ["neon", "dotprod"].map(Symbol::intern);
+            let result = declaration_target_features(&baseline, features.into_iter(), None).unwrap();
+            assert_eq!(result.as_slice(), ["dotprod"]);
+            assert!(declaration_target_features(&baseline, baseline.iter().copied(), None).is_none());
+
+            let baseline = FxIndexSet::from_iter(["sse2", "avx"].map(Symbol::intern));
+            let avx = forge_ir::TargetFeatures::new(vec!["avx".into()]);
+            let features = ["sse2", "avx", "avx2"].map(Symbol::intern);
+            let result = declaration_target_features(&baseline, features.into_iter(), avx.as_deref()).unwrap();
+            assert_eq!(result.as_slice(), ["avx", "avx2"]);
+
+            let baseline = FxIndexSet::from_iter(["sse2", "avx", "bmi2", "popcnt"].map(Symbol::intern));
+            let session = forge_ir::TargetFeatures::new(vec!["avx".into(), "bmi2".into(), "popcnt".into()]);
+            let local = ["bmi1", "bmi2", "lzcnt"].map(Symbol::intern);
+            let result = declaration_target_features(&baseline, local.into_iter(), session.as_deref()).unwrap();
+            assert_eq!(result.as_slice(), ["avx", "bmi1", "bmi2", "lzcnt", "popcnt"]);
+        });
     }
 }

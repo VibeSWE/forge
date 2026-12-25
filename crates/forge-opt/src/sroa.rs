@@ -7339,4 +7339,129 @@ block0(src: i64, dst: i64):
             "expected split f32 loads and stores at +0 and +4:\n{f}"
         );
     }
+
+    /// Runs the passes as one O3 pipeline, with the steps it has no use for
+    /// skipped, checks the result on `runs` and returns its text.
+    fn pipeline_o3(src: &str, list: &[&str], runs: &[&[Val]]) -> String {
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &before.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(list, after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        for args in runs {
+            assert_eq!(run_outcome(&before, id, args, 1000), run_outcome(&after, id, args, 1000));
+        }
+        after.bodies[id.index()].as_ref().unwrap().to_string()
+    }
+
+    /// The loop of an inlined `str::split(',')`: the iterator (cursor, end,
+    /// count, done flag, needle and its length) is a slot, and the `memcmp`
+    /// of the needle gets its address. The length is the constant the entry
+    /// stored, so `instcombine` folds the `memcmp` after the last `sroa`
+    /// before the loop transforms: the address no longer escapes, and the
+    /// `sroa` after them promotes the slot although no loop transform
+    /// changed anything.
+    #[test]
+    fn runs_again_when_the_last_escape_of_a_slot_is_folded() {
+        let src = r#"
+data @text local rodata align 1 = "ab,c,,def,"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @f(i64, i8) -> i64 export {
+  ss0 = slot 48 align 8
+block0(v0: i64, v1: i8):
+  v2 = stack_addr ss0
+  v3 = symbol_addr @text
+  store v3, v2
+  v4 = iadd v3, v0
+  store v4, v2+8
+  v5 = iconst.i64 0
+  store v5, v2+16
+  v6 = iconst.i8 0
+  store v6, v2+24
+  store v1, v2+32
+  v7 = iconst.i64 1
+  store v7, v2+40
+  jump block1
+block1:
+  v10 = load.i8 v2+24
+  brif v10, block5, block2
+block2:
+  v11 = load.i64 v2
+  v12 = load.i64 v2+8
+  v13 = icmp eq v11, v12
+  brif v13, block3, block4
+block3:
+  v14 = iconst.i8 1
+  store v14, v2+24
+  jump block1
+block4:
+  v15 = iconst.i64 1
+  v16 = iadd v11, v15
+  store v16, v2
+  v17 = iconst.i64 32
+  v18 = iadd v2, v17
+  v19 = load.i64 v2+40
+  v20 = call @memcmp(v18, v11, v19)
+  brif v20, block1, block6
+block6:
+  v21 = load.i64 v2+16
+  v22 = iadd v21, v15
+  store v22, v2+16
+  jump block1
+block5:
+  v23 = load.i64 v2+16
+  return v23
+}
+"#;
+        let comma = Val::i8(b',' as i8);
+        let t = pipeline_o3(src, crate::pipeline_late(crate::OptLevel::O3), &[&[Val::i64(10), comma], &[Val::i64(0), comma]]);
+        assert!(!t.contains("call"), "{t}");
+        assert!(!t.contains("stack_addr"), "{t}");
+    }
+
+    /// The address of the slot is stored, and the store is dead: `dse`
+    /// removes the only escape, a pass that otherwise gives `sroa` nothing
+    /// to do. The `instcombine` after that `sroa` sees the constants it put
+    /// in registers.
+    #[test]
+    fn runs_again_when_dse_removes_the_last_escape_of_a_slot() {
+        let src = r#"
+data @last local data align 8 = "\00\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = symbol_addr @last
+  store v1, v2
+  store v0, v2
+  store v0, v1
+  v3 = iconst.i64 0
+  store v3, v1+8
+  v4 = iconst.i64 2
+  store v4, v1+16
+  jump block1
+block1:
+  v5 = load.i64 v1
+  v6 = iconst.i64 1
+  v7 = icmp ule v5, v6
+  brif v7, block3, block2
+block2:
+  v8 = load.i64 v1+8
+  v9 = iadd v8, v6
+  store v9, v1+8
+  v10 = load.i64 v1+16
+  v11 = udiv v5, v10
+  store v11, v1
+  jump block1
+block3:
+  v12 = load.i64 v1+8
+  return v12
+}
+"#;
+        let t = pipeline_o3(src, &["sroa", "dse", "runroll", "sroa", "instcombine"], &[&[Val::i64(1000)], &[Val::i64(1)]]);
+        assert!(!t.contains("stack_addr"), "{t}");
+        assert!(!t.contains("udiv"), "{t}");
+    }
 }

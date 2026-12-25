@@ -1498,6 +1498,154 @@ block24: cold
 }
 
 #[test]
+fn parent_and_handler_cleanups_share_a_resume_in_either_order() {
+    // #1705: the handler and the parent both run the guard, then resume
+    // into the same terminate pad. A second exception in the guard aborts.
+    let ir = "func @f(i64) export nounwind {
+block0(a: i64):
+  one = iconst.i64 1
+  three = iconst.i64 3
+  try = icmp ult a, three
+  brif try, block1, block4
+block1:
+  call @side(a)
+  invoke block3, catch block2
+block2: cold
+  e = landingpad
+  call @side(one)
+  invoke block3, unwind block5
+block3:
+  return
+block4: cold
+  call @side(one)
+  invoke block8, unwind block6
+block5: cold
+  x = landingpad
+  jump block7(x)
+block6: cold
+  y = landingpad
+  jump block7(y)
+block7(z: i64): cold
+  call @drop(a)
+  invoke block10, catch block11
+block8: cold
+  trap 1
+block9: cold
+  t = landingpad
+  call @drop(one)
+  trap 1
+block10: cold
+  call @_Unwind_Resume(z)
+  invoke block8, catch block9
+block11: cold
+  u = landingpad
+  trap 1
+}";
+    let mut m = module(ir);
+    let id = m.decls.func_by_name("f").unwrap();
+    let f = func(&m, "f");
+    let (handler, inner, outer, terminate) = (block(f, 2), block(f, 5), block(f, 6), block(f, 9));
+    for (inner_index, outer_index) in [(5, 6), (6, 5)] {
+        if inner_index == 6 {
+            m.bodies[id.index()].as_mut().unwrap().layout.swap(5, 6);
+        }
+        let mut f = func(&m, "f").clone();
+        split_colors(&mut f, &m.decls).unwrap();
+        let eh = analyze(&f, &m.decls).unwrap().unwrap();
+        assert_eq!(eh.pad(terminate).unwrap().region, Color::Parent);
+        assert_eq!(eh.pad(handler).unwrap().dest, Some(Dest::Pad(terminate)));
+        assert_eq!(eh.pad(inner).unwrap().region, Color::Catch(handler));
+        assert_eq!(eh.pad(outer).unwrap().region, Color::Parent);
+        assert_eq!(eh.dropped, [block(&f, 7)]);
+        assert_eq!(
+            tables(&f, &eh),
+            (
+                vec![(-1, None), (0, None), (0, None), (2, Some(inner_index)), (0, Some(outer_index)), (-1, None)],
+                vec![(1, 1, 3, 2), (0, 4, 5, 9)],
+            )
+        );
+        let (_, runs) = outline_alike(&m, "f", &[1, 2, 3, 99]);
+        assert_eq!(runs, [
+            "1: side 1, side 1, drop 1, drop 1 -> Err(User(1))",
+            "2: side 2 -> Ok([])",
+            "3: side 1, drop 3, drop 1 -> Err(User(1))",
+            "99: side 1, drop 99 -> Err(User(1))",
+        ]);
+    }
+
+    // A plain call in the same handler can unwind to the caller. Its
+    // catch state cannot also unwind to the shared pad.
+    let m = module(&ir.replace("e = landingpad", "e = landingpad\n  call @drop(a)"));
+    let err = outline(func(&m, "f"), &m.decls).unwrap_err();
+    assert!(err.contains("catch handler unwinds to several places"), "{err}");
+}
+
+#[test]
+fn sibling_handlers_resume_through_a_cleanup_in_their_enclosing_handler() {
+    // The common region is itself a catch. Both inner handlers unwind
+    // to the same cleanup, which in turn resumes into a returning catch.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  one = iconst.i64 1
+  call @side(one)
+  invoke block11, catch block1
+block1: cold
+  e = landingpad
+  brif a, block2, block3
+block2: cold
+  call @side(one)
+  invoke block11, catch block4
+block3: cold
+  call @side(one)
+  invoke block11, catch block5
+block4: cold
+  s = landingpad
+  call @side(one)
+  invoke block11, unwind block6
+block5: cold
+  t = landingpad
+  call @side(one)
+  invoke block11, unwind block7
+block6: cold
+  x = landingpad
+  jump block8(x)
+block7: cold
+  y = landingpad
+  jump block8(y)
+block8(z: i64): cold
+  call @_Unwind_Resume(z)
+  invoke block11, unwind block9
+block9: cold
+  u = landingpad
+  call @drop(a)
+  call @_Unwind_Resume(u)
+  invoke block11, catch block10
+block10: cold
+  v = landingpad
+  call @catch_fn(a, v)
+  return
+block11: cold
+  trap 1
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    split_colors(&mut f, &m.decls).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let outer = block(&f, 1);
+    let target = block(&f, 10);
+    assert_eq!(eh.pad(block(&f, 9)).unwrap().region, Color::Catch(outer));
+    assert_eq!(eh.pad(target).unwrap().region, Color::Catch(outer));
+    let (o, runs) = outline_alike(&m, "f", &[0, 1]);
+    let handler = |p| o.funclets.iter().position(|fl| matches!(fl.kind, FuncletKind::Catch { pad, .. } if pad == p)).unwrap();
+    assert_eq!(o.funclets[handler(target)].returns_to.unwrap().0, handler(outer));
+    assert_eq!(runs, [
+        "0: side 1, side 1, side 1, drop 0, catch_fn 0 7 -> Ok([])",
+        "1: side 1, side 1, side 1, drop 1, catch_fn 1 7 -> Ok([])",
+    ]);
+}
+
+#[test]
 fn a_cleanup_in_a_handler_may_unwind_into_an_enclosing_try() {
     // A guard live across a nested catch_unwind, inside an outer one: the inner
     // handler's call unwinds through the guard's cleanup into the outer try,

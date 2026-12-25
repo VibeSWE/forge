@@ -307,7 +307,10 @@ fn returned_symbols(m: &Module) -> Vec<Returned> {
 
 /// The value `v` is, under the `nonnull` markers of references.
 fn strip_nonnull(f: &Function, mut v: Value) -> Value {
-    while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+    // Cross-block references in unreachable code can form a cycle.
+    // A remaining marker is conservatively treated as an unknown value.
+    for _ in 0..64 {
+        let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) else { break };
         v = arg;
     }
     v
@@ -424,6 +427,29 @@ block0(v0: i64):
   return v7
 }
 "#;
+
+    #[test]
+    fn unreachable_nonnull_cycle_is_not_a_constant_argument() {
+        let mut m = parse_module("
+func @sink(i64) local {
+block0(p: i64):
+  return
+}
+func @f() export {
+block0:
+  return
+block1:
+  a = nonnull.i64 b
+  call @sink(a)
+  jump block2
+block2:
+  b = nonnull.i64 a
+  jump block1
+}").unwrap();
+        verify_module(&m).unwrap();
+        assert_eq!(propagate_constant_args(&mut m), 0);
+        verify_module(&m).unwrap();
+    }
 
     #[test]
     fn constant_flows_through_wrappers_and_recursion_to_a_decision() {

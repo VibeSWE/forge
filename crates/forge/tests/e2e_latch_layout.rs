@@ -2,8 +2,7 @@
 //! `str::split_whitespace` inside `str::split`): the same results with a
 //! latch that carries values weighed twice by the fallthrough repairs and
 //! with `FORGE_NO_LATCH_WEIGHT=1` (the test runs itself again in two child
-//! processes, one with the variable removed and one with it set), and the
-//! weight changes the layout.
+//! processes, one with the variable removed and one with it set).
 
 mod common;
 
@@ -217,6 +216,7 @@ fn same_results_with_and_without_the_latch_weight() {
     }
     let (on, off) = (child_report(true), child_report(false));
     let results = |r: &str| r.lines().filter(|l| !l.contains(" code ")).map(str::to_owned).collect::<Vec<_>>();
+    // The code may be the same: the ext-TSP order scores this loop alike with
+    // both weights. `layout.rs` tests what the weight does to a layout.
     assert_eq!(results(&on), results(&off));
-    assert_ne!(on, off, "the latch weight changed nothing");
 }

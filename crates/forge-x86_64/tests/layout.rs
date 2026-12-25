@@ -8,6 +8,8 @@
 //! (under Rosetta on an Apple host) where that is possible, against what
 //! they compute.
 
+mod common;
+
 use std::borrow::Borrow;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -57,7 +59,7 @@ fn run(name: &str, funcs: &[(impl Borrow<CompiledFunction>, Run)]) {
     let mut main = String::from("int main(void) {\n int bad = 0;\n");
     for (i, (f, run)) in funcs.iter().enumerate() {
         let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
-        let bytes: Vec<_> = f.borrow().code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f.borrow()).iter().map(|b| b.to_string()).collect();
         writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
         writeln!(c, "uint64_t f{i}(uint64_t, uint64_t);").unwrap();
         match run {
@@ -118,6 +120,100 @@ fn run(name: &str, funcs: &[(impl Borrow<CompiledFunction>, Run)]) {
     for f in [s, o, exe] {
         let _ = std::fs::remove_file(f);
     }
+}
+
+#[test]
+fn empty_edge_keeps_the_return_it_falls_into() {
+    // At -O0 the unused argument to block2 leaves an edge block with no
+    // bytes. For p = 1 the branch to that edge must still land on a ret.
+    let ir = r#"
+func @f(i32) -> i64 export {
+block0(p: i32):
+  h = iconst.i64 931373
+  k = iconst.i64 15100
+  m0 = iconst.i32 686371974
+  a0 = band p, m0
+  brif a0, block3(k), block1
+block3(u: i64):
+  return u
+block1:
+  k2 = iconst.i64 3341607620413432
+  dd = iconst.i64 29707
+  m1 = iconst.i32 1
+  a1 = band p, m1
+  z = iconst.i32 0
+  c = icmp eq a1, z
+  brif c, block3(k2), block2(dd)
+block2(hv: i64):
+  return h
+}
+"#;
+    let module = forge_ir::parse::parse_module(ir).unwrap();
+    forge_ir::verify::verify_module(&module).unwrap();
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let cases = [
+        (0, 0, 3_341_607_620_413_432),
+        (1, 0, 931_373),
+        (2, 0, 15_100),
+    ];
+    let mut funcs = Vec::new();
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+        for fast in [false, true] {
+            let mut ctx = forge_codegen::CodegenContext::new();
+            ctx.fast = fast;
+            let f = isa.compile_function(&module.decls, body, &mut ctx).unwrap();
+            let code = &f.code;
+            // test dil, 1 followed by a short or near jne.
+            let j = at(code, &[0x40, 0xf6, 0xc7, 1]) + 4;
+            let (len, disp) = match &code[j..] {
+                [0x75, d, ..] => (2, i32::from(*d as i8)),
+                [0x0f, 0x85, a, b, c, d, ..] => (6, i32::from_le_bytes([*a, *b, *c, *d])),
+                _ => panic!("expected jne at {j}: {code:02x?}"),
+            };
+            let target = (j + len).checked_add_signed(disp as isize).unwrap();
+            assert!(
+                target < code.len(),
+                "{triple} fast={fast}: jne to {target} in {code:02x?}"
+            );
+            assert_eq!(code.last(), Some(&0xc3), "{code:02x?}");
+            if !fast {
+                assert_eq!(code[target], 0xc3, "{code:02x?}");
+            }
+            funcs.push((f, Run::Values(cases.to_vec())));
+        }
+    }
+    run("empty-edge", &funcs);
+}
+
+#[test]
+fn consecutive_empty_blocks_keep_their_exit() {
+    // The branch in block2 folds away after forwarding block3. The constant
+    // in block4 is dead, so both blocks share the offset of block5.
+    let ir = r#"
+func @f(i32) export {
+block0(p: i32):
+  brif p, block1, block2
+block1:
+  return
+block2:
+  brif p, block3, block4
+block3:
+  jump block4
+block4:
+  k = iconst.i64 7
+  jump block5(k)
+block5(unused: i64):
+  return
+}
+"#;
+    // test edi, edi and je over the first exit to the second.
+    assert_eq!(compile(ir).code, [0x85, 0xff, 0x74, 1, 0xc3, 0xc3]);
+    let traps = ir.replace("return", "trap 1");
+    assert_eq!(
+        compile(&traps).code,
+        [0x85, 0xff, 0x74, 2, 0x0f, 0x0b, 0x0f, 0x0b]
+    );
 }
 
 const NUMBERS: [u64; 10] = [0, 1, 4, 5, 6, 99, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x8000_0000_0000_0000];

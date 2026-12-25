@@ -37,7 +37,7 @@ main() {
         cat <<'USAGE'
 usage: install.sh [--version TAG | --nightly] [--bin-name NAME] [--help]
   --version TAG    install that release (v0.1.0; also FORGE_VERSION)
-  --nightly        install the rolling nightly pre-release (FORGE_VERSION=nightly)
+  --nightly        install the latest nightly pre-release (FORGE_VERSION=nightly)
   --bin-name NAME  install only as NAME in $FORGE_HOME/bin (also FORGE_BIN_NAME; default: forge + rforge alias)
 environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge), FORGE_BIN_NAME (default forge)
 USAGE
@@ -131,7 +131,53 @@ USAGE
                 *) die "$FORGE_REPO has no stable release yet; try --nightly" ;;
             esac
             ;;
-        nightly|NIGHTLY) TAG=nightly ;;
+        nightly|NIGHTLY)
+            page=1
+            found=""
+            while :; do
+                json=$(fetch "https://api.github.com/repos/$FORGE_REPO/releases?per_page=100&page=$page") \
+                    || die "could not list releases for $FORGE_REPO. If GitHub rate-limited the request, pin a build with --version nightly-YYYY-MM-DD"
+                # Ignore escaped quotes, then split only outside strings so a
+                # release body cannot introduce fields or object boundaries.
+                rows=$(printf '%s\n' "$json" | tr -d '\r' | LC_ALL=C awk -F '"' '
+                    {
+                        gsub(/\\./, "?")
+                        for (i = 1; i <= NF; i++) {
+                            part = $i
+                            if (i % 2) gsub(/[,{}]/, "\n&\n", part)
+                            printf "%s%s", part, (i == NF ? ORS : FS)
+                        }
+                    }' | LC_ALL=C awk '
+                    function val(s) { sub(/^[^:]*:[ \t]*"?/, "", s); sub(/"?[ \t]*$/, "", s); return s }
+                    $0 == "{" {
+                        if (++depth == 1) {
+                            count++
+                            tag = draft = pre = published = ""
+                            id = 0
+                        }
+                        next
+                    }
+                    $0 == "}" {
+                        if (--depth == 0 && draft == "false" && pre == "true" &&
+                            tag ~ /^nightly(-[0-9][0-9][0-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(-[A-Za-z0-9][A-Za-z0-9._+-]*)?)?$/)
+                            print substr(tag, 1, 18), published, id, tag
+                        next
+                    }
+                    depth != 1 { next }
+                    /^[ \t]*"tag_name"[ \t]*:/ { tag = val($0) }
+                    /^[ \t]*"draft"[ \t]*:/ { draft = val($0) }
+                    /^[ \t]*"prerelease"[ \t]*:/ { pre = val($0) }
+                    /^[ \t]*"published_at"[ \t]*:/ { published = val($0) }
+                    /^[ \t]*"id"[ \t]*:/ { id = val($0) }
+                    END { print "count", count + 0 }')
+                found="$found
+$rows"
+                case "$rows" in *"count 100") page=$((page + 1)) ;; *) break ;; esac
+            done
+            # Rank by date, publication time and numeric release ID, like self-update.
+            TAG=$(printf '%s\n' "$found" | grep '^nightly' | LC_ALL=C sort -t ' ' -k1,1 -k2,2 -k3,3n | tail -n 1 | cut -d' ' -f4)
+            [ -n "$TAG" ] || die "$FORGE_REPO has no nightly pre-release yet"
+            ;;
         [0-9]*) TAG=v$VERSION ;;
         *) TAG=$VERSION ;;
     esac

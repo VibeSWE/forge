@@ -228,7 +228,273 @@ fn forge_nextest_and_alias_work_with_custom_bin_name() {
 }
 
 #[test]
-fn no_llvm_fallback_refuses_external_subcommand_bypass_via_global_flags_or_tool_override() {
+fn global_cargo_flags_before_an_external_subcommand_keep_its_builds_on_forge() {
+    let (dir, ws, plugin_dir, fake_backend, rustc_shim, calls) = make_sandbox("globals");
+    let log = dir.join("plugin.log");
+    common::write_executable(
+        &plugin_dir.join("cargo-ndk"),
+        &format!(
+            "#!/bin/sh\necho \"args=$*\" >> {log:?}\nexec \"$CARGO\" build --no-store --offline\n"
+        ),
+    );
+    let run = |args: &[&str]| {
+        let _ = fs::remove_dir_all(ws.join("target"));
+        let _ = fs::remove_file(&calls);
+        let _ = fs::remove_file(&log);
+        let out = clean_forge_cmd(
+            Path::new(FORGE),
+            &ws,
+            &plugin_dir,
+            &fake_backend,
+            &rustc_shim,
+            &dir,
+        )
+        .args(args)
+        .output()
+        .unwrap();
+        (
+            out.status,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            fs::read_to_string(&calls).unwrap_or_default(),
+        )
+    };
+
+    for globals in [
+        &["--offline"][..],
+        &["--locked", "-v"],
+        &["--config", "net.offline=true"],
+        &["--color=never"],
+    ] {
+        let (status, stderr, compiled) = run(&[globals, &["ndk", "build"]].concat());
+        assert!(status.success(), "{globals:?}:\n{stderr}");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "args=ndk build\n",
+            "{globals:?}: Cargo does not pass its flags on"
+        );
+        assert!(
+            compiled.contains("demo forge "),
+            "{globals:?} must build through Forge:\n{compiled}\n{stderr}"
+        );
+    }
+
+    // Cargo refuses a flag it cannot read before it starts the subcommand.
+    let (status, stderr, _) = run(&["--config", "garbage", "ndk", "build"]);
+    let started = log.exists();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(status.code(), Some(101), "{stderr}");
+    assert!(
+        stderr.contains("--config argument `garbage`"),
+        "expected Cargo's own message:\n{stderr}"
+    );
+    assert!(!started, "the subcommand must not start");
+}
+
+#[test]
+fn plugin_alias_can_repeat_global_cargo_flags() {
+    let (dir, ws, plugin_dir, fake_backend, rustc_shim, calls) = make_sandbox("alias-globals");
+    fs::create_dir_all(ws.join(".cargo")).unwrap();
+    fs::write(
+        ws.join(".cargo/config.toml"),
+        r#"[alias]
+q = "-q probe"
+off = "--offline probe"
+o1 = "--offline o2"
+o2 = "--offline probe"
+a1 = "-q a2"
+a2 = "-q probe"
+"#,
+    )
+    .unwrap();
+    common::write_executable(
+        &plugin_dir.join("cargo-probe"),
+        "#!/bin/sh\nexec \"$CARGO\" build --no-store --offline\n",
+    );
+
+    for args in [
+        &["-q", "q"][..],
+        &["--offline", "off"],
+        &["o1"],
+        &["--offline", "o1"],
+        &["-q", "o1"],
+        &["a1"],
+        &["-q", "a1"],
+    ] {
+        let _ = fs::remove_dir_all(ws.join("target"));
+        let _ = fs::remove_file(&calls);
+        let out = clean_forge_cmd(
+            Path::new(FORGE),
+            &ws,
+            &plugin_dir,
+            &fake_backend,
+            &rustc_shim,
+            &dir,
+        )
+        .args(args)
+        .output()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}:\n{stderr}");
+        let compiled = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            compiled.contains("demo forge "),
+            "{args:?} must build through Forge:\n{compiled}\n{stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_alias_verbosity_matches_cargo() {
+    let (dir, ws, plugin_dir, fake_backend, rustc_shim, _) = make_sandbox("alias-verbosity");
+    fs::create_dir_all(ws.join(".cargo")).unwrap();
+    fs::write(
+        ws.join(".cargo/config.toml"),
+        r#"[alias]
+q = "-q probe"
+loud = "--verbose probe"
+outer = "-v q"
+reverse = "--quiet loud"
+duplicate = "-q -q loud"
+"#,
+    )
+    .unwrap();
+    let log = dir.join("plugin.log");
+    common::write_executable(
+        &plugin_dir.join("cargo-probe"),
+        &format!("#!/bin/sh\ntouch {log:?}\n"),
+    );
+    let run = |args: &[&str]| {
+        let _ = fs::remove_file(&log);
+        clean_forge_cmd(
+            Path::new(FORGE),
+            &ws,
+            &plugin_dir,
+            &fake_backend,
+            &rustc_shim,
+            &dir,
+        )
+        .args(args)
+        .output()
+        .unwrap()
+    };
+
+    for args in [
+        ["-v", "q"],
+        ["-vv", "q"],
+        ["-q", "loud"],
+        ["--verbose", "outer"],
+        ["--quiet", "reverse"],
+    ] {
+        let out = run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{args:?}:\n{stderr}");
+        assert!(
+            stderr.contains("cannot set both --verbose and --quiet"),
+            "{args:?}:\n{stderr}"
+        );
+        assert!(!log.exists(), "{args:?} must not start the plugin");
+    }
+
+    // Cargo parses intermediate aliases but only combines the command line
+    // and the final expansion when setting verbosity.
+    for name in ["outer", "reverse"] {
+        let out = run(&[name]);
+        assert!(out.status.success() && log.exists(), "{name}: {out:?}");
+    }
+    let out = run(&["duplicate"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used multiple times"));
+    assert!(!log.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_alias_uses_the_command_line_directory_for_config_and_dispatch() {
+    let (dir, ws, plugin_dir, fake_backend, rustc_shim, _) = make_sandbox("alias-directory");
+    let sub = ws.join("sub");
+    fs::create_dir_all(sub.join(".cargo")).unwrap();
+    fs::write(sub.join("extra.toml"), "[net]\noffline = true\n").unwrap();
+    fs::write(
+        sub.join(".cargo/config.toml"),
+        r#"[alias]
+conf = "--config extra.toml probe"
+change = "-C missing conf"
+attached = "-Cmissing probe"
+both = "-C=missing --config extra.toml probe"
+"#,
+    )
+    .unwrap();
+    common::write_executable(
+        &plugin_dir.join("cargo-probe"),
+        "#!/bin/sh\npwd -P\necho \"$CARGO\"\n",
+    );
+
+    let expected = format!(
+        "{}\n{}\n",
+        sub.canonicalize().unwrap().display(),
+        Path::new(FORGE).canonicalize().unwrap().display()
+    );
+    for name in ["conf", "change", "attached", "both"] {
+        let out = clean_forge_cmd(
+            Path::new(FORGE),
+            &ws,
+            &plugin_dir,
+            &fake_backend,
+            &rustc_shim,
+            &dir,
+        )
+        .args(["-Zunstable-options", "-C", "sub", name])
+        .output()
+        .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{name}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_unstable_help_does_not_start_the_plugin() {
+    let (dir, ws, plugin_dir, fake_backend, rustc_shim, _) = make_sandbox("unstable-help");
+    let log = dir.join("plugin.log");
+    common::write_executable(
+        &plugin_dir.join("cargo-probe"),
+        &format!("#!/bin/sh\ntouch {log:?}\n"),
+    );
+
+    for args in [
+        &["-Zhelp", "probe"][..],
+        &["-Z", "help", "probe"],
+        &["-Z=help", "probe"],
+    ] {
+        let out = clean_forge_cmd(
+            Path::new(FORGE),
+            &ws,
+            &plugin_dir,
+            &fake_backend,
+            &rustc_shim,
+            &dir,
+        )
+        .args(args)
+        .output()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!log.exists(), "{args:?} must not start the plugin");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("-Z unstable-options"),
+            "{args:?} expected Cargo's unstable flags:\n{stdout}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_llvm_fallback_refuses_external_subcommand_bypass_via_forge_flags_or_tool_override() {
     let (dir, ws, plugin_dir, fake_backend, rustc_shim, calls) = make_sandbox("bypass");
 
     common::write_executable(
@@ -242,15 +508,18 @@ fn no_llvm_fallback_refuses_external_subcommand_bypass_via_global_flags_or_tool_
          RUSTC_WRAPPER='' exec \"$CARGO\" build --no-store --offline\n",
     );
 
-    // 1. Global Cargo flag before `ndk` cannot be dispatched directly and would
-    // fall through to plain cargo: refuse under `FORGE_NO_LLVM_FALLBACK=1`.
+    // 1. A flag of Forge's builds before `ndk` cannot be dispatched directly and
+    // would fall through to plain cargo: refuse under `FORGE_NO_LLVM_FALLBACK=1`.
     let out1 = clean_forge_cmd(Path::new(FORGE), &ws, &plugin_dir, &fake_backend, &rustc_shim, &dir)
-        .args(["--offline", "ndk", "-t", "arm64-v8a", "build"])
+        .args(["--no-store", "ndk", "-t", "arm64-v8a", "build"])
         .env("FORGE_NO_LLVM_FALLBACK", "1")
         .output()
         .unwrap();
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
-    assert!(!out1.status.success(), "expected refusal when global flag would bypass Forge:\n{stderr1}");
+    assert!(
+        !out1.status.success(),
+        "expected refusal when a flag would bypass Forge:\n{stderr1}"
+    );
     assert!(
         stderr1.contains("external subcommand `ndk` would run through plain cargo and bypass Forge")
             && stderr1.contains("--no-llvm-fallback forbids that"),

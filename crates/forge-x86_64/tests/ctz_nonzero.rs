@@ -113,7 +113,8 @@ fn a_scan_that_never_sees_zero_is_a_tzcnt_with_bmi1() {
                 let f = compile(&format!(
                     "func @f(i64) -> i64 export{features} {{\nblock0(n: i64):\n{narrow}\n{operand} c = ctz.{ty} {x}\n{ret}\n}}\n"
                 ));
-                assert_eq!(scans(&f), if bmi1 { (0, 1) } else { (1, 0) }, "{ty} {set:?}: {:02x?}", f.code);
+                // `rep bsf` is `tzcnt` with BMI1 and `bsf` without: the same on a nonzero operand.
+                assert_eq!(scans(&f), (0, 1), "{ty} {set:?}: {:02x?}", f.code);
                 let want = |n: u64| u64::from((n | or).trailing_zeros().min(bits));
                 all.push((f, xs.iter().map(|&n| (n, want(n))).collect()));
             }

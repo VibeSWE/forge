@@ -548,7 +548,7 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
 }
 
 pub(crate) fn enabled() -> bool {
-    crate::env_flag("FORGE_LTO")
+    std::env::var("FORGE_LTO").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "local"))
 }
 
 /// `-C lto` (`yes`, `fat`, `thin`): what cargo passes the crate that links
@@ -1295,7 +1295,7 @@ pub(crate) fn stub() -> Option<String> {
 
 fn deferred_mode_allows(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
     let is_auto = lto == Some("auto");
-    let is_enabled = lto.is_some_and(|v| !v.is_empty() && v != "0");
+    let is_enabled = lto.is_some_and(|v| !matches!(v, "" | "0" | "local"));
     (is_auto && lazy_libs != Some("0")) || (is_enabled && lazy_libs == Some("1"))
 }
 
@@ -1906,8 +1906,15 @@ fn read_bytes(path: &Path, keyed: bool) -> Result<(Vec<u8>, Option<String>), Str
     read_bytes_for(path, keyed, archive_id(path))
 }
 
+fn check_lto_magic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if !bytes.starts_with(b"forge-lto ") {
+        return Err(format!("{}: not a Forge LTO module", path.display()));
+    }
+    Ok(())
+}
+
 fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let bad = || format!("{}: invalid deferred Forge LTO header", path.display());
     let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
         return Ok(());
     };
@@ -1946,7 +1953,11 @@ fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_bytes_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(Vec<u8>, Option<String>), String> {
+fn read_bytes_for(
+    path: &Path,
+    keyed: bool,
+    expected: Option<&str>,
+) -> Result<(Vec<u8>, Option<String>), String> {
     let err = |e| format!("cannot read {}: {e}", path.display());
     let bytes = std::fs::read(path).map_err(err)?;
     let key = if keyed || expected.is_some() {
@@ -1960,6 +1971,7 @@ fn read_bytes_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(V
             _ => file_key(&bytes),
         })
     } else { None };
+    check_lto_magic(path, &bytes)?;
     verify_wire_deferred(path, &bytes)?;
     let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     Ok((bytes, key))
@@ -1974,8 +1986,14 @@ fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> 
     scan_bytes_inner(path, bytes, eager, false)
 }
 
-fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_verified: bool) -> Result<Scan, String> {
-    let bad = || format!("{}: not a Forge LTO module", path.display());
+fn scan_bytes_inner(
+    path: &Path,
+    bytes: Vec<u8>,
+    eager: bool,
+    wire_deferred_verified: bool,
+) -> Result<Scan, String> {
+    check_lto_magic(path, &bytes)?;
+    let bad = || format!("{}: invalid Forge LTO module", path.display());
     let nl = bytes.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
     let header_str = std::str::from_utf8(&bytes[..nl]).map_err(|_| bad())?;
     let Header { format, private: np, asm: na, level, opt_size, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
@@ -2029,10 +2047,11 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         });
     }
     let (index, raw_bodies) = if wire {
-        forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|_| bad())?
+        forge_ir::sidecar::decode_wire_index(&bytes[body_start..])
     } else {
-        forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|_| bad())?
-    };
+        forge_ir::sidecar::decode_binary_index(&bytes[body_start..])
+    }
+    .map_err(|e| format!("{}: cannot decode Forge LTO index: {e}", path.display()))?;
     let bodies_offset = bytes.len() - raw_bodies.len();
     let internal: rustc_hash::FxHashSet<&str> = private.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
@@ -2103,7 +2122,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
 }
 
 fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
-    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let bad = || format!("{}: invalid Forge LTO text", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
     let Header { private: np, asm: na, level, opt_size, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
@@ -2629,8 +2648,10 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_TIMINGS_LOG",
         // Native Forge PGO (hashed explicitly into LTO and library cache keys).
         "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
-        // Opt-in per-CGU function body/codegen cache (`1` or `verify`).
-        "FORGE_CGU_CACHE",
+        // Where a program built with `FORGE_PGO_GEN` writes its profile.
+        "FORGE_PGO_GEN_OUT",
+        // Opt-in per-CGU function body/codegen cache (`1` or `verify`) and turbo meta-flag.
+        "FORGE_CGU_CACHE", "FORGE_TURBO",
     ];
     KNOWN.contains(&name)
 }
@@ -2795,6 +2816,19 @@ pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
     Some(len)
 }
 
+/// The whole object stored at `object`, checked as [`cache_get`] checks
+/// it, or `None`.
+pub(crate) fn cache_read(object: &Path) -> Option<Vec<u8>> {
+    let mut bytes = std::fs::read(object).ok()?;
+    let len = bytes.len().checked_sub(32)?;
+    let (payload, digest) = bytes.split_at(len);
+    if blake3::hash(payload).as_bytes() != digest || !complete_object(payload) {
+        return None;
+    }
+    bytes.truncate(len);
+    Some(bytes)
+}
+
 /// Publish the payload and its checksum as one generation, so a reader
 /// cannot see a digest belonging to a different object.
 pub(crate) fn store_object(object: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2833,6 +2867,7 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
     assert!(is_known_forge_env("FORGE_CGU_CACHE"));
+    assert!(is_known_forge_env("FORGE_TURBO"));
     assert!(is_known_forge_env("FORGE_TOOLCHAIN"));
     assert!(!is_known_forge_env("FORGE_OPT"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
@@ -3138,6 +3173,53 @@ fn cached_native_code_follows_contents_even_with_an_identical_timestamp() {
     };
     assert_ne!(build(1), build(2));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sidecar_scan_preserves_index_errors() {
+    let path = Path::new("libtest.forge-lto");
+    let scan_error = |index: &[u8]| {
+        let mut framed = format!("{MAGIC_WIRE} 0 0 3\n").into_bytes();
+        let mut payload = (index.len() as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(index);
+        forge_ir::sidecar::write_binary_body(&mut framed, &payload).unwrap();
+        let bytes = forge_ir::sidecar::decode(framed).unwrap();
+        scan_bytes(path, bytes, false).err().unwrap()
+    };
+
+    // The first varint requests a declaration table just over the base
+    // budget. The scanner must report it without allocating the table.
+    let limit = 512 << 20;
+    let size = std::mem::size_of::<ir::FuncDecl>();
+    let count = limit / size + 1;
+    let mut index = vec![252];
+    index.extend_from_slice(&(count as u32).to_le_bytes());
+    let required = count * size;
+    assert_eq!(
+        scan_error(&index),
+        format!(
+            "libtest.forge-lto: cannot decode Forge LTO index: \
+             Forge IR decode budget exceeded: {required} bytes required, limit {limit} bytes"
+        )
+    );
+
+    let error = scan_error(&[255]);
+    assert!(error.contains("invalid Forge IR binary data"), "{error}");
+    assert!(!error.contains("not a Forge LTO module"), "{error}");
+}
+
+#[test]
+fn sidecar_scan_distinguishes_foreign_bytes_from_a_bad_header() {
+    let path = Path::new("libtest.forge-lto");
+    let error = |bytes: &[u8]| scan_bytes(path, bytes.to_vec(), false).err().unwrap();
+    assert_eq!(
+        error(b"other data\n"),
+        "libtest.forge-lto: not a Forge LTO module"
+    );
+    assert_eq!(
+        error(b"forge-lto 7 bad\n"),
+        "libtest.forge-lto: invalid Forge LTO module"
+    );
 }
 
 #[test]

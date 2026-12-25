@@ -559,6 +559,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vector_bitrev_folds_bytes_and_matches_scalar_word_oracle() {
+        let bytes = [
+            0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x80, 0x7f, 0xff, 0x00, 0x55, 0xaa, 0x37,
+        ];
+        let x = u128::from_le_bytes(bytes);
+        let expected_bytes: [u8; 16] = std::array::from_fn(|i| bytes[i].reverse_bits());
+        let want = u128::from_le_bytes(expected_bytes);
+        assert_eq!(vunary(UnaryOp::Bitrev, VecShape::I8x16, x), Some(want));
+        assert_eq!(vunary(UnaryOp::Bitrev, VecShape::I8x16, 0), Some(0));
+        assert_eq!(vunary(UnaryOp::Bitrev, VecShape::I8x16, u128::MAX), Some(u128::MAX));
+        for (i, &b) in expected_bytes.iter().enumerate() {
+            assert_eq!(lane(VecShape::I8x16, want, i as u32), b as u128, "byte {i}");
+        }
+
+        let bitrev_oracle = |v: u128, bits: u32| {
+            (0..bits).fold(0u128, |acc, b| (acc << 1) | ((v >> b) & 1))
+        };
+        for (ty, bits, values) in [
+            (Type::I8, 8u32, [0u128, 1, 2, 0x80, 0x12, 0x37, 0xff]),
+            (Type::I16, 16, [0, 1, 0x1234, 0x8000, 0x00ff, 0xabcd, 0xffff]),
+            (Type::I32, 32, [0, 1, 0x1234_5678, 0x8000_0000, 0xdead_beef, 0xffff_ffff, 0x0000_8001]),
+        ] {
+            for v in values {
+                assert_eq!(unary(UnaryOp::Bitrev, ty, ty, v), Some(bitrev_oracle(v, bits)), "{ty} {v:#x}");
+            }
+        }
+
+        for (w, ty, shape) in [(2usize, Type::I16, VecShape::I16x8), (4, Type::I32, VecShape::I32x4)] {
+            let mask = std::array::from_fn(|i| i as u8 ^ (w as u8 - 1));
+            let shuffled = shuffle(x, x, &mask);
+            let got = vunary(UnaryOp::Bitrev, VecShape::I8x16, shuffled).unwrap();
+            for i in 0..shape.lanes() {
+                assert_eq!(
+                    lane(shape, got, i),
+                    unary(UnaryOp::Bitrev, ty, ty, lane(shape, x, i)).unwrap(),
+                    "width {w} lane {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn strict_bounds_stop_at_integer_extremes() {
         use IntCC::*;
         for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {

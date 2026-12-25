@@ -5,7 +5,9 @@
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record (mtime = LRU)
 //! <store>/v2/incr-packs/ab/<pack>.zst   solid zstd-compressed workspace incremental session pack
+//! <store>/v2/incr-packs/ab/<id>.chunk   independently compressed incremental block
 //! <store>/v2/incr.lock                  dedicated lock for incremental packs and incremental LRU gc
+//! <store>/v2/incr-repair.lock           serializes replacement of damaged blocks under incr.lock
 //! <store>/v2/incr.gc                    when the last opportunistic incremental LRU sweep ran
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
@@ -52,6 +54,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::hash;
+
+mod chunks;
 
 /// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
 pub(crate) const STORE_VERSION: &str = "v2";
@@ -1268,9 +1272,9 @@ pub const COLD_BLOB_AGE: Duration = Duration::from_secs(24 * 3600);
 /// `FORGE_STORE_INCR_MAX_SIZE=0` to disable incremental pack caching.
 pub const DEFAULT_INCR_MAX_BYTES: u64 = 384 << 20;
 
-/// Maximum uncompressed raw file bytes of a single workspace incremental
-/// session accepted for caching or restore (256 MiB).
-pub const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+/// Solid V2 packs have a smaller decode limit than block-based V3 packs.
+const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_INCREMENTAL_RAW_BYTES: u64 = chunks::RAW_LIMIT;
 
 /// Maximum number of files permitted inside one `FINCR002` incremental pack.
 pub const MAX_INCR_FILES: u32 = 4096;
@@ -1438,6 +1442,20 @@ fn retry_raw_or_compressed<T>(
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found")))
+}
+
+/// Renames a directory whose files were just written, with `rename`. Windows
+/// may refuse for a moment, while a virus scanner or an indexer has one of them
+/// open (rust-lang/rust#86929): on `PermissionDenied`, and while `retry` says
+/// so, it is tried three more times, 50 ms apart.
+fn retry_denied(retry: impl Fn() -> bool, mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..3 {
+        match rename() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && retry() => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+    rename()
 }
 
 /// Checks whether a raw `<sha>` blob is genuinely live (not a Windows NTFS
@@ -1812,13 +1830,13 @@ pub struct IncrementalFile {
     pub size: u64,
 }
 
-/// A solid-zstd incremental session pack stored under
-/// `v2/incr-packs/<ab>/<sha>.zst`.
+/// Metadata shared by solid and chunked incremental session packs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncrementalPack {
     /// BLAKE3 hex digest of the deterministic uncompressed `FINCR002` stream.
     pub sha: String,
-    /// Compressed `.zst` pack file size in bytes.
+    /// Compressed bytes of this pack’s distinct objects when it was stored.
+    /// Repairing a V3 block can change its length. Collectors use the files.
     pub compressed_bytes: u64,
     /// Sum of uncompressed file payload bytes inside the pack.
     pub raw_bytes: u64,
@@ -1830,8 +1848,10 @@ pub struct IncrementalPack {
 pub enum IncrementalPayload {
     /// Legacy `forge-incr\t1`: individual per-file blobs in `v2/blobs/`.
     V1(Vec<IncrementalFile>),
-    /// Current `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
+    /// Solid `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
     V2(IncrementalPack),
+    /// Ordered BLAKE3 block IDs. Compressed bytes count distinct blocks.
+    V3(IncrementalPack, Vec<String>),
 }
 
 /// A portable finalized rustc incremental compilation session stored in
@@ -1842,7 +1862,7 @@ pub struct IncrementalSession {
     pub crate_dir: String,
     /// Finalized session directory name (e.g. `s-<ts>-<id>-<hash>`).
     pub session_dir: String,
-    /// Either legacy V1 per-file blobs or a V2 solid-zstd pack.
+    /// Legacy blobs, a solid pack or an ordered block list.
     pub payload: IncrementalPayload,
 }
 
@@ -1850,29 +1870,62 @@ pub struct IncrementalSession {
 /// ready to publish under non-blocking shared `v2/incr.lock`. Removed
 /// automatically on drop if not published.
 pub struct StagedIncrementalPack {
-    tmp_path: PathBuf,
+    data: StagedData,
     pub crate_dir: String,
     pub session_dir: String,
     pub pack: IncrementalPack,
-    armed: bool,
 }
 
-impl StagedIncrementalPack {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
+enum PackFormat<'a> {
+    Auto(&'a str),
+    #[cfg(test)]
+    Forced(bool),
 }
 
-impl Drop for StagedIncrementalPack {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.tmp_path);
-        }
-    }
+enum StagedData {
+    Solid(TempFileGuard),
+    Chunked(chunks::Staged),
+}
+
+/// Why [`Store::stage_incremental_pack`] makes no pack of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackRefusal {
+    /// A file names a forbidden path.
+    Leak,
+    /// Over the limits on a session's files and bytes, or on a pack's bytes.
+    TooLarge,
+    /// A file cannot be read, changed meanwhile, or has a name no pack takes.
+    Unusable,
 }
 
 const INCR_RECORD_HEADER_V1: &str = "forge-incr\t1";
 const INCR_RECORD_HEADER_V2: &str = "forge-incr\t2";
+const INCR_RECORD_HEADER_V3: &str = "forge-incr\t3";
+
+// Even MAX_BLOCKS IDs and the two directory names fit comfortably. Legacy V1
+// records can contain many paths, so keep their existing manifest limit.
+const MAX_CHUNK_RECORD: u64 = 256 << 10;
+
+fn read_incremental_text(path: &Path) -> io::Result<String> {
+    let mut reader = io::BufReader::new(open_regular(path)?);
+    let limit = if reader
+        .fill_buf()?
+        .starts_with(INCR_RECORD_HEADER_V3.as_bytes())
+    {
+        MAX_CHUNK_RECORD
+    } else {
+        MAX_MANIFEST
+    };
+    let mut text = String::new();
+    reader.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized incremental record",
+        ));
+    }
+    Ok(text)
+}
 
 fn valid_incr_rel_path(name: &str) -> bool {
     if name.len() > MAX_INCR_NAME_LEN || !valid_rel_subpath(name) {
@@ -1901,6 +1954,16 @@ impl IncrementalSession {
                         && seen.insert(f.name.as_str())
                 })
             }
+            IncrementalPayload::V3(pack, ids) => {
+                valid_blob_id(&pack.sha)
+                    && self.crate_dir.len() <= MAX_INCR_NAME_LEN
+                    && self.session_dir.len() <= MAX_INCR_NAME_LEN
+                    && (1..=chunks::MAX_COMPRESSED).contains(&pack.compressed_bytes)
+                    && pack.raw_bytes <= chunks::RAW_LIMIT
+                    && (1..=MAX_INCR_FILES).contains(&pack.file_count)
+                    && (1..=chunks::MAX_BLOCKS).contains(&ids.len())
+                    && ids.iter().all(|id| valid_blob_id(id))
+            }
             IncrementalPayload::V2(pack) => {
                 valid_blob_id(&pack.sha)
                     && pack.compressed_bytes > 0
@@ -1924,9 +1987,13 @@ impl IncrementalSession {
                 writeln!(s, "end").unwrap();
                 s
             }
-            IncrementalPayload::V2(pack) => {
+            IncrementalPayload::V2(pack) | IncrementalPayload::V3(pack, _) => {
                 let mut s = String::with_capacity(256);
-                writeln!(s, "{INCR_RECORD_HEADER_V2}").unwrap();
+                let header = match self.payload {
+                    IncrementalPayload::V3(..) => INCR_RECORD_HEADER_V3,
+                    _ => INCR_RECORD_HEADER_V2,
+                };
+                writeln!(s, "{header}").unwrap();
                 writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
                 writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
                 writeln!(
@@ -1935,6 +2002,11 @@ impl IncrementalSession {
                     pack.sha, pack.compressed_bytes, pack.raw_bytes, pack.file_count
                 )
                 .unwrap();
+                if let IncrementalPayload::V3(_, ids) = &self.payload {
+                    for id in ids {
+                        writeln!(s, "chunk\t{id}").unwrap();
+                    }
+                }
                 writeln!(s, "end").unwrap();
                 s
             }
@@ -1943,11 +2015,14 @@ impl IncrementalSession {
 
     pub fn parse(text: &str) -> Option<Self> {
         let mut lines = text.lines();
-        let is_v2 = match lines.next()? {
+        let header = lines.next()?;
+        let chunked = header == INCR_RECORD_HEADER_V3;
+        let packed = match header {
             INCR_RECORD_HEADER_V1 => false,
-            INCR_RECORD_HEADER_V2 => true,
+            INCR_RECORD_HEADER_V2 | INCR_RECORD_HEADER_V3 => true,
             _ => return None,
         };
+        let mut ids = Vec::new();
         let mut crate_dir: Option<String> = None;
         let mut session_dir: Option<String> = None;
         let mut files: Vec<IncrementalFile> = Vec::new();
@@ -1980,7 +2055,7 @@ impl IncrementalSession {
                     }
                     session_dir = Some(dir);
                 }
-                "file" if !is_v2 => {
+                "file" if !packed => {
                     let sha = fields.next()?.to_string();
                     let size = fields.next()?.parse().ok()?;
                     let name = unesc(fields.next()?);
@@ -1992,7 +2067,14 @@ impl IncrementalSession {
                     }
                     files.push(IncrementalFile { name, sha, size });
                 }
-                "pack" if is_v2 => {
+                "chunk" if chunked && pack.is_some() => {
+                    let id = fields.next()?;
+                    if ids.len() >= chunks::MAX_BLOCKS || !valid_blob_id(id) {
+                        return None;
+                    }
+                    ids.push(id.to_owned());
+                }
+                "pack" if packed => {
                     if pack.is_some() {
                         return None;
                     }
@@ -2000,14 +2082,6 @@ impl IncrementalSession {
                     let compressed_bytes: u64 = fields.next()?.parse().ok()?;
                     let raw_bytes: u64 = fields.next()?.parse().ok()?;
                     let file_count: u32 = fields.next()?.parse().ok()?;
-                    if !valid_blob_id(&sha)
-                        || compressed_bytes == 0
-                        || raw_bytes > MAX_INCREMENTAL_SESSION_BYTES
-                        || file_count == 0
-                        || file_count > MAX_INCR_FILES
-                    {
-                        return None;
-                    }
                     pack = Some(IncrementalPack {
                         sha,
                         compressed_bytes,
@@ -2025,35 +2099,95 @@ impl IncrementalSession {
         if !ended {
             return None;
         }
-        let payload = if is_v2 {
+        let payload = if chunked {
+            IncrementalPayload::V3(pack?, ids)
+        } else if packed {
             IncrementalPayload::V2(pack?)
         } else {
             if files.is_empty() {
                 return None;
             }
-            IncrementalPayload::V1(files)
+            return Some(Self {
+                crate_dir: crate_dir?,
+                session_dir: session_dir?,
+                payload: IncrementalPayload::V1(files),
+            });
         };
-        Some(Self {
+        let session = Self {
             crate_dir: crate_dir?,
             session_dir: session_dir?,
             payload,
-        })
+        };
+        session.is_valid().then_some(session)
     }
 
-    /// Returns `v2/blobs/` digests referenced by legacy V1 records (empty for V2 packs).
+    /// Returns `v2/blobs/` digests referenced by legacy V1 records (empty for packs).
     pub fn into_blob_ids(self) -> Vec<String> {
         match self.payload {
             IncrementalPayload::V1(files) => files.into_iter().map(|f| f.sha).collect(),
-            IncrementalPayload::V2(_) => Vec::new(),
+            IncrementalPayload::V2(_) | IncrementalPayload::V3(..) => Vec::new(),
         }
     }
 
-    /// Returns the `v2/incr-packs/` digest if this is a V2 solid-zstd pack record.
+    /// The digest of a single solid pack, when present.
     pub fn pack_sha(&self) -> Option<&str> {
         match &self.payload {
-            IncrementalPayload::V1(_) => None,
             IncrementalPayload::V2(pack) => Some(&pack.sha),
+            _ => None,
         }
+    }
+
+    /// Physical object names. A repeated block has one reference per session.
+    fn pack_names(&self) -> Vec<String> {
+        if let Some(sha) = self.pack_sha() {
+            return vec![format!("{sha}{COMPRESSED_BLOB_SUFFIX}")];
+        }
+        let IncrementalPayload::V3(_, ids) = &self.payload else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = ids
+            .iter()
+            .map(|id| format!("{id}{}", chunks::SUFFIX))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+fn pack_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let id = name
+        .strip_suffix(COMPRESSED_BLOB_SUFFIX)
+        .or_else(|| name.strip_suffix(chunks::SUFFIX))?;
+    (valid_blob_id(id) && path.parent()?.file_name()? == &id[..2]).then(|| name.to_owned())
+}
+
+/// Reference counts are per record, and sizes come from the physical store.
+#[derive(Default)]
+struct PackRefs(HashMap<String, (usize, u64)>);
+
+impl PackRefs {
+    fn add(&mut self, names: &[String], disk: &HashMap<String, (PathBuf, u64)>) {
+        for name in names {
+            self.0.entry(name.clone()).or_insert((0, disk[name].1)).0 += 1;
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.values().map(|(_, size)| size).sum()
+    }
+
+    fn release(&mut self, names: &[String]) -> u64 {
+        let mut freed = 0;
+        for name in names {
+            let (count, size) = self.0.get_mut(name).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                freed += *size;
+            }
+        }
+        freed
     }
 }
 
@@ -2062,10 +2196,8 @@ enum PackSink<'a> {
     ExtractTo(&'a Path),
 }
 
-/// Hard upper bound on total uncompressed `FINCR002` stream framing + payload bytes.
-const MAX_INCR_PACK_STREAM_BYTES: u64 = MAX_INCREMENTAL_SESSION_BYTES
-    + (MAX_INCR_FILES as u64) * (MAX_INCR_NAME_LEN as u64 + 16)
-    + 64;
+/// Maximum framing in addition to the format-specific raw payload limit.
+const MAX_INCR_FRAMING: u64 = (MAX_INCR_FILES as u64) * (MAX_INCR_NAME_LEN as u64 + 16) + 64;
 
 struct HashingLimitedReader<R> {
     inner: R,
@@ -2144,29 +2276,49 @@ fn decode_incremental_pack_stream(
         .window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid zstd window limit: {e}")))?;
 
-    let mut reader = HashingLimitedReader::new(decoder, MAX_INCR_PACK_STREAM_BYTES);
-    let map_read_err = |e: io::Error, reader: &mut HashingLimitedReader<zstd::stream::read::Decoder<'_, io::BufReader<TrackReadError<fs::File>>>>| -> io::Error {
-        if let Some(io_err) = reader.inner.get_mut().get_mut().io_err.take() {
-            return io_err;
-        }
-        if e.kind() == io::ErrorKind::InvalidData {
-            return e;
-        }
-        io::Error::new(io::ErrorKind::InvalidData, format!("corrupt incremental pack: {e}"))
-    };
+    struct SolidReader<'a>(
+        zstd::stream::read::Decoder<'a, io::BufReader<TrackReadError<fs::File>>>,
+    );
 
-    let mut magic = [0u8; 8];
-    if let Err(e) = reader.read_exact_checked(&mut magic) {
-        return Err(map_read_err(e, &mut reader));
+    impl Read for SolidReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf).map_err(|e| {
+                self.0.get_mut().get_mut().io_err.take().unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt incremental pack: {e}"),
+                    )
+                })
+            })
+        }
     }
+    extract_incremental_stream(
+        SolidReader(decoder),
+        expected_sha,
+        expected_raw_bytes,
+        expected_file_count,
+        MAX_INCREMENTAL_SESSION_BYTES,
+        sink,
+    )
+}
+
+fn extract_incremental_stream(
+    input: impl Read,
+    expected_sha: &str,
+    expected_raw_bytes: Option<u64>,
+    expected_file_count: Option<u32>,
+    raw_limit: u64,
+    sink: PackSink<'_>,
+) -> io::Result<(u64, u32)> {
+    let mut reader = HashingLimitedReader::new(input, raw_limit + MAX_INCR_FRAMING);
+    let mut magic = [0u8; 8];
+    reader.read_exact_checked(&mut magic)?;
     if magic != INCR_PACK_MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad incremental pack magic"));
     }
 
     let mut count_buf = [0u8; 4];
-    if let Err(e) = reader.read_exact_checked(&mut count_buf) {
-        return Err(map_read_err(e, &mut reader));
-    }
+    reader.read_exact_checked(&mut count_buf)?;
     let file_count = u32::from_le_bytes(count_buf);
     if file_count == 0 || file_count > MAX_INCR_FILES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack file count"));
@@ -2181,17 +2333,13 @@ fn decode_incremental_pack_stream(
 
     for _ in 0..file_count {
         let mut name_len_buf = [0u8; 2];
-        if let Err(e) = reader.read_exact_checked(&mut name_len_buf) {
-            return Err(map_read_err(e, &mut reader));
-        }
+        reader.read_exact_checked(&mut name_len_buf)?;
         let name_len = u16::from_le_bytes(name_len_buf) as usize;
         if name_len == 0 || name_len > MAX_INCR_NAME_LEN {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack filename length"));
         }
         let mut name_bytes = vec![0u8; name_len];
-        if let Err(e) = reader.read_exact_checked(&mut name_bytes) {
-            return Err(map_read_err(e, &mut reader));
-        }
+        reader.read_exact_checked(&mut name_bytes)?;
         let name = String::from_utf8(name_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 incremental pack filename"))?;
         if !valid_incr_rel_path(&name) {
@@ -2207,14 +2355,12 @@ fn decode_incremental_pack_stream(
         }
 
         let mut data_len_buf = [0u8; 8];
-        if let Err(e) = reader.read_exact_checked(&mut data_len_buf) {
-            return Err(map_read_err(e, &mut reader));
-        }
+        reader.read_exact_checked(&mut data_len_buf)?;
         let data_len = u64::from_le_bytes(data_len_buf);
         total_raw = total_raw
             .checked_add(data_len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incremental pack size overflow"))?;
-        if total_raw > MAX_INCREMENTAL_SESSION_BYTES
+        if total_raw > raw_limit
             || expected_raw_bytes.is_some_and(|r| total_raw > r)
         {
             return Err(io::Error::new(
@@ -2249,7 +2395,7 @@ fn decode_incremental_pack_stream(
                     ));
                 }
                 Ok(n) => n,
-                Err(e) => return Err(map_read_err(e, &mut reader)),
+                Err(e) => return Err(e),
             };
             if let Some(w) = out_file.as_mut() {
                 w.write_all(&buf[..n])?;
@@ -2272,7 +2418,7 @@ fn decode_incremental_pack_stream(
                 "trailing bytes after incremental pack entries",
             ));
         }
-        Err(e) => return Err(map_read_err(e, &mut reader)),
+        Err(e) => return Err(e),
     }
 
     if expected_raw_bytes.is_some_and(|r| total_raw != r) {
@@ -4195,6 +4341,19 @@ impl Store {
         let _ = fs::remove_dir(&inflight);
     }
 
+    /// Where the backend reports on one rustc invocation (`unit-<id>.report`,
+    /// see `wrapper::UnitReport`), in a staging directory that exists, is
+    /// private when this creates it, and is no symbolic link. `gc` leaves
+    /// recent reports to their builds and removes what a crashed wrapper
+    /// left.
+    pub fn unit_report_path(&self, id: &str) -> io::Result<PathBuf> {
+        let path = self.root.join("tmp").join(format!("unit-{id}.report"));
+        self.check_parent(&path)?;
+        create_private_dir_all(path.parent().unwrap_or(&self.root))?;
+        self.check_parent(&path)?;
+        Ok(path)
+    }
+
     fn tmp_path(&self) -> PathBuf {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
@@ -5338,6 +5497,12 @@ impl Store {
                     }
                 }
             }
+            IncrementalPayload::V3(pack, ids) => {
+                let Some(_incr_lock) = self.try_incr_lock_shared_bounded(Duration::from_secs(2))? else {
+                    return Ok(false);
+                };
+                chunks::decode(self, pack, ids, PackSink::ExtractTo(&staging.path))?;
+            }
             IncrementalPayload::V2(pack) => {
                 // Hold shared `v2/incr.lock` across open + streaming decode so
                 // concurrent `gc_incremental` cannot unlink the pack on Windows
@@ -5383,7 +5548,9 @@ impl Store {
             }
         }
         let final_dir = crate_path.join(&session.session_dir);
-        match fs::rename(&staging.path, &final_dir) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::cache_disk::record_install(&staging.path, &final_dir);
+        match retry_denied(|| cfg!(windows) && !final_dir.exists(), || fs::rename(&staging.path, &final_dir)) {
             Ok(()) => {
                 staging.published = true;
                 Ok(true)
@@ -5940,26 +6107,54 @@ impl Store {
     /// Compresses and BLAKE3-hashes a finalized workspace incremental session
     /// into `<store>/v2/tmp/` completely OUTSIDE all locks.
     ///
-    /// Returns `Ok(None)` (and deletes the temporary file) if any file leaks a
-    /// forbidden path (`has_leak`), exceeds size/file-count caps, changes size
-    /// concurrently, or compresses larger than `max_pack_bytes`.
+    /// Returns a [`PackRefusal`] (and deletes the temporary file) if any file
+    /// leaks a forbidden path (`has_leak`), exceeds size/file-count caps,
+    /// changes size concurrently, or compresses larger than `max_pack_bytes`.
+    /// A session projected to end far above that is refused before encoding.
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_incremental_pack(
         &self,
+        k1: &str,
         crate_dir: &str,
         session_dir: &str,
         files: &[(String, PathBuf, u64)],
         max_pack_bytes: u64,
         max_needle_len: usize,
         has_leak: impl Fn(&[u8]) -> bool,
-    ) -> io::Result<Option<StagedIncrementalPack>> {
+    ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
+        let limits = (max_pack_bytes, PackFormat::Auto(k1));
+        match self.stage_pack(
+            crate_dir,
+            session_dir,
+            files,
+            limits,
+            max_needle_len,
+            has_leak,
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Ok(Err(PackRefusal::TooLarge)),
+            result => result,
+        }
+    }
+
+    fn stage_pack(
+        &self,
+        crate_dir: &str,
+        session_dir: &str,
+        files: &[(String, PathBuf, u64)],
+        (max_pack_bytes, format): (u64, PackFormat<'_>),
+        max_needle_len: usize,
+        has_leak: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
         if max_pack_bytes == 0
             || !valid_single_component(crate_dir)
             || !valid_single_component(session_dir)
             || !is_finalized_session_name(session_dir)
             || files.is_empty()
-            || files.len() > MAX_INCR_FILES as usize
         {
-            return Ok(None);
+            return Ok(Err(PackRefusal::Unusable));
+        }
+        if files.len() > MAX_INCR_FILES as usize {
+            return Ok(Err(PackRefusal::TooLarge));
         }
 
         let mut sorted: Vec<(&str, &Path, u64)> = Vec::with_capacity(files.len());
@@ -5967,13 +6162,13 @@ impl Store {
         let mut stream_bytes: u64 = 8 + 4;
         for (rel, path, size) in files {
             if !valid_incr_rel_path(rel) || rel.len() > u16::MAX as usize {
-                return Ok(None);
+                return Ok(Err(PackRefusal::Unusable));
             }
             let Some(next_raw) = raw_bytes.checked_add(*size) else {
-                return Ok(None);
+                return Ok(Err(PackRefusal::TooLarge));
             };
-            if next_raw > MAX_INCREMENTAL_SESSION_BYTES {
-                return Ok(None);
+            if next_raw > chunks::RAW_LIMIT {
+                return Ok(Err(PackRefusal::TooLarge));
             }
             raw_bytes = next_raw;
             let entry_overhead = 2u64
@@ -5983,49 +6178,80 @@ impl Store {
                 .checked_add(entry_overhead)
                 .and_then(|s| s.checked_add(*size))
             else {
-                return Ok(None);
+                return Ok(Err(PackRefusal::TooLarge));
             };
             stream_bytes = next_stream;
             sorted.push((rel.as_str(), path.as_path(), *size));
         }
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
         if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Ok(None);
+            return Ok(Err(PackRefusal::Unusable));
         }
 
-        let mut tmp_guard = TempFileGuard::new(self.tmp_path());
-        let tmp_file = self.with_store_parent(&tmp_guard.path, || create_private_file(&tmp_guard.path))?;
-        let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(tmp_file), INCR_ZSTD_LEVEL)?;
-        encoder.set_pledged_src_size(Some(stream_bytes))?;
-        let mut hasher = blake3::Hasher::new();
+        let chunked = match format {
+            PackFormat::Auto(_) if chunks::far_over_budget(&sorted, raw_bytes, max_pack_bytes) => {
+                return Ok(Err(PackRefusal::TooLarge));
+            }
+            PackFormat::Auto(k1) => chunks::select(self, k1, raw_bytes, &sorted),
+            #[cfg(test)]
+            PackFormat::Forced(chunked) => chunked,
+        };
+        if !chunked && raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
+            return Ok(Err(PackRefusal::TooLarge));
+        }
 
-        let write_both = |hasher: &mut blake3::Hasher,
-                          encoder: &mut zstd::stream::write::Encoder<'_, io::BufWriter<fs::File>>,
-                          bytes: &[u8]|
-         -> io::Result<()> {
+        enum Encoder<'a> {
+            Solid(
+                zstd::stream::write::Encoder<'static, io::BufWriter<fs::File>>,
+                TempFileGuard,
+            ),
+            Chunked(chunks::Encoder<'a>),
+        }
+        let mut encoder = if chunked {
+            Encoder::Chunked(chunks::Encoder::new(self, max_pack_bytes))
+        } else {
+            let tmp = self.tmp_path();
+            let file = self.with_store_parent(&tmp, || create_private_file(&tmp))?;
+            let guard = TempFileGuard::new(tmp);
+            let mut writer =
+                zstd::stream::write::Encoder::new(io::BufWriter::new(file), INCR_ZSTD_LEVEL)?;
+            writer.set_pledged_src_size(Some(stream_bytes))?;
+            Encoder::Solid(writer, guard)
+        };
+        let mut hasher = blake3::Hasher::new();
+        let mut write_both = |encoder: &mut Encoder<'_>, bytes: &[u8]| -> io::Result<()> {
             hasher.update(bytes);
-            encoder.write_all(bytes)
+            match encoder {
+                Encoder::Solid(writer, _) => writer.write_all(bytes),
+                Encoder::Chunked(writer) => writer.push(bytes),
+            }
         };
 
-        write_both(&mut hasher, &mut encoder, &INCR_PACK_MAGIC)?;
-        write_both(&mut hasher, &mut encoder, &(sorted.len() as u32).to_le_bytes())?;
+        write_both(&mut encoder, &INCR_PACK_MAGIC)?;
+        write_both(&mut encoder, &(sorted.len() as u32).to_le_bytes())?;
 
         const CHUNK: usize = 256 * 1024;
         let overlap = max_needle_len.saturating_sub(1);
-        let Some(buf_len) = overlap.checked_add(CHUNK) else {
-            return Ok(None);
+        let Some(buf_len) = overlap.checked_add(CHUNK).filter(|&n| n <= 2 * CHUNK) else {
+            return Ok(Err(PackRefusal::Unusable));
         };
         let mut buf = vec![0u8; buf_len];
 
         for &(rel, path, expected_size) in &sorted {
-            write_both(&mut hasher, &mut encoder, &(rel.len() as u16).to_le_bytes())?;
-            write_both(&mut hasher, &mut encoder, rel.as_bytes())?;
-            write_both(&mut hasher, &mut encoder, &expected_size.to_le_bytes())?;
+            write_both(&mut encoder, &(rel.len() as u16).to_le_bytes())?;
+            write_both(&mut encoder, rel.as_bytes())?;
+            write_both(&mut encoder, &expected_size.to_le_bytes())?;
+            if let Encoder::Chunked(writer) = &mut encoder {
+                writer.start_payload(expected_size)?;
+            }
 
             let mut src = match open_regular(path) {
                 Ok(f) => f,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(Err(PackRefusal::Unusable)),
             };
+            // Large files take longer to scan. Refuse an in-place rewrite
+            // even when the file's length happens to stay the same.
+            let before = FileIdentity::from_file(&src);
             let mut read_total: u64 = 0;
             let mut carry: usize = 0;
             loop {
@@ -6035,35 +6261,41 @@ impl Store {
                 }
                 let filled = carry + n;
                 if has_leak(&buf[..filled]) {
-                    return Ok(None);
+                    return Ok(Err(PackRefusal::Leak));
                 }
                 read_total = read_total.saturating_add(n as u64);
                 if read_total > expected_size {
-                    return Ok(None);
+                    return Ok(Err(PackRefusal::Unusable));
                 }
-                write_both(&mut hasher, &mut encoder, &buf[carry..filled])?;
+                write_both(&mut encoder, &buf[carry..filled])?;
                 let next_carry = filled.min(overlap);
                 buf.copy_within(filled - next_carry..filled, 0);
                 carry = next_carry;
             }
-            if read_total != expected_size {
-                return Ok(None);
+            if read_total != expected_size || (before.is_some() && FileIdentity::from_file(&src) != before) {
+                return Ok(Err(PackRefusal::Unusable));
             }
         }
 
-        let mut writer = encoder.finish()?;
-        writer.flush()?;
-        let tmp_file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
-        let compressed_bytes = tmp_file.metadata()?.len();
-        drop(tmp_file);
+        let (data, compressed_bytes) = match encoder {
+            Encoder::Solid(encoder, guard) => {
+                let mut writer = encoder.finish()?;
+                writer.flush()?;
+                (StagedData::Solid(guard), writer.get_ref().metadata()?.len())
+            }
+            Encoder::Chunked(encoder) => {
+                let staged = encoder.finish()?;
+                let bytes = staged.bytes;
+                (StagedData::Chunked(staged), bytes)
+            }
+        };
         if compressed_bytes == 0 || compressed_bytes > max_pack_bytes {
-            return Ok(None);
+            return Ok(Err(PackRefusal::TooLarge));
         }
 
         let sha = hasher.finalize().to_hex().to_string();
-        tmp_guard.disarm();
-        Ok(Some(StagedIncrementalPack {
-            tmp_path: tmp_guard.path.clone(),
+        Ok(Ok(StagedIncrementalPack {
+            data,
             crate_dir: crate_dir.to_owned(),
             session_dir: session_dir.to_owned(),
             pack: IncrementalPack {
@@ -6072,12 +6304,11 @@ impl Store {
                 raw_bytes,
                 file_count: sorted.len() as u32,
             },
-            armed: true,
         }))
     }
 
     /// Publishes a pre-compressed [`StagedIncrementalPack`] into
-    /// `v2/incr-packs/<ab>/<sha>.zst` and `v2/incr/<ab>/<k1>/<k2>` under a
+    /// `v2/incr-packs/` and then `v2/incr/<ab>/<k1>/<k2>` under a
     /// non-blocking shared `v2/incr.lock`.
     ///
     /// Returns `Ok(false)` without stalling if incremental GC currently holds
@@ -6091,32 +6322,59 @@ impl Store {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store key"));
         }
-        let Some(_incr_lock) = self.incr_lock(false, false)? else {
+        let Some(mut lock) = self.incr_lock(false, false)? else {
             return Ok(false);
         };
-        let pack_dest = self.incr_pack_path(&staged.pack.sha);
-        match self.with_store_parent(&pack_dest, || fs::hard_link(&staged.tmp_path, &pack_dest)) {
+        // A successful probe is only a hint. A specific shard can reject
+        // links too, or hold a block we may neither read nor replace.
+        // Rebuild from the scanned bytes outside incr.lock.
+        let payload = match staged.data {
+            StagedData::Chunked(data) => match data.publish(self, &mut staged.pack)? {
+                Some(ids) => IncrementalPayload::V3(staged.pack, ids),
+                None => {
+                    drop(lock);
+                    let tmp = data.solid(self, &mut staged.pack)?;
+                    let Some(reacquired) = self.incr_lock(false, false)? else {
+                        return Ok(false);
+                    };
+                    lock = reacquired;
+                    self.publish_solid(tmp, staged.pack)?
+                }
+            },
+            StagedData::Solid(tmp) => self.publish_solid(tmp, staged.pack)?,
+        };
+        let session = IncrementalSession {
+            crate_dir: staged.crate_dir,
+            session_dir: staged.session_dir,
+            payload,
+        };
+        self.write_incremental(k1, k2, &session)?;
+        drop(lock);
+        Ok(true)
+    }
+
+    fn publish_solid(
+        &self,
+        mut tmp: TempFileGuard,
+        pack: IncrementalPack,
+    ) -> io::Result<IncrementalPayload> {
+        let pack_dest = self.incr_pack_path(&pack.sha);
+        match self.with_store_parent(&pack_dest, || fs::hard_link(&tmp.path, &pack_dest)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Content-addressed dedup: keep an existing non-empty regular
                 // pack without touching it (avoids Windows sharing conflicts).
                 if !fs::symlink_metadata(&pack_dest).is_ok_and(|md| md.is_file() && md.len() > 0) {
-                    self.with_store_parent(&pack_dest, || fs::rename(&staged.tmp_path, &pack_dest))?;
-                    staged.disarm();
+                    self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
+                    tmp.disarm();
                 }
             }
             Err(_) => {
-                self.with_store_parent(&pack_dest, || fs::rename(&staged.tmp_path, &pack_dest))?;
-                staged.disarm();
+                self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
+                tmp.disarm();
             }
         }
-        let session = IncrementalSession {
-            crate_dir: staged.crate_dir.clone(),
-            session_dir: staged.session_dir.clone(),
-            payload: IncrementalPayload::V2(staged.pack.clone()),
-        };
-        self.write_incremental(k1, k2, &session)?;
-        Ok(true)
+        Ok(IncrementalPayload::V2(pack))
     }
 
     pub fn write_incremental(&self, k1: &str, k2: &str, session: &IncrementalSession) -> io::Result<()> {
@@ -6132,12 +6390,12 @@ impl Store {
         }
         let dir = self.incr_dir(k1);
         self.check_dirs(&dir).ok()?;
-        let text = read_manifest_text(&dir.join(k2)).ok()?;
+        let text = read_incremental_text(&dir.join(k2)).ok()?;
         IncrementalSession::parse(&text)
     }
 
     /// Lightweight peek used on store hits: verifies a `v2/incr/<ab>/<k1>/<k2>`
-    /// record (`forge-incr\t1` or `forge-incr\t2`) exists safely (`O_NOFOLLOW`)
+    /// record (V1, V2 or V3) exists safely (`O_NOFOLLOW`)
     /// and reads its `crate-dir` name with zero pack or blob I/O.
     pub fn peek_incremental_crate_dir(&self, k1: &str, k2: &str) -> Option<String> {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
@@ -6150,7 +6408,10 @@ impl Store {
         let mut line1 = String::new();
         reader.read_line(&mut line1).ok()?;
         let header = line1.trim_end_matches(['\r', '\n']);
-        if header != INCR_RECORD_HEADER_V1 && header != INCR_RECORD_HEADER_V2 {
+        if !matches!(
+            header,
+            INCR_RECORD_HEADER_V1 | INCR_RECORD_HEADER_V2 | INCR_RECORD_HEADER_V3
+        ) {
             return None;
         }
         let mut line2 = String::new();
@@ -6278,7 +6539,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "linked-drop"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "local" || ext == "linked-drop"))
     }
 
     /// Audits the whole store: every blob is rehashed against its name and
@@ -6430,6 +6691,19 @@ impl Store {
                 }
             }
         }
+        // A mutating audit must not quarantine a replacement installed
+        // between verification and rename. Read-only audits create no locks.
+        let _audit = if !dry_run && is_real_dir(&self.root.join("incr-packs")) {
+            match self.incr_lock(true, true) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    unreadable(&mut report, &self.root.join("incr.lock"), &e);
+                    return report;
+                }
+            }
+        } else {
+            None
+        };
         // Audit `v2/incr-packs/<ab>/<sha>.zst` via streaming zstd + BLAKE3
         // decode independently so damaged packs quarantine ONLY themselves and
         // their `v2/incr/` records, leaving compiled units intact.
@@ -6438,6 +6712,20 @@ impl Store {
             for entry in entries {
                 let path = entry.path();
                 let name = entry.file_name().into_string().unwrap_or_default();
+                if let Some(id) = name.strip_suffix(chunks::SUFFIX) {
+                    if !valid_blob_id(id) || !id.starts_with(&shard) {
+                        flag(&mut report, &path, "invalid incremental chunk name");
+                        continue;
+                    }
+                    match chunks::audit_entry(&entry, id) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            flag(&mut report, &path, "invalid incremental chunk");
+                        }
+                        Err(e) => unreadable(&mut report, &path, &e),
+                    }
+                    continue;
+                }
                 let Some(sha) = name.strip_suffix(COMPRESSED_BLOB_SUFFIX) else {
                     flag(&mut report, &path, "not an incremental pack name");
                     continue;
@@ -6487,7 +6775,7 @@ impl Store {
                         flag(&mut report, &path, "not an incremental record");
                         continue;
                     }
-                    let text = match read_manifest_text(&path) {
+                    let text = match read_incremental_text(&path) {
                         Ok(text) => text,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => {
@@ -6507,6 +6795,17 @@ impl Store {
                         IncrementalPayload::V1(files) => {
                             if let Some(f) = files.iter().find(|f| verified_blob_size(&f.sha) != Some(f.size)) {
                                 flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
+                            }
+                        }
+                        IncrementalPayload::V3(pack, ids) => {
+                            if let Err(e) = chunks::decode(self, pack, ids, PackSink::VerifyOnly) {
+                                match e.kind() {
+                                    io::ErrorKind::NotFound if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                                    io::ErrorKind::InvalidData | io::ErrorKind::NotFound => {
+                                        flag(&mut report, &path, "missing or damaged incremental chunks");
+                                    }
+                                    _ => unreadable(&mut report, &path, &e),
+                                }
                             }
                         }
                         IncrementalPayload::V2(pack) => {
@@ -6677,6 +6976,9 @@ impl Store {
                     "s3-err" => {
                         st.s3_errors += 1;
                     }
+                    crate::wrapper::BACKEND_REUSE_EVENT => {
+                        st.backend_reuses += 1;
+                    }
                     _ => {}
                 }
             }
@@ -6773,7 +7075,7 @@ impl Store {
     /// `v2/gc.lock`, `v2/units/`, or `v2/blobs/`). If total unique referenced
     /// pack bytes in `v2/incr-packs/` exceed `max_bytes`, evicts oldest
     /// `v2/incr/` records by mtime down to the 85% watermark
-    /// (`incr_gc_target(max_bytes)`), then deletes unreferenced `.zst` packs
+    /// (`incr_gc_target(max_bytes)`), then deletes unreferenced packs, chunks
     /// and empty shard directories.
     ///
     /// Returns `Ok(None)` immediately if another process holds `v2/incr.lock`.
@@ -6797,14 +7099,8 @@ impl Store {
         // Inventory packs currently on disk in `v2/incr-packs/`.
         let mut pack_disk: HashMap<String, (PathBuf, u64)> = HashMap::new();
         for (path, len, _) in self.incr_pack_entries().filter_map(cache_file) {
-            let parsed_sha = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(COMPRESSED_BLOB_SUFFIX))
-                .filter(|sha| valid_blob_id(sha))
-                .map(str::to_owned);
-            if let Some(sha) = parsed_sha {
-                pack_disk.insert(sha, (path, len));
+            if let Some(name) = pack_name(&path) {
+                pack_disk.insert(name, (path, len));
             }
         }
 
@@ -6813,26 +7109,27 @@ impl Store {
             path: PathBuf,
             len: u64,
             mtime: SystemTime,
-            pack_sha: String,
+            names: Vec<String>,
         }
-        let mut v2_records: Vec<Rec> = Vec::new();
+        let mut packed_records: Vec<Rec> = Vec::new();
         let mut v1_kept: u64 = 0;
         for (path, len, mtime) in self.incr_entries().filter_map(cache_file) {
-            let Some(inc) = read_manifest_text(&path).ok().and_then(|s| IncrementalSession::parse(&s)) else {
+            let Some(inc) = read_incremental_text(&path).ok().and_then(|s| IncrementalSession::parse(&s)) else {
                 if fs::remove_file(&path).is_ok() {
                     report.sessions_removed += 1;
                     report.bytes_freed += len;
                 }
                 continue;
             };
-            match inc.payload {
-                IncrementalPayload::V2(pack) => {
-                    if pack_disk.contains_key(&pack.sha) {
-                        v2_records.push(Rec {
+            match &inc.payload {
+                IncrementalPayload::V2(_) | IncrementalPayload::V3(..) => {
+                    let names = inc.pack_names();
+                    if names.iter().all(|id| pack_disk.contains_key(id)) {
+                        packed_records.push(Rec {
                             path,
                             len,
                             mtime,
-                            pack_sha: pack.sha,
+                            names,
                         });
                     } else if fs::remove_file(&path).is_ok() {
                         report.sessions_removed += 1;
@@ -6853,18 +7150,17 @@ impl Store {
         }
 
         // Compute unique referenced pack bytes.
-        let mut pack_refs: HashMap<String, (usize, u64)> = HashMap::new();
-        for rec in &v2_records {
-            let sz = pack_disk.get(&rec.pack_sha).map_or(0, |(_, sz)| *sz);
-            pack_refs.entry(rec.pack_sha.clone()).or_insert((0, sz)).0 += 1;
+        let mut pack_refs = PackRefs::default();
+        for rec in &packed_records {
+            pack_refs.add(&rec.names, &pack_disk);
         }
-        let mut total_pack_bytes: u64 = pack_refs.values().map(|(_, sz)| *sz).sum();
+        let mut total_pack_bytes = pack_refs.bytes();
 
         let kept_records = if total_pack_bytes > max_bytes {
             let target = incr_gc_target(max_bytes);
-            v2_records.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
-            let mut kept = Vec::with_capacity(v2_records.len());
-            let mut iter = v2_records.into_iter();
+            packed_records.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+            let mut kept = Vec::with_capacity(packed_records.len());
+            let mut iter = packed_records.into_iter();
             for rec in iter.by_ref() {
                 if total_pack_bytes <= target {
                     kept.push(rec);
@@ -6873,12 +7169,7 @@ impl Store {
                 if fs::remove_file(&rec.path).is_ok() {
                     report.sessions_removed += 1;
                     report.bytes_freed += rec.len;
-                    if let Some((count, sz)) = pack_refs.get_mut(&rec.pack_sha) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
-                        }
-                    }
+                    total_pack_bytes = total_pack_bytes.saturating_sub(pack_refs.release(&rec.names));
                 } else {
                     kept.push(rec);
                 }
@@ -6886,13 +7177,15 @@ impl Store {
             kept.extend(iter);
             kept
         } else {
-            v2_records
+            packed_records
         };
 
-        let live_packs: std::collections::HashSet<&str> =
-            kept_records.iter().map(|r| r.pack_sha.as_str()).collect();
-        for (sha, (path, sz)) in pack_disk {
-            if live_packs.contains(sha.as_str()) {
+        let live_packs: std::collections::HashSet<&str> = kept_records
+            .iter()
+            .flat_map(|r| r.names.iter().map(String::as_str))
+            .collect();
+        for (name, (path, sz)) in pack_disk {
+            if live_packs.contains(name.as_str()) {
                 report.bytes_left += sz;
             } else if fs::remove_file(&path).is_ok() {
                 report.packs_removed += 1;
@@ -7224,7 +7517,7 @@ impl Store {
             if let Some(ip) = unit_incr_path(&path)
                 && let Ok(md) = fs::symlink_metadata(&ip)
                 && md.is_file()
-                && let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s))
+                && let Some(inc) = read_incremental_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s))
             {
                 blobs.extend(inc.into_blob_ids());
                 if compress_stop_at_budget {
@@ -7418,7 +7711,7 @@ impl Store {
             path: PathBuf,
             len: u64,
             mtime: SystemTime,
-            pack_sha: Option<String>,
+            names: Vec<String>,
         }
         struct KeptUnit {
             path: PathBuf,
@@ -7448,11 +7741,11 @@ impl Store {
                         Ok(md) if md.is_file() => {
                             let ilen = md.len();
                             let imtime = md.modified().unwrap_or(UNIX_EPOCH);
-                            if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
-                                let pack_sha = inc.pack_sha().map(str::to_owned);
+                            if let Some(inc) = read_incremental_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                                let names = inc.pack_names();
                                 blobs.extend(inc.into_blob_ids());
                                 report.bytes_left += ilen;
-                                incr = Some(KeptIncr { path: ip, len: ilen, mtime: imtime, pack_sha });
+                                incr = Some(KeptIncr { path: ip, len: ilen, mtime: imtime, names });
                             } else {
                                 match fs::remove_file(&ip) {
                                     Ok(()) => report.bytes_freed += ilen,
@@ -7537,19 +7830,14 @@ impl Store {
         // by any surviving unit's `v2/incr/` record.
         let referenced_packs: std::collections::HashSet<&str> = kept
             .iter()
-            .filter_map(|u| u.incr.as_ref().and_then(|i| i.pack_sha.as_deref()))
+            .filter_map(|u| u.incr.as_ref())
+            .flat_map(|i| i.names.iter().map(String::as_str))
             .collect();
         let mut incr_pack_map: HashMap<String, (PathBuf, u64)> = HashMap::new();
         for (path, len, _) in self.incr_pack_entries().filter_map(cache_file) {
-            let parsed_sha = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(COMPRESSED_BLOB_SUFFIX))
-                .filter(|sha| valid_blob_id(sha))
-                .map(str::to_owned);
-            match parsed_sha {
-                Some(sha) if referenced_packs.contains(sha.as_str()) => {
-                    incr_pack_map.insert(sha, (path, len));
+            match pack_name(&path) {
+                Some(name) if referenced_packs.contains(name.as_str()) => {
+                    incr_pack_map.insert(name, (path, len));
                 }
                 _ => {
                     if fs::remove_file(&path).is_ok() {
@@ -7561,11 +7849,10 @@ impl Store {
             }
         }
         drop(referenced_packs);
-        // Remove any surviving V2 `v2/incr/` record whose pack file is missing.
+        // Remove any surviving `v2/incr/` record with a missing pack or chunk.
         for unit in &mut kept {
             if let Some(inc) = &unit.incr
-                && let Some(sha) = inc.pack_sha.as_deref()
-                && !incr_pack_map.contains_key(sha)
+                && inc.names.iter().any(|id| !incr_pack_map.contains_key(id))
             {
                 if fs::remove_file(&inc.path).is_ok() {
                     report.bytes_left = report.bytes_left.saturating_sub(inc.len);
@@ -7574,16 +7861,13 @@ impl Store {
                 unit.incr = None;
             }
         }
-        // Enforce `incr_max_bytes` LRU eviction on V2 incremental packs BEFORE
+        // Enforce `incr_max_bytes` LRU eviction on incremental packs BEFORE
         // considering compiled unit eviction.
-        let mut pack_refs: HashMap<String, (usize, u64)> = HashMap::new();
-        for unit in &kept {
-            if let Some(sha) = unit.incr.as_ref().and_then(|i| i.pack_sha.as_deref()) {
-                let sz = incr_pack_map.get(sha).map_or(0, |(_, sz)| *sz);
-                pack_refs.entry(sha.to_owned()).or_insert((0, sz)).0 += 1;
-            }
+        let mut pack_refs = PackRefs::default();
+        for inc in kept.iter().filter_map(|u| u.incr.as_ref()) {
+            pack_refs.add(&inc.names, &incr_pack_map);
         }
-        let mut total_pack_bytes: u64 = pack_refs.values().map(|(_, sz)| *sz).sum();
+        let mut total_pack_bytes = pack_refs.bytes();
         let incr_cap = if opts.all || opts.max_bytes == Some(0) {
             0
         } else {
@@ -7591,17 +7875,16 @@ impl Store {
         };
         if total_pack_bytes > incr_cap {
             let target = incr_gc_target(incr_cap);
-            let mut v2_order: Vec<(usize, SystemTime, PathBuf)> = kept
+            let mut pack_order: Vec<(usize, SystemTime, PathBuf)> = kept
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, u)| {
                     let inc = u.incr.as_ref()?;
-                    inc.pack_sha.as_ref()?;
-                    Some((idx, inc.mtime, inc.path.clone()))
+                    (!inc.names.is_empty()).then(|| (idx, inc.mtime, inc.path.clone()))
                 })
                 .collect();
-            v2_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-            for (idx, _, _) in v2_order {
+            pack_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            for (idx, _, _) in pack_order {
                 if total_pack_bytes <= target {
                     break;
                 }
@@ -7609,14 +7892,7 @@ impl Store {
                     if fs::remove_file(&inc.path).is_ok() {
                         report.bytes_left = report.bytes_left.saturating_sub(inc.len);
                         report.bytes_freed += inc.len;
-                        if let Some(sha) = inc.pack_sha
-                            && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
-                        {
-                            *cnt = cnt.saturating_sub(1);
-                            if *cnt == 0 {
-                                total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
-                            }
-                        }
+                        total_pack_bytes = total_pack_bytes.saturating_sub(pack_refs.release(&inc.names));
                     } else {
                         kept[idx].incr = Some(inc);
                     }
@@ -7691,7 +7967,7 @@ impl Store {
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict optional V2 incremental packs first when `store.max_size`
+            // Evict optional incremental packs first when `store.max_size`
             // is tight so compiled libraries and binaries stay cached as long
             // as possible, then evict final links, then other units and
             // whole-program objects in LRU order.
@@ -7710,17 +7986,16 @@ impl Store {
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + total_pack_bytes + report.bytes_left;
             if total > max {
-                let mut v2_order: Vec<(usize, SystemTime, PathBuf)> = kept
+                let mut pack_order: Vec<(usize, SystemTime, PathBuf)> = kept
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, u)| {
                         let inc = u.incr.as_ref()?;
-                        inc.pack_sha.as_ref()?;
-                        Some((idx, inc.mtime, inc.path.clone()))
+                        (!inc.names.is_empty()).then(|| (idx, inc.mtime, inc.path.clone()))
                     })
                     .collect();
-                v2_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-                for (idx, _, _) in v2_order {
+                pack_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+                for (idx, _, _) in pack_order {
                     if total <= max {
                         break;
                     }
@@ -7729,22 +8004,13 @@ impl Store {
                             total = total.saturating_sub(inc.len);
                             report.bytes_left = report.bytes_left.saturating_sub(inc.len);
                             report.bytes_freed += inc.len;
-                            if let Some(sha) = inc.pack_sha
-                                && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
-                            {
-                                *cnt = cnt.saturating_sub(1);
-                                if *cnt == 0 {
-                                    total = total.saturating_sub(*sz);
-                                    total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
-                                }
-                            }
+                            total = total.saturating_sub(pack_refs.release(&inc.names));
                         } else {
                             kept[idx].incr = Some(inc);
                         }
                     }
                 }
             }
-            let _ = total_pack_bytes;
             objects.sort_by_key(|entry| entry.2);
             kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
             let mut objects = objects.into_iter().peekable();
@@ -7774,14 +8040,7 @@ impl Store {
                     total = total.saturating_sub(inc.len);
                     report.bytes_left = report.bytes_left.saturating_sub(inc.len);
                     report.bytes_freed += inc.len;
-                    if let Some(sha) = inc.pack_sha
-                        && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
-                    {
-                        *cnt = cnt.saturating_sub(1);
-                        if *cnt == 0 {
-                            total = total.saturating_sub(*sz);
-                        }
-                    }
+                    total = total.saturating_sub(pack_refs.release(&inc.names));
                 }
                 let record = unit_key(&unit.path).map(|k1| record_ref(&k1)).filter(|id| refs.contains_key(id));
                 for sha in unit.blobs.into_iter().chain(record) {
@@ -7806,13 +8065,14 @@ impl Store {
                 report.bytes_freed += len;
             }
         }
-        // Sweep any orphan `v2/incr-packs/*.zst` files no longer referenced by a live record.
+        // Sweep any orphan pack or chunk files no longer referenced by a live record.
         let live_packs: std::collections::HashSet<&str> = kept
             .iter()
-            .filter_map(|u| u.incr.as_ref().and_then(|i| i.pack_sha.as_deref()))
+            .filter_map(|u| u.incr.as_ref())
+            .flat_map(|i| i.names.iter().map(String::as_str))
             .collect();
-        for (sha, (path, len)) in incr_pack_map {
-            if live_packs.contains(sha.as_str()) {
+        for (name, (path, len)) in incr_pack_map {
+            if live_packs.contains(name.as_str()) {
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.bytes_freed += len;
@@ -7885,6 +8145,10 @@ impl Store {
             let _ = fs::remove_dir(shard.path());
         }
         for entry in root_entries(&self.root.join("tmp")) {
+            // A build in progress still needs its unit report.
+            if is_recent_unit_report(&entry, now) {
+                continue;
+            }
             let _ = fs::remove_file(entry.path());
         }
         // Clean up LTO hints and temporary files by age.
@@ -8169,6 +8433,19 @@ fn is_directory(entry: &fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|t| t.is_dir())
 }
 
+/// How long `gc` leaves a unit report in `tmp` to the build that made it.
+const UNIT_REPORT_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// A `unit-<id>.report` file of `tmp` changed less than
+/// [`UNIT_REPORT_GRACE`] ago: its rustc may still be running.
+fn is_recent_unit_report(entry: &fs::DirEntry, now: SystemTime) -> bool {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else { return false };
+    name.starts_with("unit-")
+        && name.ends_with(".report")
+        && entry.metadata().is_ok_and(|md| md.is_file() && md.modified().is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) < UNIT_REPORT_GRACE))
+}
+
 fn child_entries(entry: fs::DirEntry) -> Vec<fs::DirEntry> {
     if is_directory(&entry) { read_dir_entries(&entry.path()) } else { Vec::new() }
 }
@@ -8216,7 +8493,7 @@ pub struct Status {
     /// in `blobs` and `blob_bytes`.
     pub compressed_blobs: u64,
     pub compressed_blob_bytes: u64,
-    /// Cached workspace incremental sessions (`v2/incr/`) and solid-zstd pack
+    /// Cached workspace incremental sessions (`v2/incr/`) and zstd pack
     /// bytes (`v2/incr-packs/`).
     pub incr_sessions: u64,
     pub incr_bytes: u64,
@@ -8238,6 +8515,9 @@ pub struct Status {
     pub s3_puts: u64,
     pub s3_put_bytes: u64,
     pub s3_errors: u64,
+    /// Compiled units whose optimized code came from the backend's records
+    /// (not counted in `hits`).
+    pub backend_reuses: u64,
 }
 
 impl Status {
@@ -10944,25 +11224,27 @@ mod tests {
         fs::create_dir_all(&objects).unwrap();
         let old = objects.join("old.pruned");
         let library = objects.join("cache.library");
+        let local = objects.join("cache.local");
         let recent = objects.join("recent.o");
         fs::write(&old, [0; 150]).unwrap();
         fs::write(&library, [0; 12]).unwrap();
+        fs::write(&local, [0; 6]).unwrap();
         fs::write(&recent, [0; 40]).unwrap();
         let now = SystemTime::now();
-        for (path, seconds_ago) in [(&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
+        for (path, seconds_ago) in [(&local, 45), (&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
             fs::File::options().write(true).open(path).unwrap()
                 .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
         }
 
         // Status includes objects and ordinary blobs, including diagnostics.
-        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 40);
+        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 6 + 40);
         let budget = 112 + fs::metadata(&unit_path).unwrap().len();
         let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
         let report = store.gc(&opts).unwrap();
-        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 2, 162));
+        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 3, 168));
         assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
-        assert!(!old.exists());
+        assert!(!old.exists() && !local.exists());
         assert!(recent.exists());
         assert_eq!(store.status().blob_bytes, 112);
 
@@ -11115,7 +11397,7 @@ mod tests {
         fn first_sha(s: &IncrementalSession) -> &str {
             match &s.payload {
                 IncrementalPayload::V1(files) => files[0].sha.as_str(),
-                IncrementalPayload::V2(_) => unreachable!(),
+                IncrementalPayload::V2(_) | IncrementalPayload::V3(..) => unreachable!(),
             }
         }
         assert!(store.read_blob(first_sha(&bin_session)).is_err());
@@ -12346,6 +12628,36 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A unit report is staged in a private `tmp` that is no link, and
+    /// `gc` sweeps `tmp` without taking a recent report from its build.
+    #[test]
+    fn gc_leaves_recent_unit_reports_to_their_builds() {
+        let dir = test_dir("store-unit-report-gc");
+        let store = Store::new(&dir.join("store"));
+        let live = store.unit_report_path("live").unwrap();
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(live.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        let stale = store.unit_report_path("stale").unwrap();
+        let scratch = store.root.join("tmp").join("123-0");
+        for path in [&live, &stale, &scratch] {
+            fs::write(path, "armed x\n").unwrap();
+        }
+        set_mtime(&stale, SystemTime::now() - UNIT_REPORT_GRACE - Duration::from_secs(60));
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(live.is_file(), "an in-flight report must survive gc");
+        assert!(!stale.exists() && !scratch.exists());
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::remove_dir_all(store.root.join("tmp")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, store.root.join("tmp")).unwrap();
+            assert!(store.unit_report_path("linked").is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn gc_sweeps_idle_inflight_locks_without_disturbing_active_ones() {
         let dir = test_dir("store-inflight-gc");
@@ -12578,7 +12890,13 @@ mod tests {
         fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
     }
 
-    fn put_bytes_unit(store: &Store, k1: &str, k2: &str, rel: &str, content: &[u8]) -> (PathBuf, String) {
+    pub(super) fn put_bytes_unit(
+        store: &Store,
+        k1: &str,
+        k2: &str,
+        rel: &str,
+        content: &[u8],
+    ) -> (PathBuf, String) {
         let sha = store.ingest_bytes(content).unwrap();
         let m = Manifest {
             crate_name: rel.to_string(),
@@ -12596,7 +12914,7 @@ mod tests {
         (store.unit_manifest_path(k1, k2), sha)
     }
 
-    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         let mut s = seed;
         while out.len() < len {
@@ -13328,6 +13646,27 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_rename_is_tried_again_only_while_it_may_pass() {
+        let tries = |denied: usize, kind: io::ErrorKind, retry: bool| {
+            let mut tries = 0;
+            let done = retry_denied(
+                || retry,
+                || {
+                    tries += 1;
+                    if tries > denied { Ok(()) } else { Err(kind.into()) }
+                },
+            );
+            (tries, done.map_err(|e| e.kind()))
+        };
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(tries(0, denied, true), (1, Ok(())));
+        assert_eq!(tries(3, denied, true), (4, Ok(())));
+        assert_eq!(tries(9, denied, true), (4, Err(denied)));
+        assert_eq!(tries(9, denied, false), (1, Err(denied)));
+        assert_eq!(tries(9, io::ErrorKind::AlreadyExists, true), (1, Err(io::ErrorKind::AlreadyExists)));
+    }
+
+    #[test]
     fn raw_or_compressed_fallback_handles_win_delete_pending_and_preserves_permission_denied() {
         let not_found = || io::Error::new(io::ErrorKind::NotFound, "missing");
         let perm_denied = || io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
@@ -13514,6 +13853,7 @@ mod tests {
         put(&store, &dir, &k1, &k2, "demo", b"compiled-rlib-bytes");
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "demo-1abc",
                 "s-1000-2000-abcdef",
                 &files,
@@ -13539,6 +13879,7 @@ mod tests {
         let reversed: Vec<_> = files.iter().rev().cloned().collect();
         let staged_dup = store
             .stage_incremental_pack(
+                &k1,
                 "demo-1abc",
                 "s-1000-2000-abcdef",
                 &reversed,
@@ -13592,10 +13933,13 @@ mod tests {
         // 2. Non-blocking write_incremental_pack skips silently when exclusive incr.lock is held.
         let excl = store.incr_lock(true, true).unwrap().unwrap();
         let staged_blocked = store
-            .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
+            .stage_incremental_pack(&k1, "demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
             .unwrap()
             .unwrap();
-        let blocked_tmp = staged_blocked.tmp_path.clone();
+        let StagedData::Solid(tmp) = &staged_blocked.data else {
+            panic!()
+        };
+        let blocked_tmp = tmp.path.clone();
         assert!(!store.write_incremental_pack(&k1, &k2, staged_blocked).unwrap());
         assert!(!blocked_tmp.exists(), "skipped pack temp file must be cleaned up on drop");
         // While exclusive incr.lock is held, collect reports incr.lock (not gc.lock) as busy.
@@ -13612,13 +13956,14 @@ mod tests {
         assert!(timeout_err.to_string().contains("incr.lock"), "{timeout_err}");
         drop(excl);
 
-        // 3. Per-pack cap rejection cleans up temp file and returns None.
-        assert!(
-            store
-                .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| false)
-                .unwrap()
-                .is_none()
-        );
+        // 3. Per-pack cap rejection cleans up temp file and says so.
+        let refusal = store
+            .stage_incremental_pack(&k1, "demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| {
+                false
+            })
+            .unwrap()
+            .err();
+        assert_eq!(refusal, Some(PackRefusal::TooLarge));
 
         // 4. Leak detection across 256 KiB chunk boundaries rejects staging,
         //    including needles longer than 4096 bytes (e.g. long Windows/UTF-16 paths).
@@ -13627,9 +13972,10 @@ mod tests {
         let marker = b"/leaked/checkout/path";
         big_bytes[256 * 1024 - 7..256 * 1024 - 7 + marker.len()].copy_from_slice(marker);
         fs::write(&big_file, &big_bytes).unwrap();
-        assert!(
+        assert_eq!(
             store
                 .stage_incremental_pack(
+                    &k1,
                     "demo-1abc",
                     "s-1000-2000-abcdef",
                     &[("big.bin".into(), big_file.clone(), big_bytes.len() as u64)],
@@ -13638,7 +13984,8 @@ mod tests {
                     |chunk| chunk.windows(marker.len()).any(|w| w == marker),
                 )
                 .unwrap()
-                .is_none()
+                .err(),
+            Some(PackRefusal::Leak)
         );
         let mut long_marker = vec![b'A'; 5000];
         long_marker[0] = b'<';
@@ -13647,9 +13994,10 @@ mod tests {
         let start = 256 * 1024 - 4500;
         long_bytes[start..start + long_marker.len()].copy_from_slice(&long_marker);
         fs::write(&big_file, &long_bytes).unwrap();
-        assert!(
+        assert_eq!(
             store
                 .stage_incremental_pack(
+                    &k1,
                     "demo-1abc",
                     "s-1000-2000-abcdef",
                     &[("big.bin".into(), big_file, long_bytes.len() as u64)],
@@ -13658,7 +14006,8 @@ mod tests {
                     |chunk| chunk.windows(long_marker.len()).any(|w| w == long_marker.as_slice()),
                 )
                 .unwrap()
-                .is_none()
+                .err(),
+            Some(PackRefusal::Leak)
         );
 
         // 5. BLAKE3 mismatch, corrupt zstd, bad magic, file-count cap, size cap,
@@ -13825,6 +14174,7 @@ mod tests {
             fs::write(&f, &payload).unwrap();
             let staged = store
                 .stage_incremental_pack(
+                    &k1,
                     &format!("crate{idx}-1abc"),
                     "s-1000-2000-abcdef",
                     &[("dep-graph.bin".into(), f, payload.len() as u64)],
@@ -13941,6 +14291,7 @@ mod tests {
         let stage = |name: &str, src: &Path, len: u64| {
             store
                 .stage_incremental_pack(
+                    &k1_a,
                     name,
                     "s-1000-2000-abcdef",
                     &[("dep-graph.bin".into(), src.to_path_buf(), len)],

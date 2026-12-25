@@ -9,6 +9,92 @@ mod x86 {
     #[repr(simd)]
     #[derive(Copy, Clone)]
     struct F([f32; 4]);
+    #[repr(simd)]
+    #[derive(Copy, Clone)]
+    struct HN<const N: usize>([f16; N]);
+    #[repr(simd)]
+    #[derive(Copy, Clone)]
+    struct FN<const N: usize>([f32; N]);
+    #[repr(simd)]
+    struct Idx<const N: usize>([u32; N]);
+    /// `simd_cast` both ways on `N` lanes, in a function with F16C.
+    #[inline(never)]
+    #[target_feature(enable = "f16c")]
+    unsafe fn cast_up<const N: usize>(a: &[u16; N], out: &mut [u32; N]) {
+        unsafe {
+            let x = HN::<N>(std::mem::transmute_copy(a));
+            let y: FN<N> = core::intrinsics::simd::simd_cast(x);
+            std::ptr::copy_nonoverlapping((&raw const y).cast(), out.as_mut_ptr(), N);
+        }
+    }
+    #[inline(never)]
+    #[target_feature(enable = "f16c")]
+    unsafe fn cast_down<const N: usize>(a: &[u32; N], out: &mut [u16; N]) {
+        unsafe {
+            let x = FN::<N>(std::mem::transmute_copy(a));
+            let y: HN<N> = core::intrinsics::simd::simd_cast(x);
+            std::ptr::copy_nonoverlapping((&raw const y).cast(), out.as_mut_ptr(), N);
+        }
+    }
+    /// The casts of `N` lanes agree with the lane-wise reference and, for
+    /// narrowing, with `_mm_cvtps_ph` rounding to nearest.
+    fn check_casts<const N: usize>(hash: &mut u64) {
+        let mut state = 0x9e37_79b9u32 ^ N as u32;
+        for round in 0..4096u32 {
+            let h: [u16; N] = std::array::from_fn(|i| (round * 16 + i as u32) as u16);
+            let mut up = [0u32; N];
+            unsafe { cast_up(black_box(&h), &mut up) };
+            for i in 0..N {
+                assert_eq!(up[i], reference(h[i]), "{N} lanes: {:04x}", h[i]);
+            }
+            let f: [u32; N] = std::array::from_fn(|i| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Half values one `f32` step around a tie, and any bits.
+                if i % 2 == 0 { reference(state as u16).wrapping_add(0x1000 - 1 + (state >> 30)) } else { state }
+            });
+            let mut down = [0u16; N];
+            unsafe { cast_down(black_box(&f), &mut down) };
+            for i in 0..N {
+                let one = unsafe { truncate::<0>([f32::from_bits(f[i]), 0.0, 0.0, 0.0]) }[0];
+                assert_eq!(down[i], one, "{N} lanes: {:08x}", f[i]);
+                *hash = hash.rotate_left(7) ^ down[i] as u64;
+            }
+        }
+    }
+    /// Shuffles of half lanes move their bits, signaling NaNs included.
+    fn check_shuffles(hash: &mut u64) {
+        use core::intrinsics::simd::simd_shuffle;
+        for base in (0..65536u32).step_by(16) {
+            let h: [u16; 16] = std::array::from_fn(|i| (base + i as u32) as u16);
+            let x: HN<16> = unsafe { transmute(black_box(h)) };
+            let (a, b): (HN<8>, HN<8>) = unsafe { transmute(black_box(h)) };
+            let pick = |idx: &[usize]| idx.iter().map(|&i| h[i]).collect::<Vec<_>>();
+            unsafe {
+                let r: HN<4> = simd_shuffle(a, b, const { Idx([0u32, 1, 2, 3]) });
+                assert_eq!(transmute::<_, [u16; 4]>(r)[..], pick(&[0, 1, 2, 3]));
+                let r: HN<4> = simd_shuffle(a, b, const { Idx([4u32, 5, 6, 7]) });
+                assert_eq!(transmute::<_, [u16; 4]>(r)[..], pick(&[4, 5, 6, 7]));
+                let r: HN<4> = simd_shuffle(a, b, const { Idx([8u32, 9, 10, 11]) });
+                assert_eq!(transmute::<_, [u16; 4]>(r)[..], pick(&[8, 9, 10, 11]));
+                let r: HN<4> = simd_shuffle(a, b, const { Idx([3u32, 12, 0, 9]) });
+                assert_eq!(transmute::<_, [u16; 4]>(r)[..], pick(&[3, 12, 0, 9]));
+                let lo: HN<4> = simd_shuffle(a, a, const { Idx([0u32, 1, 2, 3]) });
+                let hi: HN<4> = simd_shuffle(b, b, const { Idx([4u32, 5, 6, 7]) });
+                let r: HN<8> = simd_shuffle(lo, hi, const { Idx([0u32, 1, 2, 3, 4, 5, 6, 7]) });
+                assert_eq!(transmute::<_, [u16; 8]>(r)[..], pick(&[0, 1, 2, 3, 12, 13, 14, 15]));
+                let r: HN<8> = simd_shuffle(a, b, const { Idx([15u32, 0, 14, 1, 13, 2, 12, 3]) });
+                assert_eq!(transmute::<_, [u16; 8]>(r)[..], pick(&[15, 0, 14, 1, 13, 2, 12, 3]));
+                let r: HN<8> = simd_shuffle(x, x, const { Idx([0u32, 1, 2, 3, 4, 5, 6, 7]) });
+                assert_eq!(transmute::<_, [u16; 8]>(r)[..], h[..8]);
+                let r: HN<8> = simd_shuffle(x, x, const { Idx([8u32, 9, 10, 11, 12, 13, 14, 15]) });
+                assert_eq!(transmute::<_, [u16; 8]>(r)[..], h[8..]);
+                let r: HN<16> = simd_shuffle(a, b, const { Idx([8u32, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0]) });
+                let r: [u16; 16] = transmute(r);
+                assert_eq!(r[..], pick(&[8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0]));
+                *hash = r.iter().fold(*hash, |a, &h| a.rotate_left(7) ^ h as u64);
+            }
+        }
+    }
     #[inline(never)]
     fn portable(a: [u16; 4]) -> [f32; 4] {
         unsafe {
@@ -51,6 +137,7 @@ mod x86 {
         }
         let hardware = std::env::args().any(|s| s == "native");
         let mut hash = 0u64;
+        check_shuffles(&mut hash);
         for base in (0..65536u32).step_by(8) {
             let h: [u16; 8] = std::array::from_fn(|i| (base + i as u32) as u16);
             for half in h.chunks_exact(4) {
@@ -69,11 +156,19 @@ mod x86 {
             }
         }
         if hardware {
+            check_casts::<1>(&mut hash);
+            check_casts::<2>(&mut hash);
+            check_casts::<4>(&mut hash);
+            check_casts::<8>(&mut hash);
+            check_casts::<16>(&mut hash);
+            check_casts::<32>(&mut hash);
             let mut state = 13u32;
             for _ in 0..2000 {
-                let a: [f32; 8] = std::array::from_fn(|_| {
+                let a: [f32; 8] = std::array::from_fn(|i| {
                     state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    f32::from_bits(state)
+                    // Any bits, and half values one `f32` step around a tie.
+                    let tie = reference(state as u16).wrapping_add(0x1000 - 1 + (state >> 30));
+                    f32::from_bits(if i % 2 == 0 { state } else { tie })
                 });
                 let a = black_box(a);
                 let low = a[..4].try_into().unwrap();

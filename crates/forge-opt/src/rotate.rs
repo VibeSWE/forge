@@ -37,7 +37,7 @@ const MAX_CHAIN: usize = 3;
 const MAX_CHAIN_INSTS: usize = 12;
 const MAX_ROUNDS: usize = 8;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
@@ -61,7 +61,147 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         changed = true;
     }
+    // The loop optimizers have already decided whether to unroll. Remove
+    // a redundant latch test without creating additional copies of the loop.
+    if cx.level == crate::OptLevel::O3 && cx.decls.x86_64 && f.opt_size == OptSize::None {
+        for _ in 0..MAX_ROUNDS {
+            if !fuse_final_update_guard(f) {
+                break;
+            }
+            changed = true;
+        }
+    }
     changed
+}
+
+/// A counted loop may conditionally update an iteration-only value before
+/// advancing its induction variable. Rotation exposes that both the update
+/// guard and the latch decide exactly the same condition:
+///
+/// ```text
+///     body: brif i < N-1, update, latch(old)
+///     update: ...; jump latch(new)
+///     latch(k): next = i + 1; brif next < N, header(next,k), exit
+/// ```
+///
+/// Header entry establishes i < N, and subsequent iterations get it from
+/// the latch. Thus the false update edge exits and the true edge continues.
+/// Jump directly to exit on the false edge, keeping the update conditional,
+/// and remove the duplicate latch branch. The latch must be pure and none
+/// of its values may escape on the exit edge. Ordinary CFG cleanup then
+/// exposes the unconditional packed-lane backedge to the existing splitter.
+fn fuse_final_update_guard(f: &mut Function) -> bool {
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    for l in &li.loops {
+        let h = l.header;
+        let preds = cfg.preds(h);
+        if preds.len() != 2 {
+            continue;
+        }
+        let Some(&latch) = preds.iter().find(|&&b| dt.dominates(h, b)) else { continue };
+        let Some(&pre) = preds.iter().find(|&&b| !dt.dominates(h, b)) else { continue };
+        if latch == h {
+            continue;
+        }
+        let Some(lt) = f.terminator(latch) else { continue };
+        let InstData::Brif { cond, then_dest: stay, else_dest: exit } = *f.inst(lt) else { continue };
+        if stay.block != h || l.blocks.contains(&exit.block) {
+            continue;
+        }
+        let Some(&InstData::Icmp { cc: cc @ (IntCC::Slt | IntCC::Ult), args: [next, bound] }) = f.value_inst_data(cond) else { continue };
+        let next = f.resolve(next);
+        let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [iv, one] }) = f.value_inst_data(next) else { continue };
+        let iv = f.resolve(iv);
+        let ValueDef::Param(ih, idx) = f.value_def(iv) else { continue };
+        if ih != h || f.resolve(f.list(stay.args)[idx as usize]) != next {
+            continue;
+        }
+        let ty = f.value_type(iv);
+        let Some((bt, n)) = iconst_of(f, bound) else { continue };
+        if bt != ty || iconst_of(f, one) != Some((ty, 1)) || n == 0 {
+            continue;
+        }
+        // Signed minimum would make N-1 wrap. Limit the transformation to
+        // positive signed bounds, and ordinary nonzero unsigned bounds.
+        if cc == IntCC::Slt && !fold::icmp(IntCC::Sgt, ty, n, 0) {
+            continue;
+        }
+        let Some(pt) = f.terminator(pre) else { continue };
+        let InstData::Jump { dest: entry } = *f.inst(pt) else { continue };
+        if entry.block != h {
+            continue;
+        }
+        let Some((it, start)) = iconst_of(f, f.list(entry.args)[idx as usize]) else { continue };
+        if it != ty || !fold::icmp(cc, ty, start, n) {
+            continue;
+        }
+
+        let jp = cfg.preds(latch);
+        if jp.len() != 2 || f.block_params(latch).is_empty() {
+            continue;
+        }
+        let mut plan = None;
+        for &body in jp {
+            let update = jp.iter().copied().find(|&b| b != body).unwrap();
+            if body == latch || update == latch || body == update || !dt.dominates(h, body) || cfg.preds(update) != [body] {
+                continue;
+            }
+            let (Some(t), Some(u)) = (f.terminator(body), f.terminator(update)) else { continue };
+            let InstData::Brif { cond: guard, then_dest: yes, else_dest: no } = *f.inst(t) else { continue };
+            if yes.block != update || no.block != latch {
+                continue;
+            }
+            if !matches!(*f.inst(u), InstData::Jump { dest } if dest.block == latch) {
+                continue;
+            }
+            if !matches!(f.value_inst_data(guard), Some(&InstData::Icmp { cc: gc, args: [v, b] }) if gc == cc && f.resolve(v) == iv && iconst_of(f,b) == Some((ty,n-1))) {
+                continue;
+            }
+            plan = Some((t, guard, yes, update));
+            break;
+        }
+        let Some((t, guard, yes, update)) = plan else { continue };
+        // No local calculation or parameter of the latch can be observed
+        // on the new bypass edge. Reject effects, trapping operations,
+        // escaping SSA definitions, and even exit arguments using them.
+        let mut locals: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(latch));
+        let mut pure = true;
+        for &i in f.block_insts(latch) {
+            if i != lt && !matches!(*f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                pure = false;
+                break;
+            }
+            locals.extend(f.inst_results(i));
+        }
+        if !pure || f.list(exit.args).iter().any(|&v| locals.contains(&f.resolve(v))) {
+            continue;
+        }
+        let mut escaped = false;
+        for &b in &f.layout {
+            if b == latch {
+                continue;
+            }
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |v| escaped |= locals.contains(&f.resolve(v)));
+            }
+        }
+        if escaped {
+            continue;
+        }
+        f.insts[t.index()] = InstData::Brif { cond: guard, then_dest: yes, else_dest: exit };
+        f.insts[lt.index()] = InstData::Jump { dest: stay };
+        // The latch is no longer reached by the final-round bypass. Its
+        // sole predecessor is the update block; carry that exact count,
+        // including zero and unknown, instead of preserving the old sum.
+        if !f.pgo_block_counts.is_empty() {
+            f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
+            f.pgo_block_counts[latch.index()] = f.pgo_block_counts[update.index()];
+            f.blocks[latch.index()].pgo_trust = f.blocks[update.index()].pgo_trust;
+        }
+        return true;
+    }
+    false
 }
 
 type Known = SmallVec<[(Value, Type, u128); 12]>;
@@ -1261,6 +1401,122 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn final_update_guard_fuses_only_when_latch_is_unobservable() {
+        let text = r#"
+func @rounds(i32) -> i32 export {
+block0(seed: i32):
+  z = iconst.i32 0
+  jump block1(z, seed)
+block1(i: i32, key: i32):
+  result = bxor key, i
+  nine = iconst.i32 9
+  g = icmp slt i, nine
+  brif g, block2, block3(key)
+block2:
+  bump = iconst.i32 13
+  updated = iadd key, bump
+  jump block3(updated)
+block3(k: i32):
+  one = iconst.i32 1
+  next = iadd i, one
+  ten = iconst.i32 10
+  more = icmp slt next, ten
+  brif more, block1(next, k), block4(result)
+block4(out: i32):
+  return out
+}
+"#;
+        let orig = parse_module(text).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rounds").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(fuse_final_update_guard(f));
+        assert!(!fuse_final_update_guard(f));
+        verify_module(&m).unwrap();
+        assert_eq!(m.body(id).unwrap().layout_insts().filter(|&(_, i)| matches!(m.body(id).unwrap().inst(i), InstData::Brif { .. })).count(), 1);
+        for x in [0, 1, -1, i32::MIN, i32::MAX, 0x1357_2468] {
+            let args = [Val::i32(x)];
+            check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+        }
+
+        // The proof also applies in unsigned order, including a bound at
+        // the maximum representable value. Check signed and unsigned
+        // near-boundary entries without ever speculating a wrapped step.
+        for variant in [
+            text.replace("icmp slt", "icmp ult"),
+            text.replace("z = iconst.i32 0", "z = iconst.i32 2147483645")
+                .replace("nine = iconst.i32 9", "nine = iconst.i32 2147483646")
+                .replace("ten = iconst.i32 10", "ten = iconst.i32 2147483647"),
+            text.replace("icmp slt", "icmp ult")
+                .replace("z = iconst.i32 0", "z = iconst.i32 4294967293")
+                .replace("nine = iconst.i32 9", "nine = iconst.i32 4294967294")
+                .replace("ten = iconst.i32 10", "ten = iconst.i32 4294967295"),
+        ] {
+            let before = parse_module(&variant).unwrap();
+            verify_module(&before).unwrap();
+            let mut after = before.clone();
+            let f = after.bodies[id.index()].as_mut().unwrap();
+            assert!(fuse_final_update_guard(f), "{variant}");
+            verify_module(&after).unwrap();
+            for x in [0, -1, i32::MIN, i32::MAX] {
+                let args = [Val::i32(x)];
+                check_refines(&run_outcome(&before, id, &args, 5000), &run_outcome(&after, id, &args, 5000)).unwrap();
+            }
+        }
+
+        // Profiled latch counts must reflect only its remaining incoming
+        // edge, without discarding a known cold count or unknown count.
+        for update_count in [9, 0, crate::pgo::PGO_COUNT_UNKNOWN] {
+            let mut profiled = orig.clone();
+            let f = profiled.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1);
+            let update = f.layout[2];
+            let latch = f.layout[3];
+            f.pgo_block_counts = vec![1, 10, update_count, 10, 1];
+            let mut expected = f.pgo_block_counts.clone();
+            expected[latch.index()] = update_count;
+            assert_eq!(f.pgo_block_counts[update.index()], update_count);
+            f.blocks[update.index()].pgo_trust = PgoTrust::Rounded;
+            assert!(fuse_final_update_guard(f));
+            assert_eq!(f.pgo_block_counts, expected);
+            assert_eq!(f.blocks[latch.index()].pgo_trust, PgoTrust::Rounded);
+            verify_module(&profiled).unwrap();
+        }
+        let mut partial_profile = orig.clone();
+        let f = partial_profile.bodies[id.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(1);
+        f.pgo_block_counts = vec![1, 10];
+        let latch = f.layout[3];
+        assert!(fuse_final_update_guard(f));
+        assert_eq!(f.pgo_block_counts[latch.index()], crate::pgo::PGO_COUNT_UNKNOWN);
+        verify_module(&partial_profile).unwrap();
+
+        // The tempting rewrite is not valid if the exit observes the old
+        // carried key or the induction increment, or if the strict bounds
+        // do not differ by exactly one.
+        for bad in [
+            text.replace("block4(result)", "block4(k)"),
+            text.replace("block4(result)", "block4(next)"),
+            text.replace("nine = iconst.i32 9", "nine = iconst.i32 8"),
+            text.replace("z = iconst.i32 0", "z = iconst.i32 2147483647"),
+            text.replace("one = iconst.i32 1", "one = iconst.i32 2"),
+            text.replace("ten = iconst.i32 10", "ten = iconst.i32 0"),
+            text.replace("jump block1(z, seed)", "brif seed, block1(z, seed), block5")
+                .replace("block4(out: i32):\n  return out", "block4(out: i32):\n  return out\nblock5:\n  jump block1(z, seed)"),
+            text.replace("func @rounds(i32)", "func @rounds(i32, i64)")
+                .replace("block0(seed: i32):", "block0(seed: i32, ptr: i64):")
+                .replace("one = iconst.i32 1", "store k, ptr\n  one = iconst.i32 1"),
+        ] {
+            let mut m = parse_module(&bad).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("rounds").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(!fuse_final_update_guard(f), "{bad}");
+        }
+    }
 
     #[test]
     fn rotates_trivial_nested_brif_header() {

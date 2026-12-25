@@ -381,6 +381,25 @@ mod neon {
                 vpmaxnm_f32: vget_low_f32, vcombine_f32, vdup_n_f32;
                 vpminnm_f32: vget_low_f32, vcombine_f32, vdup_n_f32;
             }
+            // Compare scalar reciprocal estimates and steps bit for bit, including
+            // zero times infinity, subnormals, signed zeros and NaNs.
+            macro_rules! reciprocal {
+                ($ty:ty, $rec:ident, $rsqrt:ident, $rec_step:ident, $rsqrt_step:ident) => {{
+                    let mut rng = Rng(0x42ac_02a3_9f10_900d);
+                    let mut h = Hash(0xcbf2_9ce4_8422_2325);
+                    let edges = [0.0, -0.0, 1.0, -2.0, <$ty>::INFINITY, <$ty>::NEG_INFINITY, <$ty>::NAN, <$ty>::from_bits(1)];
+                    let pairs = edges.into_iter().flat_map(|x| edges.into_iter().map(move |y| (x, y)));
+                    for (a, b) in pairs.chain((0..4096).map(|_| (<$ty>::from_bits(rng.next() as _), <$ty>::from_bits(rng.next() as _)))) {
+                        let (a, b) = (black_box(a), black_box(b));
+                        for value in [$rec(a), $rsqrt(a), $rec_step(a, b), $rsqrt_step(a, b)] {
+                            h.bytes(&value.to_le_bytes());
+                        }
+                    }
+                    println!("scalar reciprocal {} {:016x}", stringify!($ty), h.0);
+                }};
+            }
+            reciprocal!(f32, vrecpes_f32, vrsqrtes_f32, vrecpss_f32, vrsqrtss_f32);
+            reciprocal!(f64, vrecped_f64, vrsqrted_f64, vrecpsd_f64, vrsqrtsd_f64);
             for (lanes, expected) in [
                 ([1e30, 1.0, -1e30, 1.0], 0.0_f32),
                 ([1e30, -1e30, 1.0, 1.0], 2.0),

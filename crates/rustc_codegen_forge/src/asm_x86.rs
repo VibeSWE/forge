@@ -508,8 +508,6 @@ pub(crate) fn codegen<'tcx>(
         return None;
     }
     let mut exits = Exits { labels: 0, local: local_label_prefix(darwin) };
-    // Why the block cannot go in place, when its operands alone say so.
-    let mut out_of_line = None;
     let mut early_used = [0u32; 2];
     let mut late_used = [0u32; 2];
     let mut ops = Vec::new();
@@ -590,15 +588,9 @@ pub(crate) fn codegen<'tcx>(
                 Op::Text(text)
             }
             InlineAsmOperand::SymStatic { def_id } => {
-                if fx.tcx.is_thread_local_static(*def_id) {
-                    // The template applies the relocations of the target's
-                    // thread-local model (`{sym}@tpoff`) to the symbol: only
-                    // ELF has it under the static's own name, and the
-                    // assembler's object, not Forge's, carries them.
-                    if !elf {
-                        return None;
-                    }
-                    out_of_line = Some("a thread-local symbol operand");
+                // Only ELF exposes thread-local storage under the static's own name.
+                if fx.tcx.is_thread_local_static(*def_id) && !elf {
+                    return None;
                 }
                 let sym = inline::Sym::new(fx.tcx, SymTarget::Static(*def_id), darwin);
                 let text = symbol_text(&sym.name, 0, darwin);
@@ -670,10 +662,7 @@ pub(crate) fn codegen<'tcx>(
     if win64 && !att && body.trim() == "int $$0x29" {
         body = "int 0x29".into();
     }
-    let in_place = match out_of_line {
-        Some(reason) => inline::Outcome::OutOfLine(reason),
-        None => inline::codegen(fx, &body, att, &ops, operands, options, &syms, exits),
-    };
+    let in_place = inline::codegen(fx, &body, att, &ops, operands, options, &syms, exits);
     let reason = match in_place {
         inline::Outcome::Inlined(selector) => return Some(Emitted { selector }),
         inline::Outcome::Failed => return None,
@@ -1341,12 +1330,8 @@ mod tests {
         let src = dir.path().join("test.s");
         let obj_path = dir.path().join("test.o");
         std::fs::write(&src, &elf_asm).unwrap();
-        let mut cmd = crate::driver::assembler_command_with_target(
-            triple,
-            crate::driver::target_cc(triple, |v| std::env::var_os(v)),
-            crate::driver::target_cflags_target(triple, |v| std::env::var_os(v)).as_deref(),
-        );
-        if let Ok(out) = cmd.arg("-c").arg(&src).arg("-o").arg(&obj_path).output() {
+        let target = crate::driver::AssemblerTarget { rust: triple, llvm: triple };
+        if let Ok(out) = crate::driver::run_assembler(target, &src, &obj_path) {
             assert!(
                 out.status.success(),
                 "assembler failed on bun_highway wrapper:\n{}",

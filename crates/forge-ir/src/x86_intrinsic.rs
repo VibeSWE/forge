@@ -96,6 +96,13 @@ pub enum X86IntrinsicKind {
     AvxFloatUnaryImm128,
     /// Width-changing AVX float conversion (`v128 -> v256` or `v256 -> v128`).
     AvxFloatConvert,
+    /// F16C half-to-float conversion (`vcvtph2ps`, `+f16c`): `(v128) -> v`,
+    /// the low four half lanes (`_128`) or all eight (`_256`).
+    F16cExtend,
+    /// F16C float-to-half conversion (`vcvtps2ph`, `+f16c`): `(v) -> v128`.
+    /// The immediate is the rounding mode; the bits above the converted
+    /// lanes are zero.
+    F16cTruncate,
     /// 128-bit or 256-bit AVX variable float blend (`vblendvps`/`vblendvpd`).
     AvxBlendv,
     /// 128-bit or 256-bit AVX sign-bit test (`vtestps`/`vtestpd`): `(v, v) -> i32`.
@@ -137,6 +144,8 @@ pub enum X86IntrinsicKind {
     EvexBinaryImm,
     /// AVX-512 one-operand op with an immediate byte: `(v) -> v`.
     EvexUnaryImm,
+    /// AVX-512 unary op: `(v) -> v`.
+    EvexUnary,
     /// AVX-512 `vinserti32x4`: `(v512, v128) -> v512`, the immediate picks
     /// the 128-bit block.
     EvexInsert,
@@ -155,6 +164,9 @@ pub enum X86IntrinsicKind {
     /// `vpdp{bus,wss}d{,s}` (`(acc, a, b) -> v`), which accumulate into
     /// their destination the same way.
     EvexMadd52,
+    /// AVX-512 BF16 dot product: `(acc, a, b) -> v512`, accumulating each
+    /// pair of BF16 products into the corresponding FP32 lane.
+    EvexDot,
     /// AVX-512 shift by the count in the low quadword of an `xmm`:
     /// `(v, v128) -> v`.
     EvexShiftCount,
@@ -180,6 +192,8 @@ pub enum X86IntrinsicKind {
     /// `(a, src, mask) -> v`, lane `i` is the op on `a[i]` where bit `i` of
     /// `mask` is set and `src[i]` elsewhere.
     EvexUnaryMask,
+    /// AVX-512 byte permutation with zero-masking: `(a, indices, mask) -> v`.
+    EvexPermuteZero,
     /// AVX-512 masked load (`vmovdqu{8,16,32,64}` with `{k}`):
     /// `(ptr, mask, src) -> v`. The processor suppresses faults on the lanes
     /// the mask clears and never reads them; they keep `src`'s.
@@ -222,6 +236,12 @@ impl X86Req {
     pub const GFNI: Self = Self(256);
     /// AVX-VNNI: the `VEX` dot products `vpdp{bus,wss}d{,s}` (no AVX-512).
     pub const AVX_VNNI: Self = Self(512);
+    /// AVX512F and AVX512VPOPCNTDQ: packed dword/qword population count.
+    pub const VPOPCNTDQ: Self = Self(1 | 1024);
+    /// AVX512F and AVX512BF16.
+    pub const BF16: Self = Self(1 | 2048);
+    /// AVX512F and AVX512CD.
+    pub const CD: Self = Self(1 | 4096);
 
     /// Both sets of features.
     #[must_use]
@@ -287,6 +307,21 @@ impl X86Req {
     /// The raw feature bits (stable: `cache_features`-style keys may hash them).
     pub const fn bits(self) -> u16 {
         self.0
+    }
+
+    /// Whether this needs AVX512VPOPCNTDQ.
+    pub const fn avx512vpopcntdq(self) -> bool {
+        self.0 & 1024 != 0
+    }
+
+    /// Whether this needs AVX512BF16.
+    pub const fn avx512bf16(self) -> bool {
+        self.0 & 2048 != 0
+    }
+
+    /// Whether this needs AVX512CD.
+    pub const fn avx512cd(self) -> bool {
+        self.0 & 4096 != 0
     }
 }
 
@@ -521,6 +556,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("vperm2i128_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
     spec("vmpsadbw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
 
+
     // VPCLMULQDQ 256-bit carry-less multiply (`+vpclmulqdq`): (v256, v256) -> v256.
     spec("vpclmulqdq_256", X86IntrinsicKind::Vpclmulqdq256, X86ImmKind::U8, true),
 
@@ -684,6 +720,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("cvttpd2dq_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
     spec("cvtpd2ps_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
 
+    // F16C conversions (`+f16c`): (v128) -> v, (v) -> v128.
+    spec("vcvtph2ps_128", X86IntrinsicKind::F16cExtend, X86ImmKind::None, true),
+    spec("vcvtph2ps_256", X86IntrinsicKind::F16cExtend, X86ImmKind::None, true),
+    spec("vcvtps2ph_128", X86IntrinsicKind::F16cTruncate, X86ImmKind::U8, true),
+    spec("vcvtps2ph_256", X86IntrinsicKind::F16cTruncate, X86ImmKind::U8, true),
+
     // AVX variable float blends (`+avx`, `is4`): (v, v, mask) -> v.
     spec("blendvps_128", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
     spec("blendvpd_128", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
@@ -814,6 +856,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpermvarb_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpermvarb_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpermvarb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI),
+    evex("vpermb_zero_512", X86IntrinsicKind::EvexPermuteZero, X86ImmKind::None, X86Req::VBMI),
     evex("vpmultishiftqb_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpmultishiftqb_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpmultishiftqb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI),
@@ -860,6 +903,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpalignr_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::BW),
 
     // AVX-512 one-operand ops with an immediate byte: (v) -> v.
+    evex("vplzcntd_128", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntd_256", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntd_512", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD),
+    evex("vplzcntq_128", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntq_256", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntq_512", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD),
     evex("vpshufd_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
     evex("vpermqi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
     evex("vpermpdi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
@@ -918,6 +967,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpmadd52huq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
     evex("vpmadd52huq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
     evex("vpmadd52huq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+    evex("vdpbf16ps_512", X86IntrinsicKind::EvexDot, X86ImmKind::None, X86Req::BF16),
 
     // VPCLMULQDQ `EVEX.512` carry-less multiply of one qword per 128-bit lane: (v512, v512) -> v512.
     evex("vpclmulqdq_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::VPCLMULQDQ),
@@ -1008,6 +1058,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vexpandpd_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
 
     // AVX-512 14-bit reciprocal and reciprocal square root estimates under an integer mask: (a, src, mask) -> v.
+    evex("vpopcntd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ),
+    evex("vpopcntq_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntq_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntq_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ),
     evex("vrcp14ps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vrcp14ps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vrcp14ps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),
@@ -1128,6 +1184,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex_mem("maskstore_epi16_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW),
     evex_mem("maskstore_epi32_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex_mem("maskstore_epi32_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("compressstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
     evex_mem("maskstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
     evex_mem("maskstore_epi64_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex_mem("maskstore_epi64_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
@@ -1193,15 +1250,36 @@ mod tests {
     }
 
     #[test]
+    fn f16c_conversions_are_pure_and_take_any_rounding_immediate() {
+        for width in ["128", "256"] {
+            let extend = format!("{X86_INTRINSIC_PREFIX}vcvtph2ps_{width}");
+            let (spec, imm) = lookup_x86_intrinsic(&extend).unwrap();
+            assert_eq!((spec.kind, spec.pure, imm), (X86IntrinsicKind::F16cExtend, true, None));
+            assert!(lookup_x86_intrinsic(&format!("{extend}_0")).is_none(), "`vcvtph2ps` has no immediate");
+
+            let truncate = format!("{X86_INTRINSIC_PREFIX}vcvtps2ph_{width}");
+            for round in 0..=255u8 {
+                let (spec, imm) = lookup_x86_intrinsic(&format!("{truncate}_{round}")).unwrap();
+                assert_eq!((spec.kind, spec.pure, imm), (X86IntrinsicKind::F16cTruncate, true, Some(round)));
+            }
+            for bad in [truncate.clone(), format!("{truncate}_256"), format!("{truncate}_-1")] {
+                assert!(lookup_x86_intrinsic(&bad).is_none(), "`{bad}` should be rejected");
+            }
+        }
+    }
+
+    #[test]
     fn evex_entries_name_their_width_and_features() {
         let evex_kinds = [
             X86IntrinsicKind::EvexBinary,
             X86IntrinsicKind::EvexBinaryImm,
             X86IntrinsicKind::EvexUnaryImm,
+            X86IntrinsicKind::EvexUnary,
             X86IntrinsicKind::EvexInsert,
             X86IntrinsicKind::EvexTernary,
             X86IntrinsicKind::EvexTernaryImm,
             X86IntrinsicKind::EvexMadd52,
+            X86IntrinsicKind::EvexDot,
             X86IntrinsicKind::EvexFma,
             X86IntrinsicKind::EvexShiftCount,
             X86IntrinsicKind::EvexCmpMask,
@@ -1210,6 +1288,7 @@ mod tests {
             X86IntrinsicKind::EvexExpand,
             X86IntrinsicKind::EvexNarrow,
             X86IntrinsicKind::EvexUnaryMask,
+            X86IntrinsicKind::EvexPermuteZero,
             X86IntrinsicKind::EvexMaskLoad,
             X86IntrinsicKind::EvexMaskStore,
         ];

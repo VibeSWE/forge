@@ -70,12 +70,14 @@ pub(crate) struct ForgeModule {
     crate_private: Vec<String>,
     /// Assembly text (`ModuleCx::asm`).
     asm: Vec<(String, String)>,
+    /// Rust's name for the assembly target when it differs from `opts.triple` (LLVM).
+    asm_rust_target: Option<String>,
     /// Whether this CGU contains native `global_asm!` items.
     has_global_asm: bool,
     /// Original CGUs' assembly objects when their Rust IR has been merged.
     asm_objects: Vec<PathBuf>,
     /// Partial linker when rustc will publish the CGU as a standalone object.
-    assembly_linker: Option<PathBuf>,
+    assembly_linker: Option<Box<Command>>,
     /// Symbols the assembly names (`ModuleCx::asm_syms`).
     asm_syms: Vec<String>,
     /// The whole-program mode's role (see `crate::lto`).
@@ -92,6 +94,12 @@ pub(crate) struct ForgeModule {
     /// Encoded `-Cdebuginfo` level (`debuginfo_tag`), hashed into per-CGU
     /// cache scope keys so compiles with different debuginfo never collide.
     debuginfo: u8,
+    /// `-Ctarget-cpu` value (if set), hashed into per-CGU cache scope keys so
+    /// compiles targeting different CPUs never collide.
+    target_cpu: String,
+    /// `-Ctarget-feature` value (if set), hashed into per-CGU cache scope keys
+    /// so compiles with different CLI target features never collide.
+    target_feature: String,
     /// Canonical names of symbols from merged crates that whole-program dylib
     /// LTO internalized or pruned, to drop from `CrateInfo::linked_symbols`.
     dropped_linked_symbols: Vec<String>,
@@ -105,6 +113,7 @@ impl ForgeModule {
             dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
             crate_private: Vec::new(),
             asm: Vec::new(),
+            asm_rust_target: None,
             has_global_asm: false,
             asm_objects: Vec::new(),
             asm_syms: Vec::new(),
@@ -114,6 +123,8 @@ impl ForgeModule {
             whole_crate: false,
             stable_crate_id: 0,
             debuginfo: 0,
+            target_cpu: String::new(),
+            target_feature: String::new(),
             dropped_linked_symbols: Vec::new(),
         }
     }
@@ -335,8 +346,98 @@ fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptS
     }
 }
 
+fn inline_policy_of(size: crate::backend::ir::OptSize) -> crate::backend::InlinePolicy {
+    match size {
+        crate::backend::ir::OptSize::None => crate::backend::InlinePolicy::Default,
+        crate::backend::ir::OptSize::Size => crate::backend::InlinePolicy::Size,
+        crate::backend::ir::OptSize::MinSize => crate::backend::InlinePolicy::MinSize,
+    }
+}
+
+fn opt_level_from_number(level: u8) -> crate::backend::OptLevel {
+    match level {
+        0 => crate::backend::OptLevel::O0,
+        1 => crate::backend::OptLevel::O1,
+        2 => crate::backend::OptLevel::O2,
+        _ => crate::backend::OptLevel::O3,
+    }
+}
+
+/// Applies per-crate optimization levels and size policies across the root
+/// module and its loaded LTO dependencies before merging them into one module.
+///
+/// When the root crate is size-optimized (`-Os`/`-Oz`) or compiled at a lower
+/// optimization level than a dependency crate with surviving bodies (e.g. a
+/// workspace using `opt-level = "z"` with a per-package `opt-level = 3`
+/// override), promotes the merged module's `opt_level` and loosens its
+/// `inline_policy` to cover the fastest dependency while tagging the root and
+/// stricter dependencies with explicit per-function `opt_cap` / `opt_size`.
+/// Unoptimized bitcode rlibs (`l.level == 0`) inherit the root crate's level
+/// and size policy. When no dependency is faster or less size-restricted than
+/// the root, the root's options and bodies stay untouched.
+fn apply_mixed_lto_profiles(
+    own: &mut crate::backend::ir::Module,
+    loaded: &mut [crate::lto::Loaded],
+    opts: &mut crate::backend::CompileOptions,
+    override_opt: bool,
+) {
+    let root_level = level_number(opts.opt_level);
+    let root_size = opt_size_of(opts.inline_policy);
+
+    let (merged_level, merged_size) = if root_level == 0 || override_opt {
+        (root_level, root_size)
+    } else {
+        let mut max_level = root_level;
+        let mut min_size = root_size;
+        for l in loaded.iter() {
+            if l.level > 0 && l.module.bodies.iter().any(Option::is_some) {
+                max_level = max_level.max(l.level.min(3));
+                min_size = min_size.min(l.opt_size);
+            }
+        }
+        (max_level, min_size)
+    };
+
+    if merged_level != root_level {
+        opts.opt_level = opt_level_from_number(merged_level);
+        // As with LLVM, the root's level decides whether the linked module
+        // folds identical functions: not at `opt-level=1`.
+        opts.fold_identical &= root_level >= 2;
+    }
+    if merged_size != root_size {
+        opts.inline_policy = inline_policy_of(merged_size);
+    }
+
+    let tag_bodies = |m: &mut crate::backend::ir::Module, crate_level: u8, crate_size: crate::backend::ir::OptSize| {
+        let cap_level = crate_level > 0 && crate_level < merged_level;
+        let set_size = crate_size > merged_size;
+        if cap_level || set_size {
+            for b in m.bodies.iter_mut().flatten() {
+                if cap_level {
+                    b.opt_cap = if b.opt_cap == 0 { crate_level } else { b.opt_cap.min(crate_level) };
+                }
+                if set_size {
+                    b.opt_size = b.opt_size.max(crate_size);
+                }
+            }
+        }
+    };
+
+    tag_bodies(own, root_level, root_size);
+    for l in loaded.iter_mut() {
+        let (dep_level, dep_size) = if l.level == 0 {
+            (root_level, root_size)
+        } else {
+            (l.level.min(3), l.opt_size)
+        };
+        tag_bodies(&mut l.module, dep_level, dep_size);
+    }
+}
+
 /// Whether identical function bodies may share code: `-Z merge-functions`
 /// (the target's setting when not given), off only when it is `disabled`.
+/// Functions still keep their own bodies below `opt-level=2` (see
+/// [`crate::backend::CompileOptions::fold_identical`]).
 fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
     #[cfg(forge_rustc_1_100)]
     let merge = tcx.sess.merge_functions();
@@ -351,6 +452,30 @@ fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
 fn is_proc_macro_crate(tcx: TyCtxt<'_>) -> bool {
     tcx.crate_types().contains(&crate::CrateType::ProcMacro)
         || tcx.crates(()).iter().any(|&c| tcx.crate_name(c).as_str() == "proc_macro")
+}
+
+/// Does the build run this crate, rather than make it: a proc-macro, which
+/// rustc loads, or a build script? Native PGO leaves those alone: they are
+/// not the program being profiled, and counters there would write `.fprof`
+/// files during the build. `env`: is this variable set? Cargo names a build
+/// script `build_script_<file>`, and sets `CARGO_BIN_NAME` for every other
+/// executable.
+fn runs_during_build(types: &[crate::CrateType], name: &str, test: bool, env: impl Fn(&str) -> bool) -> bool {
+    types.contains(&crate::CrateType::ProcMacro)
+        || (types == [crate::CrateType::Executable]
+            && !test
+            && name.starts_with("build_script_")
+            && env("CARGO_PKG_NAME")
+            && !env("CARGO_BIN_NAME"))
+}
+
+/// The native PGO mode of this crate (see [`runs_during_build`]).
+fn pgo_mode(tcx: TyCtxt<'_>) -> crate::backend::PgoMode {
+    let name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+    if runs_during_build(tcx.crate_types(), name.as_str(), tcx.sess.opts.test, |var| std::env::var_os(var).is_some()) {
+        return crate::backend::PgoMode::Off;
+    }
+    crate::pgo_mode().unwrap_or_default()
 }
 
 fn fast_o0_for(opt: crate::backend::OptLevel, is_proc_macro: bool) -> bool {
@@ -380,7 +505,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
-        pgo: crate::pgo_mode().unwrap_or_default(),
+        pgo: pgo_mode(tcx),
         fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
         // Post-link optimizers need relocations for both the dispatch and
         // the table. Otherwise keep compact function-local tables.
@@ -659,23 +784,29 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     m.has_global_asm = has_global_asm;
     m.asm = std::mem::take(&mut mcx.asm);
     m.asm_syms = std::mem::take(&mut mcx.asm_syms);
+    let rust_target = tcx.sess.opts.target_triple.tuple();
+    if !m.asm.is_empty() && rust_target != m.opts.triple {
+        m.asm_rust_target = Some(rust_target.to_owned());
+    }
     if !m.asm.is_empty() && tcx.sess.opts.output_types.contains_key(&OutputType::Object) {
         use rustc_target::spec::BinaryFormat;
+        let target = AssemblerTarget { rust: rust_target, llvm: &m.opts.triple };
         m.assembly_linker = match tcx.sess.target.binary_format {
             BinaryFormat::Elf => {
                 let name = format!("rust-lld{}", std::env::consts::EXE_SUFFIX);
-                Some(tcx.sess.get_tools_search_paths(false).iter().map(|p| p.join(&name))
-                    .find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name)))
+                let lld = tcx.sess.get_tools_search_paths(false).iter().map(|p| p.join(&name))
+                    .find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name));
+                Some(Command::new(lld))
             }
             BinaryFormat::Coff if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => {
-                Some(std::env::var_os("CC").unwrap_or_else(|| "gcc".into()).into())
+                Some(target.command())
             }
             BinaryFormat::Coff if tcx.sess.target.llvm_target == "x86_64-pc-windows-msvc" => {
                 tcx.dcx().fatal("Forge cannot combine the separate assembly object for x86_64-pc-windows-msvc with --emit=obj");
             }
-            BinaryFormat::MachO => Some(std::env::var_os("CC").unwrap_or_else(|| "cc".into()).into()),
+            BinaryFormat::MachO => Some(target.command()),
             _ => None,
-        };
+        }.map(Box::new);
     }
     m.crate_private = private;
     m.lto = lto;
@@ -683,6 +814,8 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     m.whole_crate = whole_crate;
     m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
     m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
+    m.target_cpu = tcx.sess.opts.cg.target_cpu.clone().unwrap_or_default();
+    m.target_feature = tcx.sess.opts.cg.target_feature.clone();
     m
 }
 
@@ -746,9 +879,11 @@ fn hash_cgu_field(h: &mut blake3::Hasher, data: &[u8]) {
 fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> String {
     use crate::backend::{FramePointers, InlinePolicy, PgoMode, TlsModel};
     let mut h = blake3::Hasher::new();
-    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v1");
+    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v2");
     hash_cgu_field(&mut h, cache_id);
     hash_cgu_field(&mut h, module.opts.triple.as_bytes());
+    hash_cgu_field(&mut h, module.target_cpu.as_bytes());
+    hash_cgu_field(&mut h, module.target_feature.as_bytes());
     hash_cgu_field(&mut h, &module.stable_crate_id.to_le_bytes());
     hash_cgu_field(&mut h, name.as_bytes());
 
@@ -784,6 +919,7 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             u8::from(d.no_builtins),
             u8::from(d.no_trap_after_noreturn),
             u8::from(d.commute_float_nans),
+            u8::from(d.unordered_float_zeros),
             u8::from(d.ptr_32),
             u8::from(d.msvc_eh),
             d.wasm_features.bits(),
@@ -947,6 +1083,46 @@ fn prune_body_cache_dir_now(dir: &Path, keep: &str, max_stems: usize, max_bytes:
         kept += 1;
         bytes = bytes.saturating_add(size);
     }
+}
+
+/// Under `FORGE_CGU_CACHE=verify`, after a cached compile differed from a
+/// fresh one: removes the function snapshots of `body_cache` and the stored
+/// whole-program `object` with its `.linked-drop` companion, so that the
+/// next build starts over. Returns what it removed.
+fn purge_verified_caches(body_cache: Option<&Path>, object: Option<&Path>) -> Vec<String> {
+    let mut purged = Vec::new();
+    let mut remove = |p: PathBuf| {
+        let _ = std::fs::remove_file(&p);
+        purged.push(p.display().to_string());
+    };
+    if let Some(path) = body_cache {
+        for ext in ["early", "bodies", "codegen"] {
+            remove(path.with_extension(ext));
+        }
+    }
+    if let Some(object) = object {
+        remove(object.to_path_buf());
+        remove(crate::lto::cache_linked_drop_path(object));
+    }
+    purged
+}
+
+/// `FORGE_TIME`: the function cache's hits of each phase, out of the
+/// functions it keyed (per-CGU, or for a whole program).
+fn print_body_cache_stats(name: &str, cgu: bool, stats: forge_ir::body_cache::BodyCacheStats) {
+    if !forge_ir::time::enabled() || !(cgu || stats.any_activity()) {
+        return;
+    }
+    forge_ir::time::print(format_args!(
+        "cgu {name}: {} early {}/{} bodies {}/{} codegen {}/{}",
+        if cgu { "cgu-cache" } else { "whole-program cache" },
+        stats.early.hits,
+        stats.early.total(),
+        stats.bodies.hits,
+        stats.bodies.total(),
+        stats.codegen.hits,
+        stats.codegen.total(),
+    ));
 }
 
 fn level_number(l: crate::backend::OptLevel) -> u8 {
@@ -1242,29 +1418,12 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             private.extend(module.lto_private.drain(..));
             let mut asm_syms = FxHashSet::with_capacity_and_hasher(asm_cap, Default::default());
             asm_syms.extend(module.asm_syms.iter().cloned());
-            let own = std::mem::take(&mut module.module);
+            let mut own = std::mem::take(&mut module.module);
+            let mut loaded = loaded;
+            apply_mixed_lto_profiles(&mut own, &mut loaded, &mut module.opts, std::env::var_os("FORGE_OPT").is_some());
             let mut parts = Vec::with_capacity(1 + loaded.len());
             parts.push(own);
-            let level = level_number(module.opts.opt_level);
-            let root_size = opt_size_of(module.opts.inline_policy);
-            for mut l in loaded {
-                // Each crate keeps its own optimization level and size policy
-                // (e.g. the Forge-built std at O2, or dependency crates built
-                // with `opt-level = "s"` / `"z"`). Unoptimized bitcode rlibs
-                // (`l.level == 0`) stay uncapped so the LTO link optimizes them
-                // at the root crate's level.
-                let cap_level = l.level > 0 && l.level < level;
-                let set_size = l.opt_size > root_size;
-                if cap_level || set_size {
-                    for b in l.module.bodies.iter_mut().flatten() {
-                        if cap_level {
-                            b.opt_cap = if b.opt_cap == 0 { l.level } else { b.opt_cap.min(l.level) };
-                        }
-                        if set_size {
-                            b.opt_size = b.opt_size.max(l.opt_size);
-                        }
-                    }
-                }
+            for l in loaded {
                 private.extend(l.private);
                 asm_syms.extend(l.asm_syms);
                 parts.push(l.module);
@@ -1386,12 +1545,50 @@ fn run_object_tool(
     cmd.arg("-o").arg(output).args(inputs).output()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AssemblerTarget<'a> {
+    pub rust: &'a str,
+    pub llvm: &'a str,
+}
+
+impl AssemblerTarget<'_> {
+    /// CC and CFLAGS use the Rust target first, then the legacy LLVM names.
+    fn env(self, name: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+        let get = |key: &str| var(key).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
+        get(&format!("{name}_{}", self.rust))
+            .or_else(|| get(&format!("{name}_{}", self.rust.replace(['-', '.'], "_"))))
+            .or_else(|| {
+                if self.rust == self.llvm {
+                    return None;
+                }
+                get(&format!("{name}_{}", self.llvm))
+                    .or_else(|| get(&format!("{name}_{}", self.llvm.replace('-', "_"))))
+            })
+            .or_else(|| if is_cross(self.llvm) { get(&format!("TARGET_{name}")) } else { None })
+            .or_else(|| get(name))
+    }
+
+    fn cc(self, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+        self.env("CC", var)
+    }
+
+    fn cflags_target(self, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+        extract_target_flag(&self.env("CFLAGS", var)?.to_string_lossy())
+    }
+
+    fn command(self) -> Command {
+        let cc = self.cc(|v| std::env::var_os(v));
+        let cflags_target = self.cflags_target(|v| std::env::var_os(v));
+        assembler_command_with_target(self.llvm, cc, cflags_target.as_deref())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     assembler_command_with_target(triple, cc, None)
 }
 
-pub(crate) fn assembler_command_with_target(
+fn assembler_command_with_target(
     triple: &str,
     cc: Option<OsString>,
     cflags_target: Option<&str>,
@@ -1403,21 +1600,21 @@ pub(crate) fn assembler_command_with_target(
     // Bare `clang` drivers used for cross targets (such as NDK's `clang`
     // configured via `CC_<triple>`) also need `-target`, honouring any
     // explicit target triple (such as Android API levels) from `CFLAGS_<triple>`.
-    let (program, target_flag) = match cc {
+    let (mut cmd, target_flag) = match cc {
         Some(cc) => {
+            let cmd = compiler_command(&cc);
             let needs_target =
-                msvc || target_apple || cflags_target.is_some() || (is_cross(triple) && is_clang_driver(&cc));
-            (cc, needs_target)
+                msvc || target_apple || cflags_target.is_some() || (is_cross(triple) && is_clang_driver(&cmd));
+            (cmd, needs_target)
         }
-        None if msvc => ("clang".into(), true),
+        None if msvc => (Command::new("clang"), true),
         None => match (!target_apple).then(|| cross_assembler(triple)).flatten() {
-            Some(found) => found,
-            None if cfg!(all(windows, target_env = "msvc")) => ("clang".into(), target_apple),
-            None if cfg!(windows) => ("gcc".into(), target_apple),
-            None => ("cc".into(), cfg!(target_vendor = "apple") || target_apple),
+            Some((program, flag)) => (Command::new(program), flag),
+            None if cfg!(all(windows, target_env = "msvc")) => (Command::new("clang"), target_apple),
+            None if cfg!(windows) => (Command::new("gcc"), target_apple),
+            None => (Command::new("cc"), cfg!(target_vendor = "apple") || target_apple),
         },
     };
-    let mut cmd = Command::new(program);
     if target_flag {
         cmd.arg("-target").arg(cflags_target.unwrap_or(triple));
     }
@@ -1426,13 +1623,14 @@ pub(crate) fn assembler_command_with_target(
 
 // Even on Linux, `cc` can be clang. Share the probe across codegen units
 // and reassembly after aliasing local symbols.
-pub(crate) fn uses_gnu_as(triple: &str) -> bool {
+pub(crate) fn uses_gnu_as(target: AssemblerTarget<'_>) -> bool {
     use std::sync::{Mutex, OnceLock};
 
     type Cache = Mutex<FxHashMap<(String, Option<OsString>, Option<String>), bool>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    let cc = target_cc(triple, |v| std::env::var_os(v));
-    let cflags_target = target_cflags_target(triple, |v| std::env::var_os(v));
+    let triple = target.llvm;
+    let cc = target.cc(|v| std::env::var_os(v));
+    let cflags_target = target.cflags_target(|v| std::env::var_os(v));
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     *cache.entry((triple.to_owned(), cc, cflags_target)).or_insert_with_key(|(_, cc, cflags_target)| {
         assembler_command_with_target(triple, cc.clone(), cflags_target.as_deref())
@@ -1445,10 +1643,11 @@ pub(crate) fn uses_gnu_as(triple: &str) -> bool {
 
 /// Both in-place x86 templates and whole assembly files go through here.
 /// Probe the assembler only for sources that would change.
-pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_assembly(target: AssemblerTarget<'_>, source: &Path, text: &str) -> std::io::Result<()> {
+    let triple = target.llvm;
     if triple.starts_with("x86_64-") && triple.contains("-linux-")
         && let Some(adapted) = crate::asm::gnu::adapt(text)
-        && uses_gnu_as(triple)
+        && uses_gnu_as(target)
     {
         return std::fs::write(source, adapted);
     }
@@ -1456,23 +1655,22 @@ pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io
 }
 
 /// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
-/// the assembler for `triple`.
-pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
-    let cc = target_cc(triple, |v| std::env::var_os(v));
+/// the assembler for `target`.
+pub(crate) fn run_assembler(
+    target: AssemblerTarget<'_>,
+    source: &Path,
+    object: &Path,
+) -> std::io::Result<std::process::Output> {
+    let triple = target.llvm;
     if triple == "x86_64-pc-windows-msvc"
-        && cc.is_none()
+        && target.cc(|v| std::env::var_os(v)).is_none()
         && let Some(mut cmd) = rustc_assembler(triple, false, on_path("clang"), source)?
     {
         let out = cmd.arg("-o").arg(object).output();
         let _ = std::fs::remove_file(source.with_extension("rs"));
         return out;
     }
-    let cflags_target = target_cflags_target(triple, |v| std::env::var_os(v));
-    run_object_tool(
-        assembler_command_with_target(triple, cc, cflags_target.as_deref()).arg("-c"),
-        &[source],
-        object,
-    )
+    run_object_tool(target.command().arg("-c"), &[source], object)
 }
 
 /// rustup's MSVC toolchain needs no C compiler. Without one set or `clang` on
@@ -1530,14 +1728,31 @@ fn is_cross(triple: &str) -> bool {
     arch != std::env::consts::ARCH || os.is_some_and(|os| os != std::env::consts::OS)
 }
 
-/// Whether `program` names a bare `clang` driver (such as `clang`,
+/// A literal executable path may contain spaces. Otherwise CC can name a
+/// wrapper and compiler or include flags before the assembler arguments.
+fn compiler_command(cc: &std::ffi::OsStr) -> Command {
+    if !Path::new(cc).is_file()
+        && let Some(raw) = cc.to_str()
+        && let Some((program, args)) = split_cflags(raw).split_first()
+    {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        return cmd;
+    }
+    Command::new(cc)
+}
+
+/// Whether the compiler behind any wrappers is a bare `clang` driver (such as `clang`,
 /// `/path/to/clang`, `clang-18`, or `clang++`) rather than a
 /// target-prefixed driver (`aarch64-linux-android24-clang`) or GCC.
-fn is_clang_driver(program: &std::ffi::OsStr) -> bool {
-    let Some(stem) = Path::new(program).file_stem().and_then(|s| s.to_str()) else {
+fn is_clang_driver(cmd: &Command) -> bool {
+    let words = std::iter::once(cmd.get_program()).chain(cmd.get_args());
+    let Some(lower) = words
+        .map_while(|word| Some(Path::new(word).file_stem()?.to_str()?.to_ascii_lowercase()))
+        .find(|stem| !matches!(stem.as_str(), "ccache" | "sccache" | "distcc"))
+    else {
         return false;
     };
-    let lower = stem.to_ascii_lowercase();
     let base = lower.strip_prefix("clang++").or_else(|| lower.strip_prefix("clang"));
     match base {
         Some("") => true,
@@ -1548,7 +1763,7 @@ fn is_clang_driver(program: &std::ffi::OsStr) -> bool {
     }
 }
 
-/// Splits a `CFLAGS` string into shell-like words.
+/// Splits a `CC` or `CFLAGS` string into shell-like words.
 fn split_cflags(raw: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -1626,27 +1841,6 @@ fn extract_target_flag(cflags: &str) -> Option<String> {
     target
 }
 
-/// The C compiler configured for `triple`, in the order of the `cc` crate:
-/// `CC_<triple>` (also with `_` for `-`), `TARGET_CC` when cross compiling,
-/// then `CC`.
-pub(crate) fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
-    var(&format!("CC_{triple}"))
-        .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
-        .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })
-        .or_else(|| var("CC"))
-}
-
-/// Target triple extracted from `CFLAGS_<triple>` (also with `_` for `-`),
-/// `TARGET_CFLAGS` when cross compiling, or `CFLAGS`, in `cc`-crate order.
-pub(crate) fn target_cflags_target(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
-    let raw = var(&format!("CFLAGS_{triple}"))
-        .filter(|v| !v.is_empty())
-        .or_else(|| var(&format!("CFLAGS_{}", triple.replace('-', "_"))).filter(|v| !v.is_empty()))
-        .or_else(|| if is_cross(triple) { var("TARGET_CFLAGS").filter(|v| !v.is_empty()) } else { None })
-        .or_else(|| var("CFLAGS").filter(|v| !v.is_empty()))?;
-    extract_target_flag(&raw.to_string_lossy())
-}
-
 fn on_path(program: &str) -> bool {
     let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&exe).is_file()))
@@ -1686,10 +1880,13 @@ fn link_cgus(
     let mut asm_syms: Vec<String> = Vec::new();
     let mut lto = &crate::lto::Role::None;
     let mut lto_private: Vec<String> = Vec::new();
+    let mut asm_rust_target = None;
     let mut assembly_linker = None;
     let mut asm_objects = Vec::new();
     let mut stable_crate_id = 0u64;
     let mut debuginfo = 0u8;
+    let mut target_cpu = String::new();
+    let mut target_feature = String::new();
     for (name, mut m) in modules {
         // After the IR merge, imports of the same name are indistinguishable.
         // Keep each global assembly namespace separate, even at -O (#1316).
@@ -1702,7 +1899,14 @@ fn link_cgus(
             stable_crate_id = m.stable_crate_id;
         }
         debuginfo = debuginfo.max(m.debuginfo);
+        if target_cpu.is_empty() && !m.target_cpu.is_empty() {
+            target_cpu = m.target_cpu;
+        }
+        if target_feature.is_empty() && !m.target_feature.is_empty() {
+            target_feature = m.target_feature;
+        }
         opts.get_or_insert(m.opts);
+        asm_rust_target = asm_rust_target.or(m.asm_rust_target);
         assembly_linker = assembly_linker.or(m.assembly_linker);
         dump_ir |= m.dump_ir;
         private.extend(m.crate_private);
@@ -1756,6 +1960,7 @@ fn link_cgus(
     asm_objects.sort();
     fm.asm_objects = asm_objects;
     fm.asm = asm;
+    fm.asm_rust_target = asm_rust_target;
     fm.asm_syms = asm_syms;
     fm.assembly_linker = assembly_linker;
     fm.lto = lto;
@@ -1763,7 +1968,26 @@ fn link_cgus(
     fm.whole_crate = true;
     fm.stable_crate_id = stable_crate_id;
     fm.debuginfo = debuginfo;
+    fm.target_cpu = target_cpu;
+    fm.target_feature = target_feature;
     (names.swap_remove(0), fm)
+}
+
+#[test]
+fn proc_macros_and_build_scripts_run_during_the_build() {
+    use crate::CrateType::{Executable, ProcMacro, Rlib};
+    let cargo = |var: &str| var == "CARGO_PKG_NAME";
+    let cargo_bin = |var: &str| matches!(var, "CARGO_PKG_NAME" | "CARGO_BIN_NAME");
+    let no_cargo = |_: &str| false;
+    assert!(runs_during_build(&[ProcMacro], "mac", false, cargo));
+    assert!(runs_during_build(&[ProcMacro], "mac", false, no_cargo));
+    assert!(runs_during_build(&[Executable], "build_script_build", false, cargo));
+    // A program, a test harness and a library, and a file rustc was given.
+    assert!(!runs_during_build(&[Executable], "app", false, cargo_bin));
+    assert!(!runs_during_build(&[Executable], "build_script_build", false, cargo_bin));
+    assert!(!runs_during_build(&[Executable], "build_script_build", true, cargo));
+    assert!(!runs_during_build(&[Executable], "build_script_build", false, no_cargo));
+    assert!(!runs_during_build(&[Rlib], "build_script_utils", false, cargo));
 }
 
 #[test]
@@ -1783,6 +2007,34 @@ fn parse_cgu_cache_mode_values() {
     assert_eq!(parse_cgu_cache_mode(Some("verify")), CguCacheMode::Verify);
     assert_eq!(parse_cgu_cache_mode(Some("VERIFY")), CguCacheMode::Verify);
     assert_eq!(parse_cgu_cache_mode(Some("unknown")), CguCacheMode::Off);
+}
+
+#[test]
+fn verify_mismatch_purges_snapshots_object_and_linked_drop() {
+    let dir = std::env::temp_dir().join(format!("forge-verify-purge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let snapshots = dir.join("0123.bodies");
+    let object = dir.join("4567.o");
+    let unrelated = [dir.join("0123.o"), dir.join("89ab.bodies"), dir.join("89ab.early")];
+    let removed = [
+        snapshots.with_extension("early"),
+        snapshots.with_extension("bodies"),
+        snapshots.with_extension("codegen"),
+        object.clone(),
+        crate::lto::cache_linked_drop_path(&object),
+    ];
+    for p in removed.iter().chain(&unrelated) {
+        std::fs::write(p, b"x").unwrap();
+    }
+    let purged = purge_verified_caches(Some(&snapshots), Some(&object));
+    assert_eq!(purged, removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>());
+    assert!(removed.iter().all(|p| !p.exists()), "{purged:?}");
+    assert!(unrelated.iter().all(|p| p.exists()));
+    // A per-CGU cache has no object; a missing file is not an error.
+    assert_eq!(purge_verified_caches(Some(&snapshots), None).len(), 3);
+    assert!(purge_verified_caches(None, None).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1831,6 +2083,8 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("inline_policy", |m| m.opts.inline_policy = InlinePolicy::Size),
         ("whole_crate", |m| m.whole_crate = true),
         ("debuginfo", |m| m.debuginfo = 4),
+        ("target_cpu", |m| m.target_cpu = "native".into()),
+        ("target_feature", |m| m.target_feature = "+crc".into()),
         ("decls.debug", |m| m.module.decls.debug = Some(Default::default())),
         ("decls.unwind", |m| m.module.decls.unwind = true),
         ("decls.no_builtins", |m| m.module.decls.no_builtins = true),
@@ -1995,6 +2249,102 @@ fn msvc_assembly_without_clang_falls_back_to_rustc() {
     assert_eq!(std::fs::read_to_string(&stub_path).unwrap(), expected_stub);
 }
 
+#[cfg(test)]
+fn env_lookup<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v))
+}
+
+#[test]
+fn darwin_assembly_selects_cc_by_rust_target_and_passes_the_deployment_target() {
+    // MACOSX_DEPLOYMENT_TARGET=13.0 only affects the LLVM target.
+    for (rust, llvm, key) in [
+        ("aarch64-apple-darwin", "arm64-apple-macosx13.0.0", "CC_aarch64_apple_darwin"),
+        ("x86_64-apple-darwin", "x86_64-apple-macosx13.0.0", "CC_x86_64_apple_darwin"),
+    ] {
+        let target = AssemblerTarget { rust, llvm };
+        let cc = target.cc(env_lookup(&[(key, "clang"), ("CC", "missing-cc")]));
+        let cmd = assembler_command(llvm, cc);
+        assert_eq!(cmd.get_program(), "clang");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", llvm]);
+    }
+}
+
+#[test]
+fn assembler_prefers_rust_cc_names_then_llvm_names_then_generic_cc() {
+    let target = AssemblerTarget { rust: "aarch64-apple-darwin", llvm: "arm64-apple-macosx13.0.0" };
+    let env = [
+        ("CC_aarch64-apple-darwin", "rust-cc"),
+        ("CC_aarch64_apple_darwin", "rust-underscore-cc"),
+        ("CC_arm64-apple-macosx13.0.0", "llvm-cc"),
+        ("CC_arm64_apple_macosx13.0.0", "llvm-underscore-cc"),
+        ("TARGET_CC", "cross-cc"),
+        ("CC", "generic-cc"),
+    ];
+    for (i, &(key, expected)) in env.iter().enumerate() {
+        if key == "TARGET_CC" && !is_cross(target.llvm) {
+            continue;
+        }
+        assert_eq!(target.cc(env_lookup(&env[i..])), Some(expected.into()), "{key}");
+    }
+    assert_eq!(target.cc(env_lookup(&[])), None);
+    let blank = [
+        ("CC_aarch64-apple-darwin", " \t"),
+        ("CC_aarch64_apple_darwin", ""),
+        ("CC_arm64-apple-macosx13.0.0", " \n"),
+        ("TARGET_CC", " "),
+        ("CC", "clang -v"),
+    ];
+    let cmd = assembler_command(target.llvm, target.cc(env_lookup(&blank)));
+    assert_eq!(cmd.get_program(), "clang");
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-v", "-target", target.llvm]);
+    assert_eq!(target.cc(env_lookup(&[("CC", "  ")])), None);
+
+    let linux = AssemblerTarget { rust: "x86_64-unikraft-linux-musl", llvm: "x86_64-unknown-linux-musl" };
+    let env = [("CC_x86_64_unikraft_linux_musl", "unikraft-cc"), ("CC_x86_64_unknown_linux_musl", "linux-cc")];
+    assert_eq!(linux.cc(env_lookup(&env)), Some("unikraft-cc".into()));
+}
+
+#[test]
+fn assembler_preserves_an_existing_cc_path_with_spaces() {
+    let path = std::env::temp_dir().join(format!("forge test cc {}", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    let cmd = assembler_command("aarch64-apple-darwin", Some(path.clone().into_os_string()));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(cmd.get_program(), path);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", "aarch64-apple-darwin"]);
+}
+
+#[test]
+fn assembler_prefers_rust_cflags_then_llvm_cflags() {
+    let target = AssemblerTarget { rust: "aarch64-apple-darwin", llvm: "arm64-apple-macosx13.0.0" };
+    let env = [
+        ("CFLAGS_aarch64-apple-darwin", "--target=arm64-apple-macosx14.0"),
+        ("CFLAGS_aarch64_apple_darwin", "-target arm64-apple-macosx13.0"),
+        ("CFLAGS_arm64-apple-macosx13.0.0", "--target=arm64-apple-macosx12.0"),
+        ("CFLAGS_arm64_apple_macosx13.0.0", "-target arm64-apple-macosx11.0"),
+    ];
+    for (i, version) in [14, 13, 12, 11].into_iter().enumerate() {
+        let expected = format!("arm64-apple-macosx{version}.0");
+        assert_eq!(target.cflags_target(env_lookup(&env[i..])), Some(expected));
+    }
+}
+
+#[test]
+fn cross_assembly_looks_through_compiler_wrappers() {
+    let triple = "aarch64-linux-android";
+    for wrapper in ["ccache", "/usr/bin/sccache", "distcc.exe"] {
+        let cmd = assembler_command(triple, Some(format!("{wrapper} clang -v").into()));
+        assert_eq!(cmd.get_program(), wrapper);
+        assert!(is_clang_driver(&cmd));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["clang", "-v", "-target", triple]);
+    }
+    for cc in ["ccache gcc", "ccache aarch64-linux-android24-clang", "gcc -o clang"] {
+        let cmd = assembler_command(triple, Some(cc.into()));
+        assert!(!is_clang_driver(&cmd));
+        assert!(!cmd.get_args().any(|arg| arg == "-target"));
+    }
+}
+
 #[test]
 fn cross_assembly_uses_the_targets_c_compiler() {
     let host = format!("{}-unknown-{}-gnu", std::env::consts::ARCH, std::env::consts::OS);
@@ -2003,7 +2353,7 @@ fn cross_assembly_uses_the_targets_c_compiler() {
     assert!(is_cross(cross));
     let underscored = format!("CC_{}", cross.replace('-', "_"));
     let cc = |triple: &str, set: &[(&str, &str)]| {
-        target_cc(triple, |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)))
+        AssemblerTarget { rust: triple, llvm: triple }.cc(env_lookup(set))
     };
     assert_eq!(cc(cross, &[("CC", "host-cc")]), Some("host-cc".into()));
     assert_eq!(cc(cross, &[("CC", "host-cc"), ("TARGET_CC", "t-cc")]), Some("t-cc".into()));
@@ -2027,18 +2377,15 @@ fn cross_assembly_with_clang_and_android_cflags_passes_target() {
     let android = "aarch64-linux-android";
     assert!(is_cross(android));
 
-    fn env_lookup<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
-        move |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v))
-    }
-
     // cargo-ndk style: bare NDK clang in CC_<triple> with API-qualified --target in CFLAGS_<triple>.
     let ndk_clang = "/opt/ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang";
     let env = [
         ("CC_aarch64-linux-android", ndk_clang),
         ("CFLAGS_aarch64-linux-android", "--target=aarch64-linux-android24 -D__ANDROID_API__=24"),
     ];
-    let cc = target_cc(android, env_lookup(&env));
-    let cflags_target = target_cflags_target(android, env_lookup(&env));
+    let target = AssemblerTarget { rust: android, llvm: android };
+    let cc = target.cc(env_lookup(&env));
+    let cflags_target = target.cflags_target(env_lookup(&env));
     assert_eq!(cc, Some(OsString::from(ndk_clang)));
     assert_eq!(cflags_target.as_deref(), Some("aarch64-linux-android24"));
     let cmd = assembler_command_with_target(android, cc, cflags_target.as_deref());
@@ -2050,29 +2397,29 @@ fn cross_assembly_with_clang_and_android_cflags_passes_target() {
         ("CC_aarch64_linux_android", ndk_clang),
         ("CFLAGS_aarch64_linux_android", "-DMSG=\"hello world\" -target aarch64-linux-android28"),
     ];
-    let cflags_target = target_cflags_target(android, env_lookup(&env_underscored));
+    let cflags_target = target.cflags_target(env_lookup(&env_underscored));
     assert_eq!(cflags_target.as_deref(), Some("aarch64-linux-android28"));
-    let cmd = assembler_command_with_target(android, target_cc(android, env_lookup(&env_underscored)), cflags_target.as_deref());
+    let cmd = assembler_command_with_target(android, target.cc(env_lookup(&env_underscored)), cflags_target.as_deref());
     assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", "aarch64-linux-android28"]);
 
     // Bare `clang` / `clang-18` without CFLAGS passes `-target <triple>` for cross targets.
     for clang in [ndk_clang, "clang", "clang-18", "clang++", "/usr/bin/clang-19.1", "clang.exe"] {
-        assert!(is_clang_driver(std::ffi::OsStr::new(clang)), "{clang}");
         let cmd = assembler_command(android, Some(clang.into()));
+        assert!(is_clang_driver(&cmd), "{clang}");
         assert_eq!(cmd.get_program(), clang);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", android], "{clang}");
     }
 
     // Target-prefixed NDK clang wrapper keeps its built-in API target when CFLAGS has no --target.
     let prefixed = "/opt/ndk/bin/aarch64-linux-android24-clang";
-    assert!(!is_clang_driver(std::ffi::OsStr::new(prefixed)));
     let cmd = assembler_command(android, Some(prefixed.into()));
+    assert!(!is_clang_driver(&cmd));
     assert_eq!(cmd.get_program(), prefixed);
     assert_eq!(cmd.get_args().count(), 0);
 
     // Non-clang compilers (gcc, cc, clang-cl) are not treated as bare clang drivers.
     for other in ["gcc", "aarch64-linux-gnu-gcc", "cc", "clang-cl", "my-cc"] {
-        assert!(!is_clang_driver(std::ffi::OsStr::new(other)), "{other}");
+        assert!(!is_clang_driver(&Command::new(other)), "{other}");
     }
 }
 
@@ -2716,6 +3063,149 @@ fn debug_parallel_batched_lowering_non_incremental_and_incremental() {
 }
 
 #[test]
+fn apply_mixed_lto_profiles_preserves_hot_deps_under_size_root() {
+    use crate::backend::{CompileOptions, InlinePolicy, OptLevel, ir};
+    use crate::lto::Loaded;
+
+    let make_mod = |name: &str, opt_cap: u8, opt_size: ir::OptSize| -> ir::Module {
+        let mut m = ir::Module::new();
+        let id = m.declare_func(name, ir::Signature::default(), ir::Linkage::Export);
+        let mut f = ir::Function::new(name.to_string(), ir::Signature::default());
+        f.opt_cap = opt_cap;
+        f.opt_size = opt_size;
+        m.define_func(id, f);
+        m
+    };
+    let make_dep = |name: &str, level: u8, opt_size: ir::OptSize| Loaded {
+        module: make_mod(name, 0, ir::OptSize::None),
+        private: Vec::new(),
+        asm_syms: Vec::new(),
+        level,
+        opt_size,
+    };
+    let body_meta = |m: &ir::Module| -> (u8, ir::OptSize) {
+        let f = m.bodies.iter().flatten().next().unwrap();
+        (f.opt_cap, f.opt_size)
+    };
+    let make_opts = |opt_level: OptLevel, inline_policy: InlinePolicy| CompileOptions {
+        triple: "aarch64-apple-darwin".into(),
+        opt_level,
+        inline_policy,
+        ..Default::default()
+    };
+
+    // 1. Pure -Oz build (with another -Oz dep and an unoptimized bitcode dep)
+    //    leaves options and bodies completely untouched.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![
+        make_dep("cold_oz", 2, ir::OptSize::MinSize),
+        make_dep("raw_bc", 0, ir::OptSize::None),
+    ];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(opts.inline_policy, InlinePolicy::MinSize);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[1].module), (0, ir::OptSize::None));
+
+    // 2. Mixed -Oz root + -O3 hot dep + -O2/-Os/-Oz/-O1/bitcode deps:
+    //    promotes module to O3 + Default while preserving each crate's exact
+    //    (opt_cap, opt_size) and inheriting root's -Oz for level-0 bitcode.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![
+        make_dep("hot_o3", 3, ir::OptSize::None),
+        make_dep("med_o2", 2, ir::OptSize::None),
+        make_dep("dep_o1", 1, ir::OptSize::None),
+        make_dep("dep_os", 2, ir::OptSize::Size),
+        make_dep("dep_oz", 2, ir::OptSize::MinSize),
+        make_dep("raw_bc", 0, ir::OptSize::None),
+    ];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O3);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (2, ir::OptSize::MinSize));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[1].module), (2, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[2].module), (1, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[3].module), (2, ir::OptSize::Size));
+    assert_eq!(body_meta(&deps[4].module), (2, ir::OptSize::MinSize));
+    assert_eq!(body_meta(&deps[5].module), (2, ir::OptSize::MinSize));
+
+    // 3. Mixed -Oz root + -Os dep (no speed dep): loosens module policy to Size
+    //    and tags root with MinSize while keeping -Os dep at O2/Size.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("dep_os", 2, ir::OptSize::Size)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(opts.inline_policy, InlinePolicy::Size);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::MinSize));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+
+    // 4. Pruned/empty -O3 dep (0 surviving bodies) does not disturb pure -Oz.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![Loaded {
+        module: ir::Module::new(),
+        private: Vec::new(),
+        asm_syms: Vec::new(),
+        level: 3,
+        opt_size: ir::OptSize::None,
+    }];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(opts.inline_policy, InlinePolicy::MinSize);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+
+    // 5. Mixed -O2 root + -O3 hot dep promotes module to O3 and caps root at O2.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::Default);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O3);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (2, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+
+    // 6. -O0 root and explicit FORGE_OPT override never promote opt_level.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O0, InlinePolicy::Default);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O0);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::Default);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, true);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+
+    // 7. An -O1 root keeps identical functions apart (`fold_identical` off)
+    //    when an -O3 dep promotes the module; an -O2 root still folds them.
+    for (root_level, folds) in [(OptLevel::O1, false), (OptLevel::O2, true), (OptLevel::O3, true)] {
+        let mut own = make_mod("root", 0, ir::OptSize::None);
+        let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+        let mut opts = make_opts(root_level, InlinePolicy::Default);
+        apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+        assert_eq!((opts.opt_level, opts.fold_identical), (OptLevel::O3, folds), "{root_level:?} root");
+    }
+
+    // 8. Monotonic preservation: pre-existing stricter opt_cap / opt_size stays.
+    let mut own = make_mod("root", 1, ir::OptSize::MinSize);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::Size);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O3);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (1, ir::OptSize::MinSize));
+}
+
+#[test]
 fn object_stream_writer_streams_primary_and_whole_program_cache() {
     use object::{Architecture, BinaryFormat, Endianness, write};
     use std::io::Write as _;
@@ -2819,12 +3309,13 @@ fn assemble_text(
         return Ok(Some(object));
     }
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
+    let target = AssemblerTarget { rust: module.asm_rust_target.as_deref().unwrap_or(triple), llvm: triple };
     let assemble = |text: &str| -> Result<(), String> {
-        write_assembly(triple, &source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
+        write_assembly(target, &source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
         // Both errors start like a failure of Forge's own code generation, so
         // `forge` gives the crate to LLVM, whose integrated assembler takes
         // what the system one may not (#258).
-        let out = run_assembler(triple, &source, &object)
+        let out = run_assembler(target, &source, &object)
             .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -2857,14 +3348,14 @@ fn finish_assembly(
     name: &str,
     object: &std::path::Path,
     mut assembly: Vec<PathBuf>,
-    linker: Option<&std::path::Path>,
+    linker: Option<&mut Command>,
     triple: &str,
     save_temps: bool,
 ) -> Result<Option<PathBuf>, String> {
     if assembly.is_empty() {
         return Ok(None);
     }
-    let Some(linker) = linker else {
+    let Some(cmd) = linker else {
         // CompiledModule has room for one assembly file. Publish the rest
         // alongside the other assembly-only modules in join_codegen.
         let first = assembly.pop();
@@ -2874,19 +3365,18 @@ fn finish_assembly(
         return Ok(first);
     };
     let joined = output.temp_path_ext_for_cgu("joined.o", name);
-    let mut cmd = std::process::Command::new(linker);
     if triple.contains("-apple-") {
         // A private external may be referenced by a different CGU or by
         // the eventual C linker. ld -r localizes it unless asked to keep it.
-        cmd.args(["-target", triple, "-nostdlib", "-Wl,-r,-keep_private_externs"]);
+        cmd.args(["-nostdlib", "-Wl,-r,-keep_private_externs"]);
     } else if triple == "x86_64-pc-windows-gnu" {
         cmd.args(["-nostdlib", "-r"]);
     } else {
         cmd.args(["-flavor", "gnu", "-r"]);
     }
     let inputs: Vec<_> = std::iter::once(object).chain(assembly.iter().map(PathBuf::as_path)).collect();
-    let out = run_object_tool(&mut cmd, &inputs, &joined)
-        .map_err(|e| format!("cannot run {} to combine the objects for {name}: {e}", linker.display()))?;
+    let out = run_object_tool(cmd, &inputs, &joined)
+        .map_err(|e| format!("cannot run {} to combine the objects for {name}: {e}", cmd.get_program().to_string_lossy()))?;
     if !out.status.success() {
         return Err(format!("cannot combine the objects for {name}: {}", String::from_utf8_lossy(&out.stderr)));
     }
@@ -3175,7 +3665,11 @@ fn emit_module(
     let mut asm_objects = std::mem::take(&mut module.asm_objects);
     asm_objects.extend(assemble_text(output_filenames, &name, &mut module)?);
     let mut cache = whole_program_cache(&module, &name);
-    if let Some((object, hint)) = &cache {
+    // `FORGE_CGU_CACHE=verify` never takes a stored whole-program object as
+    // the output: it compiles the module, with the function cache and
+    // without any, and compares both with what was stored.
+    let verify = cgu_cache_mode() == CguCacheMode::Verify;
+    if !verify && let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
         let drop_path = is_dylib.then(|| crate::lto::linked_drop_path(&tmp_file));
         let cache_drop = is_dylib.then(|| crate::lto::cache_linked_drop_path(object));
@@ -3199,7 +3693,7 @@ fn emit_module(
             if let crate::lto::Role::Link { paths, helpers, .. } = module.lto {
                 remember_merged(paths, helpers);
             }
-            let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
+            let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref_mut(), &module.opts.triple, save_temps)?;
             if forge_ir::time::enabled() {
                 forge_ir::time::print(format_args!("cgu {name}: whole program from the store, {len} bytes"));
             }
@@ -3282,11 +3776,12 @@ fn emit_module(
     };
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     let mut obj_written = false;
-    let (bytes, bytes_len) = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
+    let (bytes, bytes_len) = if let Some((bytes, reuse)) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
         library = None;
         if forge_ir::time::enabled() {
-            forge_ir::time::print(format_args!("{name}: reused optimized library IR"));
+            forge_ir::time::print(format_args!("{name}: reused optimized library IR ({} record)", reuse.name()));
         }
+        crate::unit_report::library_reused(&name, reuse.name());
         let len = bytes.len();
         (Some(bytes), len)
     } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| crate::lto::complete_object(b)) {
@@ -3311,8 +3806,7 @@ fn emit_module(
             .as_ref()
             .filter(|_| is_whole_program && matches!(module.opts.pgo, crate::backend::PgoMode::Off))
             .and_then(|_| whole_program_body_cache_path(&module, &name));
-        let cgu_mode = cgu_cache_mode();
-        let cgu_body_cache = (cgu_mode != CguCacheMode::Off
+        let cgu_body_cache = (cgu_cache_mode() != CguCacheMode::Off
             && !is_whole_program
             && kind == ModuleKind::Regular
             && !module.dump_ir
@@ -3321,14 +3815,6 @@ fn emit_module(
             .then(|| cgu_body_cache_path(&module, &name))
             .flatten();
         let cgu_cache_active = cgu_body_cache.is_some();
-        let body_cache_active = cgu_cache_active || whole_program_body_cache.is_some();
-        let cache_label = if cgu_cache_active { "cgu-cache" } else { "body-cache" };
-        // `FORGE_CGU_CACHE=verify` checks the per-CGU and the whole-program
-        // snapshots alike: a cached compile must give the fresh bytes.
-        let verify_cache_path = (cgu_mode == CguCacheMode::Verify)
-            .then(|| cgu_body_cache.clone().or_else(|| whole_program_body_cache.clone()))
-            .flatten();
-        let verify_module = verify_cache_path.as_ref().map(|_| module.module.clone());
         let (body_cache, body_cache_opts) = if let Some(path) = whole_program_body_cache {
             (Some(path), forge_ir::body_cache::BodyCacheOptions::default())
         } else if let Some(path) = cgu_body_cache {
@@ -3336,6 +3822,16 @@ fn emit_module(
         } else {
             (None, forge_ir::body_cache::BodyCacheOptions::default())
         };
+        // What `verify` checks, and purges when the fresh compile differs:
+        // the function snapshots and the stored whole-program object.
+        let verify_cache_path = verify.then(|| body_cache.clone()).flatten();
+        let verify_object = cache.as_ref().filter(|_| verify && is_whole_program).map(|(object, _)| object.clone());
+        // (Read once the merge has settled the generation being compiled.)
+        let stored = verify_object.as_deref().and_then(|object| {
+            let linked_drop = is_dylib.then(|| crate::lto::cache_get_linked_drop(&crate::lto::cache_linked_drop_path(object))).flatten();
+            Some((crate::lto::cache_read(object)?, linked_drop))
+        });
+        let verify_module = (verify_cache_path.is_some() || verify_object.is_some()).then(|| module.module.clone());
         let need_bytes_in_memory = verify_module.is_some() || library.is_some() || wasm_object.is_some();
         if !need_bytes_in_memory {
             let cache_target = if is_whole_program {
@@ -3367,23 +3863,13 @@ fn emit_module(
                 .finish(drop_payload.as_deref())
                 .map_err(|e| format!("error writing object file: {e}"))?;
             obj_written = true;
-            if body_cache_active && forge_ir::time::enabled() {
-                forge_ir::time::print(format_args!(
-                    "cgu {name}: {cache_label} early {}/{} bodies {}/{} codegen {}/{}",
-                    cache_stats.early.hits,
-                    cache_stats.early.total(),
-                    cache_stats.bodies.hits,
-                    cache_stats.bodies.total(),
-                    cache_stats.codegen.hits,
-                    cache_stats.codegen.total(),
-                ));
-            }
+            print_body_cache_stats(&name, cgu_cache_active, cache_stats);
             written?;
             (None, len)
         } else {
             let mut write_err: Option<std::io::Error> = None;
             let overlap_write = verify_module.is_none();
-            let put_object = |bytes: &[u8]| {
+            let store_object = |bytes: &[u8]| {
                 if let (Some((object, hint)), true) = (&cache, is_whole_program) {
                     if let Some(payload) = drop_payload.as_deref() {
                         let cache_drop = crate::lto::cache_linked_drop_path(object);
@@ -3400,9 +3886,9 @@ fn emit_module(
                     let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
                     if let Ok((bytes, _)) = &res {
                         // Under `verify`, the object is stored once it
-                        // matches the fresh compile.
-                        if overlap_write {
-                            put_object(bytes);
+                        // matches a fresh compile, below.
+                        if verify_module.is_none() {
+                            store_object(bytes);
                         }
                         // Overlap writing the object file to disk with any
                         // background FunctionCache publish threads.
@@ -3421,35 +3907,22 @@ fn emit_module(
                     crate::backend::compile_module_hooked(fresh_module, &module.opts, None)
                 })
                 .map_err(|e| format!("forge failed to compile {name} (verify fresh): {e}"))?;
-                if bytes != fresh_bytes {
-                    let mut cache_files = Vec::new();
-                    if let Some(cache_path) = &verify_cache_path {
-                        for ext in ["early", "bodies", "codegen"] {
-                            let p = cache_path.with_extension(ext);
-                            let _ = std::fs::remove_file(&p);
-                            cache_files.push(p.display().to_string());
-                        }
-                    }
+                let stored_differs = stored.as_ref().is_some_and(|(object, linked_drop)| {
+                    *object != fresh_bytes || linked_drop.as_ref().is_some_and(|d| Some(d) != drop_payload.as_ref())
+                });
+                if bytes != fresh_bytes || stored_differs {
+                    let purged = purge_verified_caches(verify_cache_path.as_deref(), verify_object.as_deref());
+                    let stored = stored.as_ref().map_or(String::new(), |(object, _)| format!(", stored {} bytes", object.len()));
                     return Err(format!(
-                        "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes (purged cache files: {})",
+                        "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes{stored} (purged cache files: {})",
                         bytes.len(),
                         fresh_bytes.len(),
-                        cache_files.join(", "),
+                        purged.join(", "),
                     ));
                 }
-                put_object(&bytes);
+                store_object(&bytes);
             }
-            if body_cache_active && forge_ir::time::enabled() {
-                forge_ir::time::print(format_args!(
-                    "cgu {name}: {cache_label} early {}/{} bodies {}/{} codegen {}/{}",
-                    cache_stats.early.hits,
-                    cache_stats.early.total(),
-                    cache_stats.bodies.hits,
-                    cache_stats.bodies.total(),
-                    cache_stats.codegen.hits,
-                    cache_stats.codegen.total(),
-                ));
-            }
+            print_body_cache_stats(&name, cgu_cache_active, cache_stats);
             if let Some(e) = write_err {
                 return Err(format!("error writing object file: {e}"));
             }
@@ -3460,7 +3933,11 @@ fn emit_module(
     };
     if let Some((entry, path)) = library {
         let bytes = bytes.as_deref().expect("library publish keeps object bytes");
-        if let Some(digest) = written_digest.get() {
+        // A unit the store will not keep never puts its sidecar in the
+        // store's blobs: keep both outputs in one local record instead.
+        if crate::lto::library::local_records() {
+            entry.publish_local(path, bytes);
+        } else if let Some(digest) = written_digest.get() {
             entry.publish_with_digest(&digest, bytes);
         } else {
             entry.publish(path, bytes);
@@ -3480,7 +3957,7 @@ fn emit_module(
     } else {
         let _ = std::fs::remove_file(&drop_path);
     }
-    let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
+    let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref_mut(), &module.opts.triple, save_temps)?;
     if forge_ir::time::enabled() {
         forge_ir::time::print(format_args!("cgu {name}: {n_funcs} fns, {bytes_len} bytes, backend {:?}", t0.elapsed()));
     }
@@ -3510,6 +3987,8 @@ impl ExtraBackendMethods for ForgeDriver {
         let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
         m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
         m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
+        m.target_cpu = tcx.sess.opts.cg.target_cpu.clone().unwrap_or_default();
+        m.target_feature = tcx.sess.opts.cg.target_feature.clone();
         m
     }
 

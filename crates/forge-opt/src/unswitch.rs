@@ -25,13 +25,21 @@
 //! Effects, early exits and traps still occur in the selected loop, even
 //! when the switch itself was conditional.
 //!
+//! For small, call-free x86-64 speed loops an invariant interior branch
+//! may also choose between continuing and exiting the loop. The exiting
+//! copy still executes everything before the original branch, including
+//! the loop's zero-trip guard, loads, stores and bounds checks; only the
+//! invariant test itself moves to the preheader. The other copy retains
+//! the loop without the repeated test.
+//!
 //! At most [`MAX_UNSWITCHES`] distinct invariant conditions per function are
 //! unswitched, creating at most [`MAX_CLONES`] clones in total (the third
 //! condition applies only to loops of at most [`MAX_THIRD_BODY`]
 //! instructions). Each condition is unswitched in every loop family that still
 //! tests it, so independent selectors do not leave the original family scalar
 //! after a clone was specialized. A family is cloned at most once per
-//! condition.
+//! condition. Early-exit branches have an independent budget and run only
+//! after the diamond phase.
 
 use forge_ir::*;
 use forge_ir::analysis::{Cfg, DomTree};
@@ -49,6 +57,9 @@ const MAX_MULTI_BODY: usize = 200;
 const MAX_MULTI_GROWTH: usize = 48;
 /// Largest loop allowed for a third invariant condition (keeps 8-way copies small).
 const MAX_THIRD_BODY: usize = 48;
+/// Early-exit copies may not grow large loops merely to move one branch.
+const MAX_EARLY_EXIT_BODY: usize = 48;
+const MAX_EARLY_EXIT_BLOCKS: usize = 8;
 /// Most distinct invariant conditions unswitched per function.
 const MAX_UNSWITCHES: usize = 3;
 /// Most loop clones created in one function.
@@ -62,7 +73,21 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
-    let multi = cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
+    let allow_early_exit = cx.decls.x86_64
+        && cx.level >= crate::OptLevel::O3
+        && f.opt_size == OptSize::None
+        && f.pgo_entry_count.is_none();
+    // Preserve the original diamond budget: specializing early exits must
+    // not displace a diamond that unlocks vectorization.
+    let mut changed = run_phase(f, cx, false);
+    if allow_early_exit {
+        changed |= run_phase(f, cx, true);
+    }
+    changed
+}
+
+fn run_phase(f: &mut Function, cx: &PassCtx, early_exit: bool) -> bool {
+    let multi = !early_exit && cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
     let mut changed = false;
     let mut tried: Vec<Value> = Vec::new();
     let mut clones = 0usize;
@@ -71,7 +96,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         let max_body = if round < 2 { MAX_BODY } else { MAX_THIRD_BODY };
-        let Some(first) = pick(f, None, &tried, &[], max_body, multi) else { break };
+        let Some(first) = pick(f, None, &tried, &[], max_body, multi, early_exit) else { break };
         let arg = first.arg;
         tried.push(arg);
         // Cover every existing family testing this condition, including the
@@ -108,7 +133,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                 }
             }
-            next = pick(f, Some(arg), &[], &done, max_body, multi);
+            next = pick(f, Some(arg), &[], &done, max_body, multi, early_exit);
         }
     }
     changed
@@ -310,7 +335,15 @@ fn stable_comparison(
     Some((pi as usize, constant))
 }
 
-fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize, multi: bool) -> Option<Candidate> {
+fn pick(
+    f: &Function,
+    wanted: Option<Value>,
+    tried: &[Value],
+    done: &[Block],
+    max_body: usize,
+    multi: bool,
+    early_exit: bool,
+) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let blocks_of = inst_blocks(f);
@@ -380,17 +413,44 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 _ => continue,
             };
             let partition = nested || size > max_body || edges.len() > 2;
-            if partition && (!extended || (b != h && !matches!(f.inst(bt), InstData::Switch { .. }))) {
+            if partition && (early_exit || !extended || (b != h && !matches!(f.inst(bt), InstData::Switch { .. }))) {
                 continue;
             }
-            // A cold trap default (an invalid enum discriminant) must stay
-            // behind the original switch site, even on a zero-trip path
+            // Keep the original rule for invariant diamonds. The small
+            // early-exit case may have exactly one outside edge, but only
+            // for a brif (not an arbitrary switch) and never a header edge.
+            // The full loop is cloned first, rather than shortcutting the
+            // exiting copy: earlier effects and zero-trip guards stay in
+            // both copies, even for an exit on the first iteration.
+            // A cold trap default (an invalid enum discriminant) counts as an
+            // inside edge of a partition: it must stay behind the original
+            // switch site, even on a zero-trip path
             // (Wave29.premature_default_trap).
-            if (0..num_edges(f, bt)).any(|e| {
-                let d = edge(f, bt, e).block;
-                d == h || (!in_loop.contains(d.index()) && !(partition && f.blocks[d.index()].cold
-                    && f.terminator(d).is_some_and(|t| matches!(f.inst(t), InstData::Trap { .. }))))
-            }) {
+            let mut outside = 0;
+            let mut header_edge = false;
+            for e in 0..num_edges(f, bt) {
+                let dest = edge(f, bt, e).block;
+                header_edge |= dest == h;
+                let cold_trap = partition
+                    && f.blocks[dest.index()].cold
+                    && f.terminator(dest).is_some_and(|t| matches!(f.inst(t), InstData::Trap { .. }));
+                outside += usize::from(!in_loop.contains(dest.index()) && !cold_trap);
+            }
+            if header_edge {
+                continue;
+            }
+            if (outside != 0) != early_exit {
+                continue;
+            }
+            if early_exit
+                && !(outside == 1
+                    && matches!(*f.inst(bt), InstData::Brif { .. })
+                    && size <= MAX_EARLY_EXIT_BODY
+                    && l.blocks.len() <= MAX_EARLY_EXIT_BLOCKS
+                    && !l.blocks.iter().any(|&bb| {
+                        f.block_insts(bb).iter().any(|&i| f.inst(i).is_call())
+                    }))
+            {
                 continue;
             }
             if const_of(f, arg).is_some() || tried.contains(&arg) || wanted.is_some_and(|v| v != arg) {
@@ -1673,6 +1733,157 @@ block0(n: i64, sel_first: i8, sel_second: i8):
                     let after = run_outcome(&optimized, driver, &args, 100_000);
                     check_refines(&before, &after)
                         .unwrap_or_else(|e| panic!("n={n} sel_first={sel_first} sel_second={sel_second}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// One branch exits a loop and one continues, with a varying loop
+    /// guard and bounds check preceding the invariant branch. The exiting
+    /// copy must still take a preceding trap or update memory, and the
+    /// zero-trip case must execute neither. The post-loop use of `i`
+    /// requires the existing export-cone machinery.
+    #[test]
+    fn invariant_early_exit_preserves_zero_trips_traps_and_stores() {
+        let source = r#"
+data @mem local data align 8 = "\00\00\00\00\00\00\00\00"
+func @kernel(i64, i64, i8) -> i64 export {
+block0(n: i64, limit: i64, sel: i8):
+  p = symbol_addr @mem
+  zero = iconst.i64 0
+  store notrap zero, p
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  ok = icmp ult i, limit
+  brif ok, block3, block6
+block3:
+  old = load.i64 notrap p
+  one = iconst.i64 1
+  updated = iadd old, one
+  store notrap updated, p
+  brif sel, block4, block5
+block4:
+  four = iconst.i64 4
+  after = iadd updated, four
+  store notrap after, p
+  next = iadd i, one
+  jump block1(next)
+block5:
+  return i
+block6: cold
+  trap 0
+}
+"#;
+        for inverted in [false, true] {
+            let source = if inverted {
+                source.replace("brif sel, block4, block5", "brif sel, block5, block4")
+            } else {
+                source.to_owned()
+            };
+            let mut original = parse_module(&source).unwrap();
+            original.decls.x86_64 = true;
+            verify_module(&original).unwrap();
+            let mut optimized = original.clone();
+            let id = optimized.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O3, attrs: None };
+            assert!(run(optimized.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&optimized).unwrap();
+
+            let f = kernel(&optimized);
+            let cfg = Cfg::compute(f);
+            let dt = DomTree::compute(f, &cfg);
+            let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+            assert_eq!(li.loops.len(), 1, "{f}");
+            let sel = f.block_params(f.entry_block().unwrap())[2];
+            for &b in &li.loops[0].blocks {
+                assert!(!f.terminator(b).is_some_and(|t| {
+                    matches!(*f.inst(t), InstData::Brif { cond, .. } if f.resolve(cond) == sel)
+                }), "{f}");
+            }
+            let mut traps = 0;
+            for n in [0i64, 1, 2, 7, 16] {
+                for limit in [0i64, 1, 2, 7, 16] {
+                    for sel in [0i8, 1, 2] {
+                        let args = [Val::i64(n), Val::i64(limit), Val::i8(sel)];
+                        let before = run_outcome(&original, id, &args, 100_000);
+                        let after = run_outcome(&optimized, id, &args, 100_000);
+                        traps += usize::from(before.result.is_err());
+                        check_refines(&before, &after)
+                            .unwrap_or_else(|e| panic!("args={args:?}, inverted={inverted}: {e}"));
+                        // A trap in the original is defined, not UB: also
+                        // compare the stores which preceded it.
+                        assert_eq!(before.result, after.result);
+                        assert_eq!(before.data, after.data);
+                    }
+                }
+            }
+            assert!(traps > 0);
+        }
+    }
+
+    #[test]
+    fn early_exits_do_not_displace_vectorizable_diamonds() {
+        // The switch visits three independent early-exit loops before the
+        // diamond in DFS order (the picker walks reverse RPO). Each has
+        // only one entry, even after the other loops have been cloned.
+        let mut src = source()
+            .replace("func @kernel(i64, i64, i64, i64, i8)", "func @kernel(i64, i64, i64, i64, i8, i8, i8, i8, i8)")
+            .replace("b: i64, sel: i8):", "b: i64, sel: i8, e0: i8, e1: i8, e2: i8, mode: i8):")
+            .replace("  jump block1(zero)", "  switch mode, block1(zero) [0: block_early0(zero), 1: block_early1(zero), 2: block_early2(zero)]")
+            .replace("func @drive(i64, i8)", "func @drive(i64, i8, i8)")
+            .replace("block0(n: i64, sel: i8):", "block0(n: i64, sel: i8, mode: i8):")
+            .replace("call @kernel(buf, n, a, b, sel)", "call @kernel(buf, n, a, b, sel, sel, sel, sel, mode)");
+        let mut tail = String::new();
+        for k in 0..3 {
+            tail += &format!(r#"
+block_early{k}(j{k}: i64):
+  go{k} = icmp ult j{k}, n
+  brif go{k}, block_test{k}, block8
+block_test{k}:
+  brif e{k}, block_step{k}, block8
+block_step{k}:
+  v{k} = load.i64 notrap buf
+  one{k} = iconst.i64 1
+  sum{k} = iadd v{k}, one{k}
+  store notrap sum{k}, buf
+  next{k} = iadd j{k}, one{k}
+  jump block_early{k}(next{k})
+"#);
+        }
+        src = src.replace("}\nfunc @drive", &format!("{tail}}}\nfunc @drive"));
+        let mut original = parse_module(&src).unwrap();
+        original.decls.x86_64 = true;
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let id = optimized.decls.func_by_name("kernel").unwrap();
+        let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O3, attrs: None };
+        run_passes(TO_VECTORIZE, optimized.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        assert!(has_vector_mul(&optimized), "{}", kernel(&optimized));
+        let f = kernel(&optimized);
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        let selectors = &f.block_params(f.entry_block().unwrap())[5..8];
+        for lp in &li.loops {
+            for &b in &lp.blocks {
+                assert!(!f.terminator(b).is_some_and(|t| {
+                    matches!(*f.inst(t), InstData::Brif { cond, .. } if selectors.contains(&f.resolve(cond)))
+                }), "{f}");
+            }
+        }
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in [0, 1, 2, 7, 16, 32] {
+            for sel in [0, 1, 2] {
+                for mode in [0, 1, 2, 3] {
+                    let args = [Val::i64(n), Val::i8(sel), Val::i8(mode)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    let after = run_outcome(&optimized, driver, &args, 100_000);
+                    check_refines(&before, &after).unwrap();
+                    assert_eq!(before.data, after.data);
                 }
             }
         }

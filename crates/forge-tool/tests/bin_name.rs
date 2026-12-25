@@ -475,6 +475,50 @@ fn install_sh_syntax_validation_and_bin_name_modes() {
             }
         };
 
+        // A nightly request selects the latest same-day publication and uses
+        // that exact tag for both the checksums and the archive.
+        let tag = "nightly-2026-12-19-aaaa";
+        let nightly_asset = format!("forge-{tag}-{HOST}.tar.gz");
+        fs::hard_link(release.join(&asset), release.join(&nightly_asset)).unwrap();
+        let mut first = vec![serde_json::json!({"tag_name":"v1.0.0","draft":false,"prerelease":false}); 100];
+        first[0] = serde_json::json!({
+            "tag_name":"nightly-2026-12-19-ffff","draft":false,"prerelease":true,"published_at":"2026-12-19T02:00:00Z",
+            "body":r#"See }, {"tag_name":"nightly-2099-12-31","draft":false,"prerelease":true}"#
+        });
+        fs::write(release.join("page1.json"), serde_json::to_vec(&first).unwrap()).unwrap();
+        fs::write(release.join("page2.json"), r#"[
+            {"tag_name":"nightly-2026-12-20","draft":true,"prerelease":true,"published_at":null},
+            {"tag_name":"nightly-2026-12-19-bbbb","draft":false,"prerelease":true,"published_at":"2026-12-19T04:00:00Z","id":9,"author":{"id":100}},
+            {
+                "id": 10, "author": {"id": 1},
+                "tag_name": "nightly-2026-12-19-aaaa",
+                "draft": false, "prerelease": true,
+                "published_at": "2026-12-19T04:00:00Z"
+            },
+            {"tag_name":"nightly-2026-12-21","published_at":"2026-12-21T02:00:00Z"}
+        ]"#).unwrap();
+        let nightly_path = f.0.join("nightly-path");
+        // Keep discovery working on minimal hosts even when the test runner has both tools.
+        for tool in ["python3", "jq"] {
+            script(&nightly_path.join(tool), "exit 127");
+        }
+        script(&nightly_path.join("curl"), &format!(r#"
+            while [ $# -gt 0 ]; do
+                case "$1" in -o) out=$2; shift 2;; *) url=$1; shift;; esac
+            done
+            cd "$RELEASE" || exit 1
+            case "$url" in
+                "https://api.github.com/repos/example/mirror/releases?per_page=100&page=1") cat page1.json ;;
+                "https://api.github.com/repos/example/mirror/releases?per_page=100&page=2") cat page2.json ;;
+                */download/{tag}/SHA256SUMS.txt) {hash} {nightly_asset} > "$out" ;;
+                */download/{tag}/{nightly_asset}) cp {nightly_asset} "$out" ;;
+                *) exit 1 ;;
+            esac"#));
+        let path = format!("{}:{test_path}", nightly_path.display());
+        let out = run_installer(&f.0.join("home-nightly"), &["--nightly"], &[("FORGE_REPO", "example/mirror"), ("PATH", &path)]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(tag), "{}", out.stderr);
+
         // 3a. Default install detects Foundry collision, installs `forge` + `rforge -> forge`.
         let home_a = f.0.join("home-default");
         let out = run_installer(&home_a, &["--version", "v9.9.9"], &[]);

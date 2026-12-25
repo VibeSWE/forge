@@ -485,6 +485,41 @@ fn active_linker(host: &str, cc: Option<&Path>, resolved: &front::ResolvedLinker
     None
 }
 
+/// Active `FORGE_TURBO` mode and its effective speed flags (including explicit overrides).
+fn turbo_check(status: &front::TurboStatus, linker: &front::ResolvedLinker) -> Option<Check> {
+    const WHAT: &str = "turbo";
+    if let Some(warn) = &status.warning {
+        return Some(Check::new(Level::Warn, WHAT, "off").fix(warn.clone()));
+    }
+    if !status.enabled {
+        return None;
+    }
+    let noop_label = match status.fast_noop {
+        crate::noop_seal::Mode::Enforce => "1",
+        crate::noop_seal::Mode::Shadow => "shadow",
+        crate::noop_seal::Mode::Off => "0",
+    };
+    let noop_part = if status.fast_noop_explicit {
+        format!("FORGE_FAST_NOOP={noop_label} [override]")
+    } else {
+        format!("FORGE_FAST_NOOP={noop_label}")
+    };
+    let cgu_part = if status.cgu_cache_explicit {
+        format!("FORGE_CGU_CACHE={} [override]", status.cgu_cache.as_str())
+    } else {
+        format!("FORGE_CGU_CACHE={}", status.cgu_cache.as_str())
+    };
+    let linker_part = match linker.source {
+        front::LinkerSource::Turbo => "FORGE_LINKER=auto".to_string(),
+        other => format!("FORGE_LINKER={} [{}]", linker.active_kind, other.label()),
+    };
+    Some(Check::new(
+        Level::Pass,
+        WHAT,
+        format!("on ({noop_part}, {cgu_part}, {linker_part})"),
+    ))
+}
+
 /// Windows x64 hosts: the backend is opt-in there.
 fn windows(host: &str, enabled: bool) -> Option<Check> {
     const WHAT: &str = "windows";
@@ -589,6 +624,8 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     };
     let resolved_linker = front::describe_active_linker(HOST_TARGET, rustc_ver, sysroot);
     checks.extend(active_linker(HOST_TARGET, on_path("cc").as_deref(), &resolved_linker));
+    let turbo_status = front::describe_turbo_status();
+    checks.extend(turbo_check(&turbo_status, &resolved_linker));
     if let Ok(tc) = &tc {
         checks.extend(wasip2(tc.name().as_deref(), &wasm_stds(tc.sysroot()), on_path("wasmtime").as_deref()));
     }
@@ -927,5 +964,55 @@ mod tests {
         let mac_check = active_linker("aarch64-apple-darwin", None, &mac_default).unwrap();
         assert_eq!(mac_check.level, Level::Pass);
         assert!(mac_check.to_string().contains("ld-prime"), "{mac_check}");
+    }
+
+    #[test]
+    fn turbo_check_reports_active_mode_overrides_and_invalid_values() {
+        use std::ffi::OsStr;
+
+        let turbo_linker = front::ResolvedLinker {
+            env_linker: None,
+            env_no_lld: None,
+            warning: None,
+            active_kind: "lld",
+            version: None,
+            path: None,
+            source: front::LinkerSource::Turbo,
+        };
+        // Off cleanly: omitted.
+        let off = front::resolve_turbo_status(None, None, None);
+        assert!(turbo_check(&off, &turbo_linker).is_none());
+
+        // On with no overrides.
+        let on = front::resolve_turbo_status(Some(OsStr::new("true")), None, None);
+        let check = turbo_check(&on, &turbo_linker).unwrap();
+        assert_eq!(check.level, Level::Pass);
+        assert_eq!(
+            check.to_string(),
+            "turbo      on (FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto)"
+        );
+
+        // On with explicit overrides for each underlying flag.
+        let explicit_linker = front::ResolvedLinker {
+            source: front::LinkerSource::EnvForgeLinker,
+            ..turbo_linker.clone()
+        };
+        let overridden = front::resolve_turbo_status(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("verify")),
+        );
+        let check = turbo_check(&overridden, &explicit_linker).unwrap();
+        assert_eq!(check.level, Level::Pass);
+        assert_eq!(
+            check.to_string(),
+            "turbo      on (FORGE_FAST_NOOP=0 [override], FORGE_CGU_CACHE=verify [override], FORGE_LINKER=lld [FORGE_LINKER])"
+        );
+
+        // Invalid value warns.
+        let bad = front::resolve_turbo_status(Some(OsStr::new("bogus")), None, None);
+        let check = turbo_check(&bad, &turbo_linker).unwrap();
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.to_string().contains("bogus") && check.to_string().contains("FORGE_TURBO"), "{check}");
     }
 }

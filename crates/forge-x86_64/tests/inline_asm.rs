@@ -1,5 +1,7 @@
 //! Inline `asm!` (`X86_ASM_PREFIX` calls) runs in the function itself, operands in fixed registers.
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -290,7 +292,7 @@ fn frame_registers_and_rip_are_the_functions_own() {
     let funcs = [&sp, &fp, &pc, &f];
     let mut asm = String::from(".text\n");
     for (i, f) in funcs.iter().enumerate() {
-        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f).iter().map(|b| b.to_string()).collect();
         asm += &format!(".globl f{i}\n.p2align 4\nf{i}: .byte {}\nf{i}_end:\n.globl f{i}_end\n", bytes.join(","));
     }
     // r12 holds a canary across f3; the frame pointer f1 reads links to the caller's.
@@ -419,7 +421,7 @@ fn run_x86_64(name: &str, funcs: &[&CompiledFunction], c_main: &str) {
     let mut asm = String::from(".text\n");
     for (i, f) in funcs.iter().enumerate() {
         assert!(f.relocs.is_empty() && f.align.is_power_of_two());
-        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f).iter().map(|b| b.to_string()).collect();
         asm += &format!(".globl {p}f{i}\n.p2align {}\n{p}f{i}: .byte {}\n", f.align.trailing_zeros(), bytes.join(","));
     }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));

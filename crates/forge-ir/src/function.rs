@@ -35,6 +35,29 @@ pub struct BlockData {
     pub insts: Vec<Inst>,
     /// Optimization hint: block is rarely executed (panics, cold paths).
     pub cold: bool,
+    /// Layout hint: block of an extra version of a loop, placed after the
+    /// blocks of the function that are neither cold nor aside. Not cold: it
+    /// may run often, but its path can afford the branches there and back.
+    #[serde(skip)]
+    pub aside: bool,
+    /// How far the count of the block in [`Function::pgo_block_counts`] can
+    /// be trusted.
+    #[serde(skip)]
+    pub pgo_trust: PgoTrust,
+}
+
+/// Where a PGO block count comes from, from the best to the worst.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum PgoTrust {
+    /// The profile counted it, or it follows from such counts.
+    #[default]
+    Exact,
+    /// Scaled to one call site of an inlined callee, and rounded.
+    Rounded,
+    /// Nothing counted it (a callee without a profile, a branch or a loop an
+    /// optimization made): it need not add up with the counts around it, and
+    /// how often a loop repeats is left out or assumed.
+    Guess,
 }
 
 // Grow from the values actually read. SmallVec's default deserializer
@@ -215,7 +238,8 @@ pub struct Function {
     /// Entry params (by index) pointing to memory that stays dereferenceable
     /// for this many bytes while the function runs (`&T` and `&mut T`
     /// arguments, values passed by reference, the return slot): a load from
-    /// it cannot fault wherever it is placed.
+    /// it cannot fault wherever it is placed. An entry also says that the
+    /// param is never zero; 0 bytes says only that (a `NonZero*` argument).
     pub deref_args: Vec<(u32, u32)>,
     /// Entry param triples `(ptr_idx, len_idx, elem_bytes)` for immutable,
     /// initialized, non-aliasing, non-freeable slices (`&[T]` of primitive
