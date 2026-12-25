@@ -1,4 +1,5 @@
-//! Vector loads of 16 bytes assembled from adjacent scalar loads.
+//! Wide loads assembled from adjacent narrower ones: vectors of 16 bytes
+//! here, integers in [`join_bytes`].
 //!
 //! ```text
 //! a = load.i64 p               v = load.v128 p
@@ -255,34 +256,65 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
     None
 }
 
-/// Two adjacent 4-byte loads put together as `lo | hi << 32` are one
-/// 8-byte load (little-endian on both targets):
+/// How far back [`join_bytes`] looks for the loads of an integer: eight
+/// single bytes with their extensions, shifts and `or`s are 45 instructions.
+const BYTES_WINDOW: usize = 128;
+/// The most values [`bytes_of`] looks through for one `or`.
+const BYTES_BUDGET: u32 = 64;
+
+/// One byte of an integer put together from others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Byte {
+    Zero,
+    /// Byte `.1` of `.0`, the lowest first.
+    Of(Value, u8),
+}
+
+/// An integer put together byte by byte is the value the bytes come from, or
+/// one load when they are adjacent in memory (both targets are
+/// little-endian), with a `bswap` when they are in the reverse order:
 ///
 /// ```text
-/// a = load.i32 p               w = load.i64 p
-/// b = load.i32 p+4        =>
-/// w = uext a | uext b << 32
+/// a = load.i16 p               w = load.i32 p
+/// b = load.i16 p+2        =>
+/// w = uext a | uext b << 16
 /// ```
-/// Both halves are loaded in the block of the `or`, and nothing writes
-/// memory or synchronizes between the first of them and the `or`, where the
-/// wide load goes.
-pub fn join_words(f: &mut Function) -> bool {
+/// The loads are in the block of the `or`, and nothing writes memory or
+/// synchronizes between the first of them and the `or`, where the wide load
+/// goes.
+pub fn join_bytes(f: &mut Function) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        let mut k = 2;
-        while k < f.blocks[b.index()].insts.len() {
-            let l = f.blocks[b.index()].insts[k];
-            if matches!(*f.inst(l), InstData::Binary { op: BinaryOp::Bor, .. })
-                && let Some((p, off, flags)) = find_halves(f, b, k)
-            {
-                let (ni, nv) = make1(f, InstData::Load { ty: Type::I64, flags, addr: p, offset: off }, Type::I64);
-                let old = f.first_result(l);
-                f.replace_uses(old, nv);
-                f.blocks[b.index()].insts[k] = ni;
-                changed = true;
+        // Backward: the last `or` of a chain has all the bytes.
+        for k in (0..f.blocks[b.index()].insts.len()).rev() {
+            let or = f.blocks[b.index()].insts[k];
+            let InstData::Binary { op: BinaryOp::Bor, args: [x, _] } = *f.inst(or) else { continue };
+            let ty = f.value_type(x);
+            if !matches!(ty, Type::I16 | Type::I32 | Type::I64) {
+                continue;
             }
-            k += 1;
+            let Some((source, swapped)) = find_source(f, b, k, ty) else { continue };
+            let mut at = k;
+            let mut v = match source {
+                Source::Value(v) => v,
+                Source::Memory { addr, offset, flags } => {
+                    let (ni, nv) = make1(f, InstData::Load { ty, flags, addr, offset }, ty);
+                    f.blocks[b.index()].insts.insert(at, ni);
+                    at += 1;
+                    nv
+                }
+            };
+            if swapped {
+                let (ni, nv) = make1(f, InstData::Unary { op: UnaryOp::Bswap, ty, arg: v }, ty);
+                f.blocks[b.index()].insts.insert(at, ni);
+                at += 1;
+                v = nv;
+            }
+            f.blocks[b.index()].insts.remove(at);
+            let old = f.first_result(or);
+            f.replace_uses(old, v);
+            changed = true;
         }
     }
     if changed {
@@ -291,54 +323,140 @@ pub fn join_words(f: &mut Function) -> bool {
     changed
 }
 
-/// The `or` at position `k` of `b` joins two adjacent 4-byte loads: the
-/// address of the low one and the flags of the 8-byte load to make.
-fn find_halves(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags)> {
+/// Where all the bytes of an integer come from.
+enum Source {
+    Value(Value),
+    Memory { addr: Value, offset: i32, flags: MemFlags },
+}
+
+/// The source of the `or` of type `ty` at position `k` of `b`, and whether
+/// its bytes are in the reverse order.
+fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bool)> {
     let insts = &f.blocks[b.index()].insts;
-    let InstData::Binary { op: BinaryOp::Bor, args: [x, y] } = *f.inst(insts[k]) else { return None };
-    if f.value_type(x) != Type::I64 {
-        return None;
+    let all = bytes_of(f, f.first_result(insts[k]), &mut { BYTES_BUDGET })?;
+    let n = ty.bytes() as usize;
+    let mut bytes: SmallVec<[(Value, u8); 8]> = SmallVec::new();
+    for &byte in &all[..n] {
+        let Byte::Of(v, i) = byte else { return None };
+        bytes.push((v, i));
     }
-    let def = |v: Value| -> Option<InstData> {
-        let ValueDef::Result(i, 0) = f.value_def(f.resolve(v)) else { return None };
-        Some(*f.inst(i))
-    };
-    // A zero-extended 4-byte load: its instruction, flags and address.
-    let half = |v: Value| -> Option<(Inst, MemFlags, Value, i32)> {
-        let InstData::Unary { op: UnaryOp::Uext, arg, .. } = def(v)? else { return None };
-        let ValueDef::Result(i, 0) = f.value_def(f.resolve(arg)) else { return None };
+    let first = bytes[0].0;
+    if f.value_type(first) == ty && bytes.iter().all(|&(v, _)| v == first) {
+        let swapped = bytes[0].1 != 0;
+        let in_order = bytes.iter().enumerate().all(|(j, &(_, i))| i as usize == if swapped { n - 1 - j } else { j });
+        return in_order.then_some((Source::Value(first), swapped));
+    }
+
+    let load = |v: Value| -> Option<(Inst, MemFlags, Value, i64)> {
+        let ValueDef::Result(i, 0) = f.value_def(v) else { return None };
         match *f.inst(i) {
-            InstData::Load { ty: Type::I32, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
-                Some((i, flags, f.resolve(addr), offset))
+            InstData::Load { flags, addr, offset, .. } if !flags.contains(MemFlags::VOLATILE) => {
+                Some((i, flags, f.resolve(addr), offset as i64))
             }
             _ => None,
         }
     };
-    for (lo, hi) in [(x, y), (y, x)] {
-        let Some(InstData::Binary { op: BinaryOp::Ishl, args: [h, s] }) = def(hi) else { continue };
-        if iconst_of(f, s).map(|(_, bits)| bits) != Some(32) {
-            continue;
-        }
-        let (Some((il, fl, pl, ol)), Some((ih, fh, ph, oh))) = (half(lo), half(h)) else { continue };
-        if pl != ph || oh as i64 != ol as i64 + 4 {
-            continue;
-        }
-        let start = k.saturating_sub(WINDOW);
-        let pos_l = insts[start..k].iter().position(|&i| i == il)?;
-        let pos_h = insts[start..k].iter().position(|&i| i == ih)?;
-        let first = start + pos_l.min(pos_h);
-        // Nothing between the first half and the `or` may write memory or
-        // synchronize: the wide load goes at the `or`, so a half would move
-        // below a synchronizing access, and read what it publishes.
-        if insts[first..k].iter().any(|&i| {
-            let d = f.inst(i);
-            d.writes_memory() || d.is_sync_barrier()
-        }) {
+    let (_, mut flags, addr, _) = load(first)?;
+    let mut loads: SmallVec<[Inst; 8]> = SmallVec::new();
+    let mut offsets: SmallVec<[i64; 8]> = SmallVec::new();
+    for &(v, i) in &bytes {
+        let (inst, fl, p, offset) = load(v)?;
+        if p != addr {
             return None;
         }
-        return Some((pl, ol, fl.common(fh).widened()));
+        flags = flags.common(fl);
+        offsets.push(offset + i as i64);
+        if !loads.contains(&inst) {
+            loads.push(inst);
+        }
+    }
+    let swapped = offsets[0] > offsets[1];
+    if swapped {
+        offsets.reverse();
+    }
+    if !offsets.windows(2).all(|w| w[1] == w[0] + 1) {
+        return None;
+    }
+    // Nothing between the first load and the `or` may write memory or
+    // synchronize: the wide load goes at the `or`, so a part would move
+    // below a synchronizing access, and read what it publishes.
+    let mut left = loads.len();
+    for &i in insts[k.saturating_sub(BYTES_WINDOW)..k].iter().rev() {
+        if loads.contains(&i) {
+            left -= 1;
+            if left == 0 {
+                let offset = i32::try_from(offsets[0]).ok()?;
+                return Some((Source::Memory { addr, offset, flags: flags.widened() }, swapped));
+            }
+            continue;
+        }
+        let d = f.inst(i);
+        if d.writes_memory() || d.is_sync_barrier() {
+            return None;
+        }
     }
     None
+}
+
+/// The bytes of the integer `v`, the lowest first and zeros past its type.
+/// `None` when two values share a byte of an `or`.
+fn bytes_of(f: &Function, v: Value, budget: &mut u32) -> Option<[Byte; 8]> {
+    let v = f.resolve(v);
+    let n = f.value_type(v).bytes() as usize;
+    debug_assert!(f.value_type(v).is_int());
+    debug_assert!(n <= 8);
+    let itself = || std::array::from_fn(|i| if i < n { Byte::Of(v, i as u8) } else { Byte::Zero });
+    if *budget == 0 {
+        return Some(itself());
+    }
+    *budget -= 1;
+    let byte_shift = |s: Value| match iconst_of(f, s) {
+        Some((_, bits)) if bits % 8 == 0 && bits < n as u128 * 8 => Some(bits as usize / 8),
+        _ => None,
+    };
+    Some(match f.value_inst_data(v).copied() {
+        Some(InstData::Binary { op: BinaryOp::Bor, args: [x, y] }) => {
+            let (x, y) = (bytes_of(f, x, budget)?, bytes_of(f, y, budget)?);
+            let mut r = [Byte::Zero; 8];
+            for i in 0..n {
+                r[i] = match (x[i], y[i]) {
+                    (byte, Byte::Zero) | (Byte::Zero, byte) => byte,
+                    (p, q) if p == q => p,
+                    _ => return None,
+                };
+            }
+            r
+        }
+        Some(InstData::Binary { op: BinaryOp::Ishl, args: [x, s] }) => {
+            let Some(s) = byte_shift(s) else { return Some(itself()) };
+            let x = bytes_of(f, x, budget)?;
+            std::array::from_fn(|i| if i >= s && i < n { x[i - s] } else { Byte::Zero })
+        }
+        Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, s] }) => {
+            let Some(s) = byte_shift(s) else { return Some(itself()) };
+            let x = bytes_of(f, x, budget)?;
+            std::array::from_fn(|i| if i + s < n { x[i + s] } else { Byte::Zero })
+        }
+        Some(InstData::Binary { op: BinaryOp::Band, args: [x, m] }) => {
+            let Some((_, mask)) = iconst_of(f, m) else { return Some(itself()) };
+            let mask = (mask as u64).to_le_bytes();
+            if mask.iter().any(|&m| m != 0 && m != 0xff) {
+                return Some(itself());
+            }
+            let x = bytes_of(f, x, budget)?;
+            std::array::from_fn(|i| if mask[i] != 0 { x[i] } else { Byte::Zero })
+        }
+        Some(InstData::Unary { op: UnaryOp::Bswap, arg, .. }) => {
+            let x = bytes_of(f, arg, budget)?;
+            std::array::from_fn(|i| if i < n { x[n - 1 - i] } else { Byte::Zero })
+        }
+        Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => bytes_of(f, arg, budget)?,
+        Some(InstData::Unary { op: UnaryOp::Trunc, arg, .. }) if f.value_type(arg).bytes() <= 8 => {
+            let x = bytes_of(f, arg, budget)?;
+            std::array::from_fn(|i| if i < n { x[i] } else { Byte::Zero })
+        }
+        _ => itself(),
+    })
 }
 
 #[cfg(test)]
@@ -452,8 +570,122 @@ block0(p: i64):
             let mut m = parse_module(&src).unwrap();
             verify_module(&m).unwrap();
             let id = m.decls.func_by_name("f").unwrap();
-            let changed = join_words(m.bodies[id.index()].as_mut().unwrap());
+            let changed = join_bytes(m.bodies[id.index()].as_mut().unwrap());
             assert_eq!(changed, joined, "{barrier}:\n{}", forge_ir::print::function_to_string(m.body(id).unwrap(), None));
+        }
+    }
+
+    /// An integer put together byte by byte becomes one load, or the value
+    /// its bytes come from. `@drive` stores the bytes 1 to 8.
+    #[test]
+    fn bytes_put_back_together_are_one_load_or_value() {
+        const U16S: &str = "
+  a = load.i16 notrap aligned p
+  b = load.i16 notrap aligned p+2
+  c8 = iconst.i16 8
+  a0 = trunc.i8 a
+  a1 = ushr a, c8
+  b0 = trunc.i8 b
+  b1 = ushr b, c8
+  w0 = uext.i32 a0
+  e1 = uext.i32 a1
+  s8 = iconst.i32 8
+  w1 = ishl e1, s8
+  e2 = uext.i32 b0
+  s16 = iconst.i32 16
+  w2 = ishl e2, s16
+  e3 = uext.i32 b1
+  s24 = iconst.i32 24
+  w3 = ishl e3, s24
+  r1 = bor w0, w1
+  r2 = bor r1, w2
+  m = iconst.i32 16777215
+  r3 = band r2, m
+  r = bor w3, r3";
+        const REVERSED: &str = "
+  a = load.i8 notrap p+3
+  b = load.i8 notrap p+4
+  ea = uext.i16 a
+  eb = uext.i16 b
+  s = iconst.i16 8
+  h = ishl ea, s
+  r = bor h, eb";
+        const VALUE: &str = "
+  v = load.i32 notrap p+4
+  m = iconst.i32 65535
+  lo = band v, m
+  s = iconst.i32 16
+  t = ushr v, s
+  hi = ishl t, s
+  r = bor lo, hi";
+        const VALUE_REVERSED: &str = "
+  v = load.i16 notrap p
+  s = iconst.i16 8
+  lo = ushr v, s
+  hi = ishl v, s
+  r = bor hi, lo";
+        let load = |ty: Type, offset: i32| (ty, offset, false);
+        let swapped = |ty: Type, offset: i32| (ty, offset, true);
+        for (body, ty, value, joined) in [
+            (U16S.to_string(), Type::I32, 0x0403_0201, Some(load(Type::I32, 0))),
+            (REVERSED.to_string(), Type::I16, 0x0405, Some(swapped(Type::I16, 3))),
+            (VALUE.to_string(), Type::I32, 0x0807_0605, Some(load(Type::I32, 4))),
+            (VALUE_REVERSED.to_string(), Type::I16, 0x0102, Some(swapped(Type::I16, 0))),
+            // The bytes p+3, p+5.
+            (REVERSED.replace("p+4", "p+5"), Type::I16, 0x0406, None),
+            // Another base address.
+            (REVERSED.replace("load.i8 notrap p+4", "load.i8 notrap q"), Type::I16, 0x0402, None),
+            (REVERSED.replace("load.i8 notrap p+4", "load.i8 volatile notrap p+4"), Type::I16, 0x0405, None),
+            // The first byte is read before the second is written.
+            (REVERSED.replace("  b = load", "  store a, p+4\n  b = load"), Type::I16, 0x0404, None),
+            // Byte 1 of the `or` comes from both sides.
+            (U16S.replace("iconst.i32 16777215", "iconst.i32 -1").replace("ishl e3, s24", "ishl e3, s16"), Type::I32, 0x0007_0201, None),
+            // Half a byte is masked away.
+            (VALUE.replace("iconst.i32 65535", "iconst.i32 4095"), Type::I32, 0x0807_0605 & 0xffff_0fff, None),
+            // A shift by no whole bytes.
+            (VALUE.replace("iconst.i32 16", "iconst.i32 12"), Type::I32, 0x0807_0605 | 0x0605, None),
+            // Only the low byte is kept.
+            (VALUE.replace("iconst.i32 65535", "iconst.i32 255"), Type::I32, 0x0807_0005, None),
+        ] {
+            let ty_name = format!("{ty:?}").to_lowercase();
+            let source = format!(r#"
+func @read(i64, i64) -> {ty_name} local {{
+block0(p: i64, q: i64):{body}
+  return r
+}}
+func @drive() -> {ty_name} export {{
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  bytes = iconst.i64 {}
+  store bytes, p
+  one = iconst.i64 1
+  q = iadd p, one
+  result = call @read(p, q)
+  return result
+}}
+"#, 0x0807_0605_0403_0201u64);
+            let original = parse_module(&source).unwrap();
+            verify_module(&original).unwrap();
+            let mut optimized = original.clone();
+            let id = optimized.decls.func_by_name("read").unwrap();
+            let f = optimized.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(join_bytes(f), joined.is_some(), "{source}");
+            let cx = crate::PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["dce"], f, &cx);
+            verify_module(&optimized).unwrap();
+            let f = optimized.body(id).unwrap();
+            let insts: Vec<InstData> = f.layout_insts().map(|(_, i)| *f.inst(i)).collect();
+            if let Some((ty, offset, swapped)) = joined {
+                assert!(matches!(insts[0], InstData::Load { ty: t, offset: o, .. } if t == ty && o == offset), "{source}\n{insts:?}");
+                assert_eq!(matches!(insts[1], InstData::Unary { op: UnaryOp::Bswap, .. }), swapped, "{source}\n{insts:?}");
+                assert_eq!(insts.len(), 2 + swapped as usize, "{source}\n{insts:?}");
+            }
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for m in [&original, &optimized] {
+                let outcome = run_outcome(m, driver, &[], 1000);
+                assert_eq!(outcome.result.as_ref().unwrap()[0].bits as u64, value, "{source}");
+            }
         }
     }
 

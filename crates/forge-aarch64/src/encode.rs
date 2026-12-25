@@ -729,6 +729,12 @@ pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
         Add => same(0, sz, 0b10000),
         Sub => same(1, sz, 0b10000),
         Uqsub => same(1, sz, 0b00101),
+        Urhadd => {
+            debug_assert!(sz < 3);
+            same(1, sz, 0b00010)
+        },
+        Uabd => same(1, sz, 0b01110),
+        Sabd => same(0, sz, 0b01110),
         Mul => same(0, sz, 0b10011),
         And => same(0, 0b00, 0b00011),
         Bic => same(0, 0b01, 0b00011),
@@ -790,6 +796,11 @@ pub fn enc_vec_mlal(signed: bool, size: u8, hi: bool, rd: u32, rn: u32, rm: u32)
     0x0E20_8000 | ((hi as u32) << 30) | ((!signed as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
 }
 
+/// umlsl / smlsl (`hi`: umlsl2 / smlsl2) vd, vn, vm.
+pub fn enc_vec_mlsl(signed: bool, size: u8, hi: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    enc_vec_mlal(signed, size, hi, rd, rn, rm) | 0x2000
+}
+
 /// uadalp / sadalp vd, vn, operand lanes of `size`.
 pub fn enc_vec_adalp(signed: bool, size: u8, rd: u32, rn: u32) -> u32 {
     0x4E20_6800 | ((!signed as u32) << 29) | ((size as u32) << 22) | (rn << 5) | rd
@@ -830,8 +841,11 @@ pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
         // Q = 0: the result is a 64-bit vector.
         Xtn => misc(0, sz, 0b10010) & !(1 << 30),
         Cnt => misc(0, 0, 0b00101),
+        Rbit => misc(1, 1, 0b101),
         Not => misc(1, 0, 0b00101),
+        Abs => misc(0, sz, 0b01011),
         Neg => misc(1, sz, 0b01011),
+        Clz => misc(1, sz, 0b00100),
         Cmgt0 => misc(0, sz, 0b01000),
         Cmeq0 => misc(0, sz, 0b01001),
         Cmlt0 => misc(0, sz, 0b01010),
@@ -883,12 +897,25 @@ pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
 /// bits for the right shifts).
 pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
     let esize = 8u32 << size;
+    if op == VecShiftOp::Rshrn {
+        debug_assert!(size < 3 && (1..=esize).contains(&u32::from(amt)));
+        let immhb = 2 * esize - u32::from(amt);
+        return 0x0F00_8C00 | (immhb << 16) | (rn << 5) | rd;
+    }
     let (u, opc, immhb) = match op {
+        VecShiftOp::Rshrn => unreachable!(),
         VecShiftOp::Shl => (0, 0b01010, esize + amt as u32),
         VecShiftOp::Ushr => (1, 0b00000, 2 * esize - amt as u32),
         VecShiftOp::Sshr => (0, 0b00000, 2 * esize - amt as u32),
     };
     0x4F00_0400 | (u << 29) | (immhb << 16) | (opc << 11) | (rn << 5) | rd
+}
+
+/// usra / ssra vd.T, vn.T, #amt: vd += vn >> amt.
+pub fn enc_vec_shift_acc(signed: bool, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
+    let esize = 8u32 << size;
+    let immhb = 2 * esize - amt as u32;
+    0x4F00_0400 | ((!signed as u32) << 29) | (immhb << 16) | (0b00010 << 11) | (rn << 5) | rd
 }
 
 /// ext vd.16b, vn.16b, vm.16b, #imm
@@ -906,10 +933,20 @@ pub fn enc_dup_gpr(size: u8, rd: u32, rn: u32) -> u32 {
     0x4E00_0C00 | (imm5(size, 0) << 16) | (rn << 5) | rd
 }
 
-/// fmul.2d vd, vn, vm.d[lane]
-pub fn enc_fmul_elem_2d(rd: u32, rn: u32, rm: u32, lane: u8, scalar: bool) -> u32 {
-    let base = if scalar { 0x5FC0_9000 } else { 0x4FC0_9000 };
-    base | (rm << 16) | ((lane as u32 & 1) << 11) | (rn << 5) | rd
+/// fmul.4s/.2d vd, vn, vm.s/d[lane] (or the scalar form)
+pub fn enc_fmul_elem(size: u8, rd: u32, rn: u32, rm: u32, lane: u8, scalar: bool) -> u32 {
+    let base = if scalar { 0x5F80_9000 } else { 0x4F80_9000 };
+    let d = size == 3;
+    let lane = lane as u32;
+    debug_assert!(matches!(size, 2 | 3) && lane < if d { 2 } else { 4 });
+    let hl = if d { (lane & 1) << 11 } else { ((lane & 2) << 10) | ((lane & 1) << 21) };
+    base | ((d as u32) << 22) | hl | (rm << 16) | (rn << 5) | rd
+}
+
+/// mul vd.4s, vn.4s, vm.s[lane]
+pub fn enc_mul_elem_s(rd: u32, rn: u32, rm: u32, lane: u8) -> u32 {
+    debug_assert!(lane < 4);
+    0x4F80_8000 | ((lane as u32 & 1) << 21) | ((lane as u32 & 2) << 10) | (rm << 16) | (rn << 5) | rd
 }
 
 /// dup vd.T, vn.T[lane] (`scalar`: dup b/h/s/d, vn.T[lane])
@@ -1019,15 +1056,42 @@ pub fn vec_modimm(bits: u128) -> Option<(u8, u8, u8)> {
     None
 }
 
-/// movi / mvni / fmov (vector, immediate) with Q = 1.
+/// MOVI / MVNI / ORR / BIC / FMOV (vector, immediate) with Q = 1.
 pub fn enc_vec_modimm(rd: u32, op: u8, cmode: u8, imm8: u8) -> u32 {
     let (abc, defgh) = ((imm8 >> 5) as u32, (imm8 & 31) as u32);
     0x4F00_0400 | ((op as u32) << 29) | (abc << 16) | ((cmode as u32) << 12) | (defgh << 5) | rd
 }
 
+/// ORR/BIC accept only a byte at a byte-aligned position in a repeated
+/// halfword or word. `bits` is the mask to set (ORR) or clear (BIC).
+pub fn vec_logic_imm(bits: u128) -> Option<(u8, u8)> {
+    if bits == 0 {
+        return None;
+    }
+    for (width, mode) in [(32, 0), (16, 8)] {
+        let lane_mask = (1u128 << width) - 1;
+        let lane = bits & lane_mask;
+        if bits == lane * (u128::MAX / lane_mask) {
+            let shift = lane.trailing_zeros() & !7;
+            if let Ok(imm) = u8::try_from(lane >> shift) {
+                return Some((mode | (shift / 4) as u8 | 1, imm));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod half_tests {
     use super::*;
+    #[test]
+    fn i32_multiply_by_element_encodings() {
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 0), 0x4f82_8020);
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 1), 0x4fa2_8020);
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 2), 0x4f82_8820);
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 3), 0x4fa2_8820);
+    }
+
     #[test]
     fn scalar_half_encodings() {
         assert_eq!(enc_fpu_rrr(FpuOp2::Add, FSize::H, 0, 1, 2), 0x1ee22820);

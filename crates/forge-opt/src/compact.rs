@@ -27,16 +27,40 @@ thread_local! {
 }
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    compact(f);
-    false
+    compact_inner(f)
 }
 
 pub fn compact(f: &mut Function) {
-    crate::pgo::repair_block_counts(f);
-    crate::util::drop_unreferenced_lifetimes(f);
-    let ninsts = f.num_live_insts();
+    compact_inner(f);
+}
+
+fn compact_inner(f: &mut Function) -> bool {
+    if f.pgo_entry_count.is_some() && !f.pgo_block_counts.is_empty() {
+        crate::pgo::repair_block_counts(f);
+    }
+    let ninsts = if !f.slots.is_empty() {
+        let mut live = 0usize;
+        let mut has_lifetime = false;
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            live += insts.len();
+            if !has_lifetime {
+                has_lifetime = insts.iter().any(|&i| matches!(f.inst(i), InstData::Lifetime { .. }));
+            }
+        }
+        if has_lifetime && crate::util::drop_unreferenced_lifetimes(f) {
+            f.num_live_insts()
+        } else {
+            live
+        }
+    } else {
+        f.num_live_insts()
+    };
     if ninsts != f.insts.len() || !is_canonical(f) {
         rebuild(f, ninsts);
+        true
+    } else {
+        false
     }
 }
 
@@ -510,5 +534,110 @@ block2:
         assert_eq!(f.aarch64_fp16, Some(true));
         assert!(is_canonical(f));
         verify_function(f, Some(&m.decls)).unwrap();
+    }
+
+    #[test]
+    fn compact_run_reports_rebuilds_and_stays_clean_in_pipeline() {
+        let mut m = parse_module(r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 2
+  brif v0, block1, block2
+block1:
+  return v1
+block2:
+  return v2
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O1, attrs: None };
+        // Add a dead unused instruction so the first compact must rebuild.
+        let _dead = f.make_inst(InstData::Iconst { ty: Type::I64, imm: 99 }, &[Type::I64]);
+        assert!(run(f, &cx), "first compact::run should report rebuild");
+        assert!(!run(f, &cx), "already-canonical function should not rebuild");
+
+        // Dirty the arena again and run [compact, layout, compact].
+        // `layout` is compact_preserving, so `compact` must remain clean
+        // after its first rebuild and report clean in the returned mask.
+        let _dead2 = f.make_inst(InstData::Iconst { ty: Type::I64, imm: 100 }, &[Type::I64]);
+        let compact_idx = crate::pass_index("compact");
+        let layout_idx = crate::pass_index("layout");
+        let clean = crate::run_pass_indices_with_clean([compact_idx, layout_idx, compact_idx], f, &cx, 0);
+        assert!(is_canonical(f));
+        assert_ne!(clean & (1 << compact_idx), 0, "compact must stay clean after rebuild + layout");
+
+        // Passing `clean` into the next pipeline skips `compact` when only
+        // compact_preserving passes run.
+        let insts_ptr = f.insts.as_ptr();
+        let clean2 = crate::run_pass_indices_with_clean([layout_idx, compact_idx], f, &cx, clean);
+        assert_eq!(f.insts.as_ptr(), insts_ptr);
+        assert_ne!(clean2 & (1 << compact_idx), 0);
+
+        // A non-compact-preserving change must clear compact from `out_clean`.
+        let mut m2 = parse_module(r#"
+func @g(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iadd v0, v1
+  return v2
+}
+"#).unwrap();
+        let g = m2.bodies[0].as_mut().unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O1, attrs: None };
+        let ic_idx = crate::pass_index("instcombine");
+        let clean_after_ic = crate::run_pass_indices_with_clean([compact_idx, ic_idx], g, &cx2, 0);
+        assert_eq!(clean_after_ic & (1 << compact_idx), 0, "instcombine change must invalidate compact");
+    }
+
+    #[test]
+    fn compact_fast_paths_handle_lifetimes_and_pgo_counts() {
+        // Slot with no lifetime markers stays in place when canonical.
+        let mut m = parse_module(r#"
+func @slot_no_lt(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  p = stack_addr ss0
+  store v0, p
+  r = load.i64 p
+  return r
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O1, attrs: None };
+        assert!(!run(f, &cx));
+        verify_function(f, Some(&m.decls)).unwrap();
+
+        // Unreferenced lifetime marker is still dropped and rebuilt.
+        let mut m_lt = parse_module(r#"
+func @dead_lt() export {
+  ss0 = slot 8 align 8
+block0:
+  lifetime_start ss0
+  lifetime_end ss0
+  return
+}
+"#).unwrap();
+        let f_lt = m_lt.bodies[0].as_mut().unwrap();
+        let cx_lt = PassCtx { decls: &m_lt.decls, level: crate::OptLevel::O1, attrs: None };
+        assert!(run(f_lt, &cx_lt));
+        assert!(f_lt.slots.is_empty());
+        assert_eq!(f_lt.num_live_insts(), 1);
+        verify_function(f_lt, Some(&m_lt.decls)).unwrap();
+
+        // PGO block counts with unknown entries are still repaired.
+        let mut m_pgo = parse_module(r#"
+func @pgo_fn() export {
+block0:
+  jump block1
+block1:
+  return
+}
+"#).unwrap();
+        let f_pgo = m_pgo.bodies[0].as_mut().unwrap();
+        f_pgo.pgo_entry_count = Some(50);
+        f_pgo.pgo_block_counts = vec![50, crate::pgo::PGO_COUNT_UNKNOWN];
+        compact(f_pgo);
+        assert_eq!(f_pgo.pgo_block_counts, vec![50, 50]);
     }
 }

@@ -185,6 +185,14 @@ impl<'a> Lower<'a> {
                 self.vbitmask512(shape, rd, rn)?;
             }
             InstData::VReduce { op, shape, arg } => {
+                if shape == VecShape::I64x8 && let Some((native, ll)) = self.packed_qword_minmax(op, VecShape::I64x4) {
+                    let rn = self.reg(arg);
+                    let (hi, sum) = (self.new_vec(), self.new_vec());
+                    self.evex(&evex::VEXTRACTI64X4, hi, rn, rn, 1)?;
+                    self.emit(MInst::Evex { op: native, ll, rd: sum, rn, rm: hi, imm: 0 });
+                    assert!(self.vreduce_tree(op, VecShape::I64x4, rd, sum)?);
+                    return Ok(());
+                }
                 // In lane order, as the 128- and 256-bit lowering does
                 // (float addition is not associative): each 128-bit
                 // quarter is extracted once, its lanes one by one.
@@ -439,6 +447,9 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_vbinary512(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> R<()> {
+        if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
+            return Ok(());
+        }
         // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)`: `vpternlogq`.
         if matches!(op, BinaryOp::Bxor | BinaryOp::Bor) && self.fuse_bitselect(inst, op, 512, args, rd) {
             return Ok(());

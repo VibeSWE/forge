@@ -21,6 +21,10 @@
 //! function with standard prologue/epilogue/FDE/compact-unwind and normal
 //! `bl`/`call rel32` calls, eliminating cross-section branch-range hazards on
 //! AArch64 (`b.cond`/`tbz`/`cbz`) and x86-64.
+//!
+//! The name says where the code is from. Later passes can still merge or
+//! rename `<fn>` and its fragments, so the object writer decides the final
+//! symbol: `<fn>.cold.<N>` only while `<fn>` exists and alone enters it.
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
@@ -711,6 +715,7 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
     let mut cold = Function::new_with_ptr(cold_name, sig.clone(), f.ptr_32);
     cold.aarch64_fp16 = f.aarch64_fp16;
     cold.stack_protector = f.stack_protector;
+    cold.opt_cap = f.opt_cap;
     cold.opt_size = f.opt_size;
 
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();

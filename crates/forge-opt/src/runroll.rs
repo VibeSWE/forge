@@ -193,6 +193,39 @@ fn is_pure_x86_intrinsic_call(decls: &ModuleDecls, d: &InstData) -> bool {
             .is_some_and(|decl| decl.linkage == Linkage::Import && forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&decl.name)))
 }
 
+/// A vector loop carrying more than one constant-step pointer induction: an
+/// AArch64 vectorizer may have promoted several stream bases into pointer IVs.
+/// Runtime-unrolling those copies whole vector bodies (and often several
+/// pointer increments) and measured poorly on compile time; leave them to the
+/// vectorizer's own unroll factor and the emitter's writeback fusion.
+fn multi_pointer_vector_loop(f: &Function, decls: &ModuleDecls, h: Block, b: Block, back: &[Value]) -> bool {
+    if !decls.aarch64 {
+        return false;
+    }
+    let has_vector = [h, b].iter().any(|&blk| {
+        f.block_insts(blk).iter().any(|&i| {
+            f.inst_args(i).iter().any(|&v| f.value_type(v).is_vector())
+                || f.inst_results(i).any(|v| f.value_type(v).is_vector())
+        })
+    });
+    if !has_vector {
+        return false;
+    }
+    let mut pointers = 0usize;
+    for (k, &p) in f.block_params(h).iter().enumerate() {
+        if !f.value_type(p).is_int() {
+            continue;
+        }
+        let Some(&next) = back.get(k) else { continue };
+        let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = f.value_inst_data(next) else { continue };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        if (x == p && iconst_of(f, y).is_some()) || (y == p && iconst_of(f, x).is_some()) {
+            pointers += 1;
+        }
+    }
+    pointers > 1
+}
+
 fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
@@ -379,6 +412,9 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         if crate::vectorize::is_vector_tail(f, cfg, h, iv) {
             continue;
         }
+        if multi_pointer_vector_loop(f, decls, h, b, f.list(dest.args)) {
+            continue;
+        }
         return Some(Plan { h, b, iv, step, end, exit });
     }
     None
@@ -438,6 +474,9 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
     if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
+        return None;
+    }
+    if multi_pointer_vector_loop(f, decls, h, h, &args) {
         return None;
     }
     // H's values reach the outside only through the exit edge's arguments.
@@ -896,6 +935,115 @@ mod tests {
         let changed = crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
         forge_ir::verify::verify_module(&m).unwrap();
         (m, changed)
+    }
+
+    #[test]
+    fn multi_pointer_vector_loops_stay_for_the_vectorizer_on_aarch64() {
+        let src = r#"
+func @vloop(i64, i64, i64) export {
+block0(pa0: i64, pb0: i64, end: i64):
+  jump block1(pa0, pb0)
+block1(pa: i64, pb: i64):
+  more = icmp ne pa, end
+  brif more, block2, block3
+block2:
+  x = load.v128 notrap pa
+  y = load.v128 notrap pb
+  z = viadd.i32x4 x, y
+  store notrap z, pa
+  one = iconst.i64 1
+  npa = iadd pa, one
+  npb = iadd pb, one
+  jump block1(npa, npb)
+block3:
+  return
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let mut arm = m.clone();
+        arm.decls.aarch64 = true;
+        let cx = PassCtx { decls: &arm.decls, level: crate::OptLevel::O3, attrs: None };
+        let id = arm.decls.func_by_name("vloop").unwrap();
+        assert!(!crate::run_pass("runroll", arm.bodies[id.index()].as_mut().unwrap(), &cx));
+        let mut x86 = m;
+        x86.decls.x86_64 = true;
+        let cx = PassCtx { decls: &x86.decls, level: crate::OptLevel::O3, attrs: None };
+        let id = x86.decls.func_by_name("vloop").unwrap();
+        assert!(crate::run_pass("runroll", x86.bodies[id.index()].as_mut().unwrap(), &cx));
+
+        // Self-loop form (the loop body and latch share one block) and the
+        // guard's boundaries: a single pointer or a non-vector multi-IV loop
+        // still unrolls on AArch64.
+        let self_src = r#"
+func @self_vloop(i64, i64, i64) export {
+block0(pa0: i64, pb0: i64, end: i64):
+  jump block1(pa0, pb0)
+block1(pa: i64, pb: i64):
+  x = load.v128 notrap pa
+  y = load.v128 notrap pb
+  z = viadd.i32x4 x, y
+  store notrap z, pa
+  one = iconst.i64 1
+  npa = iadd pa, one
+  npb = iadd pb, one
+  more = icmp ne npa, end
+  brif more, block1(npa, npb), block2
+block2:
+  return
+}
+func @one_ptr(i64, i64) export {
+block0(pa0: i64, end: i64):
+  jump block1(pa0)
+block1(pa: i64):
+  x = load.v128 notrap pa
+  one = iconst.i64 1
+  npa = iadd pa, one
+  more = icmp ne npa, end
+  brif more, block1(npa), block2
+block2:
+  return
+}
+func @scalar_two_iv(i64, i64) -> i64 export {
+block0(end: i64, jend: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, j: i64):
+  more = icmp ne i, end
+  brif more, block2, block3
+block2:
+  one = iconst.i64 1
+  ni = iadd i, one
+  nj = iadd j, one
+  jump block1(ni, nj)
+block3:
+  return j
+}
+"#;
+        let sm = forge_ir::parse::parse_module(self_src).unwrap();
+        forge_ir::verify::verify_module(&sm).unwrap();
+        for (name, arm_changed, x86_changed) in
+            [("self_vloop", false, true), ("one_ptr", true, true), ("scalar_two_iv", true, true)]
+        {
+            let mut arm = sm.clone();
+            arm.decls.aarch64 = true;
+            let cx = PassCtx { decls: &arm.decls, level: crate::OptLevel::O3, attrs: None };
+            let id = arm.decls.func_by_name(name).unwrap();
+            assert_eq!(
+                crate::run_pass("runroll", arm.bodies[id.index()].as_mut().unwrap(), &cx),
+                arm_changed,
+                "aarch64 {name}"
+            );
+            let mut x86 = sm.clone();
+            x86.decls.x86_64 = true;
+            let cx = PassCtx { decls: &x86.decls, level: crate::OptLevel::O3, attrs: None };
+            let id = x86.decls.func_by_name(name).unwrap();
+            assert_eq!(
+                crate::run_pass("runroll", x86.bodies[id.index()].as_mut().unwrap(), &cx),
+                x86_changed,
+                "x86_64 {name}"
+            );
+        }
     }
 
     #[test]

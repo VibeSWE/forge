@@ -1074,3 +1074,753 @@ fn poison_seal_clear_entries(bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(sum.as_bytes());
     out
 }
+
+/// Set up a multi-crate workspace (library `corelib` with `build.rs` + binary `app`)
+/// inside `sb.proj()` for multi-crate shadow, turbo, and strace completeness tests.
+fn write_multi_crate_workspace(sb: &Sandbox, seed: &str) {
+    let proj = sb.proj();
+    let _ = fs::remove_dir_all(proj.join("src"));
+    let corelib = proj.join("crates/corelib");
+    let app = proj.join("crates/app");
+    fs::create_dir_all(corelib.join("src")).unwrap();
+    fs::create_dir_all(corelib.join("data")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/corelib\", \"crates/app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        corelib.join("Cargo.toml"),
+        "[package]\nname = \"corelib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(corelib.join("data/seed.txt"), seed).unwrap();
+    fs::write(
+        corelib.join("build.rs"),
+        r#"
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=data/seed.txt");
+    println!("cargo::rerun-if-changed=data");
+    let v = std::fs::read_to_string("data/seed.txt").unwrap();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/seed.txt"), v).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        corelib.join("src/lib.rs"),
+        r#"pub fn seed() -> &'static str { include_str!(concat!(env!("OUT_DIR"), "/seed.txt")) }"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncorelib = { path = \"../corelib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        "fn main() { println!(\"app:{}\", corelib::seed()); }\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn forge_turbo_enables_fast_noop_cgu_cache_and_respects_overrides() {
+    let sb = Sandbox::new("turbo-mode");
+
+    // 1. `FORGE_TURBO=true` enables fast no-op seal lifecycle (cold -> pending -> active -> hit).
+    for val in ["true", "1", "TRUE"] {
+        let env = [("FORGE_TURBO", val), ("FORGE_TRACE", "front,noop")];
+        let mut hit = None;
+        for _ in 0..4 {
+            let out = sb.forge(&["build"], &env);
+            assert!(out.status.success(), "FORGE_TURBO={val} build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            if is_noop_hit(&out) {
+                hit = Some(out);
+                break;
+            }
+            wait_for_fs_settle();
+        }
+        let hit = hit.unwrap_or_else(|| panic!("expected noop_seal_hit under FORGE_TURBO={val}"));
+        assert!(
+            !String::from_utf8_lossy(&hit.stderr).contains("cargo_wait"),
+            "FORGE_TURBO={val} hit must not spawn Cargo"
+        );
+    }
+
+    // 2. Explicit `FORGE_FAST_NOOP=0` always wins over `FORGE_TURBO=true`.
+    let override_off = sb.forge(
+        &["build"],
+        &[("FORGE_TURBO", "true"), ("FORGE_FAST_NOOP", "0"), ("FORGE_TRACE", "front")],
+    );
+    assert!(override_off.status.success());
+    assert!(
+        !is_noop_hit(&override_off),
+        "FORGE_FAST_NOOP=0 must override FORGE_TURBO=true:\n{}",
+        String::from_utf8_lossy(&override_off.stderr)
+    );
+
+    // 3. `FORGE_TURBO=0` and `FORGE_TURBO=false` keep fast no-op OFF and never trigger recompile.
+    for off_val in ["0", "false"] {
+        let out = sb.forge(
+            &["build", "--color=never"],
+            &[("FORGE_TURBO", off_val), ("FORGE_TRACE", "front")],
+        );
+        assert!(out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!is_noop_hit(&out), "FORGE_TURBO={off_val} must not hit seal:\n{err}");
+        assert!(
+            !err.contains("Compiling"),
+            "toggling FORGE_TURBO={off_val} must not trigger recompile:\n{err}"
+        );
+    }
+
+    // 4. Editing source after a `FORGE_TURBO=true` seal must invalidate the seal cleanly.
+    fs::write(sb.proj().join("src/main.rs"), "fn main() { println!(\"turbo-v2\"); }\n").unwrap();
+    let after_edit = sb.forge(&["build"], &[("FORGE_TURBO", "true"), ("FORGE_TRACE", "front")]);
+    assert!(after_edit.status.success());
+    assert!(!is_noop_hit(&after_edit), "source edit must invalidate FORGE_TURBO seal");
+    assert_eq!(sb.run_bin("demo"), "turbo-v2");
+
+    // 5. `forge doctor` surfaces active `FORGE_TURBO` state and explicit overrides cleanly.
+    let doc_on = sb.forge_raw(&["doctor"], &[("FORGE_TURBO", "true")]);
+    let doc_on_out = String::from_utf8_lossy(&doc_on.stdout);
+    assert!(
+        doc_on_out.contains("pass  turbo      on (FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto)"),
+        "expected active turbo line in forge doctor:\n{doc_on_out}"
+    );
+    let doc_ovr = sb.forge_raw(
+        &["doctor"],
+        &[
+            ("FORGE_TURBO", "true"),
+            ("FORGE_FAST_NOOP", "0"),
+            ("FORGE_CGU_CACHE", "0"),
+            ("FORGE_LINKER", "lld"),
+        ],
+    );
+    let doc_ovr_out = String::from_utf8_lossy(&doc_ovr.stdout);
+    assert!(
+        doc_ovr_out.contains("FORGE_FAST_NOOP=0 [override]")
+            && doc_ovr_out.contains("FORGE_CGU_CACHE=0 [override]")
+            && doc_ovr_out.contains("FORGE_LINKER="),
+        "expected override annotations in forge doctor:\n{doc_ovr_out}"
+    );
+    let doc_off = sb.forge_raw(&["doctor"], &[("FORGE_TURBO", "0")]);
+    let doc_off_out = String::from_utf8_lossy(&doc_off.stdout);
+    assert!(
+        !doc_off_out.contains("pass  turbo"),
+        "FORGE_TURBO=0 must not show active turbo line:\n{doc_off_out}"
+    );
+
+    // 6. Verify child `rustc` receives `FORGE_CGU_CACHE=1` under `FORGE_TURBO=true`,
+    //    never receives `FORGE_TURBO`, and honors explicit `FORGE_CGU_CACHE` overrides.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let spy_dir = sb.root.join("spy-bin");
+        fs::create_dir_all(&spy_dir).unwrap();
+        let spy_log = sb.root.join("rustc-env.log");
+        let spy_bin = spy_dir.join("rustc");
+        let real_rustc = toolchain_rustc();
+        fs::write(
+            &spy_bin,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *' --crate-name '*) printf 'TURBO=%s CGU=%s\\n' \"${{FORGE_TURBO-<unset>}}\" \"${{FORGE_CGU_CACHE-<unset>}}\" >> '{}' ;;\nesac\nexec '{}' \"$@\"\n",
+                spy_log.display(),
+                real_rustc.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&spy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let spy_str = spy_bin.to_string_lossy().into_owned();
+
+        let run_spy = |extra: &[(&str, &str)]| -> String {
+            let _ = fs::remove_file(&spy_log);
+            let mut env = vec![("FORGE_RUSTC", spy_str.as_str()), ("FORGE_NO_PROBE_CACHE", "1")];
+            env.extend_from_slice(extra);
+            let out = sb.forge(&["check"], &env);
+            assert!(out.status.success(), "spy check failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            fs::read_to_string(&spy_log).unwrap_or_default()
+        };
+
+        // Force a compile so Cargo invokes `rustc` (not only probe calls).
+        fs::write(sb.proj().join("src/main.rs"), "fn main() { println!(\"spy-1\"); }\n").unwrap();
+        let log_turbo = run_spy(&[("FORGE_TURBO", "true"), ("FORGE_FAST_NOOP", "0")]);
+        assert!(!log_turbo.is_empty(), "expected spy rustc invocations");
+        assert!(
+            log_turbo.lines().all(|l| l == "TURBO=<unset> CGU=1"),
+            "FORGE_TURBO=true must strip FORGE_TURBO and forward FORGE_CGU_CACHE=1:\n{log_turbo}"
+        );
+
+        fs::write(sb.proj().join("src/main.rs"), "fn main() { println!(\"spy-2\"); }\n").unwrap();
+        let log_cgu_off = run_spy(&[
+            ("FORGE_TURBO", "true"),
+            ("FORGE_FAST_NOOP", "0"),
+            ("FORGE_CGU_CACHE", "0"),
+        ]);
+        assert!(!log_cgu_off.is_empty());
+        assert!(
+            log_cgu_off.lines().all(|l| l == "TURBO=<unset> CGU=0"),
+            "explicit FORGE_CGU_CACHE=0 must override FORGE_TURBO=true:\n{log_cgu_off}"
+        );
+
+        fs::write(sb.proj().join("src/main.rs"), "fn main() { println!(\"spy-3\"); }\n").unwrap();
+        let log_cgu_verify = run_spy(&[
+            ("FORGE_TURBO", "true"),
+            ("FORGE_FAST_NOOP", "0"),
+            ("FORGE_CGU_CACHE", "verify"),
+        ]);
+        assert!(!log_cgu_verify.is_empty());
+        assert!(
+            log_cgu_verify.lines().all(|l| l == "TURBO=<unset> CGU=verify"),
+            "explicit FORGE_CGU_CACHE=verify must override FORGE_TURBO=true:\n{log_cgu_verify}"
+        );
+
+        fs::write(sb.proj().join("src/main.rs"), "fn main() { println!(\"spy-4\"); }\n").unwrap();
+        let log_off = run_spy(&[("FORGE_TURBO", "0")]);
+        assert!(!log_off.is_empty());
+        assert!(
+            log_off.lines().all(|l| l == "TURBO=<unset> CGU=<unset>"),
+            "FORGE_TURBO=0 must leave FORGE_CGU_CACHE unset:\n{log_off}"
+        );
+    }
+}
+
+#[test]
+fn build_script_file_dir_addition_and_env_invalidation() {
+    let sb = Sandbox::new("bs-file-dir-env");
+    fs::create_dir_all(sb.proj().join("assets")).unwrap();
+    fs::write(sb.proj().join("config.txt"), "cfg1").unwrap();
+    fs::write(sb.proj().join("assets/a.txt"), "a1").unwrap();
+    fs::write(
+        sb.proj().join("build.rs"),
+        r#"
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=config.txt");
+    println!("cargo::rerun-if-changed=assets");
+    println!("cargo::rerun-if-env-changed=BUILD_STAMP");
+    let cfg = std::fs::read_to_string("config.txt").unwrap();
+    let mut names: Vec<String> = std::fs::read_dir("assets")
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let stamp = std::env::var("BUILD_STAMP").unwrap_or_else(|_| "none".into());
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/meta.txt"), format!("{cfg}|{}|{stamp}", names.join(","))).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        sb.proj().join("src/main.rs"),
+        r#"fn main() { println!("{}", include_str!(concat!(env!("OUT_DIR"), "/meta.txt"))); }"#,
+    )
+    .unwrap();
+
+    sb.warm_to_active_seal(&["build"], &[("BUILD_STAMP", "s1")]);
+    assert_eq!(sb.run_bin("demo"), "cfg1|a.txt|s1");
+
+    // 1. Edit explicit `rerun-if-changed=<file>` (`config.txt`).
+    fs::write(sb.proj().join("config.txt"), "cfg2").unwrap();
+    let after_file = sb.forge(
+        &["build"],
+        &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front"), ("BUILD_STAMP", "s1")],
+    );
+    assert!(after_file.status.success());
+    assert!(!is_noop_hit(&after_file), "editing rerun-if-changed=<file> must invalidate seal");
+    assert_eq!(sb.run_bin("demo"), "cfg2|a.txt|s1");
+
+    // 2. Add a brand-new file inside `rerun-if-changed=<dir>` (`assets/`).
+    wait_for_fs_settle();
+    sb.warm_clean_to_active_seal(&["build"], &[("BUILD_STAMP", "s1")]);
+    fs::write(sb.proj().join("assets/b.txt"), "b1").unwrap();
+    let after_dir = sb.forge(
+        &["build"],
+        &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front"), ("BUILD_STAMP", "s1")],
+    );
+    assert!(after_dir.status.success());
+    assert!(!is_noop_hit(&after_dir), "adding a file inside rerun-if-changed=<dir> must invalidate seal");
+    assert_eq!(sb.run_bin("demo"), "cfg2|a.txt,b.txt|s1");
+
+    // 3. Change `rerun-if-env-changed=BUILD_STAMP`.
+    wait_for_fs_settle();
+    sb.warm_clean_to_active_seal(&["build"], &[("BUILD_STAMP", "s1")]);
+    let after_env = sb.forge(
+        &["build"],
+        &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front"), ("BUILD_STAMP", "s2")],
+    );
+    assert!(after_env.status.success());
+    assert!(!is_noop_hit(&after_env), "changing rerun-if-env-changed var must invalidate seal");
+    assert_eq!(sb.run_bin("demo"), "cfg2|a.txt,b.txt|s2");
+}
+
+#[test]
+fn compile_time_env_and_option_env_changes_invalidate_seal() {
+    let sb = Sandbox::new("env-macros");
+    fs::write(
+        sb.proj().join("src/main.rs"),
+        r#"
+fn main() {
+    let req = env!("APP_REQ");
+    let opt = option_env!("APP_OPT").unwrap_or("none");
+    println!("{req}:{opt}");
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Warm with APP_REQ=r1 and APP_OPT unset.
+    sb.warm_to_active_seal(&["build"], &[("APP_REQ", "r1")]);
+    assert_eq!(sb.run_bin("demo"), "r1:none");
+
+    // 2. Setting APP_OPT must invalidate seal and recompile.
+    let after_opt_set = sb.forge(
+        &["build"],
+        &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front"), ("APP_REQ", "r1"), ("APP_OPT", "t1")],
+    );
+    assert!(after_opt_set.status.success());
+    assert!(!is_noop_hit(&after_opt_set), "setting option_env!() var must invalidate seal");
+    assert_eq!(sb.run_bin("demo"), "r1:t1");
+
+    // 3. Changing APP_REQ must invalidate seal and recompile.
+    wait_for_fs_settle();
+    sb.warm_clean_to_active_seal(&["build"], &[("APP_REQ", "r1"), ("APP_OPT", "t1")]);
+    let after_req_chg = sb.forge(
+        &["build"],
+        &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front"), ("APP_REQ", "r2"), ("APP_OPT", "t1")],
+    );
+    assert!(after_req_chg.status.success());
+    assert!(!is_noop_hit(&after_req_chg), "changing env!() var must invalidate seal");
+    assert_eq!(sb.run_bin("demo"), "r2:t1");
+
+    // 4. Unsetting APP_OPT must invalidate seal and recompile.
+    wait_for_fs_settle();
+    sb.warm_clean_to_active_seal(&["build"], &[("APP_REQ", "r2"), ("APP_OPT", "t1")]);
+    let after_opt_unset = sb.forge(
+        &["build"],
+        &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front"), ("APP_REQ", "r2")],
+    );
+    assert!(after_opt_unset.status.success());
+    assert!(!is_noop_hit(&after_opt_unset), "unsetting option_env!() var must invalidate seal");
+    assert_eq!(sb.run_bin("demo"), "r2:none");
+}
+
+#[test]
+fn mtime_preserving_inode_swap_and_plain_cargo_output_overwrite_invalidate_seal() {
+    let sb = Sandbox::new("inode-swap-and-plain-cargo");
+    sb.warm_to_active_seal(&["build"], &[]);
+    assert_eq!(sb.run_bin("demo"), "v1");
+
+    // 1. Atomic rename (inode swap) preserving exact byte length AND exact mtime.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let main_rs = sb.proj().join("src/main.rs");
+        let tmp_rs = sb.proj().join("src/.main.rs.swap");
+        let orig_md = fs::metadata(&main_rs).unwrap();
+        let orig_atime = libc::timespec {
+            tv_sec: orig_md.atime() as libc::time_t,
+            tv_nsec: orig_md.atime_nsec() as libc::c_long,
+        };
+        let orig_mtime = libc::timespec {
+            tv_sec: orig_md.mtime() as libc::time_t,
+            tv_nsec: orig_md.mtime_nsec() as libc::c_long,
+        };
+        // Exact same byte length ("v1" -> "v9").
+        fs::write(&tmp_rs, "fn main() { println!(\"v9\"); }\n").unwrap();
+        let cpath = std::ffi::CString::new(tmp_rs.to_str().unwrap()).unwrap();
+        let times = [orig_atime, orig_mtime];
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "utimensat failed");
+        fs::rename(&tmp_rs, &main_rs).unwrap();
+
+        let swapped_md = fs::metadata(&main_rs).unwrap();
+        assert_eq!(swapped_md.len(), orig_md.len());
+        assert_eq!(
+            (swapped_md.mtime(), swapped_md.mtime_nsec()),
+            (orig_md.mtime(), orig_md.mtime_nsec())
+        );
+        assert_ne!(swapped_md.ino(), orig_md.ino(), "expected new inode after atomic rename");
+
+        let after_swap = sb.forge(&["build"], &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front")]);
+        assert!(after_swap.status.success());
+        assert!(
+            !is_noop_hit(&after_swap),
+            "mtime-preserving inode swap MUST invalidate seal:\n{}",
+            String::from_utf8_lossy(&after_swap.stderr)
+        );
+    }
+
+    // 2. Concurrent/interleaved plain `cargo build` modifying output binary in target/.
+    // Note: Cargo itself only tracks mtime so after the inode swap above we clear
+    // `.forge-noop` and warm a fresh seal before running plain `cargo build`.
+    let _ = fs::remove_dir_all(sb.proj().join("target/debug/.forge-noop"));
+    wait_for_fs_settle();
+    sb.warm_clean_to_active_seal(&["build"], &[]);
+    let plain = sb.cargo(&["build"], &[("RUSTFLAGS", "-C debug-assertions=off")]);
+    assert!(
+        plain.status.success(),
+        "plain cargo build failed: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let after_plain = sb.forge(&["build"], &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front")]);
+    assert!(after_plain.status.success());
+    assert!(
+        !is_noop_hit(&after_plain),
+        "interleaved plain cargo modifying outputs MUST invalidate seal:\n{}",
+        String::from_utf8_lossy(&after_plain.stderr)
+    );
+}
+
+#[test]
+fn shadow_mode_multi_crate_workspace_zero_mismatches_and_turbo_hit() {
+    let sb = Sandbox::new("ws-shadow-turbo");
+    write_multi_crate_workspace(&sb, "seed-v1");
+
+    // 1. `FORGE_FAST_NOOP=shadow` across cold -> pending -> active -> active-shadow
+    //    must report 0 mismatches on a multi-crate workspace with build.rs.
+    let shadow_env = [("FORGE_FAST_NOOP", "shadow")];
+    for attempt in 0..4 {
+        let out = sb.forge(&["build"], &shadow_env);
+        assert!(
+            out.status.success(),
+            "workspace shadow attempt {attempt} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "workspace shadow leaked stdout");
+        wait_for_fs_settle();
+    }
+    let shadow_log = sb.home().join("noop-shadow.log");
+    assert!(
+        !shadow_log.exists(),
+        "multi-crate workspace shadow mode must report 0 mismatches; got:\n{:?}",
+        fs::read_to_string(&shadow_log)
+    );
+    assert_eq!(sb.run_bin("app"), "app:seed-v1");
+
+    // 2. `FORGE_TURBO=true` hits fast-path on the multi-crate workspace, and
+    //    editing a `build.rs` watched file in a workspace member invalidates it.
+    let turbo_env = [("FORGE_TURBO", "true"), ("FORGE_TRACE", "front,noop")];
+    let mut hit = false;
+    for _ in 0..4 {
+        let out = sb.forge(&["build"], &turbo_env);
+        assert!(out.status.success());
+        if is_noop_hit(&out) {
+            hit = true;
+            break;
+        }
+        wait_for_fs_settle();
+    }
+    assert!(hit, "expected FORGE_TURBO=true noop_seal_hit on multi-crate workspace");
+
+    fs::write(sb.proj().join("crates/corelib/data/seed.txt"), "seed-v2").unwrap();
+    let after = sb.forge(&["build"], &turbo_env);
+    assert!(after.status.success());
+    assert!(!is_noop_hit(&after), "editing member build.rs input must miss workspace seal");
+    assert_eq!(sb.run_bin("app"), "app:seed-v2");
+
+    // 3. Re-warm and verify the `FNOOPSL1` seal decoder parses all watched entries cleanly.
+    #[cfg(unix)]
+    {
+        wait_for_fs_settle();
+        let _ = fs::remove_dir_all(sb.proj().join("target/debug/.forge-noop"));
+        sb.warm_clean_to_active_seal(&["build"], &[]);
+        let seal_dir = sb.proj().join("target/debug/.forge-noop");
+        let seal_file = fs::read_dir(&seal_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("seal"))
+            .expect("expected active seal file in .forge-noop/");
+        let (_locks, watched) = decode_seal_paths(&fs::read(&seal_file).unwrap());
+        assert!(
+            watched.iter().any(|p| p.ends_with("crates/corelib/data/seed.txt")),
+            "expected rerun-if-changed seed.txt in decoded seal entries"
+        );
+        assert!(
+            watched.iter().any(|p| p.ends_with("crates/app/src/main.rs")),
+            "expected app main.rs in decoded seal entries"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn decode_seal_paths(bytes: &[u8]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    assert!(bytes.len() > 44 && &bytes[..8] == b"FNOOPSL1");
+    let payload = &bytes[..bytes.len() - 32];
+    let mut pos = 8 + 4 + 1 + 8 + 32 + 32 + 64; // magic..forge_exe_id
+
+    let take_u32 = |pos: &mut usize| -> u32 {
+        let v = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap());
+        *pos += 4;
+        v
+    };
+    let take_bytes = |pos: &mut usize| -> Vec<u8> {
+        let len = take_u32(pos) as usize;
+        let s = payload[*pos..*pos + len].to_vec();
+        *pos += len;
+        s
+    };
+    let take_path = |pos: &mut usize| -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(&take_bytes(pos)))
+    };
+
+    let _cwd = take_bytes(&mut pos);
+    let _seal_path = take_bytes(&mut pos);
+    let _profile_name = take_bytes(&mut pos);
+    let _profile_desc = take_bytes(&mut pos);
+
+    let argv_len = take_u32(&mut pos);
+    for _ in 0..argv_len {
+        let _ = take_bytes(&mut pos);
+    }
+    let lock_len = take_u32(&mut pos);
+    let mut locks = Vec::with_capacity(lock_len as usize);
+    for _ in 0..lock_len {
+        locks.push(take_path(&mut pos));
+    }
+    let notes_len = take_u32(&mut pos);
+    for _ in 0..notes_len {
+        let _ = take_bytes(&mut pos);
+    }
+    let extra_env_len = take_u32(&mut pos);
+    for _ in 0..extra_env_len {
+        let _ = take_bytes(&mut pos);
+        let has_val = payload[pos];
+        pos += 1;
+        if has_val == 1 {
+            let _ = take_bytes(&mut pos);
+        }
+    }
+
+    let entry_len = take_u32(&mut pos);
+    let mut entries = Vec::with_capacity(entry_len as usize);
+    for _ in 0..entry_len {
+        let path = take_path(&mut pos);
+        let tag = payload[pos];
+        pos += 1;
+        if tag != 0 {
+            pos += 64; // FileIdentity is 64 bytes
+        }
+        entries.push(path);
+    }
+    assert_eq!(pos, payload.len(), "seal decoder drifted from FNOOPSL1 layout");
+    (locks, entries)
+}
+
+#[cfg(target_os = "linux")]
+fn extract_strace_quoted_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
+    let open_paren = line.find('(')?;
+    let args = &line[open_paren + 1..];
+    let q1 = args.find('"')?;
+    let rest = &args[q1 + 1..];
+    let q2 = rest.find('"')?;
+    let raw = &rest[..q2];
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        return Some(p);
+    }
+    // If `dirfd<path>` precedes the quoted relative path, resolve against it.
+    let prefix = &args[..q1];
+    if let (Some(lt), Some(gt)) = (prefix.find('<'), prefix.rfind('>'))
+        && lt < gt
+    {
+        return Some(PathBuf::from(&prefix[lt + 1..gt]).join(p));
+    }
+    Some(base_dir.join(p))
+}
+
+/// Linux CI `strace` completeness test (Phase 2.4):
+/// Traces a real no-op `forge build` on a multi-crate workspace with `build.rs`
+/// and asserts that every regular file read inside the workspace (plus Cargo /
+/// toolchain `ENOENT` discovery probes) is recorded in the active `FNOOPSL1` seal.
+///
+/// Skips gracefully only if `strace` is not installed or ptrace is blocked by
+/// the execution environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_strace_completeness_for_fast_noop_seal() {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+
+    let sb = Sandbox::new("strace-completeness");
+    let probe_log = sb.root.join("strace-probe.log");
+    let probe = Command::new("strace")
+        .args(["-f", "-y", "-e", "trace=file", "-o"])
+        .arg(&probe_log)
+        .args(["--", "true"])
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "skipping linux_strace_completeness_for_fast_noop_seal: strace probe failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        Err(e) => {
+            eprintln!("skipping linux_strace_completeness_for_fast_noop_seal: strace unavailable ({e})");
+            return;
+        }
+    }
+
+    write_multi_crate_workspace(&sb, "strace-v1");
+    let _hit = sb.warm_to_active_seal(&["build"], &[]);
+
+    // Decode all watched paths and lock paths from the active `.seal` file.
+    let seal_dir = sb.proj().join("target/debug/.forge-noop");
+    let seal_file = fs::read_dir(&seal_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("seal"))
+        .expect("expected active seal file in .forge-noop/");
+    let (lock_paths, watched_paths) = decode_seal_paths(&fs::read(&seal_file).unwrap());
+    assert!(!watched_paths.is_empty(), "seal must contain watched entries");
+
+    // Canonicalize watched paths too so symlinked temp dirs (/tmp -> ...) match cleanly.
+    let mut watched_all: HashSet<PathBuf> = HashSet::new();
+    for p in &watched_paths {
+        watched_all.insert(p.clone());
+        if let Ok(canon) = fs::canonicalize(p) {
+            watched_all.insert(canon);
+        }
+    }
+    let mut locks_all: HashSet<PathBuf> = HashSet::new();
+    for p in &lock_paths {
+        locks_all.insert(p.clone());
+        if let Ok(canon) = fs::canonicalize(p) {
+            locks_all.insert(canon);
+        }
+    }
+
+    // Trace a real no-op `forge build --llvm --offline` with FORGE_FAST_NOOP=0.
+    let trace_log = sb.root.join("noop-strace.log");
+    let mut cmd = Command::new("strace");
+    Sandbox::clean_env(&mut cmd);
+    cmd.args([
+        "-f",
+        "-y",
+        "-s",
+        "4096",
+        "-e",
+        "trace=openat,open,stat,lstat,newfstatat,statx,access,faccessat,faccessat2",
+        "-o",
+    ])
+    .arg(&trace_log)
+    .args(["--", FORGE, "build", "--llvm", "--offline"])
+    .current_dir(sb.proj())
+    .env("FORGE_CARGO", env!("CARGO"))
+    .env("FORGE_RUSTC", toolchain_rustc())
+    .env("FORGE_HOME", sb.home())
+    .env("CARGO_HOME", sb.cargo_home())
+    .env("FORGE_NATIVE_CACHE", "0")
+    .env("CARGO_NET_OFFLINE", "true")
+    .env("FORGE_FAST_NOOP", "0");
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "strace forge build failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let proj_raw = sb.proj();
+    let proj_canon = fs::canonicalize(&proj_raw).unwrap_or_else(|_| proj_raw.clone());
+    let trace_text = fs::read_to_string(&trace_log).expect("expected strace output file");
+
+    let mut checked_reads = 0usize;
+    let mut missing_reads: Vec<PathBuf> = Vec::new();
+    let mut missing_absent_probes: Vec<PathBuf> = Vec::new();
+
+    let is_under_proj = |p: &Path| p.starts_with(&proj_raw) || p.starts_with(&proj_canon);
+    let is_ignored_internal = |p: &Path| {
+        let s = p.to_string_lossy();
+        if s.contains("/.forge-noop/") || s.ends_with("/.forge-noop") {
+            return true;
+        }
+        matches!(
+            p.file_name().and_then(OsStr::to_str),
+            Some(".rustc_info.json" | "CACHEDIR.TAG" | ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
+        )
+    };
+    let is_covered = |p: &Path| {
+        if watched_all.contains(p) || locks_all.contains(p) {
+            return true;
+        }
+        if let Ok(c) = fs::canonicalize(p)
+            && (watched_all.contains(&c) || locks_all.contains(&c))
+        {
+            return true;
+        }
+        false
+    };
+
+    for line in trace_text.lines() {
+        // 1. Successful read-only `open` / `openat`: strace `-y` appends `= <fd><resolved_path>`.
+        if (line.contains("openat(") || line.contains("open("))
+            && !line.contains("O_DIRECTORY")
+            && !line.contains("O_WRONLY")
+            && !line.contains("O_RDWR")
+            && !line.contains("O_CREAT")
+            && let Some(eq_idx) = line.rfind(" = ")
+        {
+            let rhs = &line[eq_idx + 3..];
+            if let (Some(lt), Some(gt)) = (rhs.find('<'), rhs.rfind('>'))
+                && lt < gt
+            {
+                let p = PathBuf::from(&rhs[lt + 1..gt]);
+                if is_under_proj(&p) && p.is_file() && !is_ignored_internal(&p) {
+                    checked_reads += 1;
+                    if !is_covered(&p) && !missing_reads.contains(&p) {
+                        missing_reads.push(p);
+                    }
+                }
+            }
+        }
+
+        // 2. ENOENT probes for Cargo/toolchain discovery files inside the workspace.
+        if line.contains("= -1 ENOENT")
+            && let Some(probed) = extract_strace_quoted_path(line, &proj_canon)
+            && is_under_proj(&probed)
+            && let Some(name) = probed.file_name().and_then(OsStr::to_str)
+        {
+            let is_discovery_probe = match name {
+                "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml" => true,
+                "config" | "config.toml" => probed.parent().and_then(Path::file_name) == Some(OsStr::new(".cargo")),
+                _ => false,
+            };
+            if is_discovery_probe && !is_covered(&probed) && !missing_absent_probes.contains(&probed) {
+                missing_absent_probes.push(probed);
+            }
+        }
+    }
+
+    assert!(
+        checked_reads >= 8,
+        "strace should have observed >= 8 workspace file reads during no-op build, got {checked_reads}"
+    );
+    assert!(
+        missing_reads.is_empty(),
+        "strace completeness failure: files read by Cargo/Forge during no-op build are NOT watched by the seal:\n{missing_reads:#?}"
+    );
+    assert!(
+        missing_absent_probes.is_empty(),
+        "strace completeness failure: ENOENT Cargo/toolchain discovery probes are NOT watched by the seal:\n{missing_absent_probes:#?}"
+    );
+}

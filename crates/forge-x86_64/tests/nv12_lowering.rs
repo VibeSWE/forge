@@ -3,6 +3,8 @@
 //! duplicated u16 widen+permute+shift chain becomes one `vpmovzxbd` plus
 //! `vpshufb`, and the resulting row matches the scalar formula bit for bit.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -183,7 +185,7 @@ fn nv12_row_byte_shuffle_matches_scalar_output() {
     assert!(!cf.code.is_empty());
     let mut asm = String::from(".text\n");
     let sym = if cfg!(target_os = "macos") { "_row" } else { "row" };
-    let bytes: Vec<_> = cf.code.iter().map(|b| b.to_string()).collect();
+    let bytes: Vec<_> = common::image(&cf).iter().map(|b| b.to_string()).collect();
     write!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}\n", bytes.join(",")).unwrap();
     let c = String::from(r#"#include <stdint.h>
 #include <stdio.h>

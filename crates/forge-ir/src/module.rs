@@ -190,6 +190,11 @@ impl Linkage {
     pub fn is_definition(self) -> bool {
         !matches!(self, Self::Import | Self::WeakImport)
     }
+    /// A definition the linker never replaces with another one, so what it
+    /// says about its body holds for every call of the symbol.
+    pub fn is_strong_definition(self) -> bool {
+        self.is_definition() && self != Self::Weak
+    }
     /// Linker precedence for declarations with the same external name.
     fn supersedes(self, old: Self) -> bool {
         match old {
@@ -324,6 +329,7 @@ fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'
         "pclmulqdq" => &["sse2"],
         "avx" => &["sse4.2"],
         "avx2" => &["avx"],
+        "avxvnni" => &["avx2"],
         "fma" => &["avx"],
         "f16c" => &["avx"],
         "vaes" => &["avx2", "aes"],
@@ -720,6 +726,14 @@ pub struct DebugVar {
     pub offset: i64,
 }
 
+/// Splits the name of a fragment that hot/cold splitting moved out of a
+/// function, `<function>.cold.<N>`, into the function's name and `<N>`.
+pub fn cold_fragment_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let function = rest.strip_suffix(".cold.")?;
+    (rest.len() < name.len() && !function.is_empty()).then_some((function, &name[rest.len()..]))
+}
+
 /// A source location in 64 bits: file index (28 bits: a whole program has
 /// the files of all its crates), line (24 bits) and column (12 bits, in
 /// bytes). Lines and columns are 1-based; zero means no location. An
@@ -797,6 +811,12 @@ pub struct ModuleDecls {
     /// non-NaN.
     #[serde(skip)]
     pub commute_float_nans: bool,
+    /// `fmin` and `fmax` of two zeros of opposite signs may give either one
+    /// (Rust's `f32::min` and `f32::max`). When false (the default), -0 is
+    /// less than +0. Only x86-64 reads it: the instructions of the other
+    /// targets order the zeros.
+    #[serde(skip)]
+    pub unordered_float_zeros: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -826,6 +846,10 @@ pub struct ModuleDecls {
     /// implications such as `aes -> neon` and `sm4 -> neon`).
     #[serde(skip)]
     pub aarch64: bool,
+    /// The backend sums bytes into 32-bit lanes in one instruction (AArch64
+    /// DotProd). Set from the target by the driver, off otherwise.
+    #[serde(skip)]
+    pub dot_product: bool,
     /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
     /// backend runs handler and cleanup code as separate funclets
     /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
@@ -976,7 +1000,9 @@ impl ModuleDecls {
 
     pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
         let funcs = &self.funcs;
-        self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId)
+        let found = self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId);
+        crate::body_cache::note_lookup(found.map(Symbol::Func));
+        found
     }
     /// Which of libc's `errno` accessors this module defines itself, one bit
     /// for each [`ERRNO_ACCESSORS`] entry. A module that defines one may keep
@@ -984,12 +1010,19 @@ impl ModuleDecls {
     /// about the module, not about a symbol a body names, and the function
     /// cache has it in every key.
     pub fn errno_accessors_defined(&self) -> u8 {
-        let defined = |name: &str| self.func_by_name(name).is_some_and(|id| self.func(id).linkage.is_definition());
+        // Not `func_by_name`: every cache key has the answer, so this must
+        // not count as a lookup of the body being compiled.
+        let funcs = &self.funcs;
+        let defined = |name: &str| {
+            self.func_names.get(name, |i| funcs[i].name.as_str()).is_some_and(|id| funcs[id as usize].linkage.is_definition())
+        };
         ERRNO_ACCESSORS.iter().enumerate().fold(0, |bits, (i, name)| bits | (defined(name) as u8) << i)
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         let datas = &self.datas;
-        self.data_names.get(name, |i| datas[i].name.as_str()).map(DataId)
+        let found = self.data_names.get(name, |i| datas[i].name.as_str()).map(DataId);
+        crate::body_cache::note_lookup(found.map(Symbol::Data));
+        found
     }
     /// Rebuilds the name-lookup maps from `funcs` and `datas` (e.g. after deserialization).
     pub fn rebuild_indices(&mut self) {
@@ -1260,6 +1293,32 @@ fn remap_body(
     }
 }
 
+/// Whether the calls of a symbol that two modules declare never unwind.
+/// `kept` is the declaration that stays; each one comes with whether calls
+/// unwind in its module ([`ModuleDecls::unwind`]).
+///
+/// A strong definition knows its body and settles it. Any other declaration
+/// only speaks for the calls of its own module: one crate may call an
+/// `extern "C-unwind"` function that another one declares `extern "C"`, and
+/// the landing pads of the first must stay. One declaration that may unwind
+/// is therefore enough. A weak definition is no better than an import here:
+/// the linker may pick another one that unwinds. A module where calls do not
+/// unwind leaves `nounwind` unset, which says nothing.
+fn merged_nounwind((kept, kept_unwinds): (&FuncDecl, bool), (other, other_unwinds): (&FuncDecl, bool)) -> bool {
+    if kept.linkage.is_strong_definition() {
+        return kept.nounwind;
+    }
+    let may_unwind = (kept_unwinds && !kept.nounwind) || (other_unwinds && !other.nounwind);
+    !may_unwind && (kept.nounwind || other.nounwind)
+}
+
+/// Like [`merged_nounwind`], for `noreturn`: a crate that only calls the
+/// symbol where it diverges may declare it `-> !`, and another one read what
+/// the call wrote. Left unset, it always means that calls may return.
+fn merged_noreturn(kept: &FuncDecl, other: &FuncDecl) -> bool {
+    kept.noreturn && (other.noreturn || kept.linkage.is_strong_definition())
+}
+
 /// Links several modules into one, as the static linker would, so the
 /// optimizer sees every body of a crate at once.
 ///
@@ -1286,6 +1345,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     // Conservative AND: only allow commuting NaN payloads when every input
     // module opts in, so a strict module cannot lose NaN operand ordering.
     out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);
+    // The same for the order of zeros in `fmin` and `fmax`.
+    out.decls.unordered_float_zeros = !mods.is_empty() && mods.iter().all(|m| m.decls.unordered_float_zeros);
     if mods.iter().any(|m| {
         m.decls.ptr_32 != out.decls.ptr_32
             || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)
@@ -1325,7 +1386,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         }
         // This module's file numbers in the result (`u32::MAX`: not seen yet).
         let mut file_map: Vec<u32> = vec![u32::MAX; debug.as_ref().map_or(0, |d| d.files.len())];
-        out.decls.unwind |= decls.unwind;
+        let (out_unwinds, unwinds) = (out.decls.unwind, decls.unwind);
+        out.decls.unwind |= unwinds;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
         out.decls.no_builtins |= decls.no_builtins;
@@ -1369,8 +1431,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         } else if defined {
                             let ed = &mut out.decls.funcs[e.index()];
                             let mut replacement = d;
-                            replacement.noreturn |= ed.noreturn;
-                            replacement.nounwind |= ed.nounwind;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
@@ -1406,12 +1468,12 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     } else if !d.linkage.is_definition() {
                         // A regular import makes an unresolved reference strong.
                         let ed = &mut out.decls.funcs[e.index()];
+                        ed.noreturn = merged_noreturn(ed, &d);
+                        ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
                         if d.linkage.supersedes(el) {
                             ed.linkage = d.linkage;
                             ed.sig = d.sig;
                         }
-                        ed.noreturn |= d.noreturn;
-                        ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
                         ed.align = ed.align.max(d.align);
@@ -1434,8 +1496,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         let ed = &mut out.decls.funcs[e.index()];
                         if !el.is_definition() {
                             let mut replacement = d;
-                            replacement.noreturn |= ed.noreturn;
-                            replacement.nounwind |= ed.nounwind;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
@@ -1446,6 +1508,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             // definition), so only the symbol's linkage changes.
                             // The signature, target features and other attributes
                             // describe the kept body, and the inliner gates on them.
+                            ed.noreturn = merged_noreturn(ed, &d);
+                            ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
                             ed.linkage = d.linkage;
                         } else {
                             if defined && out.decls.debug.is_some() {
@@ -1467,8 +1531,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         if defined && !edef {
                             let ed = &mut out.decls.funcs[e.index()];
                             let mut replacement = d;
-                            replacement.noreturn |= ed.noreturn;
-                            replacement.nounwind |= ed.nounwind;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
@@ -1477,8 +1541,13 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             }
                             *ed = replacement;
                             keep[i] = true;
-                        } else if defined && el == d.linkage {
-                            home[e.index()] = HOME_SHARED;
+                        } else {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            ed.noreturn = merged_noreturn(ed, &d);
+                            ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
+                            if defined && el == d.linkage {
+                                home[e.index()] = HOME_SHARED;
+                            }
                         }
                         e
                     }

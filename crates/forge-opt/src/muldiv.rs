@@ -101,7 +101,24 @@ struct Candidate {
     div: u64,
 }
 
-fn match_iadd(f: &Function, uses: &[u32], inst: Inst, [x, y]: [Value; 2]) -> Option<(Value, u64, u64)> {
+#[derive(Clone, Copy)]
+struct ShapeMatch {
+    num: Value,
+    mul: u64,
+    div: u64,
+    q: Value,
+    rem: Value,
+    a_val: Value,
+    b: Value,
+    q2_val: Value,
+    rem_uses_q: bool,
+}
+
+fn match_iadd_shape(f: &Function, inst: Inst, [x, y]: [Value; 2]) -> Option<ShapeMatch> {
+    let res = f.first_result(inst);
+    if f.resolve(res) != res {
+        return None;
+    }
     let x = f.resolve(x);
     let y = f.resolve(y);
     for (a_val, q2_val) in [(x, y), (y, x)] {
@@ -122,21 +139,23 @@ fn match_iadd(f: &Function, uses: &[u32], inst: Inst, [x, y]: [Value; 2]) -> Opt
             continue;
         }
         let Some(rem_uses_q) = rem_of(f, rem, num, q, c) else { continue };
-        // Only the final result may be shared with the rest of the function;
-        // every intermediate must be consumed solely by this pattern so the
-        // old chain becomes dead and the rewrite is not a code-size wash.
-        let count = |v: Value| uses.get(f.resolve(v).index()).copied().unwrap_or(0);
-        let expected_q = 1 + u32::from(rem_uses_q);
-        if count(q) != expected_q || count(rem) != 1 || count(a_val) != 1 || count(b) != 1 || count(q2_val) != 1 {
-            continue;
-        }
-        let res = f.first_result(inst);
-        if f.resolve(res) != res || count(res) == 0 {
-            continue;
-        }
-        return Some((num, m_a, c));
+        return Some(ShapeMatch { num, mul: m_a, div: c, q, rem, a_val, b, q2_val, rem_uses_q });
     }
     None
+}
+
+fn check_uses(f: &Function, uses: &[u32], inst: Inst, m: ShapeMatch) -> bool {
+    // Only the final result may be shared with the rest of the function;
+    // every intermediate must be consumed solely by this pattern so the
+    // old chain becomes dead and the rewrite is not a code-size wash.
+    let count = |v: Value| uses.get(f.resolve(v).index()).copied().unwrap_or(0);
+    let expected_q = 1 + u32::from(m.rem_uses_q);
+    count(m.q) == expected_q
+        && count(m.rem) == 1
+        && count(m.a_val) == 1
+        && count(m.b) == 1
+        && count(m.q2_val) == 1
+        && count(f.first_result(inst)) != 0
 }
 
 /// Reduce a matched constant `mul_div64`. Returns false if the reduced
@@ -206,7 +225,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.opt_size.level() != 0 || cx.decls.ptr_32 || !(cx.decls.x86_64 || cx.decls.aarch64) {
         return false;
     }
-    let uses = use_counts(f);
+    let mut uses: Option<Vec<u32>> = None;
     let mut candidates = Vec::new();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
@@ -214,8 +233,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             if f.value_type(f.first_result(i)) != Type::I64 {
                 continue;
             }
-            if let Some((num, mul, div)) = match_iadd(f, &uses, i, args) {
-                candidates.push(Candidate { block: b, result: i, num, mul, div });
+            let Some(m) = match_iadd_shape(f, i, args) else { continue };
+            let uses = uses.get_or_insert_with(|| use_counts(f));
+            if check_uses(f, uses, i, m) {
+                candidates.push(Candidate { block: b, result: i, num: m.num, mul: m.mul, div: m.div });
             }
         }
     }
@@ -490,6 +511,50 @@ block0(x: i64):
             check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}: {e}\n{m}"));
         }
         let t = text(&m, "ttf");
+        assert!(t.contains("62500") || t.contains("412317"), "{t}");
+    }
+
+    #[test]
+    fn prefilter_skips_no_udiv_and_plain_udiv_and_keeps_o1_transform() {
+        let no_udiv = r#"
+func @add_only(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = iadd a, b
+  return r
+}
+"#;
+        let mut m0 = parse(no_udiv);
+        m0.decls.x86_64 = true;
+        let before0 = text(&m0, "add_only");
+        assert!(!apply(&mut m0));
+        assert_eq!(text(&m0, "add_only"), before0);
+
+        let plain_udiv = r#"
+func @plain_div(i64) -> i64 export {
+block0(x: i64):
+  c = iconst.i64 1000
+  q = udiv x, c
+  r = iadd q, x
+  return r
+}
+"#;
+        let mut m1 = parse(plain_udiv);
+        m1.decls.x86_64 = true;
+        let before1 = text(&m1, "plain_div");
+        assert!(!apply(&mut m1));
+        assert_eq!(text(&m1, "plain_div"), before1);
+
+        // Full O1 pipeline still runs muldiv on matching functions.
+        let mut m2 = parse(TTF);
+        crate::optimize_module_hooked_for_target(
+            &mut m2,
+            crate::OptLevel::O1,
+            None,
+            "x86_64-unknown-linux-gnu",
+            crate::InlinePolicy::Default,
+        );
+        verify_module(&m2).unwrap();
+        let t = text(&m2, "ttf");
         assert!(t.contains("62500") || t.contains("412317"), "{t}");
     }
 }

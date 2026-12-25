@@ -1,9 +1,11 @@
 // AVX-VNNI, AVX-VNNI-INT8, AVX-VNNI-INT16 and AVX512-VNNI dot products
 // (`_mm*_dp*_epi32`) against a scalar model of the SDM pseudo-code. Forge
-// emulates the instructions, so `--emulated` runs them whatever the CPU has
-// (its default build still needs AVX-512F for the `zmm` registers of the
-// 512-bit forms, its `FORGE_NO_V512=1` build nothing); otherwise each group
-// only runs when the CPU has the feature.
+// lowers 128-/256-bit `dpbusd` natively with VEX `vpdpbusd` when `avxvnni` is
+// enabled, so that form only runs when `avxvnni` is detected; the remaining
+// forms are emulated, so `--emulated` runs them whatever the CPU has (its
+// default build still needs AVX-512F for the `zmm` registers of the 512-bit
+// forms, its `FORGE_NO_V512=1` build nothing); otherwise each group only runs
+// when the CPU has the feature.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box};
@@ -104,15 +106,16 @@ mod x86 {
 
     pub fn run() {
         let emulated = std::env::args().any(|a| a == "--emulated");
+        let has_avxvnni = is_x86_feature_detected!("avxvnni");
         let groups = [
-            emulated || is_x86_feature_detected!("avxvnni"),
+            emulated || has_avxvnni,
             emulated || is_x86_feature_detected!("avxvnniint8"),
             emulated || is_x86_feature_detected!("avxvnniint16"),
             emulated || (is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512f")),
         ];
         let mut checked = 0;
         for (&(name, group, elem, sa, sb, sat), (op128, op256)) in FORMS.iter().zip(ops()) {
-            if !groups[group] {
+            if !groups[group] || (group == 0 && name == "dpbusd" && !has_avxvnni) {
                 continue;
             }
             for seed in 1..40u64 {

@@ -306,6 +306,8 @@ struct Profile<'a> {
     lto: Option<&'a str>,
     rustflags: Option<Vec<String>>,
     release: bool,
+    /// Is `opt-level` more than 0? `None` when the profile does not set it.
+    optimized: Option<bool>,
     /// Packages given an explicit non-zero `opt-level` in `[profile.<name>.package.<pkg>]`
     /// (typically host proc-macro/build-script dependencies like `syn` or `proc-macro2`
     /// that LLVM links and therefore must keep their native code).
@@ -345,25 +347,34 @@ fn is_deferred_target(t: &str) -> bool {
             && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
 }
 
-fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
+fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, name: &'a str) -> Profile<'a> {
     let profiles = manifest.and_then(|doc| doc.get("profile"));
     let mut settings = Profile::default();
-    let mut release = None;
+    let mut next = Some(name);
+    let mut seen_profiles = HashSet::new();
     let mut seen_star = false;
     let mut seen_pkgs: HashSet<&str> = HashSet::new();
-    for _ in 0..8 {
-        release = release.or(match name {
-            "release" | "bench" => Some(true),
-            "dev" | "test" => Some(false),
+    while let Some(name) = next {
+        let profile = profiles.and_then(|p| p.get(name));
+        // Cargo supplies these parents even without a [profile.bench] or
+        // [profile.test] table. An explicit inherits takes precedence.
+        next = profile.and_then(|p| p.get("inherits")).and_then(|v| v.as_str()).or(match name {
+            "bench" => Some("release"),
+            "test" => Some("dev"),
             _ => None,
         });
-        let Some(profile) = profiles.and_then(|p| p.get(name)) else { break };
+        if next.is_some() && !seen_profiles.insert(name) {
+            break; // Let Cargo diagnose the cycle.
+        }
+        settings.release = name == "release";
+        let Some(profile) = profile else { continue };
         settings.panic = settings.panic.or_else(|| profile.get("panic").and_then(|v| v.as_str()));
         settings.lto = settings.lto.or_else(|| {
             let lto = profile.get("lto")?;
             lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
         });
         settings.rustflags = settings.rustflags.or_else(|| profile.get("rustflags").and_then(toml_rustflags));
+        settings.optimized = settings.optimized.or_else(|| profile.get("opt-level").map(|_| profile_opt_level_nonzero(profile)));
         if let Some(pkgs) = profile.get("package").and_then(|p| p.as_table()) {
             for (spec, item) in pkgs.iter() {
                 if item.get("opt-level").is_none() {
@@ -383,12 +394,9 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
                 }
             }
         }
-        let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
-        name = parent;
     }
     settings.eager_crates.sort();
     settings.eager_crates.dedup();
-    settings.release = release.unwrap_or(false);
     settings
 }
 
@@ -848,6 +856,47 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
         }
     }
     nearest?.canonicalize().ok()
+}
+
+/// The root of the workspace Cargo builds the package at or above `dir` in,
+/// canonical. [`workspace_root`] knows neither `exclude` nor
+/// `package.workspace`: use this where a root that is too high up would do
+/// harm. `Err` when Cargo finds none, or an inconsistent one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn cargo_workspace_root(dir: &Path) -> Result<PathBuf, String> {
+    // Asked for an installed toolchain, rustup before 1.28 also downloads the
+    // components and targets that the project's file lists, and fails when it
+    // cannot. This question does not need them.
+    let installed = || {
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_some_and(|name| !name.is_empty()) {
+            return None;
+        }
+        let (_, name) = project_toolchain(dir)?;
+        toolchain_dirs(&rustup_home(), &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Project))
+    };
+    // Tools that the user names are used as given, or not at all: a broken one
+    // is not replaced. rustup's own proxies ask rustup, like no name at all.
+    let cargo = std::env::var_os("FORGE_CARGO").map(PathBuf::from);
+    let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from);
+    let rustc = rustc.or_else(|| Some(cargo.as_ref()?.with_file_name("rustc")));
+    let named = cargo.iter().chain(&rustc).any(|tool| !resolve_tool(tool.as_os_str()).is_some_and(|tool| is_rustup_proxy(&tool)));
+    let tc = find_toolchain_in(None, dir).or_else(|e| {
+        if named {
+            return Err(e);
+        }
+        installed().ok_or_else(|| format!("{e}; a toolchain that the project names must be installed first"))
+    })?;
+    let mut query = Command::new(&tc.cargo);
+    query.current_dir(dir).args(["locate-project", "--workspace", "--message-format", "plain"]);
+    let out = crate::child::output(&mut query).map_err(|e| format!("cargo locate-project: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let manifest = String::from_utf8(out.stdout).map_err(|e| format!("cargo locate-project: {e}"))?;
+    Path::new(manifest.trim_end_matches('\n'))
+        .parent()
+        .and_then(|root| root.canonicalize().ok())
+        .ok_or_else(|| format!("cargo locate-project: unexpected answer {manifest:?}"))
 }
 
 #[cfg(not(test))]
@@ -1740,7 +1789,7 @@ fn tool_file_identity(path: &Path, h: &mut Hasher) -> Option<()> {
 
 /// Atomically writes a small cache file under `$FORGE_HOME/cache` so parallel
 /// builds across worktrees never observe a half-written cache entry.
-fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     store::with_private_parent(path, || {
         let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3875,6 +3924,9 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     if let Some(mac) = reason.strip_prefix(crate::wrapper::HOST_LIB_REASON) {
         return format!("forge: warning: `{krate}` (a host library of the proc-macro {mac}) is compiled with LLVM");
     }
+    if let Some(what) = restored_crash(krate, reason) {
+        return format!("forge: warning: {what}: using LLVM for that crate in this build only, and continuing");
+    }
     let what = backend_failure(krate, reason);
     if earlier {
         format!("forge: warning: {what} in an earlier build: `{krate}` is compiled with LLVM")
@@ -3910,9 +3962,76 @@ fn lto_off_warning(profile: &str, lto: Option<&str>, user_set_lto: bool) -> Opti
         format!(
             "forge: warning: profile `{profile}` sets lto = \"off\": rustc then skips Forge's per-crate merge of codegen units and whole-program mode, \
              which makes binaries larger; use `lto = false` to keep the per-crate merge, or remove the key for whole-program mode too \
-             (set FORGE_LTO=0 to keep \"off\" and silence this)"
+             (set FORGE_LTO=local for per-crate merge without whole-program mode, FORGE_LTO=1/auto for whole-program mode, or FORGE_LTO=0 to keep \"off\" and silence this)"
         )
     })
+}
+
+/// Front-end decision for `FORGE_LTO` and Cargo's profile LTO setting when
+/// invoking Cargo under the Forge backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LtoPlan {
+    /// `Some(Some(v))` sets `FORGE_LTO=v`, `Some(None)` removes `FORGE_LTO`
+    /// from Cargo's environment, and `None` leaves the inherited value as-is.
+    forge_lto: Option<Option<&'static str>>,
+    /// Whether to set the profile's `lto = false` so Cargo omits
+    /// `-C lto` / `-C lto=off` (keeping Forge's per-crate CGU merge).
+    force_cargo_lto_false: bool,
+    /// Whether to warn that the profile sets `lto = "off"`.
+    warn_lto_off: bool,
+}
+
+fn plan_forge_lto(
+    profile_release: bool,
+    generates_code: bool,
+    profile_lto: Option<&str>,
+    user_forge_lto: Option<&str>,
+) -> LtoPlan {
+    let user_set_lto = user_forge_lto.is_some();
+    let is_local = user_forge_lto == Some("local");
+    let user_enables_lto = user_forge_lto.is_some_and(|v| !v.is_empty() && v != "0");
+    let warn_lto_off = profile_release && generates_code && profile_lto == Some("off") && !user_set_lto;
+    let forge_lto = if is_local {
+        // `FORGE_LTO=local` asks for Forge's per-crate CGU merge without
+        // whole-program LTO. Removing `FORGE_LTO` ensures both deployed and
+        // new plugins keep whole-program LTO off and share store keys with
+        // profiles that set `lto = false`.
+        Some(None)
+    } else if user_set_lto {
+        None
+    } else {
+        match profile_lto {
+            Some("false" | "off") => None,
+            Some(_) => Some(Some("1")),
+            None if profile_release => Some(Some("auto")),
+            None => None,
+        }
+    };
+    let force_cargo_lto_false = profile_lto != Some("off") || is_local || user_enables_lto;
+    LtoPlan { forge_lto, force_cargo_lto_false, warn_lto_off }
+}
+
+impl LtoPlan {
+    fn apply_cargo_lto(self, cmd: &mut Command, args: &mut Vec<String>, parsed: &CargoArgs, var: &str) {
+        // Cargo also reads CARGO_PROFILE_RELEASE_LTO_LTO as a child of
+        // profile.release.lto. Both '-' and '_' become separators. Keep
+        // such names in one quoted TOML key, after validating the name.
+        let profile = &parsed.profile;
+        if profile.contains(['-', '_']) && profile_dir_name(profile).is_some() {
+            let value = if self.force_cargo_lto_false {
+                "false"
+            } else if effective_env(cmd, var).as_deref() == Some(OsStr::new("off")) {
+                "'off'"
+            } else {
+                return;
+            };
+            cmd.env_remove(var);
+            // `run` can take program arguments even without a `--`.
+            args.insert(parsed.subcommand_at + 1, format!("--config=profile.'{profile}'.lto={value}"));
+        } else if self.force_cargo_lto_false {
+            cmd.env(var, "false");
+        }
+    }
 }
 
 fn exdev_note(text: &str) -> Option<String> {
@@ -3925,30 +4044,51 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
+fn show_build_summary(parsed: &CargoArgs) -> bool {
+    !parsed.quiet && !matches!(parsed.subcommand.as_deref(), Some("run" | "r"))
+}
+
 /// Once per build: the scheduler held compilations back for memory (its
 /// `memwait` lines), why, and how to turn that off. Silent parallelism
 /// drops read as a slow machine. Sizes are in GiB, the unit of
 /// `FORGE_MAX_MEMORY` (`8G` is 8 GiB).
-fn memory_note(text: &str) -> Option<String> {
+fn memory_notes(text: &str) -> Vec<String> {
     use crate::size::human;
     let (mut units, mut ms, mut low, mut budget) = (0u64, 0u64, None::<u64>, None::<u64>);
+    let mut heavy = BTreeMap::<u64, (u64, u64)>::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
-        let (Some(kind), Some(_), Some(bytes), Some(wait), Some(why), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        if fields.next() != Some(scheduler::MEMORY_WAIT) {
+            continue;
+        }
+        let (Some(_), Some(value), Some(wait), Some(why), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        let (true, Ok(bytes), Ok(wait)) = (kind == scheduler::MEMORY_WAIT, bytes.parse::<u64>(), wait.parse::<u64>()) else { continue };
-        units += 1;
-        ms += wait;
+        let (Ok(value), Ok(wait)) = (value.parse::<u64>(), wait.parse::<u64>()) else {
+            continue;
+        };
         match why {
-            "low" => low = Some(low.map_or(bytes, |b| b.min(bytes))),
-            _ => budget = Some(bytes),
+            "low" => low = Some(low.map_or(value, |b| b.min(value))),
+            "budget" => budget = Some(value),
+            "heavy" if value > 0 => {
+                let (count, total) = heavy.entry(value).or_default();
+                *count += 1;
+                *total = total.saturating_add(wait);
+                continue;
+            }
+            _ => continue,
         }
+        units += 1;
+        ms = ms.saturating_add(wait);
     }
     let secs = ms as f64 / 1000.0;
-    match (low, budget) {
+    let pressure = match (low, budget) {
         (Some(available), Some(budget)) => Some(format!(
             "forge: note: memory ran low ({} available) and the scheduler's memory budget ({}) was full, so fewer rustc ran at once: {units} waited {secs:.1} s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off",
             human(available),
@@ -3963,7 +4103,15 @@ fn memory_note(text: &str) -> Option<String> {
             human(budget)
         )),
         (None, None) => None,
+    };
+    let mut notes: Vec<_> = pressure.into_iter().collect();
+    for (limit, (count, total)) in heavy {
+        let secs = total as f64 / 1000.0;
+        notes.push(format!(
+            "forge: note: {count} rustc waited {secs:.1} s in all because the scheduler limited heavy crates to {limit} at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
+        ));
     }
+    notes
 }
 
 fn s3_note(text: &str) -> Option<String> {
@@ -3992,6 +4140,13 @@ fn s3_note(text: &str) -> Option<String> {
             "forge: warning: remote S3 cache error ({reason}); fell back to local compilation"
         ))
     }
+}
+
+/// rustc crashed on `krate` with a session the store restored: said without
+/// naming the backend, which that does not incriminate.
+fn restored_crash(krate: &str, reason: &str) -> Option<String> {
+    let how = reason.strip_prefix(crate::wrapper::RESTORED_REASON)?;
+    Some(format!("rustc crashed on `{krate}` with an incremental session restored from the store (it {how})"))
 }
 
 /// What the Forge backend did on `krate`: it panicked, or does not support
@@ -4032,8 +4187,9 @@ fn refused_error(why: &str) -> String {
     format!("forge: error: {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)")
 }
 
-/// Ends a `--no-llvm-fallback` build that would give target code to LLVM,
-/// before cargo runs and before anything in the target directory changes.
+/// Ends a build that cannot be what its options ask for (one with
+/// `--no-llvm-fallback` that would give target code to LLVM, say), before
+/// cargo runs and before anything in the target directory changes.
 fn refuse(errors: Vec<String>, link_tools: LinkTools, rustc_version: String) -> CargoRun {
     // Even with --quiet.
     for error in &errors {
@@ -4082,6 +4238,7 @@ fn summarize(text: &str) -> Option<String> {
     let (mut cloned, mut hardlinked, mut copied) = (false, false, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
     let (mut s3_hits, mut s3_puts) = (0u64, 0u64);
+    let mut backend_reused = std::collections::BTreeSet::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
@@ -4106,6 +4263,9 @@ fn summarize(text: &str) -> Option<String> {
             "cc-miss" => native_misses += 1,
             "s3-hit" => s3_hits += 1,
             "s3-put" => s3_puts += 1,
+            crate::wrapper::BACKEND_REUSE_EVENT => {
+                backend_reused.insert(line.split('\t').nth(1).unwrap_or_default());
+            }
             _ => {}
         }
     }
@@ -4123,6 +4283,11 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
     }
     s += &format!(", {misses} compiled ({stored} added to the store)");
+    // Compiled units, not store hits: rustc ran, the optimizer did not.
+    if !backend_reused.is_empty() {
+        let n = backend_reused.len();
+        s += &format!("; backend: {n} compiled unit{} reused optimized code", if n == 1 { "" } else { "s" });
+    }
     if s3_hits + s3_puts > 0 {
         s += &format!("; remote S3: {s3_hits} hit{}, {s3_puts} uploaded", if s3_hits == 1 { "" } else { "s" });
     }
@@ -4402,11 +4567,13 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     trace.enter(FrontSpan::ArgsAndAlias);
     let (mut parsed, is_plain_alias, expanded_external) = match expand_alias_outcome(args) {
         AliasExpansion::Build(p) => (*p, true, None),
-        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded), false, Some(expanded)),
+        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded.args), false, Some(expanded)),
         AliasExpansion::Plain => (parse_cargo_args(args), true, None),
         AliasExpansion::None => (parse_cargo_args(args), false, None),
     };
-    let effective_args = expanded_external.as_deref().unwrap_or(args);
+    let (effective_args, alias_starts) = expanded_external
+        .as_ref()
+        .map_or((args, &[][..]), |e| (&e.args[..], &e.alias_starts[..]));
     if parsed.toolchain.is_none() {
         parsed.toolchain = plugin_explicit_toolchain();
     }
@@ -4445,13 +4612,19 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         };
         if !builtin
             && !is_plain_alias
-            && let Some(ext) = direct_external_subcommand(effective_args)
+            && let Some(ext) = direct_external_subcommand(effective_args, alias_starts)
             && let Ok(forge_exe) = std::env::current_exe()
         {
             let tc_bin = resolve_tc_bin(ext.toolchain.or(parsed.toolchain.as_deref()));
             if let Some(plugin) = find_external_subcommand(ext.subcommand, &cargo_bin, tc_bin.as_deref()) {
+                if let Err(code) = check_cargo_globals(&cargo_bin, &ext) {
+                    return code;
+                }
                 let mut cmd = Command::new(plugin);
                 cmd.args(ext.args).env("CARGO", forge_exe).env(ENV_FROM_PLUGIN, "1");
+                if let Some(dir) = ext.directory {
+                    cmd.current_dir(dir);
+                }
                 if !from_plugin() {
                     for &(var, snapshot, _) in PLUGIN_TOOL_VARS {
                         match std::env::var_os(var) {
@@ -4502,7 +4675,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             eprintln!(
                 "{}",
                 refused_error(&format!(
-                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move global cargo flags after `{sub}`)"
+                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move the flags before `{sub}` after it)"
                 ))
             );
             return 101;
@@ -4546,16 +4719,27 @@ struct DirectExternal<'a> {
     no_llvm_fallback: bool,
     host_macros: Option<bool>,
     explain_misses: bool,
+    /// Cargo parses the command line and each alias separately.
+    globals: Vec<&'a str>,
+    alias_globals: Vec<Vec<&'a str>>,
+    /// Only a command-line `-C` changes the directory before alias expansion.
+    directory: Option<&'a str>,
 }
 
-/// Parses `[+toolchain] [-q|--quiet|--no-llvm-fallback|--host-macros|--no-host-macros|--explain-misses]... <subcmd> [args...]`
-/// when `<subcmd>` is a candidate third-party Cargo subcommand that can be
-/// launched directly with `CARGO=<forge>` without altering any argument after
-/// `<subcmd>`.
+/// Parses `[+toolchain] [global options]... <subcmd> [args...]` when `<subcmd>`
+/// is a candidate third-party Cargo subcommand that can be launched directly
+/// with `CARGO=<forge>` without altering any argument after `<subcmd>`.
 ///
-/// Returns `None` when global Cargo options such as `-C`, `--config`, or `-Z`
-/// precede `<subcmd>`, so those continue through `cargo`.
-fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
+/// Cargo reads its global options (`--offline`, `--config`, `-Z`, ...) itself
+/// and does not pass them on to the subcommand; only `-C` has an effect on it.
+/// Keep each parse separate for [`check_cargo_globals`].
+///
+/// Returns `None` for an option that is neither Forge's nor one of those, so
+/// that Cargo reports it (or answers it, such as `--list`).
+fn direct_external_subcommand<'a>(
+    args: &'a [String],
+    mut alias_starts: &[usize],
+) -> Option<DirectExternal<'a>> {
     let mut i = 0;
     let toolchain = if let Some(tc) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         i = 1;
@@ -4566,9 +4750,47 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     let mut no_llvm_fallback = false;
     let mut host_macros = None;
     let mut explain_misses = false;
+    let mut typed = Vec::new();
+    let mut alias_globals = Vec::with_capacity(alias_starts.len());
+    let mut directory = None;
     while let Some(arg) = args.get(i).map(String::as_str) {
+        // An alias with no options has the same start as the next one.
+        while alias_starts.first() == Some(&i) {
+            alias_globals.push(Vec::new());
+            alias_starts = &alias_starts[1..];
+        }
+        let command_line = alias_globals.is_empty();
+        let globals = alias_globals.last_mut().unwrap_or(&mut typed);
         match arg {
-            "-q" | "--quiet" => i += 1,
+            "--quiet" | "--verbose" | "--offline" | "--locked" | "--frozen" => {
+                globals.push(arg);
+                i += 1;
+            }
+            // `-q`, `-v`, `-vv`, `-qv`
+            a if a.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|c| matches!(c, 'q' | 'v'))) => {
+                globals.push(arg);
+                i += 1;
+            }
+            // Cargo prints the unstable flags and exits before dispatching a subcommand.
+            "-Zhelp" | "-Z=help" => return None,
+            "--color" | "--config" | "-C" | "-Z" => {
+                let value = args.get(i + 1)?;
+                if arg == "-Z" && value == "help" {
+                    return None;
+                }
+                if arg == "-C" && command_line {
+                    directory = Some(value.as_str());
+                }
+                globals.extend([arg, value.as_str()]);
+                i += 2;
+            }
+            a if ["--color=", "--config=", "-C", "-Z"].iter().any(|flag| a.starts_with(flag)) => {
+                if command_line && let Some(dir) = a.strip_prefix("-C") {
+                    directory = Some(dir.strip_prefix('=').unwrap_or(dir));
+                }
+                globals.push(arg);
+                i += 1;
+            }
             "--no-llvm-fallback" => {
                 no_llvm_fallback = true;
                 i += 1;
@@ -4597,11 +4819,73 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
                     no_llvm_fallback,
                     host_macros,
                     explain_misses,
+                    globals: typed,
+                    alias_globals,
+                    directory,
                 });
             }
         }
     }
     None
+}
+
+/// Ask Cargo to check each set of global options before starting a plugin.
+/// `version` applies the options without needing a project. `--help` only
+/// checks their syntax, as Cargo does for intermediate alias expansions.
+fn check_cargo_globals(cargo_bin: &Path, ext: &DirectExternal) -> Result<(), i32> {
+    let check = |globals: &[&str], dir: Option<&str>, action: &str, verbosity: Option<&str>| {
+        let mut cmd = Command::new(cargo_bin);
+        if let Some(tc) = ext.toolchain {
+            cmd.arg(format!("+{tc}"));
+        }
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        cmd.args(globals)
+            .arg(action)
+            .args(verbosity)
+            .stdout(Stdio::null());
+        clear_plugin_env(&mut cmd);
+        match finish(crate::child::status(&mut cmd)) {
+            0 => Ok(()),
+            code => Err(code),
+        }
+    };
+
+    // A single quiet or verbose flag on its own needs no Cargo process.
+    let trivial = |flags: &[&str]| matches!(flags, [] | ["-q" | "--quiet" | "-v" | "--verbose"]);
+    if !trivial(&ext.globals) {
+        check(&ext.globals, None, "version", None)?;
+    }
+    let Some((last, intermediate)) = ext.alias_globals.split_last() else {
+        return Ok(());
+    };
+    for flags in intermediate {
+        if !trivial(flags) {
+            check(flags, ext.directory, "--help", None)?;
+        }
+    }
+
+    // Cargo parses an alias's -C (including duplicate checks) but never
+    // changes directory a second time.
+    let mut flags = Cow::Borrowed(last);
+    if let Some(i) = flags.iter().position(|a| a.starts_with("-C")) {
+        check(&flags, ext.directory, "--help", None)?;
+        let len = if flags[i] == "-C" { 2 } else { 1 };
+        flags.to_mut().drain(i..i + len);
+    }
+    // Cargo combines verbosity from the command line and final alias only.
+    // Put the typed flag after `version` so Cargo accepts -q on both sides
+    // but still diagnoses a conflict between -q and -v in either order.
+    let verbosity = ext
+        .globals
+        .iter()
+        .copied()
+        .find(|a| matches!(*a, "-q" | "--quiet" | "--verbose") || a.starts_with("-v"));
+    if !trivial(&flags) || (!flags.is_empty() && verbosity.is_some()) {
+        check(&flags, ext.directory, "version", verbosity)?;
+    }
+    Ok(())
 }
 
 /// Locates `cargo-<subcommand>` using Cargo's external subcommand search order:
@@ -4728,6 +5012,13 @@ fn scan_raw_head(args: &[String]) -> Option<RawHead> {
 }
 
 #[derive(Debug)]
+struct ExternalAlias {
+    args: Vec<String>,
+    /// Positions where each alias replaced its name in `args`.
+    alias_starts: Vec<usize>,
+}
+
+#[derive(Debug)]
 enum AliasExpansion {
     /// The subcommand is not a Cargo alias (or is a built-in command).
     None,
@@ -4736,7 +5027,7 @@ enum AliasExpansion {
     /// The subcommand is a Cargo alias expanding to a third-party external
     /// subcommand (not a built-in, cycle, or empty alias), carrying the
     /// expanded command line for direct plugin dispatch with `CARGO=<forge>`.
-    External(Vec<String>),
+    External(ExternalAlias),
     /// The subcommand is a Cargo alias that stays on plain Cargo (plain built-in,
     /// cycle, or empty). External plugin dispatch must not shadow it.
     Plain,
@@ -4744,7 +5035,7 @@ enum AliasExpansion {
 
 fn expand_alias_outcome_with(
     args: &[String],
-    mut lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>,
+    mut lookup: impl FnMut(&str) -> Option<Vec<String>>,
 ) -> AliasExpansion {
     let Some(mut head) = scan_raw_head(args) else {
         return AliasExpansion::None;
@@ -4755,17 +5046,21 @@ fn expand_alias_outcome_with(
     }
     let mut expanded = args.to_vec();
     let mut seen = HashSet::new();
-    let mut matched_any = false;
+    let mut alias_starts = Vec::new();
     // Aliases may name aliases; stop immediately on cycles and cap depth defensively.
     for _ in 0..16 {
         let name = expanded[head.subcommand_at].clone();
         if !seen.insert(name.clone()) {
-            return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
+            return AliasExpansion::Plain;
         }
-        let Some(words) = lookup(&head, &name) else {
-            return if matched_any { AliasExpansion::External(expanded) } else { AliasExpansion::None };
+        let Some(words) = lookup(&name) else {
+            return if alias_starts.is_empty() {
+                AliasExpansion::None
+            } else {
+                AliasExpansion::External(ExternalAlias { args: expanded, alias_starts })
+            };
         };
-        matched_any = true;
+        alias_starts.push(head.subcommand_at);
         if words.is_empty() {
             return AliasExpansion::Plain;
         }
@@ -4782,11 +5077,14 @@ fn expand_alias_outcome_with(
             return AliasExpansion::Plain;
         }
     }
-    if matched_any { AliasExpansion::Plain } else { AliasExpansion::None }
+    AliasExpansion::Plain
 }
 
 #[cfg(test)]
-fn expand_alias_with(args: &[String], lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
+fn expand_alias_with(
+    args: &[String],
+    lookup: impl FnMut(&str) -> Option<Vec<String>>,
+) -> Option<CargoArgs> {
     match expand_alias_outcome_with(args, lookup) {
         AliasExpansion::Build(parsed) => Some(*parsed),
         AliasExpansion::None | AliasExpansion::External(_) | AliasExpansion::Plain => None,
@@ -4811,21 +5109,18 @@ fn expand_alias_outcome(args: &[String]) -> AliasExpansion {
     if initial.config_args.overrides.is_empty() && !in_env && !cargo_config_mentions_from(&dir, &["alias", "include"]) {
         return AliasExpansion::None;
     }
-    let mut cached_dir = initial.config_args.directory.clone();
-    let Ok(mut tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
+    // Cargo loads the alias table before expansion. Options introduced by
+    // an alias (in particular -C) cannot change where the next one is found.
+    let Ok(tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
         return AliasExpansion::None;
     };
-    let Ok(mut place) = ConfigPlace::from_config(&initial.config_args) else {
+    let Ok(place) = ConfigPlace::from_config(&initial.config_args) else {
         return AliasExpansion::None;
     };
-    expand_alias_outcome_with(args, |head, name| {
-        if head.config_args.directory != cached_dir {
-            cached_dir = head.config_args.directory.clone();
-            let dir = invocation_dir_from(cached_dir.as_deref());
-            tc = find_toolchain_in(head.toolchain.as_deref(), &dir).ok()?;
-            place = ConfigPlace::from_config(&head.config_args).ok()?;
-        }
-        match query_config(&tc, &head.config_args, &place, &format!("alias.{name}")).ok()?? {
+    expand_alias_outcome_with(args, |name| {
+        let value =
+            query_config(&tc, &initial.config_args, &place, &format!("alias.{name}")).ok()??;
+        match value {
             Json::Str(s) => Some(s.split_whitespace().map(str::to_string).collect()),
             Json::Arr(items) => items
                 .into_iter()
@@ -4863,8 +5158,9 @@ fn rustc_version_at_least(version: &str, min_major: u32, min_minor: u32) -> bool
 }
 
 /// Value of `__FORGE_NO_LLD` forwarded to the wrapper on native Linux GNU hosts.
-/// Returns `None` on non-Linux-GNU hosts so `FORGE_NO_LLD=1` never alters Cargo's
-/// `compilation_config` digest where it has no effect.
+/// Returns `None` on other hosts so `FORGE_NO_LLD=1` never alters Cargo's
+/// `compilation_config` digest where it has no effect. On Windows MSVC, where it
+/// has one, it is forwarded as `__FORGE_LINKER=system` (see `resolve_build_linker_with`).
 fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option<&'static str> {
     if !no_lld || !host.ends_with("-unknown-linux-gnu") {
         return None;
@@ -4879,12 +5175,147 @@ fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option
     }
 }
 
+/// Meta-flag enabling Forge's opt-in preview speedups at once (`1`, `true`, `yes`, `on`):
+/// - `FORGE_FAST_NOOP=1` (direct no-op build seal)
+/// - `FORGE_CGU_CACHE=1` (per-CGU function opt/codegen cache at O1+)
+/// - `FORGE_LINKER=auto` (fast linker selection with automatic fallback; below `[build] linker`)
+///
+/// Any explicitly set individual flag (or `[build] linker` in config.toml) always wins over
+/// `FORGE_TURBO`. Excluded from `wrapper::tracks_env` and stripped from Cargo's child
+/// environment so flipping it never splits unrelated store keys.
+pub(crate) const FORGE_TURBO_ENV: &str = "FORGE_TURBO";
+
+/// Per-CGU O1+ function opt/codegen cache environment variable read by the plugin.
+pub(crate) const FORGE_CGU_CACHE_ENV: &str = "FORGE_CGU_CACHE";
+
+/// Parse `FORGE_TURBO`:
+/// - `1`, `true`, `yes`, `on` (ASCII case-insensitive, trimmed) -> `(true, None)`
+/// - `0`, `false`, `no`, `off`, empty, or unset -> `(false, None)`
+/// - anything else -> `(false, Some(warning))`
+pub(crate) fn parse_turbo_var(val: Option<&OsStr>) -> (bool, Option<String>) {
+    let Some(raw) = val else {
+        return (false, None);
+    };
+    let Some(s) = raw.to_str() else {
+        return (
+            false,
+            Some("unknown FORGE_TURBO value (non-UTF-8; expected 1, true, yes, on, 0, false, no, or off); ignoring FORGE_TURBO".into()),
+        );
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return (false, None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => (true, None),
+        "0" | "false" | "no" | "off" => (false, None),
+        _ => (
+            false,
+            Some(format!(
+                "unknown FORGE_TURBO value `{trimmed}` (expected 1, true, yes, on, 0, false, no, or off); ignoring FORGE_TURBO"
+            )),
+        ),
+    }
+}
+
+/// Whether `FORGE_TURBO` is currently enabled in the process environment.
+pub(crate) fn turbo_enabled() -> bool {
+    parse_turbo_var(std::env::var_os(FORGE_TURBO_ENV).as_deref()).0
+}
+
+/// Effective `FORGE_CGU_CACHE` setting resolved by the front-end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CguCacheSetting {
+    Off,
+    On,
+    Verify,
+}
+
+impl CguCacheSetting {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::On => "1",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+/// Source of an effective turbo-managed feature setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingSource {
+    ExplicitEnv,
+    Turbo,
+    Default,
+}
+
+/// Resolve effective `FORGE_CGU_CACHE` from explicit env and `FORGE_TURBO`.
+/// Any explicit non-empty `FORGE_CGU_CACHE` always wins over `FORGE_TURBO`.
+pub(crate) fn resolve_cgu_cache_setting(
+    env_val: Option<&OsStr>,
+    turbo: bool,
+) -> (CguCacheSetting, SettingSource) {
+    if let Some(raw) = env_val
+        && raw.to_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        let mode = match raw.to_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("verify") => CguCacheSetting::Verify,
+            Some("1" | "true" | "yes" | "on") => CguCacheSetting::On,
+            _ => CguCacheSetting::Off,
+        };
+        return (mode, SettingSource::ExplicitEnv);
+    }
+    if turbo {
+        (CguCacheSetting::On, SettingSource::Turbo)
+    } else {
+        (CguCacheSetting::Off, SettingSource::Default)
+    }
+}
+
+/// Snapshot of active `FORGE_TURBO` state and per-feature overrides for `forge doctor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurboStatus {
+    pub enabled: bool,
+    pub warning: Option<String>,
+    pub fast_noop: crate::noop_seal::Mode,
+    pub fast_noop_explicit: bool,
+    pub cgu_cache: CguCacheSetting,
+    pub cgu_cache_explicit: bool,
+}
+
+pub(crate) fn resolve_turbo_status(
+    turbo_env: Option<&OsStr>,
+    fast_noop_env: Option<&OsStr>,
+    cgu_cache_env: Option<&OsStr>,
+) -> TurboStatus {
+    let (enabled, warning) = parse_turbo_var(turbo_env);
+    let fast_noop_explicit = fast_noop_env.is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    let fast_noop = crate::noop_seal::Mode::from_vars(fast_noop_env, turbo_env);
+    let (cgu_cache, cgu_source) = resolve_cgu_cache_setting(cgu_cache_env, enabled);
+    TurboStatus {
+        enabled,
+        warning,
+        fast_noop,
+        fast_noop_explicit,
+        cgu_cache,
+        cgu_cache_explicit: cgu_source == SettingSource::ExplicitEnv,
+    }
+}
+
+pub(crate) fn describe_turbo_status() -> TurboStatus {
+    let turbo = std::env::var_os(FORGE_TURBO_ENV);
+    let fast_noop = std::env::var_os(crate::noop_seal::FORGE_FAST_NOOP_ENV);
+    let cgu_cache = std::env::var_os(FORGE_CGU_CACHE_ENV);
+    resolve_turbo_status(turbo.as_deref(), fast_noop.as_deref(), cgu_cache.as_deref())
+}
+
 /// Where the active linker setting came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkerSource {
     EnvForgeLinker,
     EnvForgeNoLld,
     Config,
+    Turbo,
     Default,
 }
 
@@ -4894,6 +5325,7 @@ impl LinkerSource {
             Self::EnvForgeLinker => "FORGE_LINKER",
             Self::EnvForgeNoLld => "FORGE_NO_LLD=1",
             Self::Config => "[build] linker in config.toml",
+            Self::Turbo => "FORGE_TURBO",
             Self::Default => "default",
         }
     }
@@ -4919,11 +5351,12 @@ pub(crate) struct ResolvedLinker {
 }
 
 /// Resolve the user's linker preference with precedence:
-/// `FORGE_LINKER` env > `FORGE_NO_LLD=1` env (`system`) > `[build] linker` in `$FORGE_HOME/config.toml` > host default.
+/// `FORGE_LINKER` env > `FORGE_NO_LLD=1` env (`system`) > `[build] linker` in `$FORGE_HOME/config.toml` > `FORGE_TURBO` (`auto`) > host default.
 fn resolve_linker_setting(
     env_linker: Option<&str>,
     env_no_lld: bool,
     config_linker: Result<Option<String>, String>,
+    turbo: bool,
 ) -> (Option<crate::wrapper::LinkerPreference>, Option<String>, LinkerSource) {
     use crate::wrapper::LinkerPreference;
     let mut warning = None;
@@ -4942,20 +5375,40 @@ fn resolve_linker_setting(
         Ok(Some(raw)) if !raw.trim().is_empty() => {
             let trimmed = raw.trim();
             match LinkerPreference::parse(trimmed) {
-                Some(pref) => (Some(pref), warning, LinkerSource::Config),
+                Some(pref) => return (Some(pref), warning, LinkerSource::Config),
                 None => {
                     let cfg_warn = format!(
-                        "unknown [build] linker value `{trimmed}` in config.toml (expected auto, wild, mold, lld, or system); using default linker"
+                        "unknown [build] linker value `{trimmed}` in config.toml (expected auto, wild, mold, lld, or system); ignoring [build] linker"
                     );
-                    (None, warning.or(Some(cfg_warn)), LinkerSource::Default)
+                    warning = warning.or(Some(cfg_warn));
                 }
             }
         }
-        Ok(_) => (None, warning, LinkerSource::Default),
+        Ok(_) => {}
         Err(why) => {
-            let cfg_warn = format!("ignoring invalid [build] in config.toml ({why}); using default linker");
-            (None, warning.or(Some(cfg_warn)), LinkerSource::Default)
+            let cfg_warn = format!("ignoring invalid [build] in config.toml ({why})");
+            warning = warning.or(Some(cfg_warn));
         }
+    }
+    if turbo {
+        (Some(LinkerPreference::Auto), warning, LinkerSource::Turbo)
+    } else {
+        (None, warning, LinkerSource::Default)
+    }
+}
+
+/// Does `FORGE_HOST_LINKER` keep the configured linker for build scripts and
+/// proc-macros, and what to say about a value Forge does not know? Only Windows
+/// MSVC hosts change that linker: elsewhere the variable does nothing, and must
+/// not change what cargo records.
+fn resolve_keep_host_linker(host: &str, raw: Option<&str>) -> (bool, Option<String>) {
+    let Some(raw) = raw.filter(|_| host.ends_with("-pc-windows-msvc")) else { return (false, None) };
+    match crate::wrapper::parse_keep_host_linker(raw) {
+        Some(keep) => (keep, None),
+        None => (
+            false,
+            Some(format!("unknown FORGE_HOST_LINKER value `{}` (expected keep or auto); ignoring FORGE_HOST_LINKER", raw.trim())),
+        ),
     }
 }
 
@@ -5109,10 +5562,11 @@ fn resolve_build_linker_with(
     env_linker: Option<&str>,
     env_no_lld: bool,
     config_linker: Result<Option<String>, String>,
+    turbo: bool,
     create_shim: bool,
 ) -> ResolvedLinker {
     use crate::wrapper::{ExternalLinkerKind, ForgeLinker, LinkerPreference};
-    let (pref, mut warning, source) = resolve_linker_setting(env_linker, env_no_lld, config_linker);
+    let (pref, mut warning, source) = resolve_linker_setting(env_linker, env_no_lld, config_linker, turbo);
 
     if host.ends_with("-unknown-linux-gnu") {
         let disable_rustc_lld = host == "x86_64-unknown-linux-gnu" && rustc_version_at_least(rustc_version, 1, 90);
@@ -5207,7 +5661,18 @@ fn resolve_build_linker_with(
                 path: None,
                 source,
             },
-            None | Some(LinkerPreference::Auto | LinkerPreference::System) => ResolvedLinker {
+            // The wrapper then leaves the linker of build scripts and
+            // proc-macros alone too (`FORGE_HOST_LINKER`).
+            Some(LinkerPreference::System) => ResolvedLinker {
+                env_linker: ForgeLinker::System { disable_rustc_lld: false }.encode_env(),
+                env_no_lld: None,
+                warning,
+                active_kind: "link.exe",
+                version: None,
+                path: None,
+                source,
+            },
+            None | Some(LinkerPreference::Auto) => ResolvedLinker {
                 env_linker: None,
                 env_no_lld: None,
                 warning,
@@ -5244,6 +5709,7 @@ pub(crate) fn describe_active_linker(host: &str, rustc_version: &str, sysroot: O
     let env_no_lld = std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0");
     let config_linker = store::load_trusted_build_linker(&forge_home);
     let path_env = std::env::var_os("PATH");
+    let turbo = turbo_enabled();
     resolve_build_linker_with(
         host,
         rustc_version,
@@ -5253,6 +5719,7 @@ pub(crate) fn describe_active_linker(host: &str, rustc_version: &str, sysroot: O
         env_linker.as_deref(),
         env_no_lld,
         config_linker,
+        turbo,
         false,
     )
 }
@@ -5296,13 +5763,14 @@ fn compilation_config<'a>(
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_NO_LLVM_FALLBACK"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB",
+              crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV],
             true,
         ),
         ConfigScope::Host => (
             "forge store v2 cargo host config",
             &["__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER"],
             false,
         ),
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
@@ -5310,6 +5778,8 @@ fn compilation_config<'a>(
     let codegen = |name: &str| {
         name != FORGE_TRACE_ENV
             && name != crate::noop_seal::FORGE_FAST_NOOP_ENV
+            && name != FORGE_TURBO_ENV
+            && name != FORGE_CGU_CACHE_ENV
             && ((plugin && name.starts_with("FORGE_")) || name.ends_with("_DEPLOYMENT_TARGET"))
             && crate::wrapper::tracks_env(name)
     };
@@ -5822,6 +6292,64 @@ fn keep_native_code(cmd: &mut Command) {
     let var = |name: &str| effective_env(cmd, name).and_then(|v| v.into_string().ok());
     if crate::wrapper::defers_native_code(var("FORGE_LTO").as_deref(), var("FORGE_LAZY_LIBS").as_deref()) {
         cmd.env("FORGE_LAZY_LIBS", "0");
+    }
+}
+
+/// The native PGO of a build.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pgo {
+    /// `FORGE_PGO_GEN`: the program gets counters.
+    counters: bool,
+    /// `FORGE_PGO_USE`: the profile's path, and the id of its contents.
+    profile: Option<(PathBuf, String)>,
+}
+
+impl Pgo {
+    /// What `FORGE_PGO_GEN` and `FORGE_PGO_USE` ask for, or why they cannot
+    /// have it. The plugin refuses the same settings, but crate by crate:
+    /// LLVM would compile each of them, and go on doing so in later builds.
+    fn new(counters: Option<&OsStr>, profile: Option<&OsStr>) -> Result<Pgo, String> {
+        let set = |v: Option<&OsStr>| v.filter(|v| !v.to_string_lossy().trim().is_empty()).map(Path::new).map(Path::to_owned);
+        let (counters, profile) = (set(counters), set(profile));
+        if counters.is_some() && profile.is_some() {
+            return Err("FORGE_PGO_GEN and FORGE_PGO_USE cannot be set at the same time".into());
+        }
+        if let Some(dir) = &counters
+            && (dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("fprof")) || (dir.exists() && !dir.is_dir()))
+        {
+            return Err(format!("FORGE_PGO_GEN takes a directory, not a file (`{}`)", dir.display()));
+        }
+        let profile = match profile {
+            Some(path) => {
+                let contents = forge::ir::pgo::PgoProfile::load(&path).map_err(|why| format!("FORGE_PGO_USE: {why}"))?;
+                Some((std::path::absolute(&path).unwrap_or(path), crate::hash::hex(&contents.content_hash())))
+            }
+            None => None,
+        };
+        Ok(Pgo { counters: counters.is_some(), profile })
+    }
+
+    /// Tells the wrapper. `has_target`: cargo is given a `--target`.
+    /// `optimized`: the `opt-level` of the profile is not 0.
+    fn set_env(&self, cmd: &mut Command, subcommand: Option<&str>, has_target: bool, optimized: bool) {
+        use crate::wrapper::{PGO_GEN_OUT_ENV, PGO_HOST_ENV, PGO_HOST_NO_OPT, PGO_HOST_NO_TARGET, PGO_NOWHERE, PGO_USE_ENV, PGO_USE_ID_ENV};
+        if let Some((path, id)) = &self.profile {
+            // rustc does not run in this directory for every crate.
+            cmd.env(PGO_USE_ENV, path).env(PGO_USE_ID_ENV, id);
+        }
+        if self.counters || self.profile.is_some() {
+            if has_target {
+                cmd.env(PGO_HOST_ENV, PGO_HOST_NO_TARGET);
+            } else if optimized {
+                cmd.env(PGO_HOST_ENV, PGO_HOST_NO_OPT);
+            }
+        }
+        // Cargo runs the build scripts, and one can link a library that has
+        // counters as the program links it too. These commands never run
+        // the program: no profile is worth writing.
+        if self.counters && matches!(subcommand, Some("build" | "b" | "rustc" | "install" | "check" | "c" | "clippy" | "doc" | "d")) {
+            cmd.env(PGO_GEN_OUT_ENV, PGO_NOWHERE);
+        }
     }
 }
 
@@ -7694,10 +8222,22 @@ fn run_cargo_traced(
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     clear_plugin_env(&mut cmd);
-    // Never forward FORGE_TRACE or FORGE_FAST_NOOP to Cargo or wrapper
+    // Never forward FORGE_TRACE, FORGE_FAST_NOOP, or FORGE_TURBO to Cargo or wrapper
     // subprocesses so they cannot enter `wrapper::tracks_env` and bust store keys.
+    let (turbo_on, turbo_warning) = parse_turbo_var(std::env::var_os(FORGE_TURBO_ENV).as_deref());
     cmd.env_remove(FORGE_TRACE_ENV);
     cmd.env_remove(crate::noop_seal::FORGE_FAST_NOOP_ENV);
+    cmd.env_remove(FORGE_TURBO_ENV);
+    if let Some(ref warn) = turbo_warning {
+        emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
+    }
+    // `FORGE_TURBO`: enable per-CGU O1+ function opt/codegen cache unless `FORGE_CGU_CACHE` is
+    // explicitly set by the user.
+    let (_, cgu_cache_source) = resolve_cgu_cache_setting(std::env::var_os(FORGE_CGU_CACHE_ENV).as_deref(), turbo_on);
+    if cgu_cache_source == SettingSource::Turbo {
+        cmd.env(FORGE_CGU_CACHE_ENV, "1");
+    }
+    // `FORGE_DEV_DYLIB=1` stays a separate, explicit opt-in: `FORGE_TURBO` does not enable it.
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
@@ -7790,6 +8330,15 @@ fn run_cargo_traced(
 
     let rustc_id = compute_rustc_id(&tc);
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    // The same installation under another path (`stable`, `1.100.1`) shares
+    // the units of the store, once its files are known to be the same.
+    let contents = (!parsed.no_store && tc.is_direct_rustc() && tc.name().is_some())
+        .then(|| crate::toolchain_id::identify(&tc.rustc, &tc.version, tc.host()))
+        .flatten();
+    match &contents {
+        Some(record) => cmd.env("__FORGE_RUSTC_CONTENTS", record),
+        None => cmd.env_remove("__FORGE_RUSTC_CONTENTS"),
+    };
     if !tc.is_direct_rustc() {
         let mut vh = Hasher::derive_key("forge store v3 rustc version");
         vh.field(&tc.version);
@@ -7829,6 +8378,7 @@ fn run_cargo_traced(
         env_linker.as_deref(),
         no_lld,
         config_linker,
+        turbo_on,
         true,
     );
     if let Some(ref warn) = resolved_linker.warning {
@@ -7839,6 +8389,15 @@ fn run_cargo_traced(
     }
     if let Some(ref val) = resolved_linker.env_linker {
         cmd.env("__FORGE_LINKER", val);
+    }
+    cmd.env_remove(crate::wrapper::HOST_LINKER_ENV).env_remove(crate::wrapper::INTERNAL_HOST_LINKER_ENV);
+    let (keep_host_linker, host_linker_warning) =
+        resolve_keep_host_linker(tc.host(), std::env::var(crate::wrapper::HOST_LINKER_ENV).ok().as_deref());
+    if let Some(warn) = host_linker_warning {
+        emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
+    }
+    if keep_host_linker {
+        cmd.env(crate::wrapper::INTERNAL_HOST_LINKER_ENV, "keep");
     }
     cmd.env_remove("__FORGE_CROSS");
     // Proc-macros and host libraries through Forge too (see `wrapper.rs`,
@@ -7852,10 +8411,23 @@ fn run_cargo_traced(
     // LLVM is a note, or with the option, an error that stops the build.
     let strict = no_llvm_fallback(parsed);
     cmd.env_remove("FORGE_NO_LLVM_FALLBACK").env_remove("__FORGE_NO_LLVM_FALLBACK");
+    let dev_dylib = crate::dev_dylib::parse_toggle(std::env::var(crate::dev_dylib::ENV_FLAG).ok().as_deref());
+    cmd.env_remove(crate::dev_dylib::ENV_FLAG)
+        .env_remove(crate::dev_dylib::INTERNAL_ENV_FLAG)
+        .env_remove(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV);
+    if dev_dylib {
+        cmd.env(crate::dev_dylib::INTERNAL_ENV_FLAG, "1");
+    }
     // The wrapper sets the plugin's LLVM switch for one rustc only.
     cmd.env_remove(crate::wrapper::LLVM_CODEGEN_ENV);
+    cmd.env_remove(crate::wrapper::PGO_USE_ID_ENV).env_remove(crate::wrapper::PGO_HOST_ENV);
     if strict {
         cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
+    }
+    // Not in the configuration ids: it changes no output.
+    cmd.env_remove("__FORGE_LLVM_ASKED");
+    if parsed.llvm {
+        cmd.env("__FORGE_LLVM_ASKED", "1");
     }
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
@@ -7876,6 +8448,10 @@ fn run_cargo_traced(
     match backend_choice {
         Ok((plugin, targets)) => {
             backend_targets = Some(targets.clone());
+            let pgo = match Pgo::new(std::env::var_os(crate::wrapper::PGO_GEN_ENV).as_deref(), std::env::var_os(crate::wrapper::PGO_USE_ENV).as_deref()) {
+                Ok(pgo) => pgo,
+                Err(why) => return refuse(vec![format!("forge: error: {why}")], link_tools, tc.version),
+            };
             // A check takes this path for its host code only: what is said
             // or done about target code is for the commands that have some.
             let generates_code = kind != Kind::Check;
@@ -7887,7 +8463,7 @@ fn run_cargo_traced(
             // default, and always for tests and benches). The wrapper only
             // needs to know which it is: in a `panic = "abort"` build, the
             // units that still unwind are host code and stay on LLVM.
-            let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
+            let prefix = format!("CARGO_PROFILE_{}", parsed.profile.to_uppercase().replace('-', "_"));
             let mut dir = cwd.clone();
             if let Some(project) = &parsed.project {
                 dir = dir.join(project);
@@ -7898,7 +8474,7 @@ fn run_cargo_traced(
             let manifest = (!elsewhere).then(|| workspace_manifest(&dir, project.as_ref())).flatten();
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
             profile_rustflags = profile.rustflags.clone();
-            let configured = std::env::var(&var).ok();
+            let configured = std::env::var(format!("{prefix}_PANIC")).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
             let panic_abort = crate::wrapper::is_panic_abort(panic);
             let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
@@ -7944,8 +8520,8 @@ fn run_cargo_traced(
             }
             // The Forge backend has no LTO. Left on, the crate that links
             // would go to LLVM and find no bitcode in its dependencies.
-            let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
-            let configured_lto = std::env::var(format!("{prefix}_LTO")).ok();
+            let lto_var = format!("{prefix}_LTO");
+            let configured_lto = std::env::var(&lto_var).ok();
             let lto = configured_lto.as_deref().or(profile.lto);
             // The profile's LTO becomes Forge's whole-program mode
             // (`FORGE_LTO=1`): rustc itself is told nothing, and the
@@ -7955,38 +8531,31 @@ fn run_cargo_traced(
             // warning when a dependency has no IR); one that sets
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
-            let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
-            if profile.release
-                && generates_code
+            let user_forge_lto_os = std::env::var_os("FORGE_LTO");
+            let user_set_lto = user_forge_lto_os.is_some();
+            let lto_plan = plan_forge_lto(
+                profile.release,
+                generates_code,
+                lto,
+                user_forge_lto_os.as_deref().map(|v| v.to_str().unwrap_or("")),
+            );
+            if lto_plan.warn_lto_off
                 && let Some(warning) = lto_off_warning(&parsed.profile, lto, user_set_lto)
             {
                 eprintln!("{warning}");
                 replay_notes.push(warning);
             }
-            if !user_set_lto {
-                match lto {
-                    Some("false" | "off") => {}
-                    Some(_) => {
-                        cmd.env("FORGE_LTO", "1");
-                    }
-                    None if profile.release => {
-                        cmd.env("FORGE_LTO", "auto");
-                    }
-                    None => {}
+            match lto_plan.forge_lto {
+                Some(Some(val)) => {
+                    cmd.env("FORGE_LTO", val);
                 }
-            }
-            // `false` is cargo's default: no `-C lto` flag, the same
-            // command lines (and store keys) as a profile that does not
-            // mention LTO. Not "off": `-C lto=off` changes what rustc
-            // inlines across a crate's codegen units, and costs run time.
-            if lto != Some("off") {
-                cmd.env(format!("{prefix}_LTO"), "false");
-                if kind == Kind::Tests {
-                    cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
+                Some(None) => {
+                    cmd.env_remove("FORGE_LTO");
                 }
+                None => {}
             }
             cmd.env_remove("__FORGE_EAGER_CRATES");
-            let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
+            let lto_mode = effective_env(&cmd, "FORGE_LTO");
             let has_deferred_target = if targets.is_empty() {
                 is_deferred_target(tc.host())
             } else {
@@ -8098,6 +8667,15 @@ fn run_cargo_traced(
                     Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
             }
+            // Apply after build_std_args, which replaces the argument list.
+            lto_plan.apply_cargo_lto(&mut cmd, &mut cargo_args, parsed, &lto_var);
+            if lto_plan.force_cargo_lto_false && kind == Kind::Tests {
+                cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
+            }
+            let opt_level = std::env::var(format!("{prefix}_OPT_LEVEL")).ok();
+            let optimized = opt_level.map(|v| v != "0").or(profile.optimized).unwrap_or(profile.release);
+            let has_target = !targets.is_empty() || cargo_args.iter().any(|a| a.starts_with("--target="));
+            pgo.set_env(&mut cmd, parsed.subcommand.as_deref(), has_target, optimized);
         }
         Err(llvm) => {
             if strict && let Some(error) = whole_build_refusal(&llvm) {
@@ -8115,6 +8693,9 @@ fn run_cargo_traced(
                 }
             }
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID").env_remove("__FORGE_RUSTC_BOOTSTRAP");
+            if std::env::var("FORGE_LTO").as_deref() == Ok("local") {
+                cmd.env_remove("FORGE_LTO");
+            }
         }
     }
     trace.enter(FrontSpan::ColdAndFrontend);
@@ -8232,6 +8813,13 @@ fn run_cargo_traced(
             cmd.env("__FORGE_ALLOW_UNSTABLE_REMAP", "1");
         }
         cmd.env("__FORGE_WORKSPACE_ROOT", root);
+    } else if dev_dylib
+        && let Some(root) = resolve_ws_root()
+    {
+        cmd.env("__FORGE_WORKSPACE_ROOT", root);
+        if !relocate {
+            cmd.env(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV, "1");
+        }
     }
     // rustc's parallel frontend. Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
@@ -8356,8 +8944,10 @@ fn run_cargo_traced(
             cmd.env_remove("FORGE_EXPLAIN_MISSES");
             if explain_misses(parsed) {
                 cmd.env("__FORGE_EXPLAIN", "1");
+                cmd.env("__FORGE_EXPLAIN_RUSTC_VERSION", &hash::hex_of(tc.version.as_bytes())[..16]);
             } else {
                 cmd.env_remove("__FORGE_EXPLAIN");
+                cmd.env_remove("__FORGE_EXPLAIN_RUSTC_VERSION");
             }
         }
         Err(e) => emit_note(&mut replay_notes, parsed.quiet, &format!("cannot find my own path ({e}): building without the store or the Forge backend")),
@@ -8574,6 +9164,28 @@ fn run_cargo_traced(
             errors.push(error);
         }
     }
+    // Such a crash failed the build, and rustc said how: this says that the
+    // same command is worth running again. Or the wrapper ran rustc again
+    // without the session, and this is all that is said of the crash.
+    let mut crashed: Vec<&str> = Vec::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let then = match f[0] {
+            crate::wrapper::RESTORED_CRASH => "the next build compiles it without that session",
+            crate::wrapper::RESTORED_KEPT => {
+                "that session could not be removed from this target directory, and the next build may crash on it again: check the directory's permissions"
+            }
+            crate::wrapper::RESTORED_RETRY => "rustc was run again without that session",
+            _ => continue,
+        };
+        if f.len() > 4
+            && !crashed.contains(&f[1])
+            && let Some(what) = restored_crash(f[1], f[4])
+        {
+            eprintln!("forge: note: {what}: {then}");
+            crashed.push(f[1]);
+        }
+    }
     // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
     // code"), once per crate.
     if host_state.is_some() {
@@ -8615,18 +9227,16 @@ fn run_cargo_traced(
             refresh_plain_cargo_scan_cache(&profile_dir);
         }
     }
-    let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
+    let show_summary = show_build_summary(parsed);
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
         for line in log.lines() {
-            let line = if line.starts_with("explain\t") { crate::explain::readable(line) } else { line.to_owned() };
+            let readable = line.starts_with("explain\t") || line.starts_with(&format!("{}\t", crate::wrapper::IMPURE_EVENT));
+            let line = if readable { crate::explain::readable(line) } else { line.to_owned() };
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
-    if !parsed.quiet
-        && !run
-        && let Some(s) = summarize(&log)
-    {
+    if show_summary && let Some(s) = summarize(&log) {
         eprintln!("{s}");
     }
     // Asked for: even with `--quiet` or `run`.
@@ -8635,23 +9245,21 @@ fn run_cargo_traced(
     {
         eprintln!("{why}");
     }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = exdev_note(&log)
+    if (std::env::var_os("FORGE_VERBOSE").is_some() || parsed.timings_log.is_some())
+        && let Some(packs) = crate::explain::pack_summary(&log)
     {
-        eprintln!("{note}");
+        eprintln!("{packs}");
     }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = s3_note(&log)
-    {
-        eprintln!("{note}");
-    }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = memory_note(&log)
-    {
-        eprintln!("{note}");
+    if show_summary {
+        if let Some(note) = exdev_note(&log) {
+            eprintln!("{note}");
+        }
+        if let Some(note) = s3_note(&log) {
+            eprintln!("{note}");
+        }
+        for note in memory_notes(&log) {
+            eprintln!("{note}");
+        }
     }
     if let Some(ref ns) = noop_state
         && inject_json
@@ -9382,6 +9990,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("max size         {} (store.max_size: collected in the background after builds)", human(max));
             }
             println!("reused           {}, {:.1} s of rustc skipped", counted(st.hits, "time", "times"), st.hit_ms as f64 / 1000.0);
+            if st.backend_reuses > 0 {
+                println!("backend reuse    {} rustc ran, then took the optimized code from the backend's records", counted(st.backend_reuses, "time", "times"));
+            }
             println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
             if st.hit_bytes_hardlinked > 0 {
                 println!("                 {} hardlinked (read-only) into target dirs", human(st.hit_bytes_hardlinked));
@@ -9836,9 +10447,10 @@ fn download_release(home: &Path, download: &Download) -> Result<crate::self_upda
         return Err(none("FORGE_OFFLINE is set"));
     }
     let build = release::BuildInfo::current();
-    let tag = release::setup_release(&build, requested)
+    let request = release::setup_release(&build, requested)
         .map_err(|why| format!("{}\n  or download a release's backend:    forge setup --version vX.Y.Z", none(&why)))?;
     let repo = release::release_repo()?;
+    let tag = request.resolve(&repo)?;
     store::create_private_dir_all(home).map_err(|e| format!("setup failed: {}: {e}", home.display()))?;
     trusted_dir(home).map_err(|why| {
         let dir = home.display();
@@ -10426,6 +11038,12 @@ mod tests {
         assert_eq!(check(&plugin), None);
         assert!(resolve_trusted(&plugin, false, &crate::trust::Writers::strict(uid)).unwrap_err().contains("writable by group"));
         chmod(&plugin, 0o644);
+        chmod(&dir, 0o775);
+        assert_eq!(check(&plugin), None);
+        let why = format!("the directory {} is writable by group {gid}, which other users can be in (mode 775)", dir.display());
+        if gid != 0 {
+            assert_eq!(resolve_trusted(&plugin, false, &crate::trust::Writers::strict(uid)), Err(why));
+        }
         // A directory above it that everyone can write to, unless it is sticky.
         chmod(&dir, 0o777);
         assert!(check(&plugin).unwrap().contains("the directory"));
@@ -11008,14 +11626,16 @@ mod tests {
             ("__FORGE_NO_LLVM_FALLBACK", "1"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
+            ("FORGE_PGO_GEN", "/prof"),
+            ("__FORGE_PGO_USE_ID", "0123456789abcdef"),
         ] {
             assert_ne!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
         assert_ne!(key(&base), key(&[("FORGE_LTO", "auto")]));
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
-            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"),
-            ("FORGE_NO_LLVM_FALLBACK", "1"),
+            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"), ("FORGE_HOST_LINKER", "keep"),
+            ("FORGE_NO_LLVM_FALLBACK", "1"), ("FORGE_PGO_GEN_OUT", "/prof"),
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_ADAPTIVE_THREADS", "1"), ("__FORGE_SYSROOT", "/sysroot"),
             ("__FORGE_FRESH_PROFILE", "1"),
@@ -11033,6 +11653,22 @@ mod tests {
         let host = |generation| key(&[base[0], base[1], ("__FORGE_HOST_MACROS", generation)]);
         assert_ne!(key(&base), host("1"));
         assert_ne!(host("1"), host("1-0123456789abcdef"));
+    }
+
+    #[test]
+    fn host_linker_setting_only_reaches_the_wrapper_on_windows_msvc() {
+        for host in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            assert_eq!(resolve_keep_host_linker(host, None), (false, None));
+            assert_eq!(resolve_keep_host_linker(host, Some("auto")), (false, None));
+            assert_eq!(resolve_keep_host_linker(host, Some("keep")), (true, None));
+            let (keep, warning) = resolve_keep_host_linker(host, Some("radlink"));
+            assert!(!keep && warning.is_some_and(|w| w.contains("FORGE_HOST_LINKER value `radlink`")));
+        }
+        for host in ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            for raw in ["keep", "radlink"] {
+                assert_eq!(resolve_keep_host_linker(host, Some(raw)), (false, None), "{host}");
+            }
+        }
     }
 
     #[test]
@@ -11071,28 +11707,39 @@ mod tests {
         assert_eq!(LinkerPreference::parse("SYSTEM"), Some(LinkerPreference::System));
         assert_eq!(LinkerPreference::parse("gold"), None);
 
-        // Precedence: FORGE_LINKER > FORGE_NO_LLD=1 > [build] linker > default.
-        let (pref, warn, src) = resolve_linker_setting(Some("wild"), true, Ok(Some("mold".into())));
+        // Precedence: FORGE_LINKER > FORGE_NO_LLD=1 > [build] linker > FORGE_TURBO (auto) > default.
+        let (pref, warn, src) = resolve_linker_setting(Some("wild"), true, Ok(Some("mold".into())), true);
         assert_eq!((pref, warn, src), (Some(LinkerPreference::Wild), None, LinkerSource::EnvForgeLinker));
 
-        let (pref, warn, src) = resolve_linker_setting(None, true, Ok(Some("auto".into())));
+        let (pref, warn, src) = resolve_linker_setting(None, true, Ok(Some("auto".into())), true);
         assert_eq!((pref, warn, src), (Some(LinkerPreference::System), None, LinkerSource::EnvForgeNoLld));
 
-        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(Some("mold".into())));
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(Some("mold".into())), true);
         assert_eq!((pref, warn, src), (Some(LinkerPreference::Mold), None, LinkerSource::Config));
 
-        // Invalid `FORGE_LINKER` warns and falls through to `FORGE_NO_LLD=1` / `[build] linker` / default.
-        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), true, Ok(Some("wild".into())));
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(None), true);
+        assert_eq!((pref, warn, src), (Some(LinkerPreference::Auto), None, LinkerSource::Turbo));
+
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(None), false);
+        assert_eq!((pref, warn, src), (None, None, LinkerSource::Default));
+
+        // Invalid `FORGE_LINKER` warns and falls through to `FORGE_NO_LLD=1` / `[build] linker` / `FORGE_TURBO` / default.
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), true, Ok(Some("wild".into())), false);
         assert_eq!(pref, Some(LinkerPreference::System));
         assert_eq!(src, LinkerSource::EnvForgeNoLld);
         assert!(warn.as_deref().is_some_and(|w| w.contains("bogus") && w.contains("auto, wild, mold, lld, or system")));
 
-        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(Some("wild".into())));
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(Some("wild".into())), false);
         assert_eq!(pref, Some(LinkerPreference::Wild));
         assert_eq!(src, LinkerSource::Config);
         assert!(warn.as_deref().is_some_and(|w| w.contains("bogus")));
 
-        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(None));
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(None), true);
+        assert_eq!(pref, Some(LinkerPreference::Auto));
+        assert_eq!(src, LinkerSource::Turbo);
+        assert!(warn.as_deref().is_some_and(|w| w.contains("bogus")));
+
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(None), false);
         assert_eq!(pref, None);
         assert_eq!(src, LinkerSource::Default);
         assert!(warn.as_deref().is_some_and(|w| w.contains("bogus")));
@@ -11113,6 +11760,19 @@ mod tests {
         let check_base = compilation_config(ConfigScope::Check, std::iter::empty(), std::iter::empty());
         let check_linker = compilation_config(ConfigScope::Check, [(OsString::from("__FORGE_LINKER"), OsString::from("wild\t/shim\tWild 0.4"))].into_iter(), std::iter::empty());
         assert_eq!(check_base, check_linker);
+
+        // `compilation_config` tracks `__FORGE_DEV_DYLIB` on Target scope only,
+        // ignores raw `FORGE_DEV_DYLIB`, and leaves Host and Check scopes unchanged.
+        let target_base = compilation_config(ConfigScope::Target, std::iter::empty(), std::iter::empty());
+        let target_raw = compilation_config(ConfigScope::Target, [(OsString::from("FORGE_DEV_DYLIB"), OsString::from("1"))].into_iter(), std::iter::empty());
+        let target_on = compilation_config(ConfigScope::Target, [(OsString::from("__FORGE_DEV_DYLIB"), OsString::from("1"))].into_iter(), std::iter::empty());
+        assert_eq!(target_base, target_raw, "Target ignores raw FORGE_DEV_DYLIB");
+        assert_ne!(target_base, target_on, "Target tracks __FORGE_DEV_DYLIB");
+        for scope in [ConfigScope::Host, ConfigScope::Check] {
+            let base = compilation_config(scope, std::iter::empty(), std::iter::empty());
+            let with_dd = compilation_config(scope, [(OsString::from("__FORGE_DEV_DYLIB"), OsString::from("1"))].into_iter(), std::iter::empty());
+            assert_eq!(base, with_dd, "{scope:?} ignores __FORGE_DEV_DYLIB");
+        }
     }
 
     #[test]
@@ -11156,6 +11816,7 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r.active_kind, "mold");
@@ -11190,6 +11851,7 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_wild.active_kind, "wild");
@@ -11214,11 +11876,61 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_auto_fallback.active_kind, "lld");
         assert_eq!(r_auto_fallback.env_linker, None);
         assert_eq!(r_auto_fallback.warning, None);
+
+        // `FORGE_TURBO=true` enables `auto` on Linux GNU, while explicit `FORGE_LINKER`,
+        // `FORGE_NO_LLD=1`, and `[build] linker` still take precedence.
+        let r_turbo = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_turbo.active_kind, "wild");
+        assert_eq!(r_turbo.source, LinkerSource::Turbo);
+        assert_eq!(r_turbo.warning, None);
+
+        let r_turbo_cfg = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(Some("lld".into())),
+            true,
+            true,
+        );
+        assert_eq!(r_turbo_cfg.active_kind, "lld");
+        assert_eq!(r_turbo_cfg.source, LinkerSource::Config);
+        assert_eq!(r_turbo_cfg.env_linker, None);
+
+        let r_turbo_no_lld = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            true,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_turbo_no_lld.active_kind, "system");
+        assert_eq!(r_turbo_no_lld.source, LinkerSource::EnvForgeNoLld);
 
         // Explicit `wild` missing prints an actionable warning and falls back to `rust-lld`.
         let r_missing = resolve_build_linker_with(
@@ -11230,6 +11942,7 @@ mod tests {
             Some("wild"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_missing.active_kind, "lld");
@@ -11246,13 +11959,14 @@ mod tests {
             Some("system"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_sys.active_kind, "system");
         assert_eq!(r_sys.env_no_lld, Some("disable-rustc"));
         assert_eq!(r_sys.env_linker, None);
 
-        // Windows MSVC: default and `auto` stay on `link.exe`; explicit `lld` emits `__FORGE_LINKER=lld`.
+        // Windows MSVC: default and `auto` (including via `FORGE_TURBO`) stay on `link.exe`; explicit `lld` emits `__FORGE_LINKER=lld`.
         let r_win_auto = resolve_build_linker_with(
             "x86_64-pc-windows-msvc",
             v1_90,
@@ -11262,11 +11976,29 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_win_auto.active_kind, "link.exe");
         assert_eq!(r_win_auto.env_linker, None);
         assert_eq!(r_win_auto.warning, None);
+
+        let r_win_turbo = resolve_build_linker_with(
+            "x86_64-pc-windows-msvc",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_win_turbo.active_kind, "link.exe");
+        assert_eq!(r_win_turbo.source, LinkerSource::Turbo);
+        assert_eq!(r_win_turbo.env_linker, None);
+        assert_eq!(r_win_turbo.warning, None);
 
         let r_win_lld = resolve_build_linker_with(
             "x86_64-pc-windows-msvc",
@@ -11277,13 +12009,44 @@ mod tests {
             Some("lld"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_win_lld.active_kind, "lld");
         assert_eq!(r_win_lld.env_linker.as_deref(), Some("lld"));
         assert_eq!(r_win_lld.warning, None);
 
-        // macOS: default/auto/lld stay silent on `ld-prime`; explicit `wild` warns.
+        // Windows MSVC: `system`, however it is asked for, reaches the wrapper, which then keeps the
+        // configured linker for build scripts and proc-macros. Explicit settings still win over the
+        // `FORGE_NO_LLD=1` and config.toml spellings, and the default and `FORGE_TURBO` forward nothing.
+        let windows = |env: Option<&str>, no_lld: bool, config: Option<&str>, turbo: bool| {
+            let r = resolve_build_linker_with(
+                "x86_64-pc-windows-msvc",
+                v1_90,
+                Some(&sysroot),
+                &home,
+                Some(bin_dir.as_os_str()),
+                env,
+                no_lld,
+                Ok(config.map(str::to_owned)),
+                turbo,
+                true,
+            );
+            assert_eq!((r.env_no_lld, r.warning), (None, None));
+            (r.env_linker, r.active_kind)
+        };
+        let system = (Some("system".to_string()), "link.exe");
+        assert_eq!(crate::wrapper::ForgeLinker::parse_env("system"), Some(crate::wrapper::ForgeLinker::System { disable_rustc_lld: false }));
+        for turbo in [false, true] {
+            assert_eq!(windows(Some("system"), false, Some("lld"), turbo), system);
+            assert_eq!(windows(None, true, None, turbo), system);
+            assert_eq!(windows(None, false, Some("system"), turbo), system);
+            assert_eq!(windows(None, false, None, turbo), (None, "link.exe"));
+            assert_eq!(windows(Some("auto"), true, Some("system"), turbo), (None, "link.exe"));
+            assert_eq!(windows(Some("lld"), true, Some("system"), turbo), (Some("lld".to_string()), "lld"));
+        }
+
+        // macOS: default/auto/lld/turbo stay silent on `ld-prime`; explicit `wild` warns.
         let r_mac_auto = resolve_build_linker_with(
             "aarch64-apple-darwin",
             v1_90,
@@ -11293,11 +12056,29 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_mac_auto.active_kind, "ld-prime");
         assert_eq!(r_mac_auto.env_linker, None);
         assert_eq!(r_mac_auto.warning, None);
+
+        let r_mac_turbo = resolve_build_linker_with(
+            "aarch64-apple-darwin",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_mac_turbo.active_kind, "ld-prime");
+        assert_eq!(r_mac_turbo.source, LinkerSource::Turbo);
+        assert_eq!(r_mac_turbo.env_linker, None);
+        assert_eq!(r_mac_turbo.warning, None);
 
         let r_mac_wild = resolve_build_linker_with(
             "aarch64-apple-darwin",
@@ -11308,6 +12089,7 @@ mod tests {
             Some("wild"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_mac_wild.active_kind, "ld-prime");
@@ -11392,7 +12174,7 @@ mod tests {
         // the units that only write metadata.
         let host = [
             ("__FORGE_UNWIND", ""), ("__FORGE_CROSS", "1"), ("__FORGE_HOST_MACROS", "1"), ("__FORGE_HOST_MACROS", "1-0123456789abcdef"),
-            ("__FORGE_NO_LLD", "1"), ("__FORGE_NO_LLD", "disable-rustc"),
+            ("__FORGE_NO_LLD", "1"), ("__FORGE_NO_LLD", "disable-rustc"), ("__FORGE_HOST_LINKER", "keep"),
         ];
         for extra in host {
             assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
@@ -11522,6 +12304,115 @@ mod tests {
     }
 
     #[test]
+    fn custom_profile_lto_keeps_the_profile_name_intact() {
+        let manifest = toml_edit::Document::parse(r#"
+            [profile.foo]
+            inherits = "release"
+            [profile.release-lto]
+            inherits = "release"
+            lto = "thin"
+            codegen-units = 1
+            strip = true
+            panic = "abort"
+            [profile.my-release]
+            inherits = "release-lto"
+        "#).unwrap();
+        for (name, mode, panic) in [
+            ("foo", "auto", None),
+            ("release-lto", "1", Some("abort")),
+            ("my-release", "1", Some("abort")),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert!(profile.release);
+            assert_eq!(profile.panic, panic);
+            let plan = plan_forge_lto(profile.release, true, profile.lto, None);
+            assert_eq!(plan.forge_lto, Some(Some(mode)));
+            let var = format!("CARGO_PROFILE_{}_LTO", name.to_uppercase().replace('-', "_"));
+            let mut cmd = Command::new("cargo");
+            let parsed = parse(&format!("--offline run --profile {name} arg -- --flag"));
+            let mut args = parsed.cargo.clone();
+            plan.apply_cargo_lto(&mut cmd, &mut args, &parsed, &var);
+            if name == "foo" {
+                assert_eq!(effective_env(&cmd, &var).as_deref(), Some(OsStr::new("false")));
+                assert_eq!(args, parsed.cargo);
+            } else {
+                assert_eq!(effective_env(&cmd, &var), None);
+                let config = format!("--config=profile.'{name}'.lto=false");
+                assert_eq!(args, ["--offline", "run", &config, "--profile", name, "arg", "--", "--flag"]);
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_lto_override_avoids_ambiguous_environment_keys() {
+        for name in ["release-debug", "release_strip", "dev-codegen-units", "test-panic", "bench-lto", "prüfung-lto"] {
+            let var = format!("CARGO_PROFILE_{}_LTO", name.to_uppercase().replace('-', "_"));
+            for (mode, value) in [(None, "'off'"), (Some("local"), "false")] {
+                let mut cmd = Command::new("cargo");
+                cmd.env(&var, "off");
+                let parsed = parse(&format!("build --profile {name}"));
+                let mut args = parsed.cargo.clone();
+                let plan = plan_forge_lto(true, true, Some("off"), mode);
+                plan.apply_cargo_lto(&mut cmd, &mut args, &parsed, &var);
+                assert_eq!(effective_env(&cmd, &var), None);
+                assert_eq!(args, ["build", &format!("--config=profile.'{name}'.lto={value}"), "--profile", name]);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_forge_lto_handles_profile_lto_off_and_local_mode() {
+        // Default release profile (no `lto` key): automatic whole-program mode.
+        assert_eq!(
+            plan_forge_lto(true, true, None, None),
+            LtoPlan { forge_lto: Some(Some("auto")), force_cargo_lto_false: true, warn_lto_off: false }
+        );
+        // `lto = "off"` without FORGE_LTO: warns on release codegen and keeps `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), None),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: true }
+        );
+        // `lto = "off"` on dev or check: no warning, still keeps `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(false, true, Some("off"), None),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        assert_eq!(
+            plan_forge_lto(true, false, Some("off"), None),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        // `FORGE_LTO=0` silences warning and preserves `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("0")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        // `FORGE_LTO=1` and `FORGE_LTO=auto` override `lto = "off"` by forcing
+        // Cargo's profile LTO to `false` so rustc drops `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("1")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: true, warn_lto_off: false }
+        );
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("auto")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: true, warn_lto_off: false }
+        );
+        // `FORGE_LTO=local` overrides `lto = "off"` (and any profile LTO) to
+        // keep Forge's per-crate CGU merge while removing `FORGE_LTO` so
+        // whole-program LTO stays off and store keys match `lto = false`.
+        for profile_lto in [None, Some("off"), Some("false"), Some("thin"), Some("fat")] {
+            assert_eq!(
+                plan_forge_lto(true, true, profile_lto, Some("local")),
+                LtoPlan { forge_lto: Some(None), force_cargo_lto_false: true, warn_lto_off: false },
+                "profile_lto={profile_lto:?}"
+            );
+        }
+    }
+
+    #[test]
     fn workspace_metadata_matches_default_members_and_package_selectors() {
         use serde_json::json;
         let metadata = json!({
@@ -11566,6 +12457,12 @@ mod tests {
             fallback_warning("mac", &reason, false),
             "forge: warning: the proc-macro `mac`, compiled by the Forge backend, could not be loaded by rustc (can't find crate for `mac`, compiling `app`): \
              using LLVM for it and for the host libraries it links, and continuing the build"
+        );
+        let crash = format!("{}panicked at a.rs:1:2: boom", crate::wrapper::RESTORED_REASON);
+        assert_eq!(
+            fallback_warning("crc", &crash, false),
+            "forge: warning: rustc crashed on `crc` with an incremental session restored from the store (it panicked at a.rs:1:2: boom): \
+             using LLVM for that crate in this build only, and continuing"
         );
         assert!(fallback_warning("mac", &reason, true).ends_with("in an earlier build: `mac` and the host libraries it links are compiled with LLVM"));
     }
@@ -12672,12 +13569,43 @@ mod tests {
             ("ship", Some("abort"), Some("true"), true),
             ("dev", Some("unwind"), None, false),
             ("fast", Some("abort"), Some("off"), false),
-            ("bench", None, None, true),
-            ("test", None, None, false),
+            ("bench", Some("abort"), Some("true"), true),
+            ("test", Some("unwind"), None, false),
             ("unknown", None, None, false),
         ] {
             let profile = profile_settings(Some(&manifest), name);
             assert_eq!((profile.panic, profile.lto, profile.release), (panic, lto, release), "{name}");
+        }
+    }
+
+    #[test]
+    fn custom_profiles_follow_inheritance_to_the_builtin_root() {
+        let mut text = String::from(r#"
+            [profile.dev]
+            lto = "off"
+            [profile.release]
+            lto = "thin"
+            [profile.from-test]
+            inherits = "test"
+            [profile.from-bench]
+            inherits = "bench"
+            [profile.cycle]
+            inherits = "cycle"
+        "#);
+        let mut parent = "from-bench".to_owned();
+        for i in 0..10 {
+            text.push_str(&format!("[profile.step-{i}]\ninherits = '{parent}'\n"));
+            parent = format!("step-{i}");
+        }
+        let manifest = toml_edit::Document::parse(text).unwrap();
+        for (name, release, lto) in [
+            ("from-test", false, Some("off")),
+            ("from-bench", true, Some("thin")),
+            ("step-9", true, Some("thin")),
+            ("cycle", false, None),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert_eq!((profile.release, profile.lto), (release, lto), "{name}");
         }
     }
 
@@ -12736,6 +13664,40 @@ mod tests {
 
         let all_reset = profile_settings(Some(&manifest), "all_reset");
         assert!(!all_reset.eager_all);
+    }
+
+    #[test]
+    fn profile_settings_know_whether_the_profile_is_optimized() {
+        let manifest = toml_edit::Document::parse(
+            "[profile.release]\npanic = \"abort\"\n[profile.fast]\ninherits = \"dev\"\nopt-level = \"s\"\n[profile.slow]\ninherits = \"fast\"\nopt-level = 0\n[profile.child]\ninherits = \"fast\"\n",
+        )
+        .unwrap();
+        for (name, optimized) in [("release", None), ("dev", None), ("fast", Some(true)), ("slow", Some(false)), ("child", Some(true))] {
+            assert_eq!(profile_settings(Some(&manifest), name).optimized, optimized, "{name}");
+        }
+    }
+
+    #[test]
+    fn pgo_tells_the_wrapper_about_host_code() {
+        use crate::wrapper::{PGO_GEN_OUT_ENV, PGO_HOST_ENV};
+        let env = |counters: Option<&str>, subcommand: &str, has_target: bool, optimized: bool| {
+            let pgo = Pgo::new(counters.map(OsStr::new), None).unwrap();
+            let mut cmd = Command::new("cargo");
+            pgo.set_env(&mut cmd, Some(subcommand), has_target, optimized);
+            let var = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v?.to_str().map(str::to_owned));
+            (var(PGO_HOST_ENV), var(PGO_GEN_OUT_ENV).is_some())
+        };
+        let host = |value: &str| Some(value.to_string());
+        for off in [None, Some(""), Some(" ")] {
+            assert_eq!(env(off, "build", true, true), (None, false));
+        }
+        assert_eq!(env(Some("/p"), "build", false, true), (host("no-opt"), true));
+        assert_eq!(env(Some("/p"), "build", true, true), (host("no-target"), true));
+        assert_eq!(env(Some("/p"), "build", false, false), (None, true));
+        // Cargo runs the program: it writes its profile.
+        for subcommand in ["run", "r", "test", "t", "bench"] {
+            assert_eq!(env(Some("/p"), subcommand, false, true), (host("no-opt"), false), "{subcommand}");
+        }
     }
 
     #[test]
@@ -13149,33 +14111,66 @@ mod tests {
 
     #[test]
     fn memory_note_says_once_why_rustc_waited_and_how_to_turn_it_off() {
-        assert_eq!(memory_note(""), None);
-        assert_eq!(memory_note("hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n"), None);
+        assert!(memory_notes("").is_empty());
+        let invalid = "hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n";
+        assert!(memory_notes(invalid).is_empty());
         let log = "memwait\ta\t3221225472\t1500\tlow\nmiss\tb\t0\t5\tstored\nmemwait\tc\t2147483648\t2500\tlow\n";
         assert_eq!(
-            memory_note(log).as_deref(),
-            Some(
+            memory_notes(log),
+            [
                 "forge: note: memory ran low (2.0 GiB available), so fewer rustc ran at once: 2 waited 4.0 s for it in all. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
-            )
+            ]
         );
         // `FORGE_MAX_MEMORY=8G` reads back as 8 GiB.
         let budget = "memwait\td\t8589934592\t1300\tbudget\n";
         assert_eq!(
-            memory_note(budget).as_deref(),
-            Some(
+            memory_notes(budget),
+            [
                 "forge: note: 1 rustc waited 1.3 s in all to fit the scheduler's memory budget (8.0 GiB). FORGE_MAX_MEMORY sets it, FORGE_SCHEDULER_MEM=0 turns the limit off"
-            )
+            ]
         );
         // Both: the note names both limits.
         let log = format!("{log}{budget}");
         assert_eq!(
-            memory_note(&log).as_deref(),
-            Some(
+            memory_notes(&log),
+            [
                 "forge: note: memory ran low (2.0 GiB available) and the scheduler's memory budget (8.0 GiB) was full, so fewer rustc ran at once: 3 waited 5.3 s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
-            )
+            ]
         );
         // The store's summary does not count them.
         assert!(summarize(&log).is_some_and(|s| s.contains("1 compiled")), "{:?}", summarize(&log));
+    }
+
+    #[test]
+    fn heavy_waits_are_totaled_by_limit_and_excluded_from_memory_pressure() {
+        let heavy =
+            "memwait\ta\t5\t1100\theavy\nmemwait\tb\t1\t1000\theavy\nmemwait\tc\t5\t2300\theavy\n";
+        let notes = memory_notes(heavy);
+        assert_eq!(
+            notes,
+            [
+                "forge: note: 1 rustc waited 1.0 s in all because the scheduler limited heavy crates to 1 at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+                "forge: note: 2 rustc waited 3.4 s in all because the scheduler limited heavy crates to 5 at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+            ]
+        );
+        let budget = "memwait\td\t8589934592\t1300\tbudget\n";
+        let low = "memwait\te\t2147483648\t2500\tlow\n";
+        for pressure in [budget.to_owned(), format!("{low}{budget}")] {
+            let mixed = memory_notes(&format!("{heavy}{pressure}"));
+            assert_eq!(mixed[..1], memory_notes(&pressure));
+            assert_eq!(mixed[1..], notes);
+        }
+        assert!(
+            memory_notes("memwait\tf\t0\t1000\theavy\nmemwait\tg\t1\t1000\tunknown\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn build_summary_is_silent_for_quiet_and_run() {
+        assert!(show_build_summary(&parse("build")));
+        for command in ["build --quiet", "-q build", "run", "r"] {
+            assert!(!show_build_summary(&parse(command)), "{command}");
+        }
     }
 
     #[test]
@@ -13379,7 +14374,7 @@ mod tests {
             ("br", vec!["build", "--release"]),
         ]);
         let expand = |items: &[&str]| {
-            expand_alias_with(&argv(items), |_, name| {
+            expand_alias_with(&argv(items), |name| {
                 aliases.get(name).map(|words| argv(words))
             })
         };
@@ -13437,7 +14432,7 @@ mod tests {
 
         // 2-cycle stops after querying each alias once.
         let mut calls = 0;
-        let out = expand_alias_with(&argv(&["aa"]), |_, name| {
+        let out = expand_alias_with(&argv(&["aa"]), |name| {
             calls += 1;
             match name {
                 "aa" => Some(argv(&["bb"])),
@@ -13450,7 +14445,7 @@ mod tests {
 
         // Self-cycle stops after a single lookup.
         let mut calls = 0;
-        let out = expand_alias_with(&argv(&["looped"]), |_, name| {
+        let out = expand_alias_with(&argv(&["looped"]), |name| {
             calls += 1;
             (name == "looped").then(|| argv(&["looped"]))
         });
@@ -13460,7 +14455,7 @@ mod tests {
         // Empty alias must not promote the next user argument into a build command.
         for next in ["run", "build"] {
             let mut calls = 0;
-            let out = expand_alias_with(&argv(&["empty", next]), |_, name| {
+            let out = expand_alias_with(&argv(&["empty", next]), |name| {
                 calls += 1;
                 (name == "empty").then(Vec::new)
             });
@@ -13475,7 +14470,7 @@ mod tests {
 
         let a = argv(&["customprep", "run", "--check", "--llvm", "--", "--all-targets"]);
         assert_eq!(
-            direct_external_subcommand(&a),
+            direct_external_subcommand(&a, &[]),
             Some(DirectExternal {
                 subcommand: "customprep",
                 toolchain: None,
@@ -13483,12 +14478,15 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec![],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         let b = argv(&["+nightly-2026-11-13", "nextest", "run", "--no-capture"]);
         assert_eq!(
-            direct_external_subcommand(&b),
+            direct_external_subcommand(&b, &[]),
             Some(DirectExternal {
                 subcommand: "nextest",
                 toolchain: Some("nightly-2026-11-13"),
@@ -13496,12 +14494,15 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec![],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         let c = argv(&["-q", "expand", "--lib"]);
         assert_eq!(
-            direct_external_subcommand(&c),
+            direct_external_subcommand(&c, &[]),
             Some(DirectExternal {
                 subcommand: "expand",
                 toolchain: None,
@@ -13509,12 +14510,15 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec!["-q"],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         let d = argv(&["--no-llvm-fallback", "--no-host-macros", "--explain-misses", "ndk", "-t", "arm64-v8a", "build"]);
         assert_eq!(
-            direct_external_subcommand(&d),
+            direct_external_subcommand(&d, &[]),
             Some(DirectExternal {
                 subcommand: "ndk",
                 toolchain: None,
@@ -13522,22 +14526,110 @@ mod tests {
                 no_llvm_fallback: true,
                 host_macros: Some(false),
                 explain_misses: true,
+                globals: vec![],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         // Cargo built-ins (both compiling and plain) are never treated as third-party subcommands.
         for builtin in ["build", "check", "test", "clippy", "clean", "metadata", "tree", "add", "rm", "remove", "help"] {
-            assert_eq!(direct_external_subcommand(&argv(&[builtin])), None, "{builtin}");
+            assert_eq!(direct_external_subcommand(&argv(&[builtin]), &[]), None, "{builtin}");
         }
-        // Global Cargo flags before the subcommand stay on Cargo's own parser.
+        // Cargo's global options are kept for Cargo to check; `-C` also moves the subcommand.
+        for (prefixed, globals, directory) in [
+            (
+                &["--offline", "nextest", "run"][..],
+                &["--offline"][..],
+                None,
+            ),
+            (
+                &["--locked", "-vv", "nextest", "run"],
+                &["--locked", "-vv"],
+                None,
+            ),
+            (
+                &["--config", "foo=1", "nextest", "run"],
+                &["--config", "foo=1"],
+                None,
+            ),
+            (
+                &["--config=foo=1", "--color", "never", "nextest", "run"],
+                &["--config=foo=1", "--color", "never"],
+                None,
+            ),
+            (
+                &["-Zunstable-options", "-C", "sub", "nextest", "run"],
+                &["-Zunstable-options", "-C", "sub"],
+                Some("sub"),
+            ),
+            (
+                &["-Z", "unstable-options", "-Csub", "nextest", "run"],
+                &["-Z", "unstable-options", "-Csub"],
+                Some("sub"),
+            ),
+            (
+                &["--no-llvm-fallback", "--frozen", "nextest", "run"],
+                &["--frozen"],
+                None,
+            ),
+        ] {
+            let args = argv(prefixed);
+            let ext = direct_external_subcommand(&args, &[]).unwrap_or_else(|| panic!("{prefixed:?}"));
+            assert_eq!(
+                (ext.subcommand, ext.args),
+                ("nextest", &args[args.len() - 2..]),
+                "{prefixed:?}"
+            );
+            assert_eq!(
+                (&ext.globals[..], ext.directory),
+                (globals, directory),
+                "{prefixed:?}"
+            );
+        }
+        // Anything else before the subcommand stays on Cargo's own parser.
         for prefixed in [
-            &["--config", "foo=bar", "nextest", "run"][..],
-            &["-C", "sub", "nextest", "run"],
-            &["--offline", "nextest", "run"],
-            &["--llvm", "nextest", "run"],
+            &["--llvm", "nextest", "run"][..],
+            &["--list", "nextest"],
+            &["--bogus", "nextest"],
+            &["--config"],
             &["+", "nextest"],
         ] {
-            assert_eq!(direct_external_subcommand(&argv(prefixed)), None, "{prefixed:?}");
+            assert_eq!(direct_external_subcommand(&argv(prefixed), &[]), None, "{prefixed:?}");
+        }
+    }
+
+    #[test]
+    fn external_subcommand_keeps_alias_globals_separate() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for flag in ["-q", "--offline"] {
+            let args = argv(&["--no-llvm-fallback", flag, "outer"]);
+            let AliasExpansion::External(expanded) = expand_alias_outcome_with(&args, |name| match name {
+                "outer" => Some(argv(&[flag, "middle"])),
+                "middle" => Some(argv(&["inner"])),
+                "inner" => Some(argv(&["--host-macros", flag, "probe"])),
+                _ => None,
+            }) else {
+                panic!("expected an alias to probe");
+            };
+            let ext = direct_external_subcommand(&expanded.args, &expanded.alias_starts).unwrap();
+            assert_eq!(ext.globals, [flag]);
+            assert_eq!(ext.alias_globals, [vec![flag], vec![], vec![flag]]);
+            // Without aliases all flags must still reach a single Cargo parser.
+            let ext = direct_external_subcommand(&expanded.args, &[]).unwrap();
+            assert_eq!(ext.globals, [flag, flag, flag]);
+            assert!(ext.alias_globals.is_empty());
+        }
+    }
+
+    #[test]
+    fn external_subcommand_leaves_unstable_help_to_cargo() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for help in [&["-Zhelp"][..], &["-Z", "help"], &["-Z=help"]] {
+            let args = argv(&[help, &["probe"]].concat());
+            assert_eq!(direct_external_subcommand(&args, &[]), None, "{help:?}");
+            let args = argv(&[&["probe"][..], help].concat());
+            assert_eq!(direct_external_subcommand(&args, &[]).unwrap().args, args);
         }
     }
 
@@ -13606,7 +14698,7 @@ mod tests {
             ("loop_b", vec!["loop_a"]),
         ]);
         let eval = |items: &[&str]| {
-            expand_alias_outcome_with(&argv(items), |_, name| {
+            expand_alias_outcome_with(&argv(items), |name| {
                 aliases.get(name).map(|words| argv(words))
             })
         };
@@ -13617,7 +14709,7 @@ mod tests {
         assert!(matches!(
             eval(&["android", "--release"]),
             AliasExpansion::External(ref expanded)
-                if expanded == &argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
+                if expanded.args == argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
         ));
         assert!(matches!(eval(&["customprep", "run"]), AliasExpansion::None));
     }
@@ -14355,6 +15447,64 @@ mod tests {
             );
             assert_eq!(base, with_noop, "FORGE_FAST_NOOP={mode} must not change compilation_config");
         }
+        for scope in [ConfigScope::Target, ConfigScope::Host, ConfigScope::Check] {
+            let scope_base = compilation_config(scope, std::iter::empty(), std::iter::empty());
+            for (var, val) in [
+                (FORGE_TURBO_ENV, "true"),
+                (FORGE_TURBO_ENV, "1"),
+                (FORGE_TURBO_ENV, "0"),
+                (FORGE_CGU_CACHE_ENV, "1"),
+                (FORGE_CGU_CACHE_ENV, "verify"),
+                (FORGE_CGU_CACHE_ENV, "0"),
+            ] {
+                let with_var = compilation_config(
+                    scope,
+                    [(OsString::from(var), OsString::from(val))].into_iter(),
+                    std::iter::empty(),
+                );
+                assert_eq!(scope_base, with_var, "{scope:?}: {var}={val} must not change compilation_config");
+            }
+        }
+    }
+
+    #[test]
+    fn forge_turbo_parsing_and_feature_resolution() {
+        let os = |s: &'static str| Some(OsStr::new(s));
+        for truthy in ["1", "true", "TRUE", " True ", "yes", "YES", "on", "ON"] {
+            assert_eq!(parse_turbo_var(os(truthy)), (true, None), "truthy={truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", "no", "NO", "off", "OFF", "", "   "] {
+            assert_eq!(parse_turbo_var(os(falsy)), (false, None), "falsy={falsy}");
+        }
+        assert_eq!(parse_turbo_var(None), (false, None));
+        let (on, warn) = parse_turbo_var(os("ludicrous"));
+        assert!(!on);
+        assert!(warn.as_deref().is_some_and(|w| w.contains("ludicrous") && w.contains("FORGE_TURBO")));
+
+        // FORGE_CGU_CACHE resolution: explicit env always wins over FORGE_TURBO.
+        assert_eq!(resolve_cgu_cache_setting(None, false), (CguCacheSetting::Off, SettingSource::Default));
+        assert_eq!(resolve_cgu_cache_setting(None, true), (CguCacheSetting::On, SettingSource::Turbo));
+        assert_eq!(resolve_cgu_cache_setting(os(""), true), (CguCacheSetting::On, SettingSource::Turbo));
+        assert_eq!(resolve_cgu_cache_setting(os("0"), true), (CguCacheSetting::Off, SettingSource::ExplicitEnv));
+        assert_eq!(resolve_cgu_cache_setting(os("false"), true), (CguCacheSetting::Off, SettingSource::ExplicitEnv));
+        assert_eq!(resolve_cgu_cache_setting(os("verify"), true), (CguCacheSetting::Verify, SettingSource::ExplicitEnv));
+        assert_eq!(resolve_cgu_cache_setting(os("1"), false), (CguCacheSetting::On, SettingSource::ExplicitEnv));
+
+        // Combined TurboStatus reflects active flags and explicit overrides.
+        let status_on = resolve_turbo_status(os("true"), None, None);
+        assert!(status_on.enabled);
+        assert_eq!(status_on.warning, None);
+        assert_eq!(status_on.fast_noop, crate::noop_seal::Mode::Enforce);
+        assert!(!status_on.fast_noop_explicit);
+        assert_eq!(status_on.cgu_cache, CguCacheSetting::On);
+        assert!(!status_on.cgu_cache_explicit);
+
+        let status_overridden = resolve_turbo_status(os("1"), os("0"), os("verify"));
+        assert!(status_overridden.enabled);
+        assert_eq!(status_overridden.fast_noop, crate::noop_seal::Mode::Off);
+        assert!(status_overridden.fast_noop_explicit);
+        assert_eq!(status_overridden.cgu_cache, CguCacheSetting::Verify);
+        assert!(status_overridden.cgu_cache_explicit);
     }
 
     #[test]

@@ -19,41 +19,94 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
+/// Stack slot that `v` derives from via `StackAddr` and constant `iadd`/`isub`
+/// offsets, matching `AliasInfo`'s `slot_of` walk.
+fn direct_slot_of(f: &Function, mut v: Value, resolved: bool) -> Option<StackSlot> {
+    let is_iconst = |x: Value| matches!(f.value_inst_data(x), Some(InstData::Iconst { .. }));
+    for _ in 0..64 {
+        if !resolved {
+            v = f.resolve(v);
+        }
+        let d = f.value_inst_data(v)?;
+        match *d {
+            InstData::StackAddr { slot, .. } => return Some(slot),
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                if is_iconst(y) {
+                    v = x;
+                } else if is_iconst(x) {
+                    v = y;
+                } else {
+                    return None;
+                }
+            }
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if is_iconst(y) => {
+                v = x;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Fast single-pass scan over live blocks to see which sub-passes can apply:
     // avoids 3 separate full-function walks on the 95%+ of calls that are no-ops.
     let resolved = crate::util::pipe_operands_resolved(f);
     let has_slots = !f.slots.is_empty();
+    let entry = f.layout.first().copied();
     let mut may_half = false;
     let mut may_byte_merge = false;
     let mut may_storeback = false;
     let mut need_full = false;
     let mut written_slots = BitSet::new(f.slots.len());
     let mut exit_slots = BitSet::new(f.slots.len());
+    let mut entry_read_after = BitSet::new(if has_slots { f.slots.len() } else { 0 });
     let mut later: SmallVec<[Loc; 32]> = SmallVec::new();
+    let materialize_first = |f: &Function, first_write: &mut Option<Inst>, later: &mut SmallVec<[Loc; 32]>| {
+        if let Some(prev) = first_write.take() {
+            let pl = match *f.inst(prev) {
+                InstData::Store { addr: pa, value: pv, offset: po, .. } => {
+                    loc(f, pa, i64::from(po), f.value_type(pv).bytes() as u64)
+                }
+                InstData::MemOp { args: [pd, _, pl], .. } => loc(f, pd, 0, memop_size(f, pl)),
+                _ => unreachable!(),
+            };
+            if pl.size != u64::MAX && pl.base != Base::Unknown {
+                later.push(pl);
+            }
+        }
+    };
     'scan: for &b in &f.layout {
         let insts = f.block_insts(b);
+        let is_entry = has_slots && Some(b) == entry;
         let exits = has_slots
             && matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
+        let invoking = if cx.decls.unwind { f.invoking_call(b) } else { None };
+        let mut half_lanes = 0u8;
         later.clear();
         let mut i8_trunc_stores = 0u32;
         // The block's last write, which nothing after it can overwrite: its
-        // location is only worked out once an earlier write needs it.
+        // location is only worked out once an earlier write or read needs it.
         let mut first_write: Option<Inst> = None;
-        let mut seen_write = false;
         for &i in insts.iter().rev() {
+            if Some(i) == invoking {
+                later.clear();
+                first_write = None;
+            }
             let l = match *f.inst(i) {
                 InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
                     let mut cached_l: Option<Loc> = None;
                     if !may_half || !may_storeback || (!may_byte_merge && !cx.decls.ptr_32) {
                         let mut v = if resolved { value } else { f.resolve(value) };
                         if !may_half
-                            && matches!(
-                                f.value_inst_data(v),
-                                Some(InstData::ExtractLane { lane: 0 | 1, shape, .. }) if shape.bits() == 128 && shape.lane_bits() == 64
-                            )
+                            && let Some(&InstData::ExtractLane { lane: lane @ (0 | 1), shape, .. }) = f.value_inst_data(v)
+                            && shape.bits() == 128
+                            && shape.lane_bits() == 64
                         {
-                            may_half = true;
+                            half_lanes |= 1 << lane;
+                            if half_lanes == 3 {
+                                may_half = true;
+                            }
                         }
                         if !may_byte_merge
                             && !cx.decls.ptr_32
@@ -90,55 +143,157 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         }
                         continue;
                     }
-                    if !has_slots && !seen_write {
-                        seen_write = true;
+                    if !has_slots && later.is_empty() && first_write.is_none() {
                         first_write = Some(i);
                         continue;
                     }
-                    if let Some(prev) = first_write.take() {
-                        let pl = match *f.inst(prev) {
-                            InstData::Store { addr: pa, value: pv, offset: po, .. } => {
-                                loc(f, pa, i64::from(po), f.value_type(pv).bytes() as u64)
-                            }
-                            InstData::MemOp { args: [pd, _, pl], .. } => loc(f, pd, 0, memop_size(f, pl)),
-                            _ => unreachable!(),
-                        };
-                        if pl.size != u64::MAX && pl.base != Base::Unknown {
-                            later.push(pl);
-                        }
-                    }
+                    materialize_first(f, &mut first_write, &mut later);
                     cached_l.unwrap_or_else(|| loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64))
                 }
-                InstData::MemOp { args: [dst, _, len], .. } => {
+                InstData::MemOp { kind, args: [dst, src, len] } => {
                     if need_full {
                         continue;
                     }
-                    if !has_slots && !seen_write {
-                        seen_write = true;
+                    let size = memop_size(f, len);
+                    let ld = if !has_slots && later.is_empty() && first_write.is_none() {
                         first_write = Some(i);
-                        continue;
-                    }
-                    if let Some(prev) = first_write.take() {
-                        let pl = match *f.inst(prev) {
-                            InstData::Store { addr: pa, value: pv, offset: po, .. } => {
-                                loc(f, pa, i64::from(po), f.value_type(pv).bytes() as u64)
+                        None
+                    } else {
+                        materialize_first(f, &mut first_write, &mut later);
+                        Some(loc(f, dst, 0, size))
+                    };
+                    if let Some(l) = ld {
+                        if let Base::Slot(slot) = l.base {
+                            if !is_entry || !entry_read_after.contains(slot.index()) {
+                                if exits {
+                                    exit_slots.insert(slot.index());
+                                }
+                                written_slots.insert(slot.index());
                             }
-                            InstData::MemOp { args: [pd, _, pl], .. } => loc(f, pd, 0, memop_size(f, pl)),
-                            _ => unreachable!(),
-                        };
-                        if pl.size != u64::MAX && pl.base != Base::Unknown {
-                            later.push(pl);
+                            if is_entry
+                                && l.off == 0
+                                && size != u64::MAX
+                                && size >= u64::from(f.slots[slot.index()].size)
+                            {
+                                entry_read_after.remove(slot.index());
+                            }
+                        }
+                        if fully_overwritten(&l, &later) {
+                            need_full = true;
+                            continue;
+                        }
+                        if l.size != u64::MAX && l.base != Base::Unknown {
+                            if later.len() == 48 {
+                                need_full = true;
+                                continue;
+                            }
+                            later.push(l);
                         }
                     }
-                    loc(f, dst, 0, memop_size(f, len))
+                    if kind != MemOpKind::Set {
+                        if !later.is_empty() || first_write.is_some() {
+                            materialize_first(f, &mut first_write, &mut later);
+                            if !later.is_empty() {
+                                let ls = loc(f, src, 0, size);
+                                if ls.base != Base::Unknown {
+                                    later.retain(|k| !(k.base == ls.base && k.overlaps(&ls, f.ptr_32)));
+                                }
+                            }
+                        }
+                        if is_entry && let Some(s) = direct_slot_of(f, src, resolved) {
+                            entry_read_after.insert(s.index());
+                        }
+                    }
+                    continue;
+                }
+                InstData::Load { ty, addr, offset, .. } => {
+                    if !need_full {
+                        if !later.is_empty() || first_write.is_some() {
+                            materialize_first(f, &mut first_write, &mut later);
+                            if !later.is_empty() {
+                                let l = loc(f, addr, i64::from(offset), ty.bytes() as u64);
+                                if l.base != Base::Unknown {
+                                    later.retain(|k| !(k.base == l.base && k.overlaps(&l, f.ptr_32)));
+                                }
+                            }
+                        }
+                        if is_entry && let Some(s) = direct_slot_of(f, addr, resolved) {
+                            entry_read_after.insert(s.index());
+                        }
+                    }
+                    continue;
+                }
+                InstData::AtomicLoad { addr, ty, .. }
+                | InstData::AtomicRmw { addr, ty, .. }
+                | InstData::AtomicCas { addr, ty, .. } => {
+                    if !need_full {
+                        if !has_slots {
+                            later.clear();
+                            first_write = None;
+                        } else if !later.is_empty() {
+                            later.retain(|k| matches!(k.base, Base::Slot(_)));
+                            if !later.is_empty() {
+                                let l = loc(f, addr, 0, ty.bytes() as u64);
+                                if l.base != Base::Unknown {
+                                    later.retain(|k| !(k.base == l.base && k.overlaps(&l, f.ptr_32)));
+                                }
+                            }
+                        }
+                        if is_entry && let Some(s) = direct_slot_of(f, addr, resolved) {
+                            entry_read_after.insert(s.index());
+                        }
+                    }
+                    continue;
+                }
+                InstData::Fence { .. } | InstData::AtomicStore { .. } => {
+                    if !need_full {
+                        if !has_slots {
+                            later.clear();
+                            first_write = None;
+                        } else if !later.is_empty() {
+                            later.retain(|k| matches!(k.base, Base::Slot(_)));
+                        }
+                    }
+                    continue;
+                }
+                InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                    if !need_full {
+                        if cx.attrs.is_none() || cx.call_may_unwind(f, i) {
+                            if !has_slots {
+                                later.clear();
+                                first_write = None;
+                            } else if !later.is_empty() {
+                                later.retain(|k| matches!(k.base, Base::Slot(_)));
+                            }
+                        }
+                        if is_entry {
+                            f.for_each_arg(i, |a| {
+                                if let Some(s) = direct_slot_of(f, a, resolved) {
+                                    entry_read_after.insert(s.index());
+                                }
+                            });
+                        }
+                    }
+                    continue;
+                }
+                InstData::Lifetime { kind: LifetimeKind::End | LifetimeKind::Start, slot } => {
+                    if is_entry && !need_full {
+                        entry_read_after.remove(slot.index());
+                    }
+                    continue;
                 }
                 _ => continue,
             };
             if let Base::Slot(slot) = l.base {
-                if exits {
-                    exit_slots.insert(slot.index());
+                if !is_entry || !entry_read_after.contains(slot.index()) {
+                    if exits {
+                        exit_slots.insert(slot.index());
+                    }
+                    written_slots.insert(slot.index());
                 }
-                written_slots.insert(slot.index());
+                if is_entry && l.off == 0 && l.size >= u64::from(f.slots[slot.index()].size) {
+                    entry_read_after.remove(slot.index());
+                }
             }
             if fully_overwritten(&l, &later) {
                 need_full = true;
@@ -157,6 +312,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if may_byte_merge {
         merged |= merge_shifted_byte_stores(f, cx);
     }
+    merged |= remove_checked_store_backs(f);
     if may_storeback {
         merged |= remove_store_backs(f, cx, !merged);
     }
@@ -190,12 +346,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         } else {
-            let (escaped, slot_of) = AliasInfo::slots(f);
-            // Without the capture facts every slot may be private, and a read
-            // is only seen through an address `slot_of` knows.
+            // The slot walk alone: a slot outside `captured` is private as in
+            // the branch above, also when `nocapture` calls get its address.
+            // At exits every slot may be private, and a read is only seen
+            // through an address `slot_of` knows.
+            let (escaped, captured, slot_of) = AliasInfo::slots_captured(f, cx);
             let multi_priv = f.layout.len() >= 2
                 && f.slots.len() <= 512
-                && written_slots.iter().any(|s| !escaped.contains(s));
+                && written_slots.iter().any(|s| !captured.contains(s));
             if !multi_priv {
                 let exit_hit = !exit_slots.is_empty()
                     && may_have_dead_exit_write(f, cx, |_| true, |v| match slot_of.get(f.resolve(v).index()) {
@@ -215,6 +373,117 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     dse(f, cx, !merged, need_full) | merged
+}
+
+/// Below an equality check on a loaded integer, storing that same constant
+/// back to the same location is redundant if no intervening operation can
+/// change the memory. In particular, updating the payload of an already
+/// checked tagged slot need not rewrite its tag. Follow only single-entry
+/// edges, with a small traversal budget; a join or possible clobber ends the
+/// fact. Never remove an access that can trap or is volatile.
+fn remove_checked_store_backs(f: &mut Function) -> bool {
+    let mut facts = Vec::new();
+    for &b in &f.layout {
+        let Some(term) = f.terminator(b) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        if then_dest.block == else_dest.block {
+            continue;
+        }
+        let Some(&InstData::Icmp { cc, args: [a, c] }) = f.value_inst_data(f.resolve(cond)) else { continue };
+        let dest = match cc {
+            IntCC::Eq => then_dest.block,
+            IntCC::Ne => else_dest.block,
+            _ => continue,
+        };
+        let (v, k) = if let Some(k) = iconst_of(f, c) {
+            (f.resolve(a), k)
+        } else if let Some(k) = iconst_of(f, a) {
+            (f.resolve(c), k)
+        } else {
+            continue;
+        };
+        let Some(li) = f.value_inst(v) else { continue };
+        let InstData::Load { ty, flags, addr, offset } = *f.inst(li) else { continue };
+        if !ty.is_int() || ty != k.0 || flags.contains(MemFlags::VOLATILE) {
+            continue;
+        }
+        let l = loc(f, addr, i64::from(offset), ty.bytes() as u64);
+        if l.base == Base::Unknown || !f.block_insts(b).contains(&li) {
+            continue;
+        }
+        facts.push((b, li, dest, l, k));
+    }
+    if facts.is_empty() {
+        return false;
+    }
+    let mut pred = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |d| pred[d.block.index()] += 1);
+        }
+    }
+    let Some(&entry) = f.layout.first() else { return false };
+    let mut dead = rustc_hash::FxHashSet::default();
+    for (b, li, dest, l, k) in facts {
+        if pred[dest.index()] != 1 || dest == entry {
+            continue;
+        }
+        // The comparison might use an older value if the block overwrote the
+        // location after loading it. Check the tail of the load's own block.
+        let preserves = |i: Inst| match *f.inst(i) {
+            InstData::Store { flags, addr, offset, value } => {
+                let w = loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64);
+                !flags.contains(MemFlags::VOLATILE) && w.base == l.base && !w.overlaps(&l, f.ptr_32)
+            }
+            ref d => !d.writes_memory() && !d.is_sync_barrier(),
+        };
+        let Some(pos) = f.block_insts(b).iter().position(|&i| i == li) else { continue };
+        if !f.block_insts(b)[pos + 1..].iter().copied().all(preserves) {
+            continue;
+        }
+        let mut work = SmallVec::<[Block; 8]>::new();
+        work.push(dest);
+        let mut blocks = 0usize;
+        let mut budget = 128usize;
+        while let Some(blk) = work.pop() {
+            blocks += 1;
+            if blocks > 12 || budget == 0 {
+                break;
+            }
+            let insts = f.block_insts(blk);
+            budget = budget.saturating_sub(insts.len());
+            let mut valid = true;
+            for &i in insts {
+                if let InstData::Store { flags, addr, offset, value } = *f.inst(i)
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && flags.contains(MemFlags::NOTRAP)
+                    && iconst_of(f, value) == Some(k)
+                    && loc(f, addr, i64::from(offset), k.0.bytes() as u64) == l
+                {
+                    dead.insert(i);
+                    continue;
+                }
+                if !preserves(i) {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && let Some(t) = f.terminator(blk) {
+                f.for_each_dest(t, |d| {
+                    if pred[d.block.index()] == 1 && d.block != entry && d.block != b {
+                        work.push(d.block);
+                    }
+                });
+            }
+        }
+    }
+    if dead.is_empty() {
+        return false;
+    }
+    for &b in &f.layout {
+        f.blocks[b.index()].insts.retain(|i| !dead.contains(i));
+    }
+    true
 }
 
 /// `x = load p+k; ...; store x, p+k`: the store writes what is already
@@ -1933,4 +2202,201 @@ block0(x: i16):
         assert!(!run(f_p32, &cx_p32), "ptr_32 must not merge shifted byte stores");
         assert_eq!(store_types(f_p32).len(), 2);
     }
+
+    #[test]
+    fn prefilter_skips_live_rmw_and_entry_slot_uses_while_keeping_dead_eliminations() {
+        // Store -> load -> store to the same address is not an overwrite.
+        let rmw = r#"
+func @rmw(i64, i64, i64) -> i64 export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  v = load.i64 p
+  store b, p
+  return v
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(rmw).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O1, attrs: None };
+        assert!(!run(f, &cx));
+        let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores, 2);
+
+        // Store -> call -> store with opaque call is not an overwrite.
+        let call_between = r#"
+decl @use_ptr(i64) import
+func @call_between(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  call @use_ptr(p)
+  store b, p
+  return
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(call_between).unwrap();
+        let f2 = m2.bodies.iter_mut().flatten().next().unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O1, attrs: None };
+        assert!(!run(f2, &cx2));
+        let stores2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores2, 2);
+
+        // Entry-block slot written then passed to call is live; skipped cleanly.
+        let entry_call = r#"
+decl @consume(i64) import
+func @entry_call(i64) export {
+  ss0 = slot 16 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  call @consume(p)
+  return
+}
+"#;
+        let mut m3 = forge_ir::parse::parse_module(entry_call).unwrap();
+        let f3 = m3.bodies.iter_mut().flatten().next().unwrap();
+        let cx3 = PassCtx { decls: &m3.decls, level: crate::OptLevel::O1, attrs: None };
+        assert!(!run(f3, &cx3));
+        let stores3 = f3.layout_insts().filter(|&(_, i)| matches!(f3.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores3, 1);
+
+        // Entry-block slot written BEFORE and AFTER a nocapture call: the
+        // trailing write before return must still be eliminated.
+        let dead_after_nocapture = r#"
+func @peek(i64) -> i64 local {
+block0(p: i64):
+  v = load.i64 p
+  return v
+}
+func @dead_after_call(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(x: i64, y: i64):
+  p = stack_addr ss0
+  store x, p
+  r = call @peek(p)
+  store y, p
+  return r
+}
+"#;
+        let mut m4 = forge_ir::parse::parse_module(dead_after_nocapture).unwrap();
+        let table = crate::fnattr::solve_module(&m4.bodies, &m4.decls).unwrap();
+        let id = m4.decls.func_by_name("dead_after_call").unwrap();
+        let cx4 = PassCtx {
+            decls: &m4.decls,
+            level: crate::OptLevel::O2,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        assert!(run(m4.bodies[id.index()].as_mut().unwrap(), &cx4));
+        forge_ir::verify::verify_module(&m4).unwrap();
+        let f4 = m4.body(id).unwrap();
+        let stores4 = f4.layout_insts().filter(|&(_, i)| matches!(f4.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores4, 1, "trailing store after nocapture call must be removed:\n{f4}");
+    }
+
+    #[test]
+    fn fallback_eliminates_cross_block_store_to_slot_passed_to_nocapture_callee() {
+        // `memcpyopt` finds no candidate (the copy reads `ss0`, whose address
+        // goes to a call in the entry block) and leaves no shared alias facts,
+        // so `dse` takes its slot walk fallback. `ss0` escapes into `@peek`,
+        // which does not capture it: the store in block1 is dead, block3
+        // overwrites all of `ss0` before reading it.
+        let src = r#"
+func @peek(i64) -> i64 local {
+block0(p: i64):
+  v = load.i64 p
+  return v
+}
+func @f(i64, i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(d: i64, x: i64, y: i64, z: i64, c: i64):
+  p = stack_addr ss0
+  store x, p
+  r = call @peek(p)
+  n = iconst.i64 8
+  memcpy d, p, n
+  brif c, block1, block2
+block1:
+  store y, p
+  jump block3
+block2:
+  jump block3
+block3:
+  store z, p
+  v = load.i64 p
+  s = iadd v, r
+  return s
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx {
+            decls: &m.decls,
+            level: crate::OptLevel::O2,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::alias::share(true);
+        assert!(!crate::memcpyopt::run(f, &cx));
+        assert!(AliasInfo::try_shared(f, true).is_none(), "memcpyopt must return before computing alias facts");
+        let changed = run(f, &cx);
+        crate::alias::share(false);
+        assert!(changed, "dse must remove the dead store in block1:\n{f}");
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b1 = f.layout[1];
+        assert!(
+            !f.block_insts(b1).iter().any(|&i| matches!(f.inst(i), InstData::Store { .. })),
+            "store to ss0 in block1 is overwritten in block3 before any read:\n{f}"
+        );
+        let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores, 2, "the entry store read by @peek and the block3 store read by the load stay:\n{f}");
+    }
+    #[test]
+    fn checked_storeback_removes_redundant_integer_tag_only_on_proven_edge() {
+        for (cmp, same, instr, middle, other_pred, flags, expected) in [
+            ("eq", true, "", "", false, "notrap", 0),
+            ("ne", true, "", "", false, "notrap", 0),
+            ("eq", true, "store v3, v0+8", "", false, "notrap", 1),
+            ("eq", true, "", "store v3, v0", false, "notrap", 2),
+            ("eq", true, "store v3, v1", "", false, "notrap", 2),
+            ("eq", true, "call @clobber(v0)", "", false, "notrap", 1),
+            ("eq", true, "", "", true, "notrap", 1),
+            ("eq", false, "", "", false, "notrap", 1),
+            ("eq", true, "", "", false, "volatile notrap", 1),
+            ("eq", true, "", "", false, "", 1),
+        ] {
+            let edges = if cmp == "eq" { "block1, block3" } else { "block3, block1" };
+            let second = if other_pred { "block1" } else { "block4" };
+            let (constant, flag) = (if same { "v2" } else { "v3" }, if flags.is_empty() { String::new() } else { format!(" {flags}") });
+            let src = format!(r#"
+decl @clobber(i64) import
+func @f(i64, i64) export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 2
+  v3 = iconst.i64 3
+  v4 = load.i64 v0
+  {middle}
+  v5 = icmp {cmp} v4, v2
+  brif v5, {edges}
+block1:
+  {instr}
+  jump block2
+block2:
+  store{flag} {constant}, v0
+  return
+block3:
+  jump {second}
+block4:
+  return
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            remove_checked_store_backs(f);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+            assert_eq!(stores, expected, "{src}\n{f}");
+        }
+    }
+
 }

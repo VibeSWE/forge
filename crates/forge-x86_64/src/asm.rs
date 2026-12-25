@@ -11,6 +11,8 @@ pub enum AsmArg {
     Reg(Type, PReg),
     /// A `symbol_addr` that relocations of the code refer to.
     Sym,
+    /// A tls_addr whose symbol an ELF TPOFF32 relocation names.
+    TlsSym,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +120,14 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                     b'c' => RelocKind::X86CallPc32,
                     b'p' => RelocKind::X86PcRel32,
                     b'g' => RelocKind::X86GotPcRel32,
+                    b't' => RelocKind::X86TpOff32,
                     _ => return None,
                 };
                 let (arg, addend) = rest[k + 1..].split_once('a')?;
                 d.relocs.push(AsmReloc { offset, kind, arg: arg.parse().ok()?, addend: int(addend)? });
             }
             "t" if rest.is_empty() => d.stack = true,
+            "t" if rest == "ls" => d.args.push(AsmArg::TlsSym),
             "a" if d.align == 0 => {
                 let a: u32 = rest.parse().ok().filter(|a: &u32| a.is_power_of_two() && (2..=X86_ASM_MAX_ALIGN).contains(a))?;
                 d.align = a;
@@ -131,14 +135,76 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
             _ => return None,
         }
     }
-    let fits = |r: &AsmReloc| r.offset as usize + 4 <= d.code.len() && d.args.get(r.arg) == Some(&AsmArg::Sym);
+    let fits = |r: &AsmReloc| {
+        let arg = if r.kind == RelocKind::X86TpOff32 { AsmArg::TlsSym } else { AsmArg::Sym };
+        r.offset as usize + 4 <= d.code.len() && d.args.get(r.arg) == Some(&arg)
+    };
     d.relocs.iter().all(fits).then_some(d)
+}
+
+/// Re-encode one register-only packed f64 add or multiply in VEX form.
+/// The original destination is VEX src1, so NaN payload priority is unchanged.
+/// AVX clears the destination's upper half, unlike legacy SSE. The exact
+/// input/output descriptor below proves that only the low 128 bits are
+/// exchanged and that no other asm instruction observes those upper bits.
+pub(crate) fn vex_packed_f64(d: &mut AsmDesc) {
+    let [0x66, 0x0f, op @ (0x58 | 0x59), modrm @ 0xc0..=0xff] = d.code.as_slice() else { return };
+    if d.stack || d.align != 0 || !d.relocs.is_empty() || d.clobbers != PRegSet::EMPTY {
+        return;
+    }
+    let dst = (modrm >> 3) & 7;
+    let src = modrm & 7;
+    let da = AsmArg::Reg(Type::V128, xmm(dst));
+    let sa = AsmArg::Reg(Type::V128, xmm(src));
+    if d.rets.as_slice() != [(Type::V128, xmm(dst))]
+        || (d.args.as_slice() != [da, sa] && d.args.as_slice() != [sa, da])
+    {
+        return;
+    }
+    // Two-byte VEX: map 0F, pp=66, L=0, inverted vvvv=dst, inverted R=1.
+    let vex = [0xc5, 0xf9 ^ (dst << 3), *op, *modrm];
+    d.code.copy_from_slice(&vex);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::regs::{R10, RAX, RDX};
+
+    #[test]
+    fn vex_packed_f64_requires_an_exact_narrow_asm_contract() {
+        for (desc, bytes) in [
+            ("660f58c1_iv0_ov0_iv1", [0xc5, 0xf9, 0x58, 0xc1]),
+            ("660f59d3_iv3_iv2_ov2", [0xc5, 0xe9, 0x59, 0xd3]),
+        ] {
+            let mut d = parse(desc).unwrap();
+            vex_packed_f64(&mut d);
+            assert_eq!(d.code, bytes);
+        }
+        for desc in [
+            "660f58c190_iv0_ov0_iv1",
+            "660f5801_iv0_ov0_iv1",
+            "660f58c1_id0_od0_id1",
+            "660f58c1_iv0_ov2_iv1",
+            "660f58c1_iv0_ov0_iv1_kx2",
+            "660f58c1_iv0_ov0_iv1_a16",
+            "660f58c1_iv0_ov0_iv1_t",
+        ] {
+            let mut d = parse(desc).unwrap();
+            let old = d.clone();
+            vex_packed_f64(&mut d);
+            assert_eq!(d, old, "{desc}");
+        }
+    }
+
+    #[test]
+    fn local_exec_relocation_requires_a_tls_operand() {
+        let desc = parse("64488b042500000000_oq0_tls_r5t0a8").unwrap();
+        assert_eq!(desc.args, [AsmArg::TlsSym]);
+        assert_eq!(desc.relocs, [AsmReloc { offset: 5, kind: RelocKind::X86TpOff32, arg: 0, addend: 8 }]);
+        assert!(parse("64488b042500000000_oq0_s_r5t0a8").is_none());
+        assert!(parse("64488b042500000000_oq0_tls_r5p0a8").is_none());
+    }
 
     #[test]
     fn parses_registers_relocations_and_stack_use() {

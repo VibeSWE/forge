@@ -414,6 +414,34 @@ fn vec_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
     Some(VecTy { shape, count, bytes, signed: is_signed(lane_ty) })
 }
 
+/// [`vec_ty`] for a `simd_shuffle`, which only moves the bits of its lanes:
+/// half lanes have no [`VecShape`] and move as `i16`.
+fn shuffle_vec_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
+    match half_lane_count(fx, ty) {
+        Some(count) => matches!(count, 4 | 8).then_some(VecTy { shape: VecShape::I16x8, count, bytes: count * 2, signed: false }),
+        None => vec_ty(fx, ty),
+    }
+}
+
+/// [`wide_ty`] for a `simd_shuffle`, as [`shuffle_vec_ty`].
+fn shuffle_wide_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<(VecTy, u64)> {
+    match half_lane_count(fx, ty) {
+        Some(count) => ((16..=512).contains(&count) && count % 8 == 0)
+            .then_some((VecTy { shape: VecShape::I16x8, count: 8, bytes: 16, signed: false }, count / 8)),
+        None => wide_ty(fx, ty),
+    }
+}
+
+/// Number of lanes of a vector of half lanes on x86-64, `None` for any
+/// other type or target.
+fn half_lane_count<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<u64> {
+    if !is_x86_64(fx) || !ty.is_simd() {
+        return None;
+    }
+    let (count, lane) = ty.simd_size_and_type(fx.tcx);
+    matches!(lane.kind(), ty::Float(ty::FloatTy::F16)).then_some(count)
+}
+
 /// The vector as a `v128` (8-byte vectors are duplicated into both halves).
 fn load_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, vt: VecTy) -> Value {
     let s = v.load_scalar(fx);
@@ -454,10 +482,10 @@ pub(crate) fn v256_allowed() -> bool {
 /// Whether the current x86-64 function enables AVX (or a feature implying AVX).
 pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+        && fx.target_features().any(|f| {
             matches!(
-                f.as_str(),
-                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+                f,
+                "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
             )
         })
 }
@@ -465,15 +493,15 @@ pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// Whether the current x86-64 function enables AVX2 (or a feature implying AVX2).
 pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
         })
 }
 
 /// Whether the current x86-64 function enables VPCLMULQDQ, the 256-bit
 /// `VEX`-encoded carry-less multiply (the feature implies AVX, not AVX2).
 pub(crate) fn fn_has_vpclmulqdq(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    is_x86_64(fx) && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "vpclmulqdq")
+    is_x86_64(fx) && fx.target_features().any(|f| f == "vpclmulqdq")
 }
 
 /// Whether the current function may emit `Type::V256` IR instructions.
@@ -500,8 +528,8 @@ pub(crate) fn v512_allowed() -> bool {
 /// AVX-512 feature implies it).
 pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq" | "avx512bf16")
         })
 }
 
@@ -703,7 +731,29 @@ fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
 
 pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+        && fx.target_features().any(|f| f == feat)
+}
+
+/// AVX512CD may be requested explicitly for VPLZCNT while remaining out
+/// of cfg/CPUID advertisement: the rest of the family is not lowered.
+pub(crate) fn x86_cd_cli(sess: &rustc_session::Session) -> bool {
+    let features = &sess.opts.cg.target_feature;
+    if sess.target.arch != rustc_target::spec::Arch::X86_64 || !features.contains("+avx512cd") {
+        return false;
+    }
+    let implied = |feature: &str| {
+        sess.target.rust_target_features().iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    let needs = crate::implied_closure("avx512cd", &implied);
+    features.split(',').map(str::trim).fold(false, |enabled, token| {
+        if token == "+avx512cd" {
+            true
+        } else if let Some(off) = token.strip_prefix('-') {
+            enabled && !needs.contains(&off)
+        } else {
+            enabled
+        }
+    })
 }
 
 /// `simd_ctpop` and `simd_bswap` of a 16-, 32- or 64-byte integer vector
@@ -847,7 +897,7 @@ fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
 
-fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
+pub(crate) fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     if !is_aarch64(fx) {
         return false;
     }
@@ -865,7 +915,7 @@ fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     }) {
         return cli;
     }
-    fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+    fx.tcx.sess.internal_target_features.iter().any(|f| f.as_str() == feat)
 }
 
 fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -875,7 +925,7 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
 fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
         || fx.mcx.module.decls.wasm_simd()
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+        || fx.target_features().any(|f| f == "simd128")
 }
 
 /// Whether the function may use relaxed SIMD: the crate's target features
@@ -883,7 +933,7 @@ fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// own `#[target_feature(enable = "relaxed-simd")]`.
 fn wasm_relaxed_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::RELAXED_SIMD)
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "relaxed-simd")
+        || fx.target_features().any(|f| f == "relaxed-simd")
 }
 
 fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
@@ -2045,7 +2095,7 @@ fn try_v256_shuffle<'tcx>(
 
     // Case 1: 32B -> 16B (extract 128-bit half or 128-bit shuffle of halves).
     if in_bytes == 32 && out_bytes == 16 {
-        let Some(rt) = vec_ty(fx, ret_ty) else { return false };
+        let Some(rt) = shuffle_vec_ty(fx, ret_ty) else { return false };
         let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
         if contiguous(&bidx, 0) {
             let a = load_v256(fx, x);
@@ -2099,7 +2149,7 @@ fn try_v256_shuffle<'tcx>(
 
     // Case 2: 16B -> 32B (vconcat, vpbroadcastb/w/d/q, or 2x 128-bit shuffle + vconcat).
     if in_bytes == 16 && out_bytes == 32 {
-        let Some(vt) = vec_ty(fx, in_ty) else { return false };
+        let Some(vt) = shuffle_vec_ty(fx, in_ty) else { return false };
         let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
         // Direct 128-bit half concat (`_mm256_broadcastsi128_si256`, `_mm256_zextsi128_si256`, `_mm256_set_m128i`, `_mm256_castsi128_si256`).
         let half_src = |slice: &[u8]| -> Option<u8> {
@@ -3018,7 +3068,7 @@ fn try_wide_vector_intrinsic<'tcx>(
             // (`_mm256_alignr_epi8`, `_mm256_permute2x128_si256`, wide
             // portable-SIMD swizzles).
             let chunks = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
-                wide_ty(fx, ty).or_else(|| vec_ty(fx, ty).filter(|v| v.bytes == 16).map(|v| (v, 1)))
+                shuffle_wide_ty(fx, ty).or_else(|| shuffle_vec_ty(fx, ty).filter(|v| v.bytes == 16).map(|v| (v, 1)))
             };
             let (Some((vt, k)), Some((rt, rk))) = (chunks(fx, arg_ty(fx, 0)), chunks(fx, ret_ty)) else { return false };
             if (k < 2 && rk < 2) || rt.shape != vt.shape || chunks(fx, arg_ty(fx, 1)) != Some((vt, k)) {
@@ -3304,6 +3354,13 @@ fn try_vector_intrinsic<'tcx>(
         }
         "simd_cast" | "simd_as" => {
             let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if is_aarch64(fx) && vt.shape == VecShape::F32x4 && vt.bytes == 8 && rt.shape == VecShape::F64x2 && rt.bytes == 16 {
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let v = fx.lib_call("__forge_a64_raw_0e617800_Dn_v128v128", &[Type::V128], &[Type::V128], &[a])[0];
+                store_v(fx, ret, v, rt);
+                return true;
+            }
             if rt.count == vt.count
                 && !vt.shape.is_float()
                 && !rt.shape.is_float()
@@ -3422,7 +3479,7 @@ fn try_vector_intrinsic<'tcx>(
             store_v(fx, ret, v, vt);
         }
         "simd_shuffle" | "simd_shuffle_const_generic" => {
-            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            let (Some(vt), Some(rt)) = (shuffle_vec_ty(fx, arg_ty(fx, 0)), shuffle_vec_ty(fx, ret_ty)) else { return false };
             if rt.shape != vt.shape {
                 return false;
             }
@@ -4019,6 +4076,114 @@ fn validate_simd_intrinsic<'tcx>(
     true
 }
 
+/// Converts the lanes of `x` from half to `f32` (`extend`) or from `f32` to
+/// half with the rounding mode `imm`, in a function with F16C: one
+/// instruction for 4 or 8 lanes, held in registers throughout, and one for
+/// each 8, 4, 2 or 1 lanes of any other count. Lanes of `ret` above those of
+/// `x` (`_mm_cvtps_ph` returns an `i16x8`) are zeroed by the instruction.
+fn codegen_f16c_convert<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, extend: bool, imm: u8, x: CValue<'tcx>, ret: CPlace<'tcx>) {
+    let count = x.layout().ty.simd_size_and_type(fx.tcx).0;
+    let widest = if v256_allowed() { 8 } else { 4 };
+    let out_bytes = ret.layout().size.bytes();
+    if count == 4 || count == 8 && widest == 8 {
+        let a = match (extend, count) {
+            // The instruction reads the low half only, which is all that
+            // the lowering of this splat materializes.
+            (true, 4) => {
+                let low = x.load_scalar(fx);
+                let low = fx.bitcast_to(low, Type::F64);
+                fx.bcx.splat(VecShape::F64x2, low)
+            }
+            (false, 8) => load_v256(fx, x),
+            _ => x.load_scalar(fx),
+        };
+        let mut r = f16c_op(fx, extend, count, imm, a);
+        if out_bytes == 8 {
+            r = fx.bcx.extract_lane(VecShape::F64x2, r, 0);
+        }
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
+    let (from, d) = (mem(fx, x), dest(fx, ret));
+    let (in_lane, out_lane) = if extend { (2, 4) } else { (4, 2) };
+    let mut i = 0;
+    while i < count {
+        let n = [8, 4, 2, 1].into_iter().find(|&n| n <= widest && n <= count - i).unwrap();
+        let p = from.offset_i64(fx, (i * in_lane) as i64);
+        let a = f16c_chunk_load(fx, p, n * in_lane);
+        // Fewer than 4 lanes: the copies of them above are converted too.
+        let r = f16c_op(fx, extend, n.max(4), imm, a);
+        let p = d.ptr.offset_i64(fx, (i * out_lane) as i64);
+        f16c_chunk_store(fx, p, n * out_lane, r);
+        i += n;
+    }
+    finish_dest(fx, d);
+}
+
+/// `vcvtph2ps` or `vcvtps2ph` on `lanes` (4 or 8) lanes held in registers.
+fn f16c_op(fx: &mut FunctionCx<'_, '_, '_>, extend: bool, lanes: u64, imm: u8, a: Value) -> Value {
+    let bits = lanes * 32;
+    let wide = if lanes == 8 { Type::V256 } else { Type::V128 };
+    let (name, from, to) = if extend {
+        (format!("__forge_x86_vcvtph2ps_{bits}"), Type::V128, wide)
+    } else {
+        (format!("__forge_x86_vcvtps2ph_{bits}_{imm}"), wide, Type::V128)
+    };
+    fx.lib_call(&name, &[from], &[to], &[a])[0]
+}
+
+/// `bytes` bytes of memory in the low part of a vector register; what is
+/// above them repeats them.
+fn f16c_chunk_load(fx: &mut FunctionCx<'_, '_, '_>, p: Pointer, bytes: u64) -> Value {
+    let flags = MemFlags::default();
+    let shape = match bytes {
+        32 => return p.load(fx, Type::V256, flags),
+        16 => return p.load(fx, Type::V128, flags),
+        8 => VecShape::F64x2,
+        4 => VecShape::F32x4,
+        _ => VecShape::I16x8,
+    };
+    let v = p.load(fx, shape.lane_ty(), flags);
+    fx.bcx.splat(shape, v)
+}
+
+/// Stores the low `bytes` bytes of a vector register.
+fn f16c_chunk_store(fx: &mut FunctionCx<'_, '_, '_>, p: Pointer, bytes: u64, v: Value) {
+    let shape = match bytes {
+        16 | 32 => return p.store(fx, v, MemFlags::default()),
+        8 => VecShape::F64x2,
+        4 => VecShape::F32x4,
+        _ => VecShape::I16x8,
+    };
+    let low = fx.bcx.extract_lane(shape, v, 0);
+    p.store(fx, low, MemFlags::default());
+}
+
+/// `vcvtps2ph` with a rounding mode that is not a constant here (MIR can
+/// keep a const-generic argument in a local): bit 2 selects the mode of
+/// `MXCSR`, bits 0 and 1 the mode otherwise, and the rest change no result,
+/// so the one that applies is picked from the five results.
+fn codegen_f16c_truncate_dynamic<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, round: Value, x: CValue<'tcx>, ret: CPlace<'tcx>) {
+    let from = mem(fx, x);
+    let x = CValue::by_ref(from, x.layout());
+    let round = fx.bcx.int_cast(round, Type::I32, false);
+    let mode = fx.bcx.band_imm(round, 7);
+    // `select` takes no vectors: choose the address of the result.
+    let convert = |fx: &mut FunctionCx<'_, '_, 'tcx>, imm: u8| {
+        let t = CPlace::new_stack_slot(fx, ret.layout());
+        codegen_f16c_convert(fx, false, imm, x, t);
+        t.to_ptr().get_addr(fx)
+    };
+    let mut r = convert(fx, 4);
+    for imm in 0..4 {
+        let v = convert(fx, imm);
+        let want = fx.bcx.iconst(Type::I32, i64::from(imm));
+        let hit = fx.bcx.icmp(IntCC::Eq, mode, want);
+        r = fx.bcx.select(hit, v, r);
+    }
+    ret.write_cvalue(fx, CValue::by_ref(Pointer::new(r), ret.layout()));
+}
+
 pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: Symbol,
@@ -4042,12 +4207,20 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             if n == "simd_cast" || n == "simd_as" {
                 let other = if half_in { ret.layout().ty } else { from };
                 let (_, lane) = other.simd_size_and_type(fx.tcx);
-                if !half_in || half_out
+                // Narrowing has no baseline helper: it needs the instruction.
+                let f16c = has_x86_feature(fx, "f16c");
+                if half_in == half_out
                     || !matches!(lane.kind(), ty::Float(ty::FloatTy::F32))
+                    || (half_out && !f16c)
                 {
-                    fx.tcx.dcx().span_fatal(span, "half SIMD casts currently support x86-64 f16 to f32");
+                    fx.tcx.dcx().span_fatal(span, "half SIMD casts currently support x86-64 f16 to f32, and f32 to f16 with F16C");
                 }
                 let x = codegen_operand(fx, &args[0].node);
+                if f16c {
+                    // Immediate 0: round to nearest, ties to even.
+                    codegen_f16c_convert(fx, half_in, 0, x, ret);
+                    return;
+                }
                 let input = CPlace::new_stack_slot(fx, x.layout());
                 input.write_cvalue(fx, x);
                 let src = input.to_ptr().get_addr(fx);
@@ -5354,6 +5527,30 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         _ => None,
     };
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
+    // Scalar reciprocal estimates and refinement steps have distinct encodings
+    // from the vector forms. Preserve the hardware rounding and special cases.
+    if matches!(base, "frecpe" | "frsqrte" | "frecps" | "frsqrts") {
+        let (ty, suffix, size) = match scalar_ty(fx, ret.layout()) {
+            Some(Type::F32) => (Type::F32, "f32", 0u32),
+            Some(Type::F64) => (Type::F64, "f64", 1 << 22),
+            _ => return false,
+        };
+        let (word, fields, arity) = match base {
+            "frecpe" => (0x5EA1_D800, "Dn", 1),
+            "frsqrte" => (0x7EA1_D800, "Dn", 1),
+            "frecps" => (0x5E20_FC00, "Dnm", 2),
+            "frsqrts" => (0x5EA0_FC00, "Dnm", 2),
+            _ => unreachable!(),
+        };
+        if args.len() != arity || (0..arity).any(|i| scalar_ty(fx, arg_ty(fx, i)) != Some(ty)) {
+            return false;
+        }
+        let vals: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+        let name = format!("__forge_a64_raw_{:08x}_{fields}_{}", word | size, suffix.repeat(arity + 1));
+        let r = fx.lib_call(&name, &[ty, ty][..arity], &[ty], &vals)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return true;
+    }
     if base == "xar" {
         if !has_a64_feature(fx, "sha3")
             || args.len() != 3
@@ -7510,6 +7707,9 @@ fn codegen_x86_avx512_bf16<'tcx>(
     if !x86_bf16_form(form) {
         return false;
     }
+    if form == "dpbf16ps.512" && avx512::codegen_dpbf16_native(fx, args, ret) {
+        return true;
+    }
     let op = if form.starts_with("dpbf16ps.") {
         Bf16Op::DotProduct
     } else if form.starts_with("cvtne2ps2bf16.") {
@@ -8691,9 +8891,11 @@ fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
         return None;
     }
     let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
-    let native = width("avx512.vpmadd52l.uq.")
+    let native = rest == "avx512.mask.compress.store.d.512"
+        || width("avx512.vpmadd52l.uq.")
         || width("avx512.vpmadd52h.uq.")
-        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
+        || matches!(rest, "avx512.vpdpbusd.128" | "avx512.vpdpbusd.256" | "avx2.vpdpbusd.128" | "avx2.vpdpbusd.256")
+        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512" | "avx512bf16.dpbf16ps.512")
         || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
     let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
         || rest.strip_prefix("avx512bf16.").is_some_and(x86_bf16_form)
@@ -8865,9 +9067,19 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let x = op(fx, 0);
         let count = x.layout().ty.simd_size_and_type(fx.tcx).0;
         let round = op(fx, 1).load_scalar(fx);
-        let Some(round) = const_int_operand(fx.bcx.func, round).and_then(|r| u8::try_from(r).ok()) else {
+        let f16c = has_x86_feature(fx, "f16c");
+        let imm = const_int_operand(fx.bcx.func, round);
+        if f16c && imm.is_none() {
+            codegen_f16c_truncate_dynamic(fx, round, x, ret);
+            return;
+        }
+        let Some(round) = imm.and_then(|r| u8::try_from(r).ok()) else {
             fx.tcx.dcx().span_fatal(span, "F16C rounding mode must be an immediate byte");
         };
+        if f16c {
+            codegen_f16c_convert(fx, false, round, x, ret);
+            return;
+        }
         let input = CPlace::new_stack_slot(fx, x.layout());
         input.write_cvalue(fx, x);
         let src = input.to_ptr().get_addr(fx);
@@ -11273,6 +11485,8 @@ mod x86_avx512_tier_tests {
 
         for (name, tier) in [
             ("avx512.vpmadd52l.uq.512", X86Tier::Native),
+            ("avx512bf16.dpbf16ps.512", X86Tier::Native),
+            ("avx512bf16.dpbf16ps.256", X86Tier::Exact),
             ("avx512.vpmadd52h.uq.128", X86Tier::Native),
             ("pclmulqdq.512", X86Tier::Native),
             ("avx512.max.ps.512", X86Tier::Native),
@@ -11301,7 +11515,7 @@ mod x86_avx512_tier_tests {
             ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
             ("avx512.mask.rndscale.ss", X86Tier::Exact),
             ("avx512.mask.rndscale.sd", X86Tier::Exact),
-            ("avx512.mask.compress.store.d.512", X86Tier::Exact),
+            ("avx512.mask.compress.store.d.512", X86Tier::Native),
             ("avx512.mask.expand.load.ps.256", X86Tier::Exact),
             ("avx512.mask.pmovs.db.mem.512", X86Tier::Exact),
             ("avx512.fpclass.ps.512", X86Tier::Exact),
@@ -11315,8 +11529,10 @@ mod x86_avx512_tier_tests {
             ("avx512.cvtsi2sd64", X86Tier::Exact),
             ("avx512.mask.max.ss.round", X86Tier::Exact),
             ("avx512.dbpsadbw.512", X86Tier::Exact),
+            ("avx512.vpdpbusd.128", X86Tier::Native),
+            ("avx512.vpdpbusd.256", X86Tier::Native),
             ("avx512.vpdpbusd.512", X86Tier::Exact),
-            ("avx2.vpdpbusd.256", X86Tier::Exact),
+            ("avx2.vpdpbusd.256", X86Tier::Native),
             ("vgf2p8affineqb.512", X86Tier::Exact),
             ("aesni.aesenc.512", X86Tier::Exact),
             ("avx512.conflict.d.512", X86Tier::Fatal),
@@ -11333,8 +11549,8 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 183;
-    const TIER2: usize = 289;
+    const TIER1: usize = 187;
+    const TIER2: usize = 285;
     const TIER3: usize = 289;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.

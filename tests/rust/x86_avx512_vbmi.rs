@@ -8,6 +8,9 @@
 // `vpermi2b` and `vpmultishiftqb` and needs a CPU with AVX512-VBMI and
 // AVX512-VL; its `FORGE_NO_V512=1` build models them and runs on any CPU with
 // AVX2. Without `--emulated`, each group runs when the CPU has its features.
+#![cfg_attr(target_arch = "x86_64", feature(core_intrinsics, repr_simd))]
+#![allow(internal_features)]
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, array::from_fn, hint::black_box, mem::transmute};
@@ -126,6 +129,34 @@ mod x86 {
         }
     }
 
+    #[repr(simd)]
+    struct ByteTable([u8; 64]);
+
+    #[repr(simd)]
+    struct ShuffleIndex([u32; 64]);
+
+    const FOUR_PLANE_SHUFFLE: ShuffleIndex = {
+        let mut out = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            out[i] = ((i % 4) * 32 + (i / 4)) as u32;
+            i += 1;
+        }
+        ShuffleIndex(out)
+    };
+
+    /// Interleave the low 16 samples of four 32-byte planes held in two
+    /// tables: [r0..r31, g0..g31] and [b0..b31, a0..a31].
+    #[no_mangle]
+    #[inline(never)]
+    #[target_feature(enable = "avx512vbmi")]
+    unsafe fn vbmi_shuffle_four_planes(a: [u8; 64], b: [u8; 64]) -> [u8; 64] {
+        let v: ByteTable = unsafe {
+            core::intrinsics::simd::simd_shuffle(ByteTable(a), ByteTable(b), FOUR_PLANE_SHUFFLE)
+        };
+        transmute(v)
+    }
+
     fn mix(digest: &mut u64, bytes: &[u8]) {
         for &b in bytes {
             *digest = (*digest ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
@@ -177,7 +208,16 @@ mod x86 {
             let k = next();
             if has512 {
                 check("512", vbmi512, k, a, idx, b, &mut digest);
-                checked += OPS;
+                let got = unsafe { vbmi_shuffle_four_planes(black_box(a), black_box(b)) };
+                let want = from_fn(|i| match i % 4 {
+                    0 => a[i / 4],
+                    1 => a[32 + i / 4],
+                    2 => b[i / 4],
+                    _ => b[32 + i / 4],
+                });
+                assert_eq!(got, want, "four-plane byte shuffle");
+                mix(&mut digest, &got);
+                checked += OPS + 1;
             }
             if has_vl {
                 let half = |v: [u8; 64]| -> [u8; 32] { v[..32].try_into().unwrap() };

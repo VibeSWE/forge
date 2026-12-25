@@ -40,6 +40,8 @@ pub(crate) struct DebugRange<'a> {
     pub addend: i64,
     pub size: u64,
     pub func: &'a DebugFunc,
+    /// The name of the function's symbol (see `local_names`).
+    pub linkage_name: &'a str,
     /// `(code offset, packed location)` rows, by increasing offset (see
     /// [`forge_ir::pack_loc`]); the function's own line covers the code
     /// before the first row.
@@ -653,7 +655,7 @@ pub(crate) fn emit<'a>(
         info.extend_from_slice(&(r.size as u32).to_le_bytes());
         emit_strp(&mut info, &mut strtab, &mut strp_relocs, &r.func.name)?;
         if !line_tables_only {
-            emit_strp(&mut info, &mut strtab, &mut strp_relocs, crate::parse_symbol_name(&r.func.linkage_name).0)?;
+            emit_strp(&mut info, &mut strtab, &mut strp_relocs, crate::parse_symbol_name(r.linkage_name).0)?;
             // (0: no file, for an index that is none of the unit's files.)
             uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
             uleb(&mut info, r.func.line as u64);
@@ -948,10 +950,10 @@ mod tests {
         // A at 0 (12 bytes), B at 16 (10, after padding), C at 26 (no line
         // of its own), D at 40. Listed out of address order.
         let fns = [
-            DebugRange { sym, addend: 16, size: 10, func: &f20, rows: &b, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 0, size: 12, func: &f7, rows: &a, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 40, size: 8, func: &f20, rows: &d, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 26, size: 6, func: &f0, rows: &c, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 16, size: 10, func: &f20, linkage_name: "", rows: &b, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 0, size: 12, func: &f7, linkage_name: "", rows: &a, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 40, size: 8, func: &f20, linkage_name: "", rows: &d, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 26, size: 6, func: &f0, linkage_name: "", rows: &c, frame_base: DebugFrameBase::Cfa, slots: &[] },
         ];
         // Every row at its address, and the ends of the sequences.
         let decode_program = |p: &[u8], relocs: &[(u64, SymbolId, i64)]| {
@@ -1008,7 +1010,7 @@ mod tests {
                 .map(|(&size, func)| {
                     let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
                     obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
-                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[] }
+                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[] }
                 })
                 .collect();
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
@@ -1077,8 +1079,8 @@ mod tests {
                 level: DebugLevel::Full,
             };
             let fns = [
-                DebugRange { sym: s0, addend: 0, size: 8, func: &dbg.funcs[0], rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[(0, -24)] },
-                DebugRange { sym: s1, addend: 0, size: 8, func: &dbg.funcs[1], rows: &[], frame_base: DebugFrameBase::StackPointer, slots: &[(0, 16)] },
+                DebugRange { sym: s0, addend: 0, size: 8, func: &dbg.funcs[0], linkage_name: "", rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[(0, -24)] },
+                DebugRange { sym: s1, addend: 0, size: 8, func: &dbg.funcs[1], linkage_name: "", rows: &[], frame_base: DebugFrameBase::StackPointer, slots: &[(0, 16)] },
             ];
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
             let bytes = obj.write().unwrap();
@@ -1180,6 +1182,7 @@ mod tests {
                         addend: (i * 16) as i64,
                         size: 16,
                         func,
+                        linkage_name: &func.linkage_name,
                         rows: &[],
                         frame_base: DebugFrameBase::Cfa,
                         slots: &slots,
@@ -1198,6 +1201,7 @@ mod tests {
                             addend: 0,
                             size: 16,
                             func,
+                            linkage_name: &func.linkage_name,
                             rows: &[],
                             frame_base: DebugFrameBase::Cfa,
                             slots: &slots,
@@ -1356,6 +1360,7 @@ mod tests {
                 addend: (i * 16) as i64,
                 size: 16,
                 func,
+                linkage_name: &func.linkage_name,
                 rows: &[],
                 frame_base: DebugFrameBase::Cfa,
                 slots: &slots,
@@ -1441,6 +1446,7 @@ mod tests {
                 addend: 0,
                 size,
                 func: &dbg.funcs[0],
+                linkage_name: &dbg.funcs[0].linkage_name,
                 rows: &rows,
                 frame_base: DebugFrameBase::Cfa,
                 slots: &[],

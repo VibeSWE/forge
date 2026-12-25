@@ -86,6 +86,17 @@ if command -v objdump >/dev/null 2>&1; then
             fi
         done
     done
+    for build in forge-2 forge-nov512-2; do
+        own_asm "$OUT/$build.asm" vbmi_shuffle_four_planes > "$OUT/$build.four-planes.asm"
+    done
+    if ! grep -Eq '[[:space:]]vperm[it]2b[[:space:]]+zmm' "$OUT/forge-2.four-planes.asm"; then
+        echo "expected zmm VBMI permute in the generic four-plane shuffle" >&2
+        exit 1
+    fi
+    if grep -Eq 'vperm[it]2b|zmm' "$OUT/forge-nov512-2.four-planes.asm"; then
+        echo "unexpected VBMI permute or zmm in the fallback four-plane shuffle" >&2
+        exit 1
+    fi
     if grep -Eq 'vpermb|vperm[it]2b|vpmultishiftqb|zmm' "$OUT/forge-nov512-2.own.asm"; then
         echo "unexpected VBMI instruction or zmm in $OUT/forge-nov512-2.own.asm" >&2
         exit 1

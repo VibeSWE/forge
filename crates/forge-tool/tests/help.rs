@@ -61,6 +61,10 @@ fn help_prints_the_usage_to_stdout_and_exits_zero() {
         assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
         let stdout = text(&out.stdout);
         assert!(stdout.contains("usage:") && stdout.contains("forge gen out.fir"), "{args:?}: {stdout}");
+        assert!(stdout.contains("FORGE_TURBO=true|1"), "{args:?}: missing FORGE_TURBO in help:\n{stdout}");
+        assert!(stdout.contains("FORGE_FAST_NOOP=1|shadow|0"), "{args:?}: missing FORGE_FAST_NOOP in help:\n{stdout}");
+        assert!(stdout.contains("FORGE_CGU_CACHE=1|verify|0"), "{args:?}: missing FORGE_CGU_CACHE in help:\n{stdout}");
+        assert!(stdout.contains("FORGE_LINKER=auto|wild|mold|lld|system"), "{args:?}: missing FORGE_LINKER in help:\n{stdout}");
         assert!(out.stderr.is_empty(), "{args:?}: {err}");
     }
 }

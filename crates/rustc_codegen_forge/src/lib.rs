@@ -20,7 +20,9 @@
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
 //! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
 //! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
+//! * `FORGE_PGO_GEN_OUT=<dir>`      read by the instrumented program when it exits: write there, not in the `FORGE_PGO_GEN` directory
 //! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
+//!   (neither mode applies to proc-macros and cargo's build scripts: they run during the build)
 //! * `__FORGE_LLVM_CODEGEN=1`       LLVM generates the code (see [`ForgeCodegenBackend::llvm`])
 
 #![feature(rustc_private)]
@@ -69,6 +71,7 @@ mod simd;
 #[cfg(all(test, unix))]
 mod source_tests;
 mod timings;
+mod unit_report;
 
 use std::any::Any;
 
@@ -353,6 +356,15 @@ impl CodegenBackend for ForgeCodegenBackend {
         println!("Forge backend version: {}", env!("CARGO_PKG_VERSION"));
     }
 
+    /// rustc's own loader, with every dylib query noted for `forge`'s
+    /// wrapper (see `unit_report`). With LLVM generating the code
+    /// (`__FORGE_LLVM_CODEGEN`) the guard stays unarmed: such a unit is not
+    /// stored whole on the strength of it.
+    fn metadata_loader(&self) -> Box<rustc_metadata::creader::MetadataLoaderDyn> {
+        let inner = Box::new(rustc_codegen_ssa::back::metadata::DefaultMetadataLoader);
+        Box::new(unit_report::GuardedLoader::new(inner, self.llvm.is_none()))
+    }
+
     fn has_mnemonic(&self, _sess: &Session, mnemonic: &str) -> bool {
         mnemonic == "ret"
     }
@@ -420,6 +432,16 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(llvm) = &self.llvm {
             return llvm.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(session) = incr_comp_session {
+            // The `-working` directory rustc finalizes. Before 1.100 it is
+            // also where the previous session's files were linked.
+            #[cfg(forge_rustc_1_100)]
+            let working = &session.new_session_directory;
+            #[cfg(not(forge_rustc_1_100))]
+            let working = &session.session_directory;
+            unit_report::incremental(working);
+        }
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
@@ -449,7 +471,13 @@ impl CodegenBackend for ForgeCodegenBackend {
             return llvm.link(sess, compiled_modules, crate_info, metadata, outputs);
         }
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
-        hide_rust_symbols_of_executable(sess, &mut crate_info);
+        #[cfg(feature = "backend")]
+        let apple_ld = apple_ld_executable(sess, &crate_info);
+        #[cfg(not(feature = "backend"))]
+        let apple_ld = false;
+        if apple_ld {
+            hide_rust_symbols_of_executable(sess, &mut crate_info);
+        }
         let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
         if let Err(e) = lto::relink_upstream_objects(sess, &mut crate_info) {
             sess.dcx().fatal(e);
@@ -458,7 +486,11 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => compiled_modules.modules.extend(more),
             Err(e) => sess.dcx().fatal(e),
         }
-        let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
+        let strip_list = if apple_ld {
+            strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs)
+        } else {
+            None
+        };
         #[cfg(forge_elf_std)]
         let _relaxed = elf_std::link_inputs(sess, &mut crate_info);
         #[cfg(forge_sectioned_std)]
@@ -684,6 +716,22 @@ fn windows_std_archive(sess: &Session, info: &mut CrateInfo) -> Option<impl Drop
     Some(dir)
 }
 
+/// Limit both symbol-table optimizations to Apple's linker. Ask rustc to
+/// resolve the target defaults, `-C linker`, linker flavor and LLD feature
+/// before checking the driver and its arguments.
+#[cfg(feature = "backend")]
+fn apple_ld_executable(sess: &Session, info: &CrateInfo) -> bool {
+    use rustc_target::spec::{LinkerFlavor, Lld};
+
+    if !sess.target.is_like_darwin || info.crate_types != [CrateType::Executable] {
+        return false;
+    }
+    let (linker, flavor) = rustc_codegen_ssa::back::link::linker_and_flavor(sess);
+    let args = sess.opts.unstable_opts.pre_link_args.iter().chain(&sess.opts.cg.link_args);
+    matches!(flavor, LinkerFlavor::Darwin(_, Lld::No))
+        && forge::uses_apple_ld(cfg!(target_os = "macos"), &linker, args.map(String::as_str))
+}
+
 /// Symbols the symbol table of an executable does not need; the linker is
 /// given a strip list for them (`-non_global_symbols_strip_list`, names
 /// and wildcard patterns):
@@ -706,12 +754,7 @@ fn strip_local_labels(
     compiled_modules: &CompiledModules,
     outputs: &OutputFilenames,
 ) -> Option<std::path::PathBuf> {
-    if !sess.target.is_like_darwin
-        || crate_info.crate_types.is_empty()
-        || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
-        || env_flag("FORGE_KEEP_LOCAL_LABELS")
-        || sess.opts.cg.link_args.iter().any(|a| a.contains("strip_list"))
-    {
+    if env_flag("FORGE_KEEP_LOCAL_LABELS") || sess.opts.cg.link_args.iter().any(|a| a.contains("strip_list")) {
         return None;
     }
     let path = outputs.with_extension("forge-strip-list");
@@ -912,12 +955,7 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
 /// symbols, so backtraces still name them. Unmangled names (`main`,
 /// `#[no_mangle]`, C and C++ symbols) stay exported.
 fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
-    if !sess.target.is_like_darwin
-        || crate_info.crate_types.is_empty()
-        || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
-        || sess.opts.unstable_opts.export_executable_symbols
-        || env_flag("FORGE_EXPORT_RUST_SYMBOLS")
-    {
+    if sess.opts.unstable_opts.export_executable_symbols || env_flag("FORGE_EXPORT_RUST_SYMBOLS") {
         return;
     }
     // Whoever passes export options of their own decides.
@@ -963,7 +1001,7 @@ fn host_x86_native_features() -> Vec<&'static str> {
     detect!(
         "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1", "bmi2", "lzcnt", "avx", "avx2",
         "avx512f", "avx512bw", "avx512dq", "avx512vl", "avx512ifma", "fma", "f16c", "cmpxchg16b", "movbe", "xsave",
-        "xsaveopt", "xsavec", "xsaves"
+        "xsaveopt", "xsavec", "xsaves", "avx512vpopcntdq", "avxvnni"
     );
     // `std_detect` has no `lahfsahf`: LAHF/SAHF in 64-bit mode is CPUID
     // 0x8000_0001 ECX bit 0.
@@ -989,20 +1027,24 @@ fn host_x86_native_features() -> Vec<&'static str> {
 /// have none to lower (`cmpxchg16b`'s is a 128-bit atomic; `lahfsahf` and
 /// `movbe` only gate instructions in inline assembly).
 ///
-/// The five advertised AVX-512 features (`avx512f`, `avx512bw`, `avx512dq`,
+/// The baseline AVX-512 features (`avx512f`, `avx512bw`, `avx512dq`,
 /// `avx512vl`, `avx512ifma`) match the runtime-exposed AVX-512 group: their
 /// common intrinsics are lowered natively or via exact models, and any
 /// remaining unimplemented intrinsic in those families fails compilation
 /// with a `rustc_codegen_forge` diagnostic so `forge` falls back to LLVM
 /// when permitted (and errors cleanly under `--no-llvm-fallback` /
-/// `FORGE_NO_LLVM_FALLBACK=1`). Other AVX-512 sub-features (CD, VBMI,
+/// `FORGE_NO_LLVM_FALLBACK=1`). VPOPCNTDQ is available at compile time
+/// for packed dword/qword `simd_ctpop`. Other AVX-512 sub-features (CD, VBMI,
 /// VBMI2, BITALG, FP16, VP2INTERSECT) as well as VAES, VPCLMULQDQ, GFNI and
 /// the rest stay out of `cfg`, though enabling one of them still enables
 /// the features it implies (`avx512f` implies `avx2`, `fma` and `f16c`).
-const X86_CFG_FEATURES: [&str; 31] = [
+/// An explicit `+avx512bf16` enables compile-time BF16, including inlining
+/// stdarch's BF16 dot wrapper; runtime BF16 detection remains masked.
+const X86_CFG_FEATURES: [&str; 34] = [
     "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1",
-    "bmi2", "lzcnt", "avx", "avx2", "avx512bw", "avx512dq", "avx512f", "avx512ifma", "avx512vl", "fma", "f16c",
-    "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves",
+    "bmi2", "lzcnt", "avx", "avx2", "avx512bf16", "avx512bw", "avx512dq", "avx512f", "avx512ifma", "avx512vl",
+    "avx512vpopcntdq", "fma", "f16c",
+    "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves", "avxvnni",
 ];
 
 /// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
@@ -1034,8 +1076,13 @@ fn x86_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
         "skylake-avx512" | "skx" | "cascadelake" | "cooperlake" => {
             [V3, &["aes", "pclmulqdq", "xsavec", "xsaveopt", "xsaves", "avx512f", "avx512bw", "avx512dq", "avx512vl"]]
         }
-        "cannonlake"
-        | "icelake-client"
+        "cannonlake" => {
+            [V3, &[
+                "aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves", "avx512f", "avx512bw", "avx512dq",
+                "avx512vl", "avx512ifma",
+            ]]
+        }
+        "icelake-client"
         | "icelake-server"
         | "tigerlake"
         | "rocketlake"
@@ -1047,7 +1094,7 @@ fn x86_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
         | "znver5" => {
             [V3, &[
                 "aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves", "avx512f", "avx512bw", "avx512dq",
-                "avx512vl", "avx512ifma",
+                "avx512vl", "avx512ifma", "avx512vpopcntdq",
             ]]
         }
         "alderlake"
@@ -3734,6 +3781,46 @@ fn main() {
         }
     }
 
+    #[test]
+    fn black_box_large_value_uses_one_stack_slot() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rust/black_box_large.rs");
+        let dir = test_temp_dir("black-box-large");
+        let bin = exe_path(&dir.0, "deep");
+        for opt in ["1", "2", "3", "s"] {
+            let out = std::process::Command::new(&rustc)
+                .env("FORGE_NO_LLVM_FALLBACK", "1")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("--edition=2024")
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustc -O{opt}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(
+                run.status.success(),
+                "-O{opt}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                "3240",
+                "-O{opt}"
+            );
+        }
+    }
+
     /// `become` is a jump at every optimization level: each chain of
     /// `tests/rust/explicit_tail_calls.rs` is a million calls deep. Upstream
     /// `tests/ui/explicit-tail-calls/recursion-etc.rs` overflowed the stack
@@ -3906,6 +3993,8 @@ fn main() {
             ("x86-64", "+fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx fma"),
             ("x86-64", "+avx512f", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512f fma f16c"),
             ("x86-64", "+avx512bw", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bw avx512f fma f16c"),
+            ("x86-64", "+avx512bf16", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bf16 avx512bw avx512f fma f16c"),
+            ("x86-64", "+avx512bf16,-avx512bf16", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bw avx512f fma f16c"),
             ("x86-64", "+vaes", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 aes avx avx2"),
             ("x86-64", "+vpclmulqdq", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 pclmulqdq avx"),
             ("x86-64", "+xsavec", "x87 fxsr sse sse2 xsave xsavec"),
@@ -3918,7 +4007,7 @@ fn main() {
             ("haswell", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
             ("skylake", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
             ("skylake-avx512", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 avx512bw avx512dq avx512f avx512vl fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
-            ("znver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 avx512bw avx512dq avx512f avx512ifma avx512vl fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("znver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 avx512bw avx512dq avx512f avx512ifma avx512vl avx512vpopcntdq fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
             ("gracemont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
             ("bdver2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave"),
             ("bdver3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave xsaveopt"),
@@ -3939,9 +4028,17 @@ fn main() {
     }
 
     #[test]
+    fn x86_target_config_avx_vnni_is_opt_in() {
+        let cfg = x86_cfg("x86-64", "+avxvnni", &[]);
+        assert!(cfg.contains(&"avxvnni") && cfg.contains(&"avx2") && cfg.contains(&"avx"));
+        assert!(!x86_cfg("x86-64", "+avx2", &[]).contains(&"avxvnni"));
+        assert!(!x86_cfg("x86-64", "+avxvnni,-avx2", &[]).contains(&"avxvnni"));
+    }
+
+    #[test]
     fn x86_target_config_keeps_what_forge_does_not_lower_out_of_cfg() {
         let unlowered = [
-            "avx512cd", "avx512vbmi", "avx512vbmi2", "avx512bitalg", "avx512bf16", "avx512vnni", "avx512vpopcntdq",
+            "avx512cd", "avx512vbmi", "avx512vbmi2", "avx512bitalg", "avx512vnni",
             "avx512vp2intersect", "avx512fp16", "vaes", "vpclmulqdq", "gfni", "rdrand", "adx",
         ];
         for (cpu, target_feature) in [
@@ -3981,8 +4078,7 @@ fn main() {
         assert_eq!(x86_cfg("native", "", &[]), ["x87", "fxsr", "sse", "sse2"]);
     }
 
-    /// The five advertised AVX-512 features (`avx512f`, `avx512bw`,
-    /// `avx512dq`, `avx512vl`, `avx512ifma`) are reported in
+    /// Supported AVX-512 features are reported in
     /// `cfg(target_feature)` as LLVM reports them, so code that dispatches
     /// on them at compile time (such as xxhash's
     /// `#[cfg(target_feature = "avx512f")]`) compiles its 512-bit path
@@ -3995,7 +4091,11 @@ fn main() {
         for (cpu, target_feature, want) in [
             ("x86-64-v4", "", "avx512bw avx512dq avx512f avx512vl"),
             ("skylake-avx512", "", "avx512bw avx512dq avx512f avx512vl"),
-            ("znver4", "", "avx512bw avx512dq avx512f avx512ifma avx512vl"),
+            ("znver4", "", "avx512bw avx512dq avx512f avx512ifma avx512vl avx512vpopcntdq"),
+            ("sapphirerapids", "", "avx512bw avx512dq avx512f avx512ifma avx512vl avx512vpopcntdq"),
+            ("cannonlake", "", "avx512bw avx512dq avx512f avx512ifma avx512vl"),
+            ("x86-64", "+avx512vpopcntdq", "avx512f avx512vpopcntdq"),
+            ("znver4", "-avx512vpopcntdq", "avx512bw avx512dq avx512f avx512ifma avx512vl"),
             ("x86-64", "+avx512f", "avx512f"),
             ("x86-64", "+avx512bw", "avx512bw avx512f"),
             ("x86-64", "+avx512dq", "avx512dq avx512f"),

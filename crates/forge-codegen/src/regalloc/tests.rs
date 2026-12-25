@@ -492,6 +492,33 @@ fn random_programs() {
         let p = gen_prog(seed, nregs);
         let p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
         let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("seed {seed}: {err}\n{}\nblocks {:?}\n{}", listing.join("\n"), p.f.blocks, ra.dump());
+        }
+        let want = run_ref(&p);
+        let got = run_alloc(&p, &o, &e, seed);
+        assert_eq!(want, got, "seed {seed} nregs {nregs}\nprog {:?}\nallocs {:?}\nedits {:?}", p.insts, o.allocs, o.edits);
+    }
+}
+
+#[test]
+fn random_programs_with_cost_eviction() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    ra.set_evict_policy(EvictPolicy::Cost);
+    for seed in 1..seeds(5000) {
+        let nregs = 4 + (seed % 5) as usize;
+        let p = gen_prog(seed, nregs);
+        let mut p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
+        if seed % 3 == 0 {
+            let mut rng = Rng(seed ^ 0x517c_c1b7_2722_0a95);
+            p.f.block_cold = (0..p.f.blocks.len()).map(|b| b != 0 && rng.below(4) == 0).collect();
+        }
+        let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
+        ra.set_reforward(seed % 5 < 2);
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\nblocks {:?}\n{}", listing.join("\n"), p.f.blocks, ra.dump());
@@ -513,6 +540,7 @@ fn random_programs_with_cold_blocks() {
         let mut rng = Rng(seed ^ 0x517c_c1b7_2722_0a95);
         p.f.block_cold = (0..p.f.blocks.len()).map(|b| b != 0 && rng.below(4) == 0).collect();
         let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\nblocks {:?}\ncold {:?}\n{}", listing.join("\n"), p.f.blocks, p.f.block_cold, ra.dump());
@@ -521,6 +549,33 @@ fn random_programs_with_cold_blocks() {
         let got = run_alloc(&p, &o, &e, seed);
         assert_eq!(want, got, "seed {seed} nregs {nregs}\ncold {:?}\nprog {:?}\nallocs {:?}\nedits {:?}", p.f.block_cold, p.insts, o.allocs, o.edits);
     }
+}
+
+/// Reloads from the stack in `o`.
+fn reloads(o: &RaOutput) -> usize {
+    o.edits.iter().filter(|e| matches!((e.from, e.to), (Loc::Stack(_), Loc::Reg(_)))).count()
+}
+
+#[test]
+fn reforward_after_slot_coloring_only_removes_reloads() {
+    let (mut ra, mut o, mut o2) = (RegAllocator::new(), RaOutput::default(), RaOutput::default());
+    let (mut before, mut after) = (0, 0);
+    for seed in 1..seeds(3000) {
+        let nregs = 4 + (seed % 5) as usize;
+        let p = gen_prog(seed, nregs);
+        let p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
+        let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
+        ra.set_reforward(false);
+        ra.run(&p.f, &e, &mut o).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        ra.set_reforward(true);
+        ra.run(&p.f, &e, &mut o2).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        assert_eq!(run_ref(&p), run_alloc(&p, &o2, &e, seed), "seed {seed} nregs {nregs}\nprog {:?}\nedits {:?}", p.insts, o2.edits);
+        assert!(reloads(&o2) <= reloads(&o), "seed {seed}: {:?}\n{:?}", o.edits, o2.edits);
+        before += reloads(&o);
+        after += reloads(&o2);
+    }
+    assert!(after < before, "{before} -> {after}");
 }
 
 #[test]
@@ -1480,6 +1535,7 @@ fn random_vector_programs() {
         let nf = 3 + (seed % 6) as usize;
         let p = gen_vec_prog(seed, nf);
         let (e, _, _) = venv(nf);
+        ra.set_loop_spill_costs(seed % 2 == 0);
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());

@@ -89,7 +89,27 @@ function Install-Forge {
             if ($url -notmatch '/releases/tag/([^/?#]+)$') { Fail "$repo has no stable release yet; try -Nightly" }
             $tag = $Matches[1]
         }
-        '^nightly$' { $tag = 'nightly' }
+        '^nightly$' {
+            $pattern = '^nightly(-[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(-[A-Za-z0-9][A-Za-z0-9._+-]*)?)?$'
+            $page = 1
+            $best = $null
+            do {
+                $url = "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
+                $json = & $curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 $url
+                if ($LASTEXITCODE -ne 0) {
+                    Fail "could not list releases for $repo. If GitHub rate-limited the request, pin a build with -Version nightly-YYYY-MM-DD"
+                }
+                $releases = @($json | ConvertFrom-Json | ForEach-Object { $_ })
+                # Same-day builds sort by publication time, not SHA prefix.
+                $best = @($best) + $releases | Where-Object {
+                    $_.prerelease -and -not $_.draft -and $_.tag_name -cmatch $pattern
+                } | Sort-Object { $_.tag_name.Substring(0, [Math]::Min(18, $_.tag_name.Length)) }, published_at, id -Descending |
+                    Select-Object -First 1
+                $page++
+            } while ($releases.Count -eq 100)
+            if (-not $best) { Fail "$repo has no nightly pre-release yet" }
+            $tag = $best.tag_name
+        }
         '^[0-9]' { $tag = "v$Version" }
         default { $tag = $Version }
     }

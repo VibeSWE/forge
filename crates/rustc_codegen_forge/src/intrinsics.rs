@@ -169,6 +169,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
         }
+        sym::prefetch_read_data
+        | sym::prefetch_write_data
+        | sym::prefetch_read_instruction
+        | sym::prefetch_write_instruction => {
+            let (write, cache) = match intrinsic {
+                sym::prefetch_read_data => (0, 1),
+                sym::prefetch_write_data => (1, 1),
+                sym::prefetch_read_instruction => (0, 0),
+                _ => (1, 0),
+            };
+            codegen_prefetch(fx, generic_args, args, write, cache);
+        }
         sym::copy => {
             args!(fx, args => (src, dst, count));
             let elem = fx.layout_of(generic_args.type_at(0)).size.bytes();
@@ -739,6 +751,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let zero = fx.bcx.iconst(Type::I8, 0);
                 fx.bcx.store(MemFlags::VOLATILE, zero, slot, 0);
                 ret.write_cvalue(fx, a);
+            } else if matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                && layout.size.bytes() > volatile::INLINE_BYTES
+            {
+                // Make the result itself the barrier slot. A distinct input
+                // slot can be built in place by memcpyopt if it dies here.
+                // A projected or indirect input could overlap the result.
+                let (src, _) = a.force_stack(fx);
+                let src = src.get_addr(fx);
+                let dst = ret.to_ptr().get_addr(fx);
+                let len = fx.bcx.iconst(fx.ptr_ty(), layout.size.bytes() as i64);
+                fx.bcx.memop(MemOpKind::Move, dst, src, len);
+                // Reload through an opaque pointer so no value can be
+                // forwarded across the barrier. At run time it names dst
+                // itself, so this must be memmove, never memcpy.
+                let opaque = opaque_pointer(fx, dst);
+                fx.bcx.memop(MemOpKind::Move, dst, opaque, len);
             } else {
                 let use_v128 = matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() > 0
@@ -1050,12 +1078,15 @@ fn escape_and_reload<'tcx>(
             // Through a pointer that is itself opaque: it may name `tmp` or
             // any other memory.
             let a = ptr.get_addr(fx);
-            let slot = fx.create_stack_slot(8, 8).get_addr(fx);
-            fx.bcx.store(MemFlags::VOLATILE, a, slot, 0);
-            let p = fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0);
-            CValue::by_ref(Pointer::new(p), layout)
+            CValue::by_ref(Pointer::new(opaque_pointer(fx, a)), layout)
         }
     }
+}
+
+fn opaque_pointer(fx: &mut FunctionCx<'_, '_, '_>, addr: Value) -> Value {
+    let slot = fx.create_stack_slot(8, 8).get_addr(fx);
+    fx.bcx.store(MemFlags::VOLATILE, addr, slot, 0);
+    fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0)
 }
 
 fn atomic_ty<'tcx>(
@@ -1419,7 +1450,22 @@ fn codegen_float_intrinsic<'tcx>(
             let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
             let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
             let op = if base == "minimum" { BinaryOp::Fmin } else { BinaryOp::Fmax };
-            let m = fx.bcx.binary(op, a, b);
+            let mut m = fx.bcx.binary(op, a, b);
+            if fx.mcx.module.decls.unordered_float_zeros {
+                // These order the zeros: the bits of two equal operands
+                // differ in the sign of a zero alone.
+                let int = match ty {
+                    Type::F16 => Type::I16,
+                    Type::F32 => Type::I32,
+                    _ => Type::I64,
+                };
+                let x = fx.bcx.unary(UnaryOp::Bitcast, int, a);
+                let y = fx.bcx.unary(UnaryOp::Bitcast, int, b);
+                let both = fx.bcx.binary(if base == "minimum" { BinaryOp::Bor } else { BinaryOp::Band }, x, y);
+                let both = fx.bcx.unary(UnaryOp::Bitcast, ty, both);
+                let equal = fx.bcx.fcmp(forge_ir::FloatCC::Eq, a, b);
+                m = fx.bcx.select(equal, both, m);
+            }
             let uno = fx.bcx.fcmp(forge_ir::FloatCC::Uno, a, b);
             let nan = fx.bcx.binary(BinaryOp::Fadd, a, b);
             fx.bcx.select(uno, nan, m)
@@ -1490,6 +1536,63 @@ fn codegen_float_intrinsic<'tcx>(
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
 #[cfg(not(forge_rustc_1_102))]
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
+
+/// Extracts the `const LOCALITY: i32` generic argument of a `prefetch_*`
+/// intrinsic, returning `None` if it is not a concrete scalar `i32` value.
+fn prefetch_const_locality<'tcx>(args: GenericArgs<'tcx>) -> Option<i32> {
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    use rustc_middle::ty::consts::ConstExt;
+    let c = args.get(1)?.as_const()?;
+    let leaf = c.try_to_value()?.try_to_leaf()?;
+    (leaf.size() == Size::from_bytes(4)).then(|| leaf.to_i32())
+}
+
+/// Lowers `core::intrinsics::prefetch_{read,write}_{data,instruction}`.
+/// Always evaluates runtime arguments for side effects; lowers valid locality
+/// hints (`0..=3`) to `__forge_x86_prefetch` on x86-64 and safely ignores
+/// invalid, out-of-range, or non-constant locality hints as a no-op.
+fn codegen_prefetch<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    generic_args: GenericArgs<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    write: i32,
+    cache: i32,
+) {
+    let values: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
+    let Some(ptr_arg) = values.first() else {
+        return;
+    };
+    let ptr = match ptr_arg.layout().backend_repr {
+        BackendRepr::Scalar(_) => ptr_arg.load_scalar(fx),
+        BackendRepr::ScalarPair { .. } => ptr_arg.load_scalar_pair(fx).0,
+        _ => return,
+    };
+    let runtime_locality = values
+        .get(1)
+        .filter(|v| matches!(v.layout().backend_repr, BackendRepr::Scalar(_)))
+        .map(|v| v.load_scalar(fx));
+    let locality = if generic_args.get(1).and_then(|a| a.as_const()).is_some() {
+        prefetch_const_locality(generic_args)
+    } else {
+        runtime_locality
+            .and_then(|v| fx.bcx.func.iconst_value(v))
+            .and_then(|k| i32::try_from(k).ok())
+    };
+    let Some(locality) = locality.filter(|&k| (0..=3).contains(&k)) else {
+        return;
+    };
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+        let write = fx.bcx.iconst(Type::I32, i64::from(write));
+        let locality = fx.bcx.iconst(Type::I32, i64::from(locality));
+        let cache = fx.bcx.iconst(Type::I32, i64::from(cache));
+        fx.lib_call(
+            "__forge_x86_prefetch",
+            &[Type::PTR, Type::I32, Type::I32, Type::I32],
+            &[],
+            &[ptr, write, locality, cache],
+        );
+    }
+}
 
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.

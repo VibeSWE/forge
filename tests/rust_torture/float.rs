@@ -5,6 +5,8 @@
 // and bit patterns. NaN payloads are not compared (only `is_nan`), nor the
 // sign of a zero `min`/`max` returns (Rust leaves it unspecified).
 
+#![feature(float_minimum_maximum)]
+
 use std::hint::black_box as bb;
 include!("common.rs");
 
@@ -28,6 +30,9 @@ macro_rules! float_suite {
             // makes both +0.0.
             h.add($canon(a.min(b) + 0.0));
             h.add($canon(a.max(b) + 0.0));
+            // These order the zeros.
+            h.add($canon(a.minimum(b)));
+            h.add($canon(a.maximum(b)));
             h.add($canon(a.copysign(b)));
             h.add($canon(a.mul_add(b, 1.0)));
             h.add($canon(a.hypot(b)));

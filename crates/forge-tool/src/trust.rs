@@ -8,6 +8,8 @@
 //! reads; anything else (LDAP, SSSD, NIS, a group password, a userdb service
 //! such as systemd-homed's, a file that cannot be read, an `nsswitch.conf`
 //! line Forge does not read the way glibc does) and it is just another group.
+//! SSSD counts only once it is set up: Ubuntu Desktop installs it and names
+//! it in `nsswitch.conf` on every machine, where it never starts.
 //!
 //! Inside a user namespace (bubblewrap, Flatpak, toolbox, rootless
 //! containers) there is no private group: `/etc/passwd` and `/etc/group` may
@@ -117,19 +119,57 @@ mod linux {
         pub(super) services: Vec<String>,
     }
 
-    /// [`Userdb`], `None` if anything there cannot be read.
-    fn read_userdb() -> Option<Userdb> {
-        // Only a directory that is not there is empty.
-        let list = |dir: &str| match fs::read_dir(dir) {
-            Ok(entries) => entries.map(|e| e.ok()?.file_name().into_string().ok()).collect::<Option<Vec<_>>>(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+    /// The absolute path `path` under `root`.
+    fn under(root: &Path, path: impl AsRef<Path>) -> PathBuf {
+        let path = path.as_ref();
+        root.join(path.strip_prefix("/").unwrap_or(path))
+    }
+
+    /// Is nothing at `path`, not even a symbolic link to nowhere? No if that
+    /// cannot be told.
+    fn absent(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// The names in `dir`, none if it is not there. `None` if they cannot
+    /// all be read, or if `dir` is a symbolic link to nowhere (what it names
+    /// may only be missing for now).
+    fn list(dir: &Path) -> Option<Vec<String>> {
+        match fs::read_dir(dir) {
+            Ok(entries) => entries.map(|e| e.ok()?.file_name().into_string().ok()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && absent(dir) => Some(Vec::new()),
             Err(_) => None,
-        };
-        let mut db = Userdb { records: Vec::new(), services: list(USERDB_SERVICES)? };
-        for dir in USERDB_DIRS {
-            for name in list(dir)? {
+        }
+    }
+
+    /// Is SSSD installed but not set up, as on every Ubuntu Desktop, so that
+    /// the `sss` source names no account or member? Its service starts only
+    /// with a configuration: there must be none, nor anything `libnss_sss`
+    /// reads, which is the service's socket and its cache files (they outlive
+    /// it). The directories of those two must be there, or SSSD keeps them
+    /// somewhere else. None of these directories may be a symbolic link:
+    /// nothing is found under one to nowhere, whatever SSSD finds there
+    /// later. Anything that cannot be inspected may be in use.
+    pub(super) fn sssd_unused(root: &Path) -> bool {
+        let absent = |path: &str| absent(&under(root, path));
+        let empty = |path: &str| list(&under(root, path)).is_some_and(|names| names.is_empty());
+        // Not through a symbolic link.
+        let is_dir = |path: &str| fs::symlink_metadata(under(root, path)).is_ok_and(|md| md.is_dir());
+        ["/etc/sssd", "/etc/sssd/conf.d"].iter().all(|dir| is_dir(dir) || absent(dir))
+            && absent("/etc/sssd/sssd.conf")
+            && empty("/etc/sssd/conf.d")
+            && ["/var/lib/sss", "/var/lib/sss/pipes", "/var/lib/sss/mc"].iter().all(|dir| is_dir(dir))
+            && absent("/var/lib/sss/pipes/nss")
+            && empty("/var/lib/sss/mc")
+    }
+
+    /// [`Userdb`], `None` if anything there cannot be read.
+    fn read_userdb(root: &Path) -> Option<Userdb> {
+        let mut db = Userdb { records: Vec::new(), services: list(&under(root, USERDB_SERVICES))? };
+        for dir in USERDB_DIRS.iter().map(|dir| under(root, dir)) {
+            for name in list(&dir)? {
                 let record = name.ends_with(".user") || name.ends_with(".group");
-                let text = if record { fs::read_to_string(Path::new(dir).join(&name)).ok()? } else { String::new() };
+                let text = if record { fs::read_to_string(dir.join(&name)).ok()? } else { String::new() };
                 db.records.push((name, text));
             }
         }
@@ -137,25 +177,32 @@ mod linux {
     }
 
     pub(super) fn writers(euid: u32) -> Writers {
+        writers_in(Path::new("/"), euid)
+    }
+
+    /// [`writers`] by the system files under `root`: `/`, but in tests.
+    pub(super) fn writers_in(root: &Path, euid: u32) -> Writers {
+        let read = |path: &str| fs::read_to_string(under(root, path));
         // Read first: every return below, the early ones included, must
         // trust no group outside the initial user namespace.
-        let gid_map = fs::read_to_string("/proc/self/gid_map").ok();
+        let gid_map = read("/proc/self/gid_map").ok();
         let mut writers = strict_in(euid, gid_map.as_deref());
         // Without the file glibc reads the files; a file it cannot read here
         // may name any source.
-        let nsswitch = match fs::read_to_string("/etc/nsswitch.conf") {
+        let nsswitch = match read("/etc/nsswitch.conf") {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return writers,
         };
+        let sssd_unused = sssd_unused(root);
         let (Some((passwd_files, passwd_userdb)), Some((group_files, group_userdb))) =
-            (sources(nsswitch.as_deref(), "passwd"), group_sources(nsswitch.as_deref()))
+            (sources(nsswitch.as_deref(), "passwd", sssd_unused), group_sources(nsswitch.as_deref(), sssd_unused))
         else {
             return writers;
         };
         // Every file of the database must be read: one missing could hold
         // the account that makes the group shared.
-        let read_all = |files: &[PathBuf]| files.iter().map(fs::read_to_string).collect::<Result<Vec<_>, _>>().ok();
+        let read_all = |files: &[PathBuf]| files.iter().map(|file| fs::read_to_string(under(root, file))).collect::<Result<Vec<_>, _>>().ok();
         let (Some(passwd), Some(group)) = (read_all(&passwd_files), read_all(&group_files)) else { return writers };
         let (Some(accounts), Some(groups)) = (
             passwd.iter().map(|t| accounts(t)).collect::<Option<Vec<_>>>().map(|v| v.into_iter().flatten().collect::<Vec<_>>()),
@@ -163,12 +210,12 @@ mod linux {
         ) else {
             return writers;
         };
-        let uid_map = fs::read_to_string("/proc/self/uid_map").ok();
+        let uid_map = read("/proc/self/uid_map").ok();
         // In a user namespace the account files may be the sandbox's own
         // while the group is shared outside it: no private group there.
         if identity(uid_map.as_deref()) && identity(gid_map.as_deref()) {
             let userdb = if passwd_userdb || group_userdb {
-                let Some(userdb) = read_userdb() else { return writers };
+                let Some(userdb) = read_userdb(root) else { return writers };
                 userdb
             } else {
                 Userdb::default()
@@ -177,7 +224,7 @@ mod linux {
         } else if let Some(home) = accounts.iter().find(|a| a.uid == euid).map(|a| PathBuf::from(a.home)) {
             let mut homes = vec![home.clone()];
             homes.extend(home.canonicalize().ok());
-            let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid").ok();
+            let overflow = read("/proc/sys/kernel/overflowuid").ok();
             writers.unmapped = unmapped(uid_map.as_deref(), overflow.as_deref(), &homes);
         }
         writers
@@ -185,9 +232,9 @@ mod linux {
 
     /// [`sources`] of group members: `group`, and `initgroups` (the
     /// supplementary groups given at login) when `nsswitch.conf` names it.
-    pub(super) fn group_sources(nsswitch: Option<&str>) -> Option<(Vec<PathBuf>, bool)> {
-        let (mut files, userdb) = sources(nsswitch, "group")?;
-        let (initgroups_files, initgroups_userdb) = sources(nsswitch, "initgroups")?;
+    pub(super) fn group_sources(nsswitch: Option<&str>, sssd_unused: bool) -> Option<(Vec<PathBuf>, bool)> {
+        let (mut files, userdb) = sources(nsswitch, "group", sssd_unused)?;
+        let (initgroups_files, initgroups_userdb) = sources(nsswitch, "initgroups", sssd_unused)?;
         for file in initgroups_files {
             if !files.contains(&file) {
                 files.push(file);
@@ -199,9 +246,10 @@ mod linux {
     /// The files that hold the database `db` by `nsswitch.conf` (`passwd`,
     /// `group`, or `initgroups`, whose files are the group files), and
     /// whether systemd-userdb is a source too. `None` when another source
-    /// (LDAP, SSSD, NIS, ...) could add accounts or members, or when
-    /// [`nsswitch_line`] cannot tell which sources glibc reads.
-    pub(super) fn sources(nsswitch: Option<&str>, db: &str) -> Option<(Vec<PathBuf>, bool)> {
+    /// (LDAP, NIS, SSSD unless [`sssd_unused`], ...) could add accounts or
+    /// members, or when [`nsswitch_line`] cannot tell which sources glibc
+    /// reads.
+    pub(super) fn sources(nsswitch: Option<&str>, db: &str, sssd_unused: bool) -> Option<(Vec<PathBuf>, bool)> {
         let file = if db == "initgroups" { "group" } else { db };
         let line = match nsswitch {
             Some(text) => nsswitch_line(text, db)?,
@@ -238,6 +286,7 @@ mod linux {
                 "files" | "compat" => files.push(Path::new("/etc").join(file)),
                 "altfiles" => files.push(Path::new("/usr/lib").join(file)),
                 "systemd" => userdb = true,
+                "sss" if sssd_unused => {}
                 _ => return None,
             }
         }
@@ -475,6 +524,15 @@ mod tests {
         bob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
     const GROUP: &str = "root:x:0:\nadm:x:4:syslog,alice\nalice:x:1000:\nbob:x:1001:\nstaff:x:50:alice,bob\n";
 
+    /// With SSSD in use: [`sssd_unused`] has its own tests.
+    fn sources(nsswitch: Option<&str>, db: &str) -> Option<(Vec<PathBuf>, bool)> {
+        super::linux::sources(nsswitch, db, false)
+    }
+
+    fn group_sources(nsswitch: Option<&str>) -> Option<(Vec<PathBuf>, bool)> {
+        super::linux::group_sources(nsswitch, false)
+    }
+
     /// With the userdb record files `userdb` (name, text).
     fn private_with(passwd: &str, group: &str, userdb: &[(&str, &str)], services: &[&str]) -> Option<u32> {
         let userdb = Userdb {
@@ -673,6 +731,186 @@ mod tests {
         }
         assert_eq!(group("group: files\ninitgroups files\n"), None);
         assert_eq!(group_sources(None), Some((vec![etc("group")], false)));
+    }
+
+    /// The system files of a stock Ubuntu Desktop (24.04 and 26.04), with
+    /// one user, alice, whose private group is 1000.
+    struct Ubuntu(crate::private_tmp::PrivateDir);
+
+    impl Ubuntu {
+        fn new() -> Ubuntu {
+            let ubuntu = Ubuntu(crate::private_tmp::PrivateDir::new("trust-ubuntu").unwrap());
+            for dir in ["etc/sssd/conf.d", "var/lib/sss/mc", "var/lib/sss/pipes/private"] {
+                std::fs::create_dir_all(ubuntu.path(dir)).unwrap();
+            }
+            ubuntu.write("proc/self/uid_map", "         0          0 4294967295\n");
+            ubuntu.write("proc/self/gid_map", "         0          0 4294967295\n");
+            ubuntu.write("run/systemd/userdb/io.systemd.DynamicUser", "");
+            ubuntu.nsswitch("files systemd sss");
+            ubuntu.write("etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice,,,:/home/alice:/bin/bash\n");
+            ubuntu.write("etc/group", "root:x:0:\nadm:x:4:syslog,alice\nusers:x:100:alice\nalice:x:1000:\n");
+            ubuntu
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.0.path().join(path)
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.path(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn append(&self, path: &str, text: &str) {
+            let before = std::fs::read_to_string(self.path(path)).unwrap();
+            self.write(path, &(before + text));
+        }
+
+        fn nsswitch(&self, sources: &str) {
+            let text = format!("passwd:         {sources}\ngroup:          {sources}\nshadow:         {sources}\nhosts: files dns\n");
+            self.write("etc/nsswitch.conf", &text);
+        }
+
+        /// Can others write to a directory of alice's with this mode and
+        /// group?
+        fn others_can_write(&self, mode: u32, gid: u32) -> bool {
+            writers_in(self.0.path(), 1000).others_can_write(mode, gid)
+        }
+    }
+
+    #[test]
+    fn umask_002_directories_are_trusted_on_a_stock_ubuntu_desktop() {
+        let ubuntu = Ubuntu::new();
+        assert_eq!(writers_in(ubuntu.0.path(), 1000), Writers { euid: 1000, groups: vec![0, 1000], unmapped: None });
+        assert!(!ubuntu.others_can_write(0o775, 1000) && !ubuntu.others_can_write(0o664, 1000));
+        // Everyone, or a group that is not alice's own, though alice is in it.
+        assert!(ubuntu.others_can_write(0o777, 1000) && ubuntu.others_can_write(0o757, 1000));
+        assert!(ubuntu.others_can_write(0o775, 100) && ubuntu.others_can_write(0o775, 4) && ubuntu.others_can_write(0o775, 1001));
+        // Ubuntu Server, without SSSD.
+        ubuntu.nsswitch("files systemd");
+        std::fs::remove_dir_all(ubuntu.path("etc/sssd")).unwrap();
+        std::fs::remove_dir_all(ubuntu.path("var/lib/sss")).unwrap();
+        assert!(!ubuntu.others_can_write(0o775, 1000));
+    }
+
+    #[test]
+    fn umask_002_directories_are_untrusted_when_anyone_else_is_in_the_group() {
+        let refused = |what: &str, change: &dyn Fn(&Ubuntu)| {
+            let ubuntu = Ubuntu::new();
+            change(&ubuntu);
+            assert!(ubuntu.others_can_write(0o775, 1000), "{what}");
+            assert!(!ubuntu.others_can_write(0o755, 1000), "{what}");
+        };
+        refused("a supplementary member", &|u| u.write("etc/group", "root:x:0:\nalice:x:1000:other\n"));
+        refused("a member next to alice", &|u| u.write("etc/group", "root:x:0:\nalice:x:1000:alice,other\n"));
+        refused("a second user with the primary group", &|u| u.append("etc/passwd", "bob:x:1001:1000::/home/bob:/bin/sh\n"));
+        refused("another primary group", &|u| u.write("etc/passwd", "alice:x:1000:100::/home/alice:/bin/sh\n"));
+        refused("another user", &|u| u.write("etc/passwd", "bob:x:1001:1000::/home/bob:/bin/sh\n"));
+        for file in ["etc/passwd", "etc/group"] {
+            refused(file, &|u| std::fs::remove_file(u.path(file)).unwrap());
+            refused(file, &|u| u.append(file, "+::::::\n"));
+        }
+        refused("a file that is not text", &|u| std::fs::write(u.path("etc/group"), b"alice:x:1000:\n\xff").unwrap());
+        refused("an nsswitch.conf that cannot be read", &|u| {
+            std::fs::remove_file(u.path("etc/nsswitch.conf")).unwrap();
+            std::fs::create_dir(u.path("etc/nsswitch.conf")).unwrap();
+        });
+        refused("another remote source", &|u| u.nsswitch("files systemd sss ldap"));
+        refused("a user namespace", &|u| u.write("proc/self/gid_map", "0 1000 1\n"));
+        refused("a userdb service", &|u| u.write("run/systemd/userdb/io.systemd.Home", ""));
+    }
+
+    /// Anything that lets SSSD answer, now or at its next start, may put
+    /// other users in the group.
+    #[test]
+    fn sssd_names_no_one_only_until_it_is_set_up() {
+        let ubuntu = Ubuntu::new();
+        assert!(sssd_unused(ubuntu.0.path()));
+        std::fs::remove_dir(ubuntu.path("etc/sssd/conf.d")).unwrap();
+        assert!(sssd_unused(ubuntu.0.path()));
+        std::fs::remove_dir(ubuntu.path("etc/sssd")).unwrap();
+        assert!(sssd_unused(ubuntu.0.path()));
+
+        let remove = |ubuntu: &Ubuntu, dir: &str| std::fs::remove_dir_all(ubuntu.path(dir)).unwrap();
+        let link = |ubuntu: &Ubuntu, to: &str, path: &str| std::os::unix::fs::symlink(to, ubuntu.path(path)).unwrap();
+        let in_use = |what: &str, change: &dyn Fn(&Ubuntu)| {
+            let ubuntu = Ubuntu::new();
+            change(&ubuntu);
+            assert!(!sssd_unused(ubuntu.0.path()), "{what}");
+            assert!(ubuntu.others_can_write(0o775, 1000), "{what}");
+            // It does not matter when `nsswitch.conf` does not name it.
+            ubuntu.nsswitch("files systemd");
+            assert!(!ubuntu.others_can_write(0o775, 1000), "{what}");
+        };
+        in_use("its configuration", &|u| u.write("etc/sssd/sssd.conf", "[sssd]\n"));
+        in_use("a configuration that is a broken link", &|u| link(u, "gone", "etc/sssd/sssd.conf"));
+        in_use("a drop-in", &|u| u.write("etc/sssd/conf.d/example.conf", "[domain/example]\n"));
+        in_use("a configuration that cannot be inspected", &|u| {
+            remove(u, "etc/sssd");
+            u.write("etc/sssd", "");
+        });
+        in_use("its socket", &|u| u.write("var/lib/sss/pipes/nss", ""));
+        in_use("its cache", &|u| u.write("var/lib/sss/mc/initgroups", ""));
+        in_use("no directory for the socket", &|u| remove(u, "var/lib/sss/pipes"));
+        in_use("no directory for the cache", &|u| remove(u, "var/lib/sss/mc"));
+        in_use("a cache that cannot be listed", &|u| {
+            remove(u, "var/lib/sss/mc");
+            u.write("var/lib/sss/mc", "");
+        });
+        for dir in ["etc/sssd", "etc/sssd/conf.d", "var/lib/sss", "var/lib/sss/pipes", "var/lib/sss/mc"] {
+            in_use(&format!("{dir} is a broken link"), &|u| {
+                remove(u, dir);
+                link(u, "gone", dir);
+            });
+            in_use(&format!("{dir} is a link to a directory"), &|u| {
+                std::fs::rename(u.path(dir), u.path("moved")).unwrap();
+                link(u, u.path("moved").to_str().unwrap(), dir);
+            });
+        }
+
+        // Every database must do without it: `initgroups` gives members too.
+        ubuntu.write("etc/nsswitch.conf", "passwd: files\ngroup: files\ninitgroups: files sss\n");
+        assert!(!ubuntu.others_can_write(0o775, 1000));
+        ubuntu.write("etc/sssd/sssd.conf", "[sssd]\n");
+        assert!(ubuntu.others_can_write(0o775, 1000));
+    }
+
+    /// What this user may not look into may hold a configuration, a socket
+    /// or a cache.
+    #[test]
+    fn sssd_is_in_use_where_permission_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Permissions do not stop root.
+            return;
+        }
+        for dir in ["etc/sssd", "etc/sssd/conf.d", "var/lib/sss", "var/lib/sss/pipes", "var/lib/sss/mc"] {
+            let ubuntu = Ubuntu::new();
+            let chmod = |mode| std::fs::set_permissions(ubuntu.path(dir), std::fs::Permissions::from_mode(mode)).unwrap();
+            chmod(0o000);
+            let denied = std::fs::read_dir(ubuntu.path(dir)).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            let in_use = !sssd_unused(ubuntu.0.path());
+            let refused = ubuntu.others_can_write(0o775, 1000);
+            // Before any assertion, so that the directory can be removed.
+            chmod(0o755);
+            assert!(denied && in_use && refused, "{dir}: denied {denied}, in use {in_use}, refused {refused}");
+            assert!(sssd_unused(ubuntu.0.path()), "{dir}");
+        }
+    }
+
+    /// A userdb directory that is a broken link is not one without records.
+    #[test]
+    fn a_userdb_directory_that_is_a_broken_link_is_not_an_empty_one() {
+        for dir in ["etc/userdb", "run/systemd/userdb"] {
+            let ubuntu = Ubuntu::new();
+            let _ = std::fs::remove_dir_all(ubuntu.path(dir));
+            assert!(!ubuntu.others_can_write(0o775, 1000), "{dir}");
+            std::os::unix::fs::symlink("gone", ubuntu.path(dir)).unwrap();
+            assert!(ubuntu.others_can_write(0o775, 1000), "{dir}");
+        }
     }
 
     #[test]

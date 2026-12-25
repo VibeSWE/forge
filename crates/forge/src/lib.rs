@@ -75,6 +75,8 @@ pub struct CompileOptions {
     /// Identical code folding (`-Z merge-functions`, on unless rustc's
     /// MergeFunctions option is `disabled`): functions with the same machine
     /// code share one body, and identical anonymous constants one copy.
+    /// Nothing folds at `OptLevel::O0`, and only constants at `OptLevel::O1`:
+    /// rustc runs MergeFunctions from `opt-level=2` (and at `s` and `z`).
     pub fold_identical: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
@@ -147,6 +149,36 @@ impl From<CodegenError> for Error {
     }
 }
 
+/// Ignore a numeric version suffix, as rustc does when inferring the linker flavor.
+pub fn unversioned_linker_name(name: &str) -> &str {
+    name.rsplit_once('-')
+        .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(stem, _)| stem)
+}
+
+/// Zig itself, a `zig-cc` wrapper, or cargo-zigbuild's `zigcc-<target>-<hash>.sh`.
+pub fn is_zig_driver(name: &str) -> bool {
+    name.split(['-', '_', '.', ' ']).any(|part| matches!(part, "zig" | "zigcc" | "zigc++" | "zigbuild"))
+}
+
+/// Whether a Darwin link can use Apple's optional symbol-table flags. A Darwin
+/// linker flavor alone is insufficient: cargo-zigbuild's `zigcc-*.sh`
+/// looks like a C driver to rustc, and even clang can invoke another ld.
+/// Leave unknown wrappers and cross-host toolchains to their own defaults.
+pub fn uses_apple_ld<'a>(macos_host: bool, linker: &std::path::Path, mut args: impl Iterator<Item = &'a str>) -> bool {
+    let Some(name) = linker.file_name().and_then(|s| s.to_str()) else { return false };
+    let driver = unversioned_linker_name(name).rsplit('-').next();
+    macos_host
+        && !is_zig_driver(name)
+        && (matches!(name, "ld" | "ld64") || matches!(driver, Some("cc" | "c++" | "clang" | "clang++" | "gcc" | "g++")))
+        && !args.any(|arg| {
+            if let Some(ld) = arg.strip_prefix("-fuse-ld=").or_else(|| arg.strip_prefix("--ld-path=")) {
+                return !matches!(std::path::Path::new(ld).file_name().and_then(|s| s.to_str()), Some("ld" | "ld64"));
+            }
+            matches!(arg, "-fuse-ld" | "--ld-path") || arg.starts_with("-B")
+        })
+}
+
 /// Looks up the instruction-set backend for `triple`.
 pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     lookup_isa_with_tls(triple, TlsOptions::default())
@@ -171,23 +203,28 @@ pub fn lookup_isa_with_redzone(
 ) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
+    let ra = codegen::regalloc::RaOptions::from_env();
     // One arm per supported (architecture, OS) pair: a target without its
     // own ABI and object-format support must be refused, not compiled with
     // another platform's conventions.
     match (t.arch, t.os) {
-        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_full_options(t, tls, frame_pointers, disable_redzone)),
+        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(Box::new(forge_aarch64::Aarch64Isa::new(t).with_ra_options(ra))),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => {
+            // `FORGE_RBP_GPR=1`: see `X64Isa::with_rbp_gpr`.
+            let rbp_gpr = std::env::var_os("FORGE_RBP_GPR").is_some();
+            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers).with_disable_redzone(disable_redzone).with_rbp_gpr(rbp_gpr).with_ra_options(ra)))
+        }
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
                 return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
             }
-            Ok(forge_x86_64::isa(t))
+            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_ra_options(ra)))
         }
         // Windows ARM64 is opt-in while SEH and DLL data support are incomplete.
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok_and(|v| v == "1") {
-                Ok(forge_aarch64::isa(t))
+                Ok(Box::new(forge_aarch64::Aarch64Isa::new(t).with_ra_options(ra)))
             } else {
                 Err(Error(format!(
                     "target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it"
@@ -289,6 +326,23 @@ pub fn compile_module_hooked_to<W: std::io::Write>(
     .map(|((), stats)| stats)
 }
 
+/// Propagates a size-focused [`InlinePolicy`] onto every defined function body,
+/// preserving any stricter per-function [`ir::OptSize`] (e.g. from LTO deps).
+/// `InlinePolicy::Default` and `InlinePolicy::ShareCallees` leave existing
+/// per-function settings untouched.
+fn propagate_opt_size(module: &mut ir::Module, policy: InlinePolicy) {
+    let size = match policy {
+        InlinePolicy::Size => ir::OptSize::Size,
+        InlinePolicy::MinSize => ir::OptSize::MinSize,
+        _ => ir::OptSize::None,
+    };
+    if size != ir::OptSize::None {
+        for f in module.bodies.iter_mut().flatten() {
+            f.opt_size = f.opt_size.max(size);
+        }
+    }
+}
+
 fn compile_module_inner<T>(
     mut module: ir::Module,
     opts: &CompileOptions,
@@ -359,21 +413,13 @@ fn compile_module_inner<T>(
             }
         }
     }
-    // Propagate the module's size policy into individual bodies before
-    // optimization so per-function passes that inspect `Function::opt_size`
-    // (e.g. `cfg_simplify`, `instcombine`, `muldiv`, `sink`, `pgo`) observe
-    // crate-wide `-Os`/`-Oz`, while preserving stricter per-crate settings
-    // imported by LTO.
-    let size = match opts.inline_policy {
-        InlinePolicy::Size => ir::OptSize::Size,
-        InlinePolicy::MinSize => ir::OptSize::MinSize,
-        _ => ir::OptSize::None,
-    };
-    if size != ir::OptSize::None {
-        for f in module.bodies.iter_mut().flatten() {
-            f.opt_size = f.opt_size.max(size);
-        }
-    }
+    // Propagate a size-focused inline policy to individual bodies before
+    // optimization so passes that inspect `Function::opt_size` directly
+    // (instcombine, muldiv, cfg_simplify, sink, fastpath, etc.) and any
+    // `after_inline` hook see the module's size policy, while preserving
+    // stricter per-crate settings imported by LTO.
+    propagate_opt_size(&mut module, opts.inline_policy);
+    module.decls.dot_product = isa.dot_product();
     let started = phase_start();
     forge_opt::optimize_module_hooked_for_target_pgo(
         &mut module,
@@ -409,18 +455,6 @@ fn compile_module_inner<T>(
             }
         }
         forge_opt::inline::remove_dead_functions(&mut module);
-    }
-    // Propagate the module's inline policy to individual bodies before post-opt
-    // PGO and codegen, preserving stricter per-crate settings imported by LTO.
-    let size = match opts.inline_policy {
-        InlinePolicy::Size => ir::OptSize::Size,
-        InlinePolicy::MinSize => ir::OptSize::MinSize,
-        _ => ir::OptSize::None,
-    };
-    if size != ir::OptSize::None {
-        for f in module.bodies.iter_mut().flatten() {
-            f.opt_size = f.opt_size.max(size);
-        }
     }
     let pgo_layout = match &opts.pgo {
         PgoMode::Off => None,
@@ -475,6 +509,10 @@ fn compile_module_inner<T>(
             Some(layout)
         }
     };
+    // Stamp any helper functions synthesized during optimization or post-opt
+    // PGO (cold_outline, cold_args, merge_funcs, share_dealloc_alignments,
+    // pgo::instrument_module, etc.) before codegen.
+    propagate_opt_size(&mut module, opts.inline_policy);
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
@@ -490,6 +528,7 @@ fn compile_module_inner<T>(
     let object_opts = forge_object::ObjectOptions {
         unwind_info: opts.unwind_info,
         fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical && !is_pgo_gen,
+        keep_functions: opts.opt_level < OptLevel::O2,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
         function_sections: opts.function_sections,
@@ -549,6 +588,8 @@ pub fn compile_module_deferred_with_marker(
     module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     module.decls.aarch64 = opts.triple.starts_with("aarch64-") || opts.triple.starts_with("arm64-");
     module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
+    module.decls.dot_product = isa.dot_product();
+    propagate_opt_size(&mut module, opts.inline_policy);
     forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
@@ -789,18 +830,19 @@ fn compile_one(
     f: &ir::Function,
     ctx: &mut codegen::CodegenContext,
 ) -> Result<CompiledFunction, CodegenError> {
-    // Keyed by the symbols the body names (see `body_cache::CacheKey`): a
-    // hit comes back with this module's ids for them, and code that names a
-    // symbol outside the body's table is not recorded.
-    let key = cache.and_then(|c| c.key(id, f, decls, &[]));
+    let key = cache.and_then(|c| c.key(id, f, decls));
     if let (Some(c), Some(key)) = (cache, &key)
-        && let Some(compiled) = c.restore::<CompiledFunction>(key)
+        && let Some(compiled) = c.restore(key)
     {
         return Ok(compiled);
     }
     ctx.relocatable_jump_tables = relocatable_jump_tables;
     ctx.function_cold = Some(padding_cold_for(decls, layout, id, f));
-    let mut compiled = isa.compile_function(decls, f, ctx)?;
+    let mut compile = || isa.compile_function(decls, f, ctx);
+    let mut compiled = match &key {
+        Some(key) => key.track(compile),
+        None => compile(),
+    }?;
     compiled.align = compiled.align.max(decls.func(id).align);
     if let (Some(c), Some(key)) = (cache, &key) {
         c.record(key, &compiled);
@@ -995,6 +1037,31 @@ fn compile_functions_with_layout_consuming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_ld_requires_a_native_driver_without_a_linker_override() {
+        let uses = |mac, exe: &str, args: &[&str]| uses_apple_ld(mac, std::path::Path::new(exe), args.iter().copied());
+        for exe in [
+            "cc", "/usr/bin/clang", "/Xcode/Toolchains/usr/bin/cc", "/usr/bin/ld", "ld64",
+            "gcc-15", "clang-21", "cc-15", "aarch64-apple-darwin-clang", "x86_64-apple-darwin-gcc-15",
+            "aarch64-apple-darwin-cc", "/opt/bin/clang++-21",
+        ] {
+            assert!(uses(true, exe, &["-Wl,-dead_strip"]), "{exe}");
+            assert!(!uses(false, exe, &[]), "{exe}");
+            assert!(!uses(true, exe, &["-fuse-ld=/opt/ld64.lld"]), "{exe}");
+        }
+        for exe in [
+            "zig", "zig-wrapper", "/tmp/zigcc-aarch64-apple-darwin-aeba.sh",
+            "zigcc-x86_64-apple-darwin-1bd8.sh", "zig-cc", "cargo-zigbuild", "cargo-zigbuild-cc",
+            "ld64.lld", "lld", "rust-lld", "custom-wrapper", "clang-wrapper",
+        ] {
+            assert!(!uses(true, exe, &[]), "{exe}");
+        }
+        for arg in ["-fuse-ld=lld", "-fuse-ld=/opt/ld64.lld", "--ld-path=/opt/ld64.lld", "-B/tools"] {
+            assert!(!uses(true, "clang", &[arg]), "{arg}");
+        }
+        assert!(uses(true, "clang", &["--ld-path=/usr/bin/ld"]));
+    }
 
     #[test]
     fn x86_elf_relocatable_switch_places_the_table_outside_the_function() {
@@ -1300,6 +1367,140 @@ block2:
             }
             assert!(found_hot, "{triple}: missing hot_entry");
             assert!(found_cold_split, "{triple}: expected outlined hot_entry.cold.* in cold section");
+        }
+    }
+
+    /// Every `<f>.cold.<N>` of an object has a function `<f>` in the same
+    /// object, and only `<f>` enters it (what BOLT expects of the name),
+    /// whatever inlining, merging and folding did to the functions.
+    #[test]
+    fn pgo_cold_fragments_have_a_parent_that_alone_enters_them() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        // Other operations for another `k`: not one function with a parameter.
+        let cold = |k: u32| {
+            let mut s = format!("block1:\n  k1 = iconst.i64 {k}\n  a1 = iadd x, k1\n");
+            for i in 2..14 {
+                s += &format!("  a{i} = {} a{}, {}\n", if k >> (i % 6) & 1 == 0 { "imul" } else { "bxor" }, i - 1, ["k1", "x"][i % 2]);
+            }
+            s + "  call @report(a13)\n  return a13\n"
+        };
+        let function = |name: &str, attrs: &str, k: u32, hot: &str| {
+            format!("func @{name}(i64, i8) -> i64 {attrs} {{\nblock0(x: i64, fail: i8):\n  brif fail, block1, block2\n{}block2:\n{hot}}}\n", cold(k))
+        };
+        let work = |k: u32| format!("  c = iconst.i64 {k}\n  y = imul x, c\n  r = call @work(y)\n  return r\n");
+        let call = |callee: &str| format!("  r = call @{callee}(x, fail)\n  return r\n");
+        let ir = [
+            "unwind\ndecl @work(i64) -> i64 import\ndecl @report(i64) import\n".to_string(),
+            // The same cold code in two functions with other hot code.
+            function("left", "export", 3, &work(5)),
+            function("right", "export", 3, &work(7)),
+            // Inlined in both callers, and gone.
+            function("inner", "local alwaysinline", 11, &work(9)),
+            function("outer_a", "export", 13, &call("inner")),
+            function("outer_b", "export", 17, &call("inner")),
+            // Two functions that become one.
+            function("_RNvC3foo4twinCs_3bar", "local noinline", 19, &work(21)),
+            function("_RNvC3foo4twinCs_3baz", "local noinline", 19, &work(21)),
+            function("twins_a", "export", 23, &call("_RNvC3foo4twinCs_3bar")),
+            function("twins_b", "export", 29, &call("_RNvC3foo4twinCs_3baz")),
+            // Its symbol is shortened in a whole program.
+            function("_RNvC3foo5aloneCs_3bar", "local noinline", 31, &work(33)),
+            function("lone", "export", 37, &call("_RNvC3foo5aloneCs_3bar")),
+        ]
+        .concat();
+        let mut module = ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        // The functions ran 1000 times without entering `block1`.
+        let profile = std::sync::Arc::new(ir::pgo::PgoProfile::from_entries(
+            module
+                .defined_funcs()
+                .map(|(id, f)| {
+                    let mst = forge_opt::pgo::CfgMst::build(f);
+                    let mut counters = vec![0u64; mst.num_counters as usize];
+                    for e in &mst.edges {
+                        let is_cold = |b: usize| b != mst.v_root && mst.rpo[b] == f.layout[1];
+                        if let Some(ci) = e.counter_idx
+                            && !is_cold(e.src)
+                            && !is_cold(e.dst)
+                        {
+                            counters[ci as usize] = 1000;
+                        }
+                    }
+                    ir::pgo::FuncProfile {
+                        name: module.decls.func(id).name.clone(),
+                        cfg_hash: ir::pgo::cfg_hash(f),
+                        num_blocks: mst.rpo.len() as u32,
+                        num_counters: mst.num_counters,
+                        counters,
+                    }
+                })
+                .collect(),
+        ));
+
+        for (triple, whole_program, post_opt) in [
+            ("x86_64-unknown-linux-gnu", false, false),
+            ("x86_64-unknown-linux-gnu", true, false),
+            ("x86_64-unknown-linux-gnu", true, true),
+            ("aarch64-unknown-linux-gnu", true, false),
+            ("x86_64-apple-darwin", true, false),
+            ("aarch64-apple-darwin", true, false),
+        ] {
+            let what = format!("{triple} whole_program={whole_program} post_opt={post_opt}");
+            module.decls.whole_program = whole_program;
+            let opts = CompileOptions {
+                triple: triple.to_string(),
+                opt_level: OptLevel::O3,
+                verify: true,
+                threads: 1,
+                fold_identical: true,
+                pgo: PgoMode::Use(profile.clone()),
+                ..Default::default()
+            };
+            let mut hook = |_: &ir::Module| {};
+            let hook: Option<&mut dyn FnMut(&ir::Module)> = if post_opt { Some(&mut hook) } else { None };
+            let (bytes, _) = compile_module_hooked(module.clone(), &opts, hook).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let obj = object::File::parse(&*bytes).unwrap();
+            let functions: Vec<_> = obj
+                .symbols()
+                .filter(|s| !matches!(s.kind(), object::SymbolKind::Section | object::SymbolKind::File))
+                .filter_map(|s| {
+                    let name = s.name().unwrap();
+                    let name = if triple.contains("apple") { name.strip_prefix('_').unwrap_or(name) } else { name };
+                    let sec = obj.section_by_index(s.section_index()?).unwrap();
+                    sec.name().unwrap().contains("text").then(|| (name.to_string(), sec.index(), s.address()))
+                })
+                .collect();
+            let mut fragments = 0;
+            let mut own = 0;
+            for (name, sec, addr) in &functions {
+                own += usize::from(name.contains(".forge_cold."));
+                let Some((parent, _)) = ir::cold_fragment_name(name) else {
+                    assert!(!name.contains(".cold"), "{what}: {name}");
+                    continue;
+                };
+                fragments += 1;
+                assert!(functions.iter().any(|f| f.0 == parent), "{what}: {name} has no parent in {functions:?}");
+                let mut entered = 0;
+                for from in obj.sections().filter(|s| s.name().unwrap().contains("text")) {
+                    for (at, r) in from.relocations() {
+                        let object::RelocationTarget::Symbol(target) = r.target() else { continue };
+                        let target = obj.symbol_by_index(target).unwrap();
+                        if (target.section_index(), target.address()) == (Some(*sec), *addr) {
+                            let at = at + from.address();
+                            let source = functions.iter().filter(|f| f.1 == from.index() && f.2 <= at).max_by_key(|f| f.2).unwrap();
+                            assert_eq!(source.0, parent, "{what}: {name} is entered from {}", source.0);
+                            entered += 1;
+                        }
+                    }
+                }
+                assert!(entered > 0, "{what}: nothing enters {name}");
+            }
+            assert!(fragments >= 4, "{what}: {functions:?}");
+            // The cold code of `left` and `right` is one function.
+            assert!(own >= 1, "{what}: {functions:?}");
+            assert!(!functions.iter().any(|f| f.0.starts_with("inner")), "{what}: {functions:?}");
+            let alone = if whole_program { "_RNvC3foo5alone.cold.0" } else { "_RNvC3foo5aloneCs_3bar.cold.0" };
+            assert!(functions.iter().any(|f| f.0 == alone), "{what}: {functions:?}");
         }
     }
 
@@ -1844,6 +2045,61 @@ block0(x: i64):
         }
     }
 
+    /// Two functions with the same body keep their own code at O0 and O1, and
+    /// share it from O2 on (`-Copt-level=s` and `z` are O2 with a size
+    /// policy), as rustc runs MergeFunctions. Identical constants share one
+    /// copy at O1 too.
+    #[test]
+    fn identical_functions_fold_only_from_o2() {
+        use object::{Object as _, ObjectSymbol as _};
+        const IR: &str = r#"
+data @__forge_alloc.1 local rodata align 1 = "identical constant"
+data @__forge_alloc.2 local rodata align 1 = "identical constant"
+func @first(i64) -> i64 export noinline {
+block0(x: i64):
+  k = iconst.i64 1234567
+  y = imul x, k
+  return y
+}
+func @second(i64) -> i64 export noinline {
+block0(x: i64):
+  k = iconst.i64 1234567
+  y = imul x, k
+  return y
+}
+func @texts(ptr) export {
+block0(p: ptr):
+  a = symbol_addr @__forge_alloc.1
+  b = symbol_addr @__forge_alloc.2
+  store.ptr a, p+0
+  store.ptr b, p+8
+  return
+}
+"#;
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            for (opt_level, inline_policy, folds) in [
+                (OptLevel::O0, InlinePolicy::Default, false),
+                (OptLevel::O1, InlinePolicy::Default, false),
+                (OptLevel::O2, InlinePolicy::Default, true),
+                (OptLevel::O2, InlinePolicy::Size, true),
+                (OptLevel::O2, InlinePolicy::MinSize, true),
+                (OptLevel::O3, InlinePolicy::Default, true),
+            ] {
+                let opts = CompileOptions { triple: triple.into(), opt_level, inline_policy, verify: true, threads: 1, ..Default::default() };
+                let bytes = compile_module(ir::parse::parse_module(IR).unwrap(), &opts).unwrap();
+                let file = object::File::parse(&*bytes).unwrap();
+                let place = |name: &str| {
+                    let s = file.symbols().find(|s| s.name().is_ok_and(|n| n.trim_start_matches('_') == name)).unwrap();
+                    (s.section_index().unwrap(), s.address())
+                };
+                let what = format!("{triple} {opt_level:?} {inline_policy:?}");
+                assert_eq!(place("first") == place("second"), folds, "{what}: functions");
+                let texts = bytes.windows(18).filter(|w| w == b"identical constant").count();
+                assert_eq!(texts, if opt_level == OptLevel::O0 { 2 } else { 1 }, "{what}: constants");
+            }
+        }
+    }
+
     fn build_large_test_module(with_debug: bool) -> ir::Module {
         let mut src = String::new();
         if with_debug {
@@ -2019,5 +2275,155 @@ block0(x: i64):
             let has_eh = file.sections().any(|s| s.name() == Ok(".eh_frame"));
             assert_eq!(has_eh, unwind_info, "expected .eh_frame={unwind_info}");
         }
+    }
+
+    #[test]
+    fn inline_policy_propagates_opt_size_before_optimization() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+
+        // Both functions divide by non-pow2 constant 10. `udiv_plain` starts
+        // with `opt_size == None` (just like `rustc_codegen_forge` passes for
+        // the root crate's own functions); `udiv_minsize` starts with
+        // `opt_size z` (simulating a `-Oz` LTO dependency in a mixed build).
+        let src = r#"
+func @udiv_plain(i64) -> i64 export {
+block0(x: i64):
+  ten = iconst.i64 10
+  q = udiv x, ten
+  return q
+}
+func @udiv_minsize(i64) -> i64 export {
+  opt_size z
+block0(x: i64):
+  ten = iconst.i64 10
+  q = udiv x, ten
+  return q
+}
+"#;
+        let base_mod = ir::parse::parse_module(src).unwrap();
+        assert_eq!(
+            base_mod.body(base_mod.decls.func_by_name("udiv_plain").unwrap()).unwrap().opt_size,
+            ir::OptSize::None
+        );
+        assert_eq!(
+            base_mod.body(base_mod.decls.func_by_name("udiv_minsize").unwrap()).unwrap().opt_size,
+            ir::OptSize::MinSize
+        );
+
+        let inspect_fn = |m: &ir::Module, name: &str| -> (ir::OptSize, bool, bool) {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let has_udiv = f
+                .layout_insts()
+                .any(|(_, i)| matches!(f.inst(i), ir::InstData::Binary { op: ir::BinaryOp::Udiv, .. }));
+            let has_umulhi = f
+                .layout_insts()
+                .any(|(_, i)| matches!(f.inst(i), ir::InstData::Binary { op: ir::BinaryOp::Umulhi, .. }));
+            (f.opt_size, has_udiv, has_umulhi)
+        };
+
+        let aarch64_has_udiv_and_umulh = |obj_bytes: &[u8], sym_name: &str| -> (bool, bool) {
+            let obj = object::File::parse(obj_bytes).unwrap();
+            let sym = obj
+                .symbols()
+                .find(|s| s.name().ok() == Some(sym_name))
+                .unwrap_or_else(|| panic!("missing symbol {sym_name}"));
+            let sec = obj.section_by_index(sym.section_index().unwrap()).unwrap();
+            let data = sec.data().unwrap();
+            let start = (sym.address() - sec.address()) as usize;
+            let end = if sym.size() > 0 { start + sym.size() as usize } else { data.len() };
+            let code = &data[start..end];
+            let mut has_udiv = false;
+            let mut has_umulh = false;
+            for &chunk in code.as_chunks::<4>().0 {
+                let word = u32::from_le_bytes(chunk);
+                // AArch64 64-bit UDIV Xd, Xn, Xm
+                if (word & 0xffe0_fc00) == 0x9ac0_0800 {
+                    has_udiv = true;
+                }
+                // AArch64 64-bit UMULH Xd, Xn, Xm
+                if (word & 0xffe0_fc00) == 0x9bc0_7c00 {
+                    has_umulh = true;
+                }
+            }
+            (has_udiv, has_umulh)
+        };
+
+        let run_hooked = |inline_policy: InlinePolicy| {
+            let opts = CompileOptions {
+                triple: "aarch64-unknown-linux-gnu".to_string(),
+                opt_level: OptLevel::O2,
+                inline_policy,
+                verify: true,
+                threads: 1,
+                ..Default::default()
+            };
+            let mut plain_ir = None;
+            let mut minsize_ir = None;
+            let mut hook = |m: &ir::Module| {
+                plain_ir = Some(inspect_fn(m, "udiv_plain"));
+                minsize_ir = Some(inspect_fn(m, "udiv_minsize"));
+            };
+            let (obj_bytes, _) = compile_module_hooked(base_mod.clone(), &opts, Some(&mut hook)).unwrap();
+            (
+                plain_ir.unwrap(),
+                minsize_ir.unwrap(),
+                aarch64_has_udiv_and_umulh(&obj_bytes, "udiv_plain"),
+                aarch64_has_udiv_and_umulh(&obj_bytes, "udiv_minsize"),
+            )
+        };
+
+        // InlinePolicy::MinSize (-Oz): stamps MinSize before optimize(), so
+        // instcombine keeps scalar `udiv` by 10 instead of expanding to magic
+        // multiply (in both early IR and final machine code).
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::MinSize);
+        assert_eq!(plain_ir, (ir::OptSize::MinSize, true, false), "MinSize must keep udiv in early IR");
+        assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false));
+        assert_eq!(plain_mc, (true, false), "MinSize must emit hardware udiv instead of umulh");
+        assert_eq!(minsize_mc, (true, false));
+
+        // InlinePolicy::Default: leaves per-function opt_size untouched, so
+        // `udiv_plain` expands to magic multiply (`umulhi` / `umulh`) while
+        // `udiv_minsize` preserves its per-function `MinSize` and keeps `udiv`.
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Default);
+        assert_eq!(plain_ir, (ir::OptSize::None, false, true), "Default must expand udiv by 10 to umulhi");
+        assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false), "Default must preserve per-function MinSize");
+        assert_eq!(plain_mc, (false, true), "Default must emit magic multiply umulh for udiv_plain");
+        assert_eq!(minsize_mc, (true, false), "Default must keep hardware udiv for udiv_minsize");
+
+        // InlinePolicy::Size (-Os): upgrades `None` to `Size` while preserving
+        // stricter per-function `MinSize` (`max(Size, MinSize) == MinSize`).
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Size);
+        assert_eq!(plain_ir, (ir::OptSize::Size, false, true), "Size upgrades None to Size and keeps magic multiply");
+        assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false), "Size must preserve stricter per-function MinSize");
+        assert_eq!(plain_mc, (false, true));
+        assert_eq!(minsize_mc, (true, false));
+
+        // Deferred library compilation must also propagate `InlinePolicy::MinSize`
+        // before early optimization so serialized LTO bitcode keeps `udiv`.
+        let deferred_opts = CompileOptions {
+            triple: "aarch64-unknown-linux-gnu".to_string(),
+            opt_level: OptLevel::O2,
+            inline_policy: InlinePolicy::MinSize,
+            verify: true,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut deferred_plain = None;
+        let mut deferred_hook = |m: &ir::Module| {
+            deferred_plain = Some(inspect_fn(m, "udiv_plain"));
+        };
+        compile_module_deferred(
+            base_mod,
+            &deferred_opts,
+            &mut deferred_hook,
+            "__forge_deferred_native_code_test",
+        )
+        .unwrap();
+        assert_eq!(
+            deferred_plain.unwrap(),
+            (ir::OptSize::MinSize, true, false),
+            "compile_module_deferred at MinSize must stamp opt_size and keep udiv before early opt"
+        );
     }
 }

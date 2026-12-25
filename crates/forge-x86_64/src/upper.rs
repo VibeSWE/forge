@@ -57,6 +57,9 @@ pub(crate) fn takes_upper(mi: &MInst, features: &X86Features) -> bool {
         | MInst::EvexMem { .. }
         | MInst::EvexPoolBcst { .. }
         | MInst::EvexTernPoolBcst { .. }
+        | MInst::EvexUnMem { .. }
+        | MInst::EvexBinMem { .. }
+        | MInst::VpermbZeroConst { .. }
         | MInst::VMov { .. } => true,
         MInst::Load { op: LoadOp::V128 | LoadOp::V256 | LoadOp::V512, .. }
         | MInst::Store { op: StoreOp::V128 | StoreOp::V256 | StoreOp::V512, .. } => true,

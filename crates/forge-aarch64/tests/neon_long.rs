@@ -271,6 +271,11 @@ fn accumulating_ops_keep_their_operands_when_registers_are_shared() {
         words(acc(Sdot, 0, false, 2, 1, 2, 3)),
         [enc_vec_rr(VecOp2::Saddlp, 0, 2, 2), enc_vec_rr(VecOp2::Saddlp, 1, 2, 2), enc_vec_rrr(VecOp3::Add, 2, 2, 2, 1)]
     );
+    // Subtract rather than add when a multiplicand overlaps the result;
+    // the order must be accumulator minus the product, not its negation.
+    assert_eq!(words(acc(Umlsl, 1, false, 2, 1, 2, 3)), [enc_vec_mull(false, 1, false, 2, 2, 3), enc_vec_rrr(VecOp3::Sub, 2, 2, 1, 2)]);
+    assert_eq!(words(acc(Smlsl, 2, true, 3, 1, 2, 3)), [enc_vec_mull(true, 2, true, 3, 2, 3), enc_vec_rrr(VecOp3::Sub, 3, 3, 1, 3)]);
+    assert_eq!(words(acc(Umlsl, 2, true, 1, 1, 2, 3)), [enc_vec_mlsl(false, 2, true, 1, 2, 3)]);
     // The register of the ones of a `dot` is free to take the result.
     assert_eq!(
         words(acc(Udot, 0, false, 3, 1, 2, 3)),
@@ -317,4 +322,333 @@ fn dot_mmla_ops_preserve_operands_when_registers_are_shared() {
             enc_ins_gpr(3, 1, 17, 1),
         ]
     );
+}
+
+const U32_LOW: &str = "[0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]";
+const U32_HIGH: &str = "[8, 9, 10, 11, 16, 17, 18, 19, 12, 13, 14, 15, 16, 17, 18, 19]";
+const S32_LOW: &str = "[16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7]";
+const S32_HIGH: &str = "[16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15]";
+
+/// No lane leaves the vector unit and no scalar widening multiply is emitted:
+/// the loop vectorizer's product reduction must stay entirely in NEON.
+fn assert_no_scalar_fallback(v: &[MInst]) {
+    assert!(
+        !v.iter().any(|i| matches!(
+            i,
+            MInst::AluRRRR {
+                op: Alu3Op::Madd
+                    | Alu3Op::Msub
+                    | Alu3Op::Smaddl
+                    | Alu3Op::Umaddl
+                    | Alu3Op::Smsubl
+                    | Alu3Op::Umsubl,
+                ..
+            } | MInst::MovFromFpu { .. }
+                | MInst::VecGetHi { .. }
+                | MInst::VecUmov { .. }
+                | MInst::VecInsGpr { .. }
+        )),
+        "{v:?}"
+    );
+}
+
+/// Emitter-shaped low/high accumulation: low and high shuffles of two loaded
+/// i32x4 vectors, each multiplied in i64x2 lanes and fed directly into its
+/// own accumulating add.
+fn product_accum_shape(signed: bool) -> String {
+    let (low, high, shift) = if signed {
+        let sh = "  c = vconst 0x20, 0x20\n";
+        (
+            format!(
+                "  la = shuffle a, z, {S32_LOW}\n  lb = shuffle b, z, {S32_LOW}\n  ea = vsshr.i64x2 la, c\n  eb = vsshr.i64x2 lb, c\n"
+            ),
+            format!(
+                "  ha = shuffle a, z, {S32_HIGH}\n  hb = shuffle b, z, {S32_HIGH}\n  ga = vsshr.i64x2 ha, c\n  gb = vsshr.i64x2 hb, c\n"
+            ),
+            sh,
+        )
+    } else {
+        (
+            format!("  la = shuffle a, z, {U32_LOW}\n  lb = shuffle b, z, {U32_LOW}\n"),
+            format!("  ha = shuffle a, z, {U32_HIGH}\n  hb = shuffle b, z, {U32_HIGH}\n"),
+            "",
+        )
+    };
+    let (xa, xb) = if signed { ("ea", "eb") } else { ("la", "lb") };
+    let (ya, yb) = if signed { ("ga", "gb") } else { ("ha", "hb") };
+    format!(
+        "func @f(v128, v128, v128) -> v128 export {{\nblock0(a: v128, b: v128, acc: v128):\n  z = vconst 0x0, 0x0\n{shift}{low}  p0 = vimul.i64x2 {xa}, {xb}\n  a1 = viadd.i64x2 acc, p0\n{high}  p1 = vimul.i64x2 {ya}, {yb}\n  a2 = viadd.i64x2 a1, p1\n  return a2\n}}\n"
+    )
+}
+
+#[test]
+fn emitter_shaped_widening_products_use_umlal_and_smlal() {
+    let is = |w: u32, enc: u32| w & 0xffe0_fc00 == enc & 0xffe0_fc00;
+    for signed in [false, true] {
+        let src = product_accum_shape(signed);
+        let v = lower(&src, true);
+        let op = if signed { VecAccOp::Smlal } else { VecAccOp::Umlal };
+        assert_eq!(
+            accums(&v),
+            [(op, 2, false), (op, 2, true)],
+            "{signed} {v:?}"
+        );
+        assert_eq!(mulls(&v), [], "{signed} {v:?}");
+        assert_eq!(generic(&v, 3), 0, "{signed} {v:?}");
+        assert_no_scalar_fallback(&v);
+        assert!(
+            !v.iter().any(|i| matches!(
+                i,
+                MInst::VecRR {
+                    op: VecOp2::Xtn,
+                    ..
+                }
+            )),
+            "{signed} {v:?}"
+        );
+        let code = compile(&src);
+        assert_eq!(
+            code.iter()
+                .filter(|&&w| is(w, enc_vec_mlal(signed, 2, false, 0, 0, 0)))
+                .count(),
+            1,
+            "{signed} {code:x?}"
+        );
+        assert_eq!(
+            code.iter()
+                .filter(|&&w| is(w, enc_vec_mlal(signed, 2, true, 0, 0, 0)))
+                .count(),
+            1,
+            "{signed} {code:x?}"
+        );
+        assert!(
+            !v.iter().any(|i| matches!(
+                i,
+                MInst::VecRRR {
+                    op: VecOp3::Tbl,
+                    ..
+                }
+            )),
+            "{signed} {v:?}"
+        );
+    }
+}
+
+/// Emitter-shaped self-square: one extension chain reused as both `vimul`
+/// operands, for low/high accumulation and as a standalone `VecMull`.
+fn product_square_shape(signed: bool) -> String {
+    let (low, high, shift) = if signed {
+        (
+            format!("  lo = shuffle a, z, {S32_LOW}\n  el = vsshr.i64x2 lo, c\n"),
+            format!("  hi = shuffle a, z, {S32_HIGH}\n  eh = vsshr.i64x2 hi, c\n"),
+            "  c = vconst 0x20, 0x20\n",
+        )
+    } else {
+        (
+            format!("  lo = shuffle a, z, {U32_LOW}\n"),
+            format!("  hi = shuffle a, z, {U32_HIGH}\n"),
+            "",
+        )
+    };
+    let (e0, e1) = if signed { ("el", "eh") } else { ("lo", "hi") };
+    format!(
+        "func @f(v128, v128) -> v128 export {{\nblock0(a: v128, acc: v128):\n  z = vconst 0x0, 0x0\n{shift}{low}  p0 = vimul.i64x2 {e0}, {e0}\n  a1 = viadd.i64x2 acc, p0\n{high}  p1 = vimul.i64x2 {e1}, {e1}\n  a2 = viadd.i64x2 a1, p1\n  return a2\n}}\n"
+    )
+}
+
+#[test]
+fn shared_self_square_fuses_its_extension_once() {
+    let is = |w: u32, enc: u32| w & 0xffe0_fc00 == enc & 0xffe0_fc00;
+    for signed in [false, true] {
+        let src = product_square_shape(signed);
+        let v = lower(&src, true);
+        let op = if signed {
+            VecAccOp::Smlal
+        } else {
+            VecAccOp::Umlal
+        };
+        assert_eq!(
+            accums(&v),
+            [(op, 2, false), (op, 2, true)],
+            "{signed} {v:?}"
+        );
+        assert_eq!(generic(&v, 3), 0, "{signed} {v:?}");
+        assert_no_scalar_fallback(&v);
+        // The extension chain is fused rather than lowered and copied by Xtn.
+        assert!(
+            !v.iter().any(|i| matches!(
+                i,
+                MInst::VecRR {
+                    op: VecOp2::Xtn,
+                    ..
+                }
+            )),
+            "{signed} {v:?}"
+        );
+        assert!(
+            !v.iter().any(|i| matches!(
+                i,
+                MInst::VecRRR {
+                    op: VecOp3::Tbl,
+                    ..
+                }
+            )),
+            "{signed} {v:?}"
+        );
+        let code = compile(&src);
+        assert_eq!(
+            code.iter()
+                .filter(|&&w| is(w, enc_vec_mlal(signed, 2, false, 0, 0, 0)))
+                .count(),
+            1,
+            "{signed} {code:x?}"
+        );
+        assert_eq!(
+            code.iter()
+                .filter(|&&w| is(w, enc_vec_mlal(signed, 2, true, 0, 0, 0)))
+                .count(),
+            1,
+            "{signed} {code:x?}"
+        );
+    }
+
+    // Standalone `vimul v, v`: `VecMull` low and high, signed and unsigned.
+    for signed in [false, true] {
+        for (high, idx) in [(false, U32_LOW), (true, U32_HIGH)] {
+            let (shuffle, e, extra, by) = if signed {
+                let sidx = if high { S32_HIGH } else { S32_LOW };
+                (
+                    format!("  lo = shuffle a, z, {sidx}\n  e = vsshr.i64x2 lo, c\n"),
+                    "e",
+                    "  c = vconst 0x20, 0x20\n",
+                    true,
+                )
+            } else {
+                (format!("  lo = shuffle a, z, {idx}\n"), "lo", "", false)
+            };
+            assert_eq!(by, signed);
+            let src = format!(
+                "func @f(v128) -> v128 export {{\nblock0(a: v128):\n  z = vconst 0x0, 0x0\n{extra}{shuffle}  p = vimul.i64x2 {e}, {e}\n  return p\n}}\n"
+            );
+            let v = lower(&src, true);
+            assert_eq!(mulls(&v), [(signed, 2, high)], "{signed} {high} {v:?}");
+            assert_eq!(accums(&v), [], "{signed} {high} {v:?}");
+            assert_eq!(generic(&v, 3), 0, "{signed} {high} {v:?}");
+            assert_no_scalar_fallback(&v);
+            assert!(
+                !v.iter().any(|i| matches!(
+                    i,
+                    MInst::VecRR {
+                        op: VecOp2::Xtn,
+                        ..
+                    }
+                )),
+                "{signed} {high} {v:?}"
+            );
+            assert!(
+                !v.iter().any(|i| matches!(
+                    i,
+                    MInst::VecRRR {
+                        op: VecOp3::Tbl,
+                        ..
+                    }
+                )),
+                "{signed} {high} {v:?}"
+            );
+            let code = compile(&src);
+            assert_eq!(
+                code.iter()
+                    .filter(|&&w| is(w, enc_vec_mull(signed, 2, high, 0, 0, 0)))
+                    .count(),
+                1,
+                "{signed} {high} {code:x?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn widening_product_negative_fallbacks() {
+    // Mixed signedness: one zero-extended operand and one sign-extended one is
+    // no long multiply.
+    let mixed = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  z = vconst 0x0, 0x0\n  c = vconst 0x20, 0x20\n  la = shuffle a, z, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]\n  sb = shuffle b, z, [16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7]\n  eb = vsshr.i64x2 sb, c\n  p = vimul.i64x2 la, eb\n  return p\n}\n";
+    let v = lower(mixed, true);
+    assert_eq!((mulls(&v), accums(&v)), (vec![], vec![]), "{v:?}");
+    // Mixed widths fall back to the scalar 64-bit widening multiply path.
+    assert!(
+        v.iter().any(|i| matches!(
+            i,
+            MInst::AluRRRR {
+                op: Alu3Op::Madd,
+                ..
+            }
+        )),
+        "{v:?}"
+    );
+    assert!(
+        v.iter().any(|i| matches!(i, MInst::MovFromFpu { .. })),
+        "{v:?}"
+    );
+
+    // A shared extension used more than twice is not fused as a self-square;
+    // it stays live and the multiply falls back to `xtn` operands.
+    let multi = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, acc: v128):\n  z = vconst 0x0, 0x0\n  lo = shuffle a, z, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]\n  x = vbxor.i64x2 lo, acc\n  p = vimul.i64x2 lo, lo\n  r = viadd.i64x2 x, p\n  return r\n}\n";
+    let v = lower(multi, true);
+    let xtn = v
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MInst::VecRR {
+                    op: VecOp2::Xtn,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(xtn, 2, "{v:?}");
+    assert!(
+        v.iter().any(|i| matches!(
+            i,
+            MInst::VecRRR {
+                op: VecOp3::Zip1,
+                ..
+            }
+        )),
+        "{v:?}"
+    );
+    assert_eq!(accums(&v), [(VecAccOp::Umlal, 2, false)], "{v:?}");
+}
+
+#[test]
+fn widened_products_subtract_into_accumulator() {
+    let sub = STRIPE.replace("viadd.i64x2 v7, v20", "visub.i64x2 v7, v20")
+                    .replace("viadd.i64x2 v8, v28", "visub.i64x2 v8, v28");
+    let v = lower(&sub, true);
+    assert_eq!(accums(&v), [(VecAccOp::Umlsl, 2, false), (VecAccOp::Umlsl, 2, true)], "{v:?}");
+    let c = compile(&sub);
+    for opc in [0x2ea0_a000, 0x6ea0_a000] {
+        assert_eq!(c.iter().filter(|&&w| w & 0xffe0_fc00 == opc).count(), 1, "{c:x?}");
+    }
+    let signed = "func @f(v128, v128, v128) -> v128 export {
+block0(acc: v128, x: v128, y: v128):
+  a = shuffle x, x, [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]
+  b = shuffle y, y, [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]
+  shift = vconst 0x1000000010, 0x1000000010
+  a1 = vsshr.i32x4 a, shift
+  b1 = vsshr.i32x4 b, shift
+  p = vimul.i32x4 a1, b1
+  r = visub.i32x4 acc, p
+  return r
+}";
+    assert_eq!(accums(&lower(signed, true)), [(VecAccOp::Smlsl, 1, false)]);
+    let c = compile(signed);
+    assert_eq!(c.iter().filter(|&&w| w & 0xffe0_fc00 == 0x0e60_a000).count(), 1, "{c:x?}");
+    // Product on the left cannot become the accumulator subtraction.
+    assert!(accums(&lower(&signed.replace("acc, p", "p, acc"), true)).is_empty());
+    // Shared multiply and mixed signedness must also remain separate.
+    let shared = signed.replace("return r", "z = vbxor.i32x4 r, p\n  return z");
+    assert!(accums(&lower(&shared, true)).is_empty());
+    let mixed = signed.replace("vsshr.i32x4 b,", "vushr.i32x4 b,");
+    assert!(accums(&lower(&mixed, true)).is_empty());
 }

@@ -56,6 +56,18 @@ fn err<T>(m: impl Into<String>) -> Result<T, ObjectError> {
     Err(ObjectError(m.into()))
 }
 
+/// The prefix of the COMDAT name MSVC and LLVM give a literal of `size`
+/// bytes; its value in hexadecimal follows.
+fn literal_name_prefix(size: u64) -> Option<&'static str> {
+    Some(match size {
+        4 | 8 => "__real",
+        16 => "__xmm",
+        32 => "__ymm",
+        64 => "__zmm",
+        _ => return None,
+    })
+}
+
 /// Compute sets of atoms that the linker must retain or discard together.
 /// A private atom with just one referring atom lives exactly as long as
 /// that referrer. Collapsing these pairs exposes more pairs further down
@@ -167,9 +179,10 @@ fn build<'a>(
 ) -> Result<(Object<'a>, rustc_hash::FxHashSet<&'a [u8]>), ObjectError> {
     let amd64 = triple.arch == Arch::X86_64;
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let min_func_align = crate::min_func_align(arch);
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &[], &[]);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, opts.keep_functions, &[], &[]);
     let (rep_func_align, rep_cold) = func_rep_props(funcs, &fcanon);
     let rep_data_align = data_rep_align(decls, &dcanon);
     let mut rep_ir_cold: Vec<bool> = funcs
@@ -187,7 +200,8 @@ fn build<'a>(
     // Count canonical definitions. A frameless leaf has no unwind sections, and a
     // folded alias adds a symbol to its representative's existing section.
     let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();
-    let mut max_sections = defined_datas + 16;
+    let constants = crate::constants::collect(funcs, &fcanon);
+    let mut max_sections = defined_datas + constants.entries.len() + 16;
     // MSVC debug info is CodeView; GNU targets have none here yet.
     let msvc = triple.is_msvc();
     let codeview = decls.debug.is_some() && msvc;
@@ -228,7 +242,7 @@ fn build<'a>(
                 syms.funcs[funcs[rep].0.index()]
             } else {
                 Some(obj.add_symbol(Symbol {
-                    name: crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes().to_vec(),
+                    name: crate::parse_symbol_name(local_names.name(*id, d)).0.as_bytes().to_vec(),
                     value: off,
                     size: cf.code.len() as u64,
                     kind: SymbolKind::Text,
@@ -280,10 +294,10 @@ fn build<'a>(
         } else {
             obj.section_id(StandardSection::Text)
         };
-        let name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes();
+        let name = crate::parse_symbol_name(local_names.name(*id, d)).0.as_bytes();
         let weak = msvc && d.linkage == Linkage::Weak;
         if weak {
-            weak_defaults.insert(name);
+            weak_defaults.insert(crate::parse_symbol_name(&d.name).0.as_bytes());
         }
         let sym = obj.add_symbol(Symbol {
             name: name.to_vec(),
@@ -301,7 +315,7 @@ fn build<'a>(
             flags: SymbolFlags::None,
         });
         syms.funcs[id.index()] = Some(sym);
-        let align = rep_func_align[k].max(if amd64 { 1 } else { 4 }) as u64;
+        let align = u64::from(rep_func_align[k].max(min_func_align));
         if amd64 {
             crate::pad_x86_text(&mut obj, sec, align);
         }
@@ -453,6 +467,62 @@ fn build<'a>(
             obj.add_symbol_data(sym, sec, &d.bytes, align)
         };
         data_place[i] = Some((sec, off));
+    }
+
+    // The constants of the code, each in a COMDAT of its own so that an
+    // unused one is dropped. On MSVC a literal has the name and selection
+    // LLVM and MSVC give it, and the linker keeps one copy of the program's.
+    let mut constant_at: Vec<(SymbolId, i64)> = Vec::with_capacity(constants.entries.len());
+    for (n, c) in constants.entries.iter().enumerate() {
+        let align = c.literal_size().unwrap_or(u64::from(c.align));
+        if !own_section(Linkage::Local) {
+            let std = StandardSection::ReadOnlyData;
+            let sec = if msvc {
+                *shared_data.entry(std).or_insert_with(|| obj.add_subsection(std, &[]))
+            } else {
+                obj.section_id(std)
+            };
+            let off = obj.append_section_data(sec, c.bytes, align);
+            constant_at.push((obj.section_symbol(sec), off as i64));
+            continue;
+        }
+        let shared = if msvc { c.literal_size().and_then(literal_name_prefix) } else { None };
+        let (name, scope, linkage) = match shared {
+            Some(prefix) => {
+                let digits: String = c.bytes.iter().rev().map(|b| format!("{b:02x}")).collect();
+                (format!("{prefix}@{digits}"), SymbolScope::Linkage, Linkage::Weak)
+            }
+            None => (format!(".LC{n:x}"), SymbolScope::Compilation, Linkage::Local),
+        };
+        let sec = obj.add_section(Vec::new(), b".rdata".to_vec(), SectionKind::ReadOnlyData);
+        obj.section_symbol(sec);
+        let sym = obj.add_symbol(Symbol {
+            name: name.into_bytes(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        comdat(&mut obj, linkage, sym, vec![sec]);
+        obj.add_symbol_data(sym, sec, c.bytes, align);
+        constant_at.push((sym, 0));
+    }
+    for &(k, at, n, trail) in &constants.refs {
+        let (sec, base) = placements[k];
+        let (symbol, off) = constant_at[n];
+        obj.add_relocation(
+            sec,
+            Relocation {
+                offset: base + u64::from(at),
+                symbol,
+                addend: off - 4 - i64::from(trail),
+                flags: RelocationFlags::Coff { typ: if trail == 1 { pe::IMAGE_REL_AMD64_REL32_1 } else { pe::IMAGE_REL_AMD64_REL32 } },
+            },
+        )
+        .map_err(|e| ObjectError(e.to_string()))?;
     }
 
     // Data symbol aliases (e.g. externally implementable statics).
@@ -1726,6 +1796,12 @@ mod tests {
         assert_ne!(location("first"), location("weak"));
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 2);
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".xdata")).count(), 1);
+
+        let bytes = write(&target, &m.decls, &funcs, &ObjectOptions { keep_functions: true, ..opts }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let section = |name| obj.symbol_by_name(name).unwrap().section_index().unwrap();
+        assert_ne!(section("first"), section("alias"), "`keep_functions` keeps both bodies");
+        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 3);
     }
 
     #[test]
@@ -3530,6 +3606,108 @@ block0:
             let rdatas: Vec<_> = obj.sections().filter(|s| s.name().is_ok_and(|n| n.starts_with(".rdata"))).collect();
             assert_eq!(rdatas.len(), 1, "{triple_str}: expected folded anonymous constant");
             assert_eq!(rdatas[0].align(), 16, "{triple_str}: expected max(1, 16) = 16 data alignment");
+        }
+    }
+
+    #[test]
+    fn x86_64_coff_align_floor_is_1_and_aarch64_stays_4() {
+        let mut m = forge_ir::Module::default();
+        let f1 = m.declare_func("f_align1", Default::default(), Linkage::Export);
+        let f1_cold = m.declare_func("f_cold1", Default::default(), Linkage::Export);
+        let f4 = m.declare_func("f_align4", Default::default(), Linkage::Export);
+        let f8 = m.declare_func("f_align8", Default::default(), Linkage::Export);
+        let f16 = m.declare_func("f_align16", Default::default(), Linkage::Export);
+        let funcs = vec![
+            (f1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (f1_cold, CompiledFunction { code: vec![0xC3], align: 1, cold: true, ..Default::default() }),
+            (f4, CompiledFunction { code: vec![0xC3], align: 4, ..Default::default() }),
+            (f8, CompiledFunction { code: vec![0xC3], align: 8, ..Default::default() }),
+            (f16, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+        ];
+
+        let align_flag = |sec: &object::Section<'_, '_>| match sec.flags() {
+            object::SectionFlags::Coff { characteristics } => characteristics & pe::IMAGE_SCN_ALIGN_MASK,
+            other => panic!("expected COFF section flags, got {other:?}"),
+        };
+
+        for triple_str in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            for (sym_name, want_align, want_flag) in [
+                ("f_align1", 1u64, pe::IMAGE_SCN_ALIGN_1BYTES),
+                ("f_cold1", 1, pe::IMAGE_SCN_ALIGN_1BYTES),
+                ("f_align4", 4, pe::IMAGE_SCN_ALIGN_4BYTES),
+                ("f_align8", 8, pe::IMAGE_SCN_ALIGN_8BYTES),
+                ("f_align16", 16, pe::IMAGE_SCN_ALIGN_16BYTES),
+            ] {
+                let sym = obj.symbol_by_name(sym_name).unwrap();
+                let sec = obj.section_by_index(sym.section_index().unwrap()).unwrap();
+                assert_eq!(sec.align(), want_align, "{triple_str} {sym_name}");
+                assert_eq!(align_flag(&sec), want_flag, "{triple_str} {sym_name}");
+            }
+        }
+
+        // Shared .text (function_sections = false): odd-length align-1 functions pack with zero padding
+        // and Win64 .pdata/.xdata entries reference exact odd offsets cleanly.
+        let mut ms = forge_ir::Module::default();
+        let sa = ms.declare_func("sa", Default::default(), Linkage::Export);
+        let sb = ms.declare_func("sb", Default::default(), Linkage::Export);
+        let unwind_rec = vec![1, 4, 1, 0, 4, 0x42, 0, 0];
+        let shared_funcs = vec![
+            (
+                sa,
+                CompiledFunction {
+                    code: vec![0x90, 0x90, 0xC3], // 3 bytes at offset 0
+                    align: 1,
+                    unwind: UnwindInfo::WindowsX64 { record: unwind_rec.clone(), code_len: 3, ranges: Vec::new(), cxx: None },
+                    ..Default::default()
+                },
+            ),
+            (
+                sb,
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xE5, 0x5D, 0xC3], // 6 bytes at odd offset 3
+                    align: 1,
+                    unwind: UnwindInfo::WindowsX64 { record: unwind_rec, code_len: 6, ranges: Vec::new(), cxx: None },
+                    ..Default::default()
+                },
+            ),
+        ];
+        let msvc_x64 = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let shared_bytes = write(
+            &msvc_x64,
+            &ms.decls,
+            &shared_funcs,
+            &ObjectOptions { unwind_info: true, fold_identical: false, function_sections: false, ..Default::default() },
+        )
+        .unwrap();
+        let shared_obj = object::File::parse(&*shared_bytes).unwrap();
+        let shared_text = shared_obj.section_by_name(".text").unwrap();
+        assert_eq!(shared_text.align(), 1);
+        assert_eq!(align_flag(&shared_text), pe::IMAGE_SCN_ALIGN_1BYTES);
+        assert_eq!(shared_text.data().unwrap().len(), 9);
+        assert_eq!(shared_obj.symbol_by_name("sa").unwrap().address(), 0);
+        assert_eq!(shared_obj.symbol_by_name("sb").unwrap().address(), 3);
+        assert_eq!(shared_obj.section_by_name(".pdata").unwrap().data().unwrap().len(), 24);
+
+        // AArch64 COFF: align 0 and align 1 remain clamped to 4 bytes (IMAGE_SCN_ALIGN_4BYTES).
+        let mut ma = forge_ir::Module::default();
+        let a0 = ma.declare_func("a_align0", Default::default(), Linkage::Export);
+        let a1 = ma.declare_func("a_align1", Default::default(), Linkage::Export);
+        let ret_arm = 0xD65F_03C0u32.to_le_bytes().to_vec();
+        let arm_funcs = vec![
+            (a0, CompiledFunction { code: ret_arm.clone(), align: 0, ..Default::default() }),
+            (a1, CompiledFunction { code: ret_arm, align: 1, ..Default::default() }),
+        ];
+        let arm_triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
+        let arm_bytes = write(&arm_triple, &ma.decls, &arm_funcs, &ObjectOptions::default()).unwrap();
+        let arm_obj = object::File::parse(&*arm_bytes).unwrap();
+        for sym_name in ["a_align0", "a_align1"] {
+            let sym = arm_obj.symbol_by_name(sym_name).unwrap();
+            let sec = arm_obj.section_by_index(sym.section_index().unwrap()).unwrap();
+            assert_eq!(sec.align(), 4, "{sym_name}");
+            assert_eq!(align_flag(&sec), pe::IMAGE_SCN_ALIGN_4BYTES, "{sym_name}");
         }
     }
 }

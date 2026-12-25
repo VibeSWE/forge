@@ -126,18 +126,28 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         // one more jump (every allocation of the libraries comes here).
         if let Some(special) = method.special && crate::driver::windows_heap_shim(tcx) {
             create_windows_heap_wrapper(mcx, sig, &wrapper, &callee, special);
-            continue;
+        } else {
+            let fast = if crate::driver::system_malloc_fast_path(tcx) { method.special } else { None };
+            match fast {
+                Some(SpecialAllocatorMethod::Alloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "malloc", Some(1), &[0]),
+                Some(SpecialAllocatorMethod::Dealloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "free", None, &[0]),
+                Some(SpecialAllocatorMethod::Realloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "realloc", Some(2), &[0, 3]),
+                _ => create_wrapper_function(mcx, sig, &wrapper, &callee),
+            }
         }
-        let fast = if crate::driver::system_malloc_fast_path(tcx) { method.special } else { None };
-        match fast {
-            Some(SpecialAllocatorMethod::Alloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "malloc", Some(1), &[0]),
-            Some(SpecialAllocatorMethod::Dealloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "free", None, &[0]),
-            Some(SpecialAllocatorMethod::Realloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "realloc", Some(2), &[0, 3]),
-            _ => create_wrapper_function(mcx, sig, &wrapper, &callee),
+        // What `alloc` declares: the allocator does not unwind; the handler
+        // of allocation errors does not return, but may panic. These are the
+        // definitions, which settle it when modules are merged.
+        for name in [&wrapper, &callee] {
+            let id = mcx.module.decls.func_by_name(name).expect("declared by the wrapper");
+            let decl = &mut mcx.module.decls.funcs[id.index()];
+            decl.nounwind = method.special.is_some();
+            decl.noreturn = matches!(method.output, AllocatorTy::Never) && !mcx.unwind;
         }
     }
     // Marker symbol checked by liballoc.
     let id = mcx.module.declare_func(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE), Signature::default(), Linkage::Export);
+    mcx.module.decls.funcs[id.index()].nounwind = true;
     let mut func = Function::new_with_ptr(mcx.module.decls.func(id).name.clone(), Signature::default(), mcx.module.decls.ptr_32);
     let mut ssa = std::mem::take(&mut mcx.ssa);
     {

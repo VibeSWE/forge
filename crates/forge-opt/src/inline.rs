@@ -796,7 +796,7 @@ struct Done {
     /// lanes (see [`has_simd_or_intrinsic`]).
     is_simd_leaf: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
-    early_clean: u64,
+    early_clean: crate::PassMask,
 }
 
 /// Both stage 1 schedules may read only direct or transitive dependencies.
@@ -1891,6 +1891,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v3", level as u8 | info.size << 4));
+    let early_hot = if level >= OptLevel::O2 { pgo_early_hot() } else { HotRound { limit: 0, depth: 0, caller_max: 0 } };
+    let early_snapshot = hot_snapshot(m, early_hot.limit);
     let inputs: Vec<Mutex<Option<Box<Function>>>> = std::mem::take(&mut m.bodies)
         .into_iter()
         .map(|b| Mutex::new(b.map(Box::new)))
@@ -1913,7 +1915,25 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let mut out = InlineOut::default();
         let before_inline = inline_into(&mut body, decls, &callees, level, func_size, &mut out);
         let InlineOut { mut late, repeat_capped } = out;
-        let inlined = before_inline.is_some();
+        // Hot sites take what is known when this caller starts, whatever
+        // the thread timing: the bodies of its dependencies, done before
+        // it, and otherwise those from before the round. A body that calls
+        // a function that may or may not be done by then stays out.
+        let hot_ran = !early_snapshot.is_empty() && crate::pgo::has_hot_pgo(&body) && {
+            let cone = dependency_cone(fid, &succ);
+            let known = |b: &Function| direct_callees(b).all(|h| h == fid || !info.ordered_bodies.contains(h.index()) || cone.contains(h.index()));
+            inline_calls_of(&mut body, fid, decls, early_hot.depth, true, false, Some(early_hot.caller_max), Some(info.pgo_hot_cutoff), &|g, _| {
+                let b = if g == fid {
+                    None
+                } else if info.ordered_bodies.contains(g.index()) && cone.contains(g.index()) {
+                    done[g.index()].get().filter(|d| hot_body_ok(g, &d.body, d.cost, early_hot.limit, decls)).map(|d| &d.body)
+                } else {
+                    early_snapshot.get(g.index()).and_then(Option::as_ref)
+                };
+                b.filter(|b| known(b))
+            })
+        };
+        let inlined = before_inline.is_some() || hot_ran;
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
@@ -2276,7 +2296,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     if let Some(c) = early_cache { c.publish(); }
     drop(inputs);
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
-    let mut early_clean = vec![0u64; nf];
+    let mut early_clean: Vec<crate::PassMask> = vec![0; nf];
     let mut deferred_wide = BitSet::new(nf);
     let mut out_bodies: Vec<Option<Function>> = Vec::with_capacity(nf);
     for (i, d) in done.into_iter().enumerate() {
@@ -2470,9 +2490,41 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // round from it.
     let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
-    // The summaries the late passes read are checked per function (the
-    // queries stored with each entry), not hashed for the whole module.
-    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || level as u8 | size << 4);
+    // Hot sites take the bodies the first round made (see `HotRound`).
+    // Whole-program PGO knows both the actual hot sites and the remaining
+    // call sites. Let a single-use local helper move into a repeatedly
+    // executed caller after the recursive-family scheduling restrictions of
+    // the first round no longer apply. Keep the broader tuning rounds opt-in.
+    let automatic_hot = level == OptLevel::O3
+        && size == 0
+        && m.decls.whole_program
+        && m.decls.target_arch() == Some(TargetArch::X86_64)
+        && std::env::var_os("FORGE_PGO_LATE_HOT").is_none()
+        && m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo);
+    let (late_hot, very) = if automatic_hot {
+        (HotRound { limit: 2000, depth: 0, caller_max: MAX_CALLER_SIZE }, false)
+    } else if level >= OptLevel::O2 {
+        pgo_late_hot()
+    } else {
+        (HotRound { limit: 0, depth: 0, caller_max: 0 }, true)
+    };
+    let (late_snapshot, late_owners, late_cutoff) = if automatic_hot {
+        let (hot, _) = compute_pgo_cutoffs(m);
+        let (snapshot, owners) = single_hot_snapshot(m, late_hot.limit, hot);
+        (snapshot, owners, hot)
+    } else {
+        let snapshot = hot_snapshot(m, late_hot.limit);
+        let cutoff = if snapshot.is_empty() {
+            u64::MAX
+        } else {
+            let (hot, very_hot) = compute_pgo_cutoffs(m);
+            if very { very_hot } else { hot }
+        };
+        (snapshot, Vec::new(), cutoff)
+    };
+    // Each key covers the summaries of the functions its body reaches
+    // (`facts` below), not the module's.
+    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = pipeline_threads(bodies.len(), total);
@@ -2499,19 +2551,28 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             run_passes(cleanup, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
-        // Which passes the late pipeline skips is an input of the result:
-        // part of the key.
+        if !late_snapshot.is_empty()
+            && (!automatic_hot || (lv == OptLevel::O3 && fsize == 0))
+            && crate::pgo::has_hot_pgo(f)
+            && inline_hot_snapshot(f, fid, decls, late_hot, late_cutoff, &late_snapshot, &late_owners)
+        {
+            run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
+            clean = 0;
+        }
+        // Passes that read summaries are not known clean when one this body
+        // calls (or its own) is better now than the early pipeline saw it.
+        // The mask decides which passes run, so the key covers it: computed
+        // first, it can never restore a body the passes of another mask made.
         if clean & attrs_mask != 0
             && direct_callees(f).any(|g| attr_changed.contains(g.index()) || (g == fid && has_useful_summary(&summaries, fid)))
         {
             clean &= !attrs_mask;
         }
         let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
-        let key = if use_cache { cache.as_ref().and_then(|c| c.key(fid, f, decls, &clean.to_le_bytes())) } else { None };
+        let facts = |g: FuncId| (summaries.get(g).map_or(0, |s| s.encode()), summaries.nounwind(g));
+        let key = if use_cache { cache.as_ref().and_then(|c| c.key_with_state(fid, f, decls, clean, Some(&facts))) } else { None };
         if let (Some(c), Some(k)) = (&cache, &key)
-            && let Some((queries, saved)) = c.restore_with_function::<Queries>(k)
-            && queries_hold(&queries, k, fid, &cx)
-        {
+            && let Some(saved) = c.restore_function(k) {
             *f = saved;
             return;
         }
@@ -2523,14 +2584,19 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
             }
         };
-        if let (Some(c), Some(k)) = (&cache, &key) {
-            let ((), ids) = crate::fnattr::track_queries(|| run(f));
-            match local_queries(ids, k, fid, &cx) {
-                Some(queries) => c.record_with_function(k, &queries, f),
-                None => c.reject_hit(k),
+        match &key {
+            Some(k) => {
+                // A summary read outside the key's functions is one it does
+                // not cover: the result is not recorded.
+                let ((), queried) = k.track(|| crate::fnattr::track_queries(|| run(f)));
+                if queried.into_iter().any(|g| !k.covers(Symbol::Func(g))) {
+                    k.escape();
+                }
             }
-        } else {
-            run(f);
+            None => run(f),
+        }
+        if let (Some(c), Some(k)) = (&cache, &key) {
+            c.record_function(k, f);
         }
     };
     if threads <= 1 {
@@ -2555,8 +2621,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     if let Some(c) = cache {
         c.publish();
     }
-    if any_tiny {
-        // The tiny functions whose calls are all gone.
+    if any_tiny || !late_snapshot.is_empty() {
+        // Tiny and late-hot functions whose calls are all gone.
         remove_dead_functions(m);
     }
 }
@@ -2663,10 +2729,158 @@ fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Optio
                 .and_then(|t| t.as_deref())
                 .is_some_and(|(b, is_simd)| *is_simd && target_features_compatible(caller_decl, f, decls.func(g), b, decls))
     });
-    let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| {
+    let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, None, &|g, _| {
         if g != fid { tiny.get(g.index()).and_then(|t| t.as_deref()).map(|(b, _)| b) } else { None }
     });
     (changed, changed && has_simd_leaf)
+}
+
+/// Inlining at profile-hot call sites, past the first round's cost model
+/// (LLVM takes up to ~3000 cost units at a hot call site, members of
+/// recursive cycles included). Opt-in, for profiled code:
+/// `FORGE_PGO_EARLY_HOT=<max cost>` in the first round, right after a
+/// caller's own inlining; `FORGE_PGO_LATE_HOT=<max cost>` before the late
+/// pipeline. `*_DEPTH`: levels of calls inside the inlined bodies (0);
+/// `*_CALLER_MAX`: caller size cap. The late round takes the very hot sites
+/// only, unless `FORGE_PGO_LATE_HOT_VERY=0`. By default, whole-program
+/// x86-64 O3 PGO instead uses the selective single-site late round (see
+/// `single_hot_snapshot`); `FORGE_PGO_LATE_HOT=0` disables it.
+#[derive(Clone, Copy)]
+struct HotRound {
+    limit: usize,
+    depth: u8,
+    caller_max: usize,
+}
+
+fn hot_round(prefix: &str) -> HotRound {
+    let var = |k: &str, default: usize| std::env::var(format!("{prefix}_{k}")).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+    HotRound { limit: var("HOT", 0), depth: var("DEPTH", 0).min(u8::MAX as usize) as u8, caller_max: var("CALLER_MAX", 4 * MAX_CALLER_SIZE) }
+}
+
+fn pgo_early_hot() -> HotRound {
+    static V: OnceLock<HotRound> = OnceLock::new();
+    *V.get_or_init(|| hot_round("FORGE_PGO_EARLY"))
+}
+
+fn pgo_late_hot() -> (HotRound, bool) {
+    static V: OnceLock<(HotRound, bool)> = OnceLock::new();
+    *V.get_or_init(|| (hot_round("FORGE_PGO_LATE"), std::env::var("FORGE_PGO_LATE_HOT_VERY").as_deref() != Ok("0")))
+}
+
+/// Whether a hot round may take `body`, the body of `g` of inlining cost
+/// `cost`: one the first round could take, profiled, neither cold nor
+/// calling itself, within `limit`.
+fn hot_body_ok(g: FuncId, body: &Function, cost: usize, limit: usize, decls: &ModuleDecls) -> bool {
+    let d = decls.func(g);
+    cost <= limit
+        && inline_body_eligible(d, body)
+        && !d.cold
+        && !d.noreturn
+        && !d.drop_glue
+        && crate::pgo::has_hot_pgo(body)
+        && !direct_callees(body).any(|c| c == g)
+}
+
+/// The bodies of `m`, as they are now, that a hot round with `limit` may
+/// take (none without a profile).
+fn hot_snapshot(m: &Module, limit: usize) -> Vec<Option<Function>> {
+    if limit == 0 || !m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo) {
+        return Vec::new();
+    }
+    m.bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let b = b.as_ref().filter(|b| crate::pgo::has_hot_pgo(b))?;
+            hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| b.clone())
+        })
+        .collect()
+}
+
+/// Limit automatic late inlining to one remaining direct site of a local
+/// non-address-taken callee, where the profiled site runs at least four
+/// times per caller invocation. This targets repeatedly paid helper call
+/// and frame setup overhead without making multiple copies or growing a
+/// caller that is hot only because it is invoked often from elsewhere.
+fn single_hot_snapshot(m: &Module, limit: usize, cutoff: u64) -> (Vec<Option<Function>>, Vec<Option<FuncId>>) {
+    let nf = m.decls.funcs.len();
+    let mut sites = vec![0u32; nf];
+    let mut owners = vec![None; nf];
+    for (i, b) in m.bodies.iter().enumerate() {
+        let Some(f) = b else { continue };
+        let entry = f.pgo_entry_count.filter(|&c| c > 0 && c != crate::pgo::PGO_COUNT_UNKNOWN);
+        for (block, inst) in f.layout_insts() {
+            match *f.inst(inst) {
+                InstData::Call { callee, .. } => {
+                    let k = callee.index();
+                    sites[k] = sites[k].saturating_add(1);
+                    if k != i && f.opt_size == OptSize::None
+                        && let Some(entry) = entry
+                        && let Some(&count) = f.pgo_block_counts.get(block.index())
+                        && count != crate::pgo::PGO_COUNT_UNKNOWN
+                        && count >= cutoff
+                        && count >= entry.saturating_mul(4)
+                    {
+                        owners[k] = Some(FuncId::new(i));
+                    }
+                }
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => sites[g.index()] = u32::MAX,
+                _ => {}
+            }
+        }
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                sites[g.index()] = u32::MAX;
+            }
+        }
+    }
+    let snapshot: Vec<_> = m.bodies.iter().enumerate().map(|(i, b)| {
+        if sites[i] != 1 || owners[i].is_none() || m.decls.funcs[i].linkage != Linkage::Local {
+            return None;
+        }
+        let b = b.as_ref()?;
+        hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| b.clone())
+    }).collect();
+    if snapshot.iter().any(Option::is_some) { (snapshot, owners) } else { (Vec::new(), Vec::new()) }
+}
+
+/// The single-site round may only take a body in its original owner. Tiny
+/// inlining (and the cleanup after it) can expose the same callee at new
+/// sites, including multiple sites in one caller. Do not turn those into
+/// extra copies. Explicit opt-in hot rounds have no ownership constraint.
+fn inline_hot_snapshot(
+    f: &mut Function, fid: FuncId, decls: &ModuleDecls, round: HotRound, cutoff: u64,
+    snapshot: &[Option<Function>], owners: &[Option<FuncId>],
+) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut repeated = FxHashSet::default();
+    if !owners.is_empty() {
+        for g in direct_callees(f) {
+            if owners.get(g.index()) == Some(&Some(fid)) && !seen.insert(g) {
+                repeated.insert(g);
+            }
+        }
+    }
+    inline_calls_of(f, fid, decls, round.depth, true, false, Some(round.caller_max), Some(cutoff), &|g, _| {
+        if g != fid && (owners.is_empty() || (owners.get(g.index()) == Some(&Some(fid)) && !repeated.contains(&g))) {
+            snapshot.get(g.index()).and_then(Option::as_ref)
+        } else { None }
+    })
+}
+
+/// The functions the first round finishes before it starts `fid`: its
+/// dependencies, direct or not.
+fn dependency_cone(fid: FuncId, succ: &[Vec<FuncId>]) -> BitSet {
+    let mut cone = BitSet::new(succ.len());
+    let mut stack: Vec<FuncId> = succ[fid.index()].clone();
+    while let Some(g) = stack.pop() {
+        if cone.insert(g.index()) {
+            stack.extend_from_slice(&succ[g.index()]);
+        }
+    }
+    cone
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -3331,7 +3545,9 @@ fn inline_calls_of_budgeted<'a>(
 
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
-/// cold blocks when `skip_cold`. Returns whether `f` changed.
+/// cold blocks when `skip_cold` and in blocks whose profile count is below
+/// `min_count`. A body the first round would refuse ([`inline_body_eligible`],
+/// [`target_features_compatible`]) stays a call. Returns whether `f` changed.
 #[allow(clippy::too_many_arguments)]
 fn inline_calls_of<'a>(
     f: &mut Function,
@@ -3341,12 +3557,15 @@ fn inline_calls_of<'a>(
     skip_cold: bool,
     loops: bool,
     max_caller_size: Option<usize>,
+    min_count: Option<u64>,
     body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>,
 ) -> bool {
     let caller_decl = decls.func(fid);
-    if !direct_callees(f).any(|g| {
-        body_of(g, loops).is_some_and(|body| target_features_compatible(caller_decl, f, decls.func(g), body, decls))
-    }) {
+    let takes = |f: &Function, g: FuncId, body: &Function| {
+        let d = decls.func(g);
+        inline_body_eligible(d, body) && target_features_compatible(caller_decl, f, d, body, decls)
+    };
+    if !direct_callees(f).any(|g| body_of(g, loops).is_some_and(|body| takes(f, g, body))) {
         return false;
     }
     let mut caller_size = max_caller_size.map(|_| inline_cost(f)).unwrap_or(0);
@@ -3380,12 +3599,18 @@ fn inline_calls_of<'a>(
         {
             continue;
         }
+        if let Some(min) = min_count {
+            let c = f.pgo_block_counts.get(b.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+            if c == crate::pgo::PGO_COUNT_UNKNOWN || c < min {
+                continue;
+            }
+        }
         let looped = in_loop.get(b.index()).copied().unwrap_or(false);
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
             InstData::Call { callee, args } => {
                 body_of(callee, looped)
                     .filter(|body| {
-                        target_features_compatible(caller_decl, f, decls.func(callee), body, decls)
+                        takes(f, callee, body)
                             && call_matches_signature(f, i, args, &body.sig)
                             && !catches_in_pad(f, b, body, decls)
                     })
@@ -3506,7 +3731,7 @@ pub fn inline_always(m: &mut Module) -> bool {
     for i in order {
         let Some(mut f) = m.bodies[i].take() else { continue };
         let bodies = &m.bodies;
-        if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
+        if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, None, &|g, _| {
             if target[g.index()] { bodies[g.index()].as_ref() } else { None }
         }) {
             // Unoptimized code keeps every variable in a place of its own,
@@ -3591,74 +3816,42 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
 /// The bottom-up worker has finished inlining. Its early passes read the
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
-fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
+fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> crate::PassMask {
     let (early, _) = crate::pipeline_indices_sized(cx.level, size);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
     if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
         return run(body);
     }
-    let Some((cache, key)) = cache.and_then(|c| c.key(fid, body, cx.decls, &[]).map(|key| (c, key))) else {
+    let Some((cache, key)) = cache.and_then(|c| c.key(fid, body, cx.decls).map(|key| (c, key))) else {
         return run(body);
     };
+    let facts = |id| {
+        cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
+    };
+    // The summaries the passes read, by position in the key (the IDs of
+    // the functions are not the key's), as they were then.
+    type Queries = Vec<(u32, (u128, bool))>;
     // The late pipeline skips passes known clean when the early pipeline
     // finished. Reconstructing only a subset can rerun a pass and change
     // instruction order on an otherwise identical rebuild.
-    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(&key)
-        && clean.leading_zeros() as usize >= u64::BITS as usize - crate::PASSES.len()
-        && queries_hold(&queries, &key, fid, cx) {
+    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, crate::PassMask)>(&key)
+        && clean.leading_zeros() as usize >= crate::PassMask::BITS as usize - crate::PASSES.len()
+        && queries.iter().all(|&(position, before)| matches!(key.symbol(position), Some(Symbol::Func(id)) if facts(id) == before)) {
         *body = saved;
         return clean;
     }
-    let (clean, ids) = crate::fnattr::track_queries(|| run(body));
-    match local_queries(ids, &key, fid, cx) {
-        Some(queries) => cache.record_with_function(&key, &(queries, clean), body),
-        None => cache.reject_hit(&key),
+    let (clean, ids) = key.track(|| crate::fnattr::track_queries(|| run(body)));
+    let mut queries: Queries = Vec::with_capacity(ids.len());
+    for id in ids {
+        match key.position(Symbol::Func(id)) {
+            Some(position) => queries.push((position, facts(id))),
+            // A summary of a function the key does not cover.
+            None => key.escape(),
+        }
     }
+    queries.sort_unstable_by_key(|&(position, _)| position);
+    cache.record_with_function(&key, &(queries, clean), body);
     clean
-}
-
-/// The callee summaries a cached evaluation queried, by local index in its
-/// key's function table (see `body_cache::CacheKey`; [`SELF_QUERY`]: the
-/// function itself): what to check on a hit, whatever ids the module gives
-/// those callees now.
-type Queries = Vec<(u32, (u128, bool))>;
-
-/// A query of the function's own summary when the body does not name it
-/// (its declaration is in every key).
-const SELF_QUERY: u32 = u32::MAX;
-
-/// A summary as the passes of `cx` see it (`fnattr::AttrView`).
-fn summary_facts(cx: &PassCtx, id: FuncId) -> (u128, bool) {
-    cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
-}
-
-/// Every queried summary is still what the cached evaluation saw.
-fn queries_hold(queries: &Queries, key: &forge_ir::body_cache::CacheKey, fid: FuncId, cx: &PassCtx) -> bool {
-    queries.iter().all(|&(i, before)| {
-        let id = if i == SELF_QUERY { Some(fid) } else { key.func(i) };
-        id.is_some_and(|id| summary_facts(cx, id) == before)
-    })
-}
-
-/// `ids` by local index, or `None` (record nothing) when a pass queried a
-/// function outside the key's table: its result may then depend on more
-/// than the key covers.
-fn local_queries(ids: Vec<FuncId>, key: &forge_ir::body_cache::CacheKey, fid: FuncId, cx: &PassCtx) -> Option<Queries> {
-    let index: Option<FxHashMap<FuncId, u32>> =
-        (ids.len() > 8 && key.funcs().len() > 32).then(|| key.funcs().iter().enumerate().map(|(i, &g)| (g, i as u32)).collect());
-    let local = |id: FuncId| {
-        let i = match &index {
-            Some(index) => index.get(&id).copied(),
-            None => key.local_func(id),
-        };
-        i.or((id == fid).then_some(SELF_QUERY))
-    };
-    let mut queries = ids
-        .into_iter()
-        .map(|id| Some((local(id)?, summary_facts(cx, id))))
-        .collect::<Option<Queries>>()?;
-    queries.sort_unstable_by_key(|&(i, _)| i);
-    Some(queries)
 }
 
 /// `call_indirect` of `symbol_addr @f` with a matching signature becomes a
@@ -6689,6 +6882,19 @@ fn inline_into(
     changed.then_some(orig_size)
 }
 
+/// The [`PgoTrust`] of the count that block `cb` of `callee` gets where a call
+/// that ran `site` times (an exact count) is inlined.
+fn inlined_pgo_trust(callee: &Function, cb: Block, site: u64) -> PgoTrust {
+    match (callee.pgo_block_counts.get(cb.index()), callee.pgo_entry_count) {
+        (Some(&count), Some(entry)) if entry > 0 => {
+            let exact = (u128::from(count) * u128::from(site)).is_multiple_of(u128::from(entry));
+            callee.blocks[cb.index()].pgo_trust.max(if exact { PgoTrust::Exact } else { PgoTrust::Rounded })
+        }
+        _ if cb == callee.layout[0] => PgoTrust::Exact,
+        _ => PgoTrust::Guess,
+    }
+}
+
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
@@ -6818,6 +7024,8 @@ fn inline_call_ex(
             f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
         }
         f.pgo_block_counts[cont.index()] = site_cnt;
+        let site_trust = f.blocks[b.index()].pgo_trust;
+        f.blocks[cont.index()].pgo_trust = site_trust;
         let callee_has_pgo = !callee.pgo_block_counts.is_empty()
             && callee.pgo_entry_count.is_some_and(|e| e > 0);
         let ce = callee.pgo_entry_count.unwrap_or(0);
@@ -6850,6 +7058,7 @@ fn inline_call_ex(
                 site_cnt
             };
             f.pgo_block_counts[nb.index()] = scaled;
+            f.blocks[nb.index()].pgo_trust = site_trust.max(inlined_pgo_trust(callee, cb, site_cnt));
         }
         if let Some((p, _)) = partial {
             let sb = bmap[p.slow.index()];
@@ -6875,6 +7084,7 @@ fn inline_call_ex(
                 0
             };
             f.pgo_block_counts[sb.index()] = slow_cnt;
+            f.blocks[sb.index()].pgo_trust = site_trust.max(inlined_pgo_trust(callee, p.slow, site_cnt));
         }
     }
     let centry = callee.layout[0];
@@ -7557,6 +7767,11 @@ mod tests {
     // processes without inheriting Cargo's jobserver. Include declarations
     // and the full bodies (even entries omitted by the text printer).
     fn pipeline_budget(test: &str, parallel: &[usize]) -> Option<usize> {
+        pipeline_budget_with(test, parallel, &[])
+    }
+
+    /// [`pipeline_budget`] with the variables `vars` set in every child.
+    fn pipeline_budget_with(test: &str, parallel: &[usize], vars: &[(&str, &str)]) -> Option<usize> {
         const CHILD: &str = "FORGE_TEST_PIPELINE_THREADS";
         if let Ok(budget) = std::env::var(CHILD) {
             let budget = budget.parse().unwrap();
@@ -7571,6 +7786,7 @@ mod tests {
                 .env_remove("MFLAGS")
                 .env("FORGE_CODEGEN_THREADS", threads.to_string())
                 .env(CHILD, threads.to_string())
+                .envs(vars.iter().copied())
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
@@ -7774,17 +7990,67 @@ block0(x: i64):
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A function added elsewhere that takes the address of `@g` hides its
+    /// summary from the bottom-up phase: `attr_changed` then holds for `@g`,
+    /// and its caller `@f` reruns the passes that read summaries in the late
+    /// pipeline (its `clean` mask loses them). `@f`, its body and what it
+    /// reaches are otherwise the same as before, so only the mask can tell
+    /// the late pipeline's entry of the first build from the second's: it is
+    /// part of the key, and the rebuild is the module a clean build gives.
+    #[test]
+    fn late_cache_key_covers_the_clean_mask_attr_changed_flips() {
+        use forge_ir::body_cache::{BodyCacheOptions, with_body_cache_opts};
+
+        let source = |added: bool| {
+            let mut ir = String::new();
+            if added {
+                ir.push_str("func @h() -> ptr export {\nblock0:\n  p = symbol_addr @g\n  return p\n}\n");
+            }
+            ir.push_str("func @g(i64) -> i64 export noinline {\nblock0(x: i64):\n  k = iconst.i64 3\n  y = imul x, k\n  return y\n}\n");
+            ir.push_str("func @f(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  a0 = call @g(x)\n");
+            for i in 1..=40 {
+                let op = ["iadd", "imul", "bxor", "isub"][i % 4];
+                writeln!(ir, "  k{i} = iconst.i64 {}\n  a{i} = {op} a{}, k{i}", i * 7 + 3, i - 1).unwrap();
+            }
+            ir.push_str("  r = iadd a40, y\n  return r\n}\n");
+            for i in 0..512 {
+                writeln!(ir, "func @filler{i}() export {{\nblock0:\n  return\n}}").unwrap();
+            }
+            let mut m = parse_module(&ir).unwrap();
+            m.decls.whole_program = true;
+            m
+        };
+        let dir = std::env::temp_dir().join(format!("forge-late-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("test.bodies");
+        let optimize = |added: bool, cache: Option<std::path::PathBuf>| {
+            let mut m = source(added);
+            let (_, stats) = with_body_cache_opts(cache, BodyCacheOptions::default(), || optimize_module_with_inlining(&mut m, OptLevel::O3));
+            verify_module(&m).unwrap();
+            (forge_ir::body_cache::module_digest(&m, ()).unwrap(), stats)
+        };
+        let (_, cold) = optimize(false, Some(path.clone()));
+        assert_eq!(cold.bodies.hits, 0);
+        assert!(cold.bodies.misses >= 1, "{cold:?}");
+        // The same module again restores `@f`.
+        let (same, warm) = optimize(false, Some(path.clone()));
+        assert_eq!(warm.bodies.misses, 0, "{warm:?}");
+        assert_eq!(same, optimize(false, None).0);
+        // With `@h`, the late entry of `@f` is not the first build's.
+        let (rebuilt, stats) = optimize(true, Some(path.clone()));
+        let (fresh, _) = optimize(true, None);
+        assert_eq!(rebuilt, fresh, "the cached rebuild differs from a clean build");
+        assert_eq!(stats.bodies.hits, 0, "{stats:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// On wasm32, 128-bit division lowers to `__udivti3(i128, i128) -> i128`
     /// while compiler_builtins defines it with an `sret` pointer: the call
     /// stays (the linker matches the two), and the inliner does not read
     /// parameters it is not passed.
     #[test]
     fn a_call_that_does_not_match_the_body_signature_is_not_inlined() {
-        // The mismatched call (2 arguments, a 3-parameter callee) is the
-        // input under test, and the verifier rejects it: no pass output
-        // that keeps the call can verify, so `FORGE_VERIFY_EACH_PASS` is off.
-        let _verify = crate::TestVerifyEach::set(false);
-        let mut m = parse_module(r#"
+        let mut m = parse_module(r#"ptr32
 func @div(i64, i64) -> i64 local {
 block0(a: i64, b: i64):
   q = udiv a, b
@@ -7796,10 +8062,10 @@ block0(a: i64, b: i64):
   return r
 }
 "#).unwrap();
-        // The definition that replaced the declaration the call was made for.
-        let mut def = parse_module(r#"
-func @div(ptr sret, i64, i64) local {
-block0(p: ptr, a: i64, b: i64):
+        // A definition using the wasm32 ABI meets a call using the IR signature.
+        let mut def = parse_module(r#"ptr32
+func @div(i32 sret, i64, i64) local {
+block0(p: i32, a: i64, b: i64):
   q = udiv a, b
   store q, p
   return
@@ -7807,8 +8073,14 @@ block0(p: ptr, a: i64, b: i64):
 "#).unwrap();
         let div = m.decls.func_by_name("div").unwrap();
         let def_id = def.decls.func_by_name("div").unwrap();
-        m.decls.funcs[div.index()].sig = def.decls.func(def_id).sig.clone();
         m.bodies[div.index()] = def.bodies[def_id.index()].take();
+        // Keep the call valid against its original declaration. Exercise
+        // the call-site guard against the replacement body directly too.
+        verify_module(&m).unwrap();
+        let caller = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+        let (_, call) = caller.layout_insts().next().unwrap();
+        let InstData::Call { args, .. } = *caller.inst(call) else { panic!("{caller}") };
+        assert!(!call_matches_signature(caller, call, args, &m.body(div).unwrap().sig));
         for level in [OptLevel::O2, OptLevel::O3] {
             let mut copy = m.clone();
             optimize_module_staged(&mut copy, level, None, false, InlinePolicy::Default);
@@ -16803,5 +17075,258 @@ block0(a: i64, b: i64):
             assert_eq!(count_in(&m_o2, lid2), 1, "O2 must NOT use Wave 28.3 O3-only VeryHot in-loop bump");
             assert_eq!(count_in(&m_o2, nid2), 1, "O2 non-loop must keep baseline xcrate limit");
         }
+    }
+
+    fn profile(m: &mut Module, name: &str, count: u64) {
+        let f = m.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(count);
+        f.pgo_block_counts = vec![count; f.blocks.len()];
+    }
+
+    #[test]
+    fn automatic_hot_snapshot_requires_one_repeated_known_local_site() {
+        let src = r#"
+func @repeat(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @once(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @shared(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @taken(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @never(i64) -> i64 local noinline {
+block0(x: i64):
+  return x
+}
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  a = call @once(x)
+  fp = symbol_addr @taken
+  jump block1(a)
+block1(v: i64):
+  b = call @repeat(v)
+  c = call @shared(b)
+  d = call @taken(c)
+  e = call @never(d)
+  jump block2(e)
+block2(v2: i64):
+  f = call @shared(v2)
+  return f
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        for name in ["repeat", "once", "shared", "taken", "never", "caller"] {
+            profile(&mut m, name, 100);
+        }
+        let caller = m.decls.func_by_name("caller").unwrap();
+        let f = m.bodies[caller.index()].as_mut().unwrap();
+        f.pgo_block_counts[1] = 1000;
+        let (snap, owners) = single_hot_snapshot(&m, 2000, 100);
+        assert_eq!(owners[m.decls.func_by_name("repeat").unwrap().index()], Some(caller));
+        let selected = |name| snap[m.decls.func_by_name(name).unwrap().index()].is_some();
+        assert!(selected("repeat"));
+        for n in ["once", "shared", "taken", "never"] {
+            assert!(!selected(n), "{n}");
+        }
+    }
+
+    /// The snapshot is taken before tiny inlining. A forwarded call can
+    /// therefore become visible in dozens of hot callers without any of
+    /// them owning the original single site.
+    #[test]
+    fn automatic_hot_snapshot_does_not_duplicate_through_tiny_wrappers() {
+        let mut src = format!(
+            "func @helper(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return v800\n}}\n",
+            chain("v", "x", "y", 800),
+        );
+        src.push_str("func @wrapper(i64, i64) -> i64 local {\nblock0(x: i64, y: i64):\n  r = call @helper(x, y)\n  return r\n}\n");
+        for k in 0..32 {
+            writeln!(src, "func @caller{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @wrapper(x, y)\n  return r\n}}").unwrap();
+        }
+        let mut m = parse_module(&src).unwrap();
+        let helper = m.decls.func_by_name("helper").unwrap();
+        let wrapper = m.decls.func_by_name("wrapper").unwrap();
+        profile(&mut m, "helper", 1000);
+        profile(&mut m, "wrapper", 100);
+        m.bodies[wrapper.index()].as_mut().unwrap().pgo_block_counts[0] = 1000;
+        for k in 0..32 {
+            profile(&mut m, &format!("caller{k}"), 1000);
+        }
+        let orig = m.clone();
+        let tiny = tiny_callees(&m);
+        assert!(tiny[wrapper.index()].is_some());
+        let (snapshot, owners) = single_hot_snapshot(&m, 2000, 100);
+        assert!(snapshot[helper.index()].is_some());
+        assert_eq!(owners[helper.index()], Some(wrapper));
+        let round = HotRound { limit: 2000, depth: 0, caller_max: MAX_CALLER_SIZE };
+        for k in 0..32 {
+            let fid = m.decls.func_by_name(&format!("caller{k}")).unwrap();
+            let f = m.bodies[fid.index()].as_mut().unwrap();
+            assert!(inline_tiny(f, fid, &m.decls, &tiny).0);
+            assert!(direct_callees(f).any(|g| g == helper));
+            assert!(!inline_hot_snapshot(f, fid, &m.decls, round, 100, &snapshot, &owners));
+            assert!(direct_callees(f).any(|g| g == helper));
+        }
+        verify_module(&m).unwrap();
+        check_run(&orig, &m, "caller0", &[3, 5]);
+        check_run(&orig, &m, "caller31", &[7, 11]);
+        // The original owner remains eligible; non-owners do not grow.
+        let f = m.bodies[wrapper.index()].as_mut().unwrap();
+        assert!(inline_hot_snapshot(f, wrapper, &m.decls, round, 100, &snapshot, &owners));
+        assert!(!direct_callees(f).any(|g| g == helper));
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn automatic_hot_round_removes_dead_helper_without_tiny_callees() {
+        // A recursive call family keeps the first round from copying this
+        // large helper. The later round can move it into its hot owner.
+        let src = format!(r#"
+func @helper(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  zero = iconst.i64 0
+  cc = icmp eq x, zero
+  brif cc, block1, block2
+block1:
+  r = call @owner(y, x)
+  return r
+block2:
+{}  return v800
+}}
+func @owner(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  jump block1(x, y)
+block1(v: i64, z: i64):
+  r = call @helper(v, z)
+{}  zero = iconst.i64 0
+  c = icmp eq z, zero
+  brif c, block2, block1(w40, zero)
+block2:
+  return w40
+}}
+"#, chain("v", "x", "y", 800), chain("w", "r", "z", 40));
+        let mut m = parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        m.decls.x86_64 = true;
+        profile(&mut m, "helper", 1000);
+        profile(&mut m, "owner", 100);
+        let owner = m.decls.func_by_name("owner").unwrap();
+        let helper = m.decls.func_by_name("helper").unwrap();
+        m.bodies[owner.index()].as_mut().unwrap().pgo_block_counts[1] = 1000;
+        assert!(tiny_callees(&m).iter().all(Option::is_none));
+        let orig = m.clone();
+        optimize_module_hooked(&mut m, OptLevel::O3, Some(&mut |early| {
+            assert!(calls(early, "owner", "helper"), "helper must survive the first round");
+            assert!(tiny_callees(early).iter().all(Option::is_none));
+        }));
+        verify_module(&m).unwrap();
+        assert!(m.bodies[helper.index()].is_none(), "late-inlined dead helper survived");
+        check_run(&orig, &m, "owner", &[3, 5]);
+    }
+
+    const HOT_ROUNDS: [(&str, &str); 4] = [
+        ("FORGE_PGO_EARLY_HOT", "1500"),
+        ("FORGE_PGO_EARLY_DEPTH", "1"),
+        ("FORGE_PGO_LATE_HOT", "1500"),
+        ("FORGE_PGO_LATE_DEPTH", "1"),
+    ];
+
+    /// The hot rounds take a large body at a hot site, and refuse what the
+    /// first round refuses: `noinline` and weak bodies.
+    #[test]
+    fn hot_rounds_skip_noinline_and_weak_callees() {
+        const CHILD: &str = "FORGE_TEST_HOT_ROUNDS_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["off", "early", "late"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "inline::tests::hot_rounds_skip_noinline_and_weak_callees"]).env(CHILD, mode);
+                for (k, _) in HOT_ROUNDS {
+                    cmd.env_remove(k);
+                }
+                match mode {
+                    "early" => cmd.env("FORGE_PGO_EARLY_HOT", "1500").env("FORGE_PGO_EARLY_DEPTH", "1"),
+                    "late" => cmd.env("FORGE_PGO_LATE_HOT", "1500").env("FORGE_PGO_LATE_DEPTH", "1"),
+                    _ => &mut cmd,
+                };
+                let out = cmd.output().unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{mode}: {out:?}");
+            }
+            return;
+        };
+        let mut src = String::new();
+        for name in ["big", "never_big", "weak_big"] {
+            let attr = if name == "never_big" { " noinline" } else { "" };
+            let linkage = if name == "big" { "local" } else { "export" };
+            writeln!(src, "func @{name}(i64, i64) -> i64 {linkage}{attr} {{\nblock0(x: i64, y: i64):\n{}  return v200\n}}", chain("v", "x", "y", 200)).unwrap();
+        }
+        src.push_str(
+            "func @hot(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  a = call @big(x, y)\n  b = call @never_big(a, y)\n  c = call @weak_big(b, y)\n  return c\n}\n",
+        );
+        for k in 0..3 {
+            writeln!(src, "func @lukewarm{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @big(x, y)\n  b = call @never_big(a, y)\n  c = call @weak_big(b, y)\n  return c\n}}").unwrap();
+        }
+        let mut orig = parse_module(&src).unwrap();
+        let weak = orig.decls.func_by_name("weak_big").unwrap();
+        orig.decls.funcs[weak.index()].linkage = Linkage::Weak;
+        for name in ["big", "never_big", "weak_big", "hot"] {
+            profile(&mut orig, name, 100_000);
+        }
+        for k in 0..3 {
+            profile(&mut orig, &format!("lukewarm{k}"), 1);
+        }
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        assert_eq!(calls(&m, "hot", "big"), mode == "off", "{mode}: {m}");
+        assert!(calls(&m, "hot", "never_big"), "{mode}: {m}");
+        assert!(calls(&m, "hot", "weak_big"), "{mode}: {m}");
+        assert!(calls(&m, "lukewarm0", "big"), "{mode}: {m}");
+        check_run(&orig, &m, "hot", &[3, 5]);
+    }
+
+    /// With the hot rounds on, the threads' timing changes nothing. Each
+    /// `hot{k}` takes `driver{k}`, whose own early pipeline turned the
+    /// call through `apply{k}` into a call of `cb{k}`: not a dependency of
+    /// `hot{k}`, so its body may or may not be done when `hot{k}` starts.
+    #[test]
+    fn hot_rounds_match_serial_pipeline() {
+        if pipeline_budget_with("hot_rounds_match_serial_pipeline", &[2, 4, 8], &HOT_ROUNDS).is_none() {
+            return;
+        }
+        let mut src = String::new();
+        for k in 0..32 {
+            writeln!(src, "func @cb{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{}  return v300\n}}", chain("v", "x", "y", 300)).unwrap();
+            writeln!(src, "func @apply{k}(ptr, i64, i64) -> i64 local alwaysinline {{\n  sig0 = (i64, i64) -> i64\nblock0(fp: ptr, x: i64, y: i64):\n  r = call_indirect sig0, fp(x, y)\n  return r\n}}").unwrap();
+            writeln!(src, "func @driver{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  fp = symbol_addr @cb{k}\n  r = call @apply{k}(fp, x, y)\n  return r\n}}").unwrap();
+            writeln!(src, "func @hot{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @driver{k}(x, y)\n{}  return w600\n}}", chain("w", "r", "y", 600)).unwrap();
+        }
+        let mut input = parse_module(&src).unwrap();
+        for k in 0..32 {
+            for name in ["cb", "apply", "driver", "hot"] {
+                profile(&mut input, &format!("{name}{k}"), 100_000);
+            }
+        }
+        verify_module(&input).unwrap();
+        let mut first = None;
+        for _ in 0..8 {
+            let mut m = input.clone();
+            optimize_module_with_inlining(&mut m, OptLevel::O3);
+            verify_module(&m).unwrap();
+            for k in 0..32 {
+                assert!(!calls(&m, &format!("hot{k}"), &format!("cb{k}")), "{m}");
+            }
+            let digest = forge_ir::body_cache::module_digest(&m, ()).unwrap();
+            assert_eq!(*first.get_or_insert(digest), digest);
+        }
+        println!("digest {:?}", first.unwrap());
     }
 }

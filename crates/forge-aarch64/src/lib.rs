@@ -32,6 +32,7 @@ pub mod lower;
 pub mod regs;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
+use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
 /// Per-function AArch64 ISA feature set resolved from the target baseline,
@@ -146,6 +147,7 @@ pub struct Aarch64Isa {
     /// x18 is free for the program: Linux, but not Android (shadow call
     /// stack); Darwin and Windows reserve it.
     x18: bool,
+    ra_options: RaOptions,
 }
 
 #[derive(Default)]
@@ -188,6 +190,7 @@ impl Aarch64Isa {
             fp16: fp16_override.unwrap_or(apple_silicon),
             fp16_override,
             x18,
+            ra_options: RaOptions::default(),
         }
     }
 
@@ -243,6 +246,12 @@ impl Aarch64Isa {
             fp16: self.fp16_override.unwrap_or(fp16_decl),
         }
     }
+
+    /// The register allocator's opt-in choices.
+    pub fn with_ra_options(mut self, options: RaOptions) -> Self {
+        self.ra_options = options;
+        self
+    }
 }
 
 impl TargetIsa for Aarch64Isa {
@@ -269,8 +278,12 @@ impl TargetIsa for Aarch64Isa {
                 | (u64::from(self.fp16_override.is_some()) << 7)
                 | (u64::from(self.dotprod_override.is_some()) << 8)
                 | (u64::from(self.apple_silicon) << 9)
-                | (1u64 << 10),
+                | (1u64 << 10)
+                | (self.ra_options.cache_bits() << 11),
         )
+    }
+    fn dot_product(&self) -> bool {
+        self.dotprod
     }
     fn compile_function(
         &self,
@@ -312,6 +325,7 @@ impl TargetIsa for Aarch64Isa {
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;

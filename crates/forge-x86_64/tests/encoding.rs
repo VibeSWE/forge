@@ -1521,6 +1521,7 @@ fn cases() -> Vec<Case> {
     // ------------------------------------------------- FMinMax / FToInt
     // Ordered: combine op(b, a) and op(a, b) so that -0 < +0 either way;
     // a NaN input selects the other one, two NaNs the first, quieted.
+    // Any zero: op(a, b) alone.
     for (k, &(max, sz)) in [(false, FSz::S), (true, FSz::S), (false, FSz::D), (true, FSz::D)].iter().enumerate() {
         for (rd, ra, rb) in [(x(0), x(1), x(2)), (x(9), x(3), x(12)), (x(4), x(10), x(k as u8))] {
             let (dn, a, b_) = (xn(rd), xn(ra), xn(rb));
@@ -1533,14 +1534,20 @@ fn cases() -> Vec<Case> {
             };
             let join = if max { "andps" } else { "orps" };
             let sub = if sz == FSz::S { "subss" } else { "subsd" };
-            t.c(
-                MInst::FMinMax { max, sz, rd, rn: ra, rm: rb },
-                format!(
-                    "{cmp} {a}, {b_}; jp L@nan; movaps xmm15, {b_}; {op} xmm15, {a}; movaps {dn}, {a}; \
-                     {op} {dn}, {b_}; {join} {dn}, xmm15; jmp L@done; L@nan:; {cmp} {b_}, {b_}; movaps {dn}, {b_}; \
-                     jnp L@done; xorps xmm15, xmm15; movaps {dn}, {a}; {sub} {dn}, xmm15; L@done:"
-                ),
-            );
+            for any_zero in [false, true] {
+                let ordered = if any_zero {
+                    format!("movaps {dn}, {a}; {op} {dn}, {b_}")
+                } else {
+                    format!("movaps xmm15, {b_}; {op} xmm15, {a}; movaps {dn}, {a}; {op} {dn}, {b_}; {join} {dn}, xmm15")
+                };
+                t.c(
+                    MInst::FMinMax { max, any_zero, sz, rd, rn: ra, rm: rb },
+                    format!(
+                        "{cmp} {a}, {b_}; jp L@nan; {ordered}; jmp L@done; L@nan:; {cmp} {b_}, {b_}; movaps {dn}, {b_}; \
+                         jnp L@done; xorps xmm15, xmm15; movaps {dn}, {a}; {sub} {dn}, xmm15; L@done:"
+                    ),
+                );
+            }
         }
     }
 
@@ -3100,6 +3107,48 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     check_bytes("avx-ymm-vex128", &cases);
 }
 
+/// F16C has only `VEX` forms. `vcvtps2ph` is the one whose destination is
+/// ModRM.rm and whose source is ModRM.reg, so each operand takes low and
+/// high registers, apart and together.
+#[test]
+fn f16c_encodings_match_clang() {
+    let exact = |mi: MInst, ymm: bool| encode_inst_avx(&mi, false, false, ymm).unwrap();
+    let up = |rd: u8, rn: u8| MInst::VUn { op: sse::VCVTPH2PS, rd: x(rd), rn: x(rn) };
+    let up256 = |rd: u8, rn: u8| MInst::VexUn256 { op: sse::VCVTPH2PS, rd: x(rd), rn: x(rn) };
+    let down = |wide: bool, rd: u8, rn: u8, imm: u8| MInst::Vcvtps2ph { wide, rd: x(rd), rn: x(rn), imm };
+    assert_eq!(exact(up(0, 1), false), [0xC4, 0xE2, 0x79, 0x13, 0xC1]);
+    assert_eq!(exact(up(8, 9), false), [0xC4, 0x42, 0x79, 0x13, 0xC1]);
+    assert_eq!(exact(up256(0, 1), true), [0xC4, 0xE2, 0x7D, 0x13, 0xC1]);
+    assert_eq!(exact(up256(8, 9), true), [0xC4, 0x42, 0x7D, 0x13, 0xC1]);
+    assert_eq!(exact(down(false, 0, 1, 4), false), [0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x04]);
+    assert_eq!(exact(down(false, 8, 1, 0), false), [0xC4, 0xC3, 0x79, 0x1D, 0xC8, 0x00]);
+    assert_eq!(exact(down(false, 0, 9, 0), false), [0xC4, 0x63, 0x79, 0x1D, 0xC8, 0x00]);
+    assert_eq!(exact(down(true, 0, 1, 3), true), [0xC4, 0xE3, 0x7D, 0x1D, 0xC8, 0x03]);
+    assert_eq!(exact(down(true, 8, 9, 3), true), [0xC4, 0x43, 0x7D, 0x1D, 0xC8, 0x03]);
+
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    for rd in 0..15u8 {
+        for rn in 0..15u8 {
+            let imm = (rd * 17) ^ rn;
+            cases.push((exact(up(rd, rn), false), format!("vcvtph2ps xmm{rd}, xmm{rn}")));
+            cases.push((exact(up256(rd, rn), true), format!("vcvtph2ps ymm{rd}, xmm{rn}")));
+            cases.push((exact(down(false, rd, rn, imm), false), format!("vcvtps2ph xmm{rd}, xmm{rn}, {imm}")));
+            cases.push((exact(down(true, rd, rn, imm), true), format!("vcvtps2ph xmm{rd}, ymm{rn}, {imm}")));
+        }
+    }
+    for imm in 0..=255u8 {
+        cases.push((exact(down(false, 3, 12, imm), false), format!("vcvtps2ph xmm3, xmm12, {imm}")));
+        cases.push((exact(down(true, 12, 3, imm), true), format!("vcvtps2ph xmm12, ymm3, {imm}")));
+    }
+    for (k, (mem, text)) in amodes().into_iter().enumerate() {
+        let r = (k % 15) as u8;
+        let op = sse::VCVTPH2PS;
+        cases.push((exact(MInst::VUnMem { op, rd: x(r), mem }, false), format!("vcvtph2ps xmm{r}, qword ptr {text}")));
+        cases.push((exact(MInst::VexUnMem256 { op, rd: x(r), mem }, true), format!("vcvtph2ps ymm{r}, xmmword ptr {text}")));
+    }
+    check_bytes("f16c", &cases);
+}
+
 #[test]
 fn avx_float_and_fma3_encodings_match_clang() {
     let ams = amodes();
@@ -3569,7 +3618,7 @@ block0(a: v256, b: v256):
 "#;
     let cf_avx2 = compile(ir_avx2, "x86_64-unknown-linux-gnu");
     if let Some(dis) = disassemble_code("const-shuf-avx2", &cf_avx2.code) {
-        // Only the code bytes up to `ret` matter (trailing bytes are the aligned literal pool).
+        // Only the code bytes up to `ret` matter.
         let body = dis.split("\tret").next().unwrap_or(&dis);
         for mnem in ["vpslldq", "vpalignr", "vshufps", "vpsrad", "vpackssdw", "vpshufd", "vpshufb"] {
             assert!(body.contains(mnem), "missing `{mnem}` in disassembly:\n{body}");

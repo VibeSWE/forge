@@ -16,7 +16,8 @@ const PAR_ICF_MIN: usize = 512;
 /// Work-stealing chunk size for parallel Phase-1 fingerprinting.
 const PAR_ICF_CHUNK: usize = 64;
 
-type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, &'a [forge_codegen::JumpTable]);
+type FunctionKey<'a> =
+    (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, (&'a [forge_codegen::JumpTable], &'a [forge_codegen::Constant]));
 
 /// A hash-map key over a borrowed relocation list. Normalizing its targets
 /// on traversal avoids allocating and retaining a copy of every list.
@@ -57,8 +58,8 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// declaration, the index of the entry it is emitted as (itself when it is
 /// not folded; a representative always comes first).
 ///
-/// Functions are folded when their machine code, relocations, unwind
-/// encoding and LSDA are identical (rustc's functions are `unnamed_addr`:
+/// Functions are folded when their machine code, relocations, constants,
+/// unwind encoding and LSDA are identical (rustc's functions are `unnamed_addr`:
 /// LLVM's MergeFunctions does the same); anonymous read-only allocations
 /// when their bytes and relocations are. Callers compute each equivalence
 /// class's representative alignment (`max`) and cold placement (`&&`) via
@@ -70,17 +71,19 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// which names another target.
 #[cfg(test)]
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
-    fold_identical_tagged(decls, funcs, enabled, &[], &[])
+    fold_identical_tagged(decls, funcs, enabled, false, &[], &[])
 }
 
 /// [`fold_identical`] where functions also fold only when their `tags`
 /// are equal (e.g. the WebAssembly function type, which the code does not
 /// encode) and data objects only when their `data_tags` are equal. An empty
-/// slice tags every entry 0.
+/// slice tags every entry 0. With `keep_functions`, only constants fold (see
+/// [`crate::ObjectOptions::keep_functions`]).
 pub(crate) fn fold_identical_tagged(
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
     enabled: bool,
+    keep_functions: bool,
     tags: &[u32],
     data_tags: &[u32],
 ) -> (Vec<u32>, Vec<u32>) {
@@ -92,8 +95,10 @@ pub(crate) fn fold_identical_tagged(
         slot[id.index()] = k as u32;
     }
     // A weak definition may be replaced by another object's at link time.
-    let f_ok: Vec<bool> =
-        funcs.iter().map(|(id, cf)| decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty()).collect();
+    let f_ok: Vec<bool> = funcs
+        .iter()
+        .map(|(id, cf)| !keep_functions && decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty())
+        .collect();
     let d_ok: Vec<bool> = decls.datas.iter().map(is_anon_const).collect();
     refine(decls, funcs, &slot, &f_ok, &d_ok, tags, data_tags)
         .unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok, tags, data_tags))
@@ -154,7 +159,8 @@ fn norm_data_reloc(slot: &[u32], mut r: forge_ir::DataReloc) -> forge_ir::DataRe
     r
 }
 
-type FuncInitKey<'a, I> = (&'a [u8], RelocList<I>, &'a UnwindInfo, &'a [u8], u32, &'a [forge_codegen::JumpTable]);
+type FuncInitKey<'a, I> =
+    (&'a [u8], RelocList<I>, &'a UnwindInfo, &'a [u8], u32, (&'a [forge_codegen::JumpTable], &'a [forge_codegen::Constant]));
 type DataInitKey<'a, I> = (&'a [u8], RelocList<I>, u32);
 
 #[inline]
@@ -164,7 +170,7 @@ fn func_init_key<'a>(
     tag: u32,
 ) -> FuncInitKey<'a, impl ExactSizeIterator<Item = forge_codegen::Reloc> + Clone + 'a> {
     let relocs = RelocList(cf.relocs.iter().copied().map(move |r| norm_func_reloc(slot, r)));
-    (&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], tag, &cf.jump_tables[..])
+    (&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], tag, (&cf.jump_tables[..], &cf.constants[..]))
 }
 
 #[inline]
@@ -540,7 +546,7 @@ fn fixed_point(
                         r
                     })
                     .collect();
-                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], tag_at(tags, k), &cf.jump_tables[..])) {
+                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], tag_at(tags, k), (&cf.jump_tables[..], &cf.constants[..]))) {
                     Entry::Occupied(e) => {
                         fcanon[k] = *e.get();
                         changed = true;
@@ -1414,5 +1420,32 @@ block0:
         assert_eq!(dcanon[52], 36); // grp = 1, dtag = 3 -> folds into 36
         assert_eq!(dcanon[11], 11); // non-anon
         assert_eq!(dcanon[43], 43); // non-anon
+    }
+
+    /// With `keep_functions` no function folds, while identical constants
+    /// still do. Constants that name different functions stay apart, since
+    /// those functions keep their own addresses.
+    #[test]
+    fn keep_functions_folds_only_constants() {
+        let ir = r#"
+func @a() local {
+block0:
+  return
+}
+func @b() local {
+block0:
+  return
+}
+data @__forge_alloc.s1 local rodata align 1 = "same"
+data @__forge_alloc.s2 local rodata align 1 = "same"
+data @__forge_alloc.va local rodata align 8 zero 8 reloc 0 @a
+data @__forge_alloc.vb local rodata align 8 zero 8 reloc 0 @b
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        let funcs = vec![calls(d, "a", "a", 0), calls(d, "b", "b", 0)];
+        assert_eq!(fold_identical_tagged(d, &funcs, true, false, &[], &[]), (vec![0, 0], vec![0, 0, 2, 2]));
+        assert_eq!(fold_identical_tagged(d, &funcs, true, true, &[], &[]), (vec![0, 1], vec![0, 0, 2, 3]));
+        assert_eq!(fold_identical_tagged(d, &funcs, false, false, &[], &[]), (vec![0, 1], vec![0, 1, 2, 3]));
     }
 }

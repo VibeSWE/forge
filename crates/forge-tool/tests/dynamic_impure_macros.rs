@@ -569,6 +569,31 @@ pub fn emit_artifact(_input: TokenStream) -> TokenStream {
         parse_store_hits(&stderr2) >= expected_hits,
         "expected >= {expected_hits} store hit(s) for unrelated (+ writer_mac when cached): {stderr2}"
     );
+
+    // `--explain-misses` names the macro that keeps `app` out of the store:
+    // the crate that provides it and its digest, the dependency chain that
+    // brings it in, and the symbols that made it impure. LLVM gives the
+    // dylib guard nothing to check.
+    fs::remove_dir_all(&target).unwrap();
+    let out3 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target,
+        &["check", "--llvm", "-p", "app", "--explain-misses"],
+        &[("TEST_SIDE_EFFECT_DIR", &se_str), ("TEST_COUNTER_FILE", &cf_str)],
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "check 3 failed: {stderr3}");
+    let line = stderr3
+        .lines()
+        .find(|l| l.trim_start().starts_with("forge:   app: "))
+        .unwrap_or_else(|| panic!("no impure proc-macro line for app: {stderr3}"));
+    assert!(line.contains("app: writer_mac (blake3 "), "{line}");
+    assert!(line.contains(" via wrapper_lib -> writer_mac"), "{line}");
+    assert!(line.contains(", matched "), "{line}");
+    assert!(line.ends_with(": the dylib guard does not cover this unit"), "{line}");
+    assert!(stderr3.contains("impure proc-macros the compiled units can see"), "{stderr3}");
 }
 
 #[test]

@@ -94,6 +94,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     of `t` in pairs, are `uaddlp/saddlp`, `uadalp/sadalp` onto an
     accumulator, and `udot/sdot` by ones for bytes summed into 32-bit lanes
     where the target has DotProd (Apple Silicon; `FORGE_AARCH64_DOTPROD=0/1`).
+    `vselect(a < b, b - a, a - b)` is `uabd/sabd` (lanes of 8 to 32 bits).
   * shifts: constant splat amounts → `shl/ushr/sshr #imm` (modulo the lane
     width, 0 = move); other constants → `ushl/sshl` by a (negated) constant;
     variable → `and` with lanes-1, `neg` for right shifts, `ushl/sshl`.

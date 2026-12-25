@@ -14,7 +14,7 @@
 #   OUT_DIR=dist scripts/release/package.sh
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-: "${TAG:?TAG is required (v0.1.0, nightly)}"
+: "${TAG:?TAG is required (v0.1.0, nightly-YYYY-MM-DD)}"
 : "${TARGET:?TARGET is required (aarch64-apple-darwin, ...)}"
 CHANNEL=${CHANNEL:-stable}
 TARGET_DIR=${TARGET_DIR:-$ROOT/target/release}

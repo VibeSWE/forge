@@ -7,6 +7,31 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
+/// Combines `(opt_cap, opt_size)` across source functions for a shared helper
+/// or canonical merged body.
+///
+/// Picks the least size-restricted `opt_size` (`None < Size < MinSize`) and
+/// the highest optimization level (`0` = uncapped, otherwise `max(opt_cap)`),
+/// so a helper shared only by `-Oz` callers stays `-Oz` while a helper shared
+/// with an `-O2`/`-O3` caller is not degraded to size optimization.
+pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>) -> (u8, OptSize) {
+    let mut cap: Option<u8> = None;
+    let mut size: Option<OptSize> = None;
+    for f in funcs {
+        cap = Some(match cap {
+            None => f.opt_cap,
+            Some(0) => 0,
+            Some(_) if f.opt_cap == 0 => 0,
+            Some(c) => c.max(f.opt_cap),
+        });
+        size = Some(match size {
+            None => f.opt_size,
+            Some(s) => s.min(f.opt_size),
+        });
+    }
+    (cap.unwrap_or(0), size.unwrap_or(OptSize::None))
+}
+
 /// Whether `callee` is an in-place x86-64 inline assembly call
 /// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
 /// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
@@ -308,6 +333,29 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
         }
         _ => None,
     }
+}
+
+/// [`known_nonzero`] for a fold that makes a use of `v` run where it did
+/// not: true only if `v` is nonzero wherever it is computed. A `nonnull` is
+/// no proof of that. It is pure, so `licm`, `hoist` and `jump_thread` move
+/// it above the check that guards it, and `cse` reuses the moved value;
+/// only its operand counts. Neither is a sum that a load's `bool` range
+/// keeps from wrapping, for the same reason.
+pub fn nonzero_anywhere(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
+    fn go(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
+        let v = f.resolve(v);
+        if let ValueDef::Param(b, idx) = f.values[v.index()].def {
+            return f.entry_block() == Some(b) && f.deref_args.iter().chain(&f.ro_args).any(|&(i, _)| i == u32::from(idx));
+        }
+        match f.value_inst_data(v) {
+            Some(&InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Uext | UnaryOp::Sext, arg, .. }) => d < 4 && go(f, decls, arg, d + 1),
+            Some(&InstData::Select { args: [a, b], .. }) => d < 4 && go(f, decls, a, d + 1) && go(f, decls, b, d + 1),
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) => d < 4 && (go(f, decls, a, d + 1) || go(f, decls, b, d + 1)),
+            Some(InstData::Iconst { .. } | InstData::StackAddr { .. } | InstData::TlsAddr { .. } | InstData::SymbolAddr { .. }) => known_nonzero(f, decls, v),
+            _ => false,
+        }
+    }
+    go(f, decls, v, 0)
 }
 
 /// True if `v` is provably nonzero (`nonnull` markers, stack/symbol
@@ -1753,6 +1801,13 @@ pub(crate) fn drop_speculation_unsafe_flags(f: &mut Function, insts: &[Inst]) {
             *flags = flags.without(MemFlags::BOOL).without(MemFlags::ALIGN16);
         }
     }
+    drop_ro_slice_loads(f, insts);
+}
+
+/// `insts` now run on paths that promise less than the ones they came from
+/// (hoisted, or standing in for equal code of another branch): forget what
+/// `ro_slice_loads` promises of the values they define.
+pub(crate) fn drop_ro_slice_loads(f: &mut Function, insts: &[Inst]) {
     if !f.ro_slice_loads.is_empty() {
         let mut kept = std::mem::take(&mut f.ro_slice_loads);
         kept.retain(|&(p, l, _)| {
@@ -2060,7 +2115,7 @@ block2: cold
         let flags = Some(crate::FuncFlags::compute(&f, &cx));
         assert!(!requirement.met(&f, &cx, flags));
         let mut unguarded = f.clone();
-        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, true, true, true));
+        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, Some(crate::PASSES[idx].run), true, true));
         crate::run_passes(&["sroa"], &mut f, &cx);
         assert!(!forge_ir::unwind::has_invoke_tail(&f));
         assert_eq!(format!("{f:?}"), format!("{unguarded:?}"));

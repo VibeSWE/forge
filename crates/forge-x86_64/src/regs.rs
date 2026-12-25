@@ -216,6 +216,15 @@ pub fn with_upper(env: &RegEnv) -> RegEnv {
     env
 }
 
+/// `env` for a function without a frame record, which may allocate rbp as
+/// one more callee-saved GPR (the last choice).
+pub fn with_rbp(env: &RegEnv) -> RegEnv {
+    let mut env = env.clone();
+    env.allocatable[0].push(RBP);
+    env.callee_saved = env.callee_saved.with(RBP);
+    env
+}
+
 /// Allocatable-or-ABI register (appears as an allocator operand).
 /// `rbp` is allocatable in frameless functions (see `LowerCtx::allow_rbp`).
 #[inline]

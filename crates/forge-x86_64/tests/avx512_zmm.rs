@@ -75,11 +75,7 @@ fn objdump() -> Option<PathBuf> {
         .find(|p| runs(p))
 }
 
-/// The instructions of `cf`, up to its literal pool, or `None` without
-/// `clang` or `llvm-objdump`.
-///
-/// The pool follows the code; it starts at the lowest address an
-/// instruction reads RIP-relative, so the lines from there on are data.
+/// The instructions of `cf`, or `None` without `clang` or `llvm-objdump`.
 fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
     let objdump = objdump()?;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -97,7 +93,7 @@ fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
         return None;
     }
     let out = Command::new(objdump)
-        .args(["-d", "--x86-asm-syntax=intel", "--mattr=+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512ifma,+vpclmulqdq"])
+        .args(["-d", "--x86-asm-syntax=intel", "--mattr=+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512ifma,+avx512bf16,+vpclmulqdq"])
         .arg(&o)
         .output()
         .expect("llvm-objdump ran a moment ago");
@@ -105,25 +101,14 @@ fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
     assert!(out.status.success(), "llvm-objdump failed: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
     let mut lines = Vec::new();
-    let mut pool = u64::MAX;
     for line in text.lines() {
         let Some((addr, rest)) = line.split_once(':') else { continue };
         let Ok(addr) = u64::from_str_radix(addr.trim(), 16) else { continue };
         let (raw, inst) = rest.split_once('\t').unwrap_or((rest, ""));
         let bytes: Vec<u8> = raw.split_whitespace().map_while(|b| u8::from_str_radix(b, 16).ok()).collect();
         let inst = inst.split('#').next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
-        // `[rip + 0x16]`: the target is the end of the instruction plus that.
-        if let Some((_, d)) = inst.split_once("[rip ") {
-            let (sign, d) = d.split_at(1);
-            let disp = d.trim().strip_prefix("0x").and_then(|d| i64::from_str_radix(d.split(']').next()?, 16).ok());
-            if let Some(disp) = disp {
-                let end = (addr + bytes.len() as u64) as i64;
-                pool = pool.min((if sign == "-" { end - disp } else { end + disp }) as u64);
-            }
-        }
         lines.push(Line { addr, bytes, text: inst });
     }
-    lines.retain(|l| l.addr < pool);
     Some(lines)
 }
 
@@ -460,9 +445,9 @@ fn v512_constants() {
     for triple in [SYSV, WIN64] {
         let cf = ok(triple, &full);
         let literal: Vec<u8> = (0..64).collect();
-        let at = cf.code.windows(64).position(|w| w == literal.as_slice()).expect("the 64-byte literal is in the pool");
-        assert_eq!(at % 64, 0, "{triple}: the literal is 64-byte aligned in the function");
-        assert!(cf.align >= 64, "{triple}: the function is 64-byte aligned for its literal");
+        let [c] = &cf.constants[..] else { panic!("{triple}: {:?}", cf.constants) };
+        assert_eq!((&c.bytes, c.align, c.refs.len()), (&literal, 64, 1), "{triple}");
+        assert!(cf.align < 64, "{triple}: the literal does not align the function");
         expect("literal", &cf, &[("vmovdqu64", "zmmword ptr [rip")]);
     }
 }
@@ -1568,14 +1553,12 @@ fn vpternlog_dag_evex_bcst_and_vl_optimizations() {
         assert!(has(&lines, "vpxord", "{1to16}"), "expected vpxord {{1to16}}:\n{}", listing(&lines));
         assert!(has(&lines, "vpandd", "{1to16}"), "expected vpandd {{1to16}}:\n{}", listing(&lines));
         assert!(has(&lines, "vpternlogd", "{1to16}"), "expected vpternlogd {{1to16}}:\n{}", listing(&lines));
-        // Verify the RIP-relative literal pool offset of `vpternlogd ... [rip + disp]{1to16}, 0xd8`
-        // points to the exact 4-byte sign mask `0x80000000` (tests `end_off = 5` fixup!).
+        // The constant that `vpternlogd ... [rip + disp]{1to16}, 0xd8` reads is the 4-byte
+        // sign mask `0x80000000`, and its reference allows for the trailing imm8.
         let tern_line = lines.iter().find(|l| l.text.starts_with("vpternlogd")).unwrap();
-        let next_rip = tern_line.addr as usize + tern_line.bytes.len();
-        let disp_at = tern_line.bytes.len() - 5; // 4-byte disp32 + 1-byte imm8
-        let disp = i32::from_le_bytes(tern_line.bytes[disp_at..disp_at + 4].try_into().unwrap());
-        let target = (next_rip as isize + disp as isize) as usize;
-        assert_eq!(&cf.code[target..target + 4], &0x8000_0000u32.to_le_bytes(), "vpternlogd RIP-rel target mismatch:\n{}", listing(&lines));
+        let disp_at = tern_line.addr as u32 + tern_line.bytes.len() as u32 - 5; // 4-byte disp32 + 1-byte imm8
+        let mask = cf.constants.iter().find(|c| c.imm8_refs.contains(&disp_at));
+        assert_eq!(mask.map(|c| &c.bytes[..4]), Some(&0x8000_0000u32.to_le_bytes()[..]), "vpternlogd constant mismatch: {:x?}\n{}", cf.constants, listing(&lines));
     }
 
     // 5. AVX-512VL 256-bit `VSelect`, `Fcopysign`, `Fmin`/`Fmax` -> `vpternlog`!
@@ -1590,4 +1573,108 @@ fn vpternlog_dag_evex_bcst_and_vl_optimizations() {
         assert!(has(&lines, "vpternlogq", "0xe0") || has(&lines, "vpternlogq", "0xd0") || has(&lines, "vpternlogq", "0x8c"), "expected Fmax vpternlogq:\n{}", listing(&lines));
         assert!(has(&lines, "vpternlogq", "0xca") || has(&lines, "vpternlogq", "0xac"), "expected VSelect vpternlogq:\n{}", listing(&lines));
     }
+}
+
+#[test]
+fn packed_float_to_byte_saturation_selects_exact_evex_sequence() {
+    let ir = r#"func @quantize(i64, i64) export target_features "avx512f,avx512vl" {
+block0(p: i64, q: i64):
+  x = load.v128 notrap p
+  cast = vftou_sat.i32x4 x
+  cap = vconst 0x000000ff000000ff, 0x000000ff000000ff
+  clipped = vumin.i32x4 cast, cap
+  zero = vconst 0, 0
+  packed = shuffle clipped, zero, [0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16]
+  store packed, q
+  return
+}
+"#;
+    let has_pack = |code: &[u8]| {
+        code.windows(6).any(|w| w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xf7 == 0 && w[4] == 0x11)
+    };
+    let code = ok(SYSV, ir);
+    assert!(has_pack(&code.code), "expected EVEX VPMOVUSDB: {:02x?}", code.code);
+    assert!(code.code.windows(6).any(|w| w[0] == 0x62 && w[1] & 7 == 1 && w[2] & 0x83 == 0 && w[3] & 0xf7 == 0 && w[4] == 0x78),
+            "expected EVEX VCVTTPS2UDQ: {:02x?}", code.code);
+    for bad in [
+        ir.replace("avx512f,avx512vl", "avx512f"),
+        ir.replace("0x000000ff000000ff", "0x0000007f0000007f"),
+        ir.replace("[0, 4, 8, 12,", "[0, 8, 4, 12,"),
+        ir.replace("  store packed, q", "  store clipped, q+16
+  store packed, q"),
+        ir.replace("  store packed, q", "  store cast, q+16
+  store packed, q"),
+        ir.replace("zero = vconst 0, 0", "zero = vconst 1, 0"),
+    ] {
+        assert!(!has_pack(&ok(SYSV, &bad).code), "{bad}");
+    }
+}
+
+#[test]
+fn bf16_dot_needs_bf16_and_folds_only_the_last_source_load() {
+    let ir = r#"decl @__forge_x86_vdpbf16ps_512(v512, v512, v512) -> v512 import
+func @dot(i64, i64, v512, v512) -> v512 export target_features "avx512bf16" {
+block0(p: i64, q: i64, acc: v512, a: v512):
+  b = load.v512 q+64
+  r = call @__forge_x86_vdpbf16ps_512(acc, a, b)
+  store r, p
+  return r
+}
+"#;
+    let cf = ok(SYSV, ir);
+    let bf16 = |code: &[u8]| {
+        let ops: Vec<u8> = code.windows(6).filter_map(|w| {
+            (w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xe7 == 0x40 && w[4] == 0x52).then_some(w[5])
+        }).collect();
+        assert_eq!(ops.len(), 1, "{code:02x?}");
+        ops[0]
+    };
+    assert_eq!(bf16(&cf.code) >> 6, 1, "64-byte displacement uses disp8*N");
+    expect("bf16-dot", &cf, &[("vdpbf16ps", "zmmword ptr")]);
+    let bcst = ir.replace("b = load.v512 q+64", "pair = load.i32 q+4\n  b = splat.i32x16 pair");
+    let cf = ok(SYSV, &bcst);
+    assert!(cf.code.windows(7).any(|w| {
+        w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xf7 == 0x50 && w[4] == 0x52
+            && w[5] >> 6 == 1 && w[6] == 1
+    }), "broadcasts only four bytes through disp8*N: {:02x?}", cf.code);
+    let but_store = bcst.replace("r = call", "store a, q+4\n  r = call");
+    assert_eq!(bf16(&ok(SYSV, &but_store).code) >> 6, 3, "do not sink a broadcast read across a store");
+
+    for ir in [
+        ir.replace(" b = load.v512 q+64", " b = load.v512 volatile q+64"),
+        ir.replace(" b = load.v512 q+64", " b = load.v512 q+64\n  store a, q+64"),
+        ir.replace("(acc, a, b)", "(acc, b, a)"),
+    ] {
+        let cf = ok(SYSV, &ir);
+        assert_eq!(bf16(&cf.code) >> 6, 3, "do not reorder factors or memory effects: {ir}");
+    }
+    for (from, to) in [("avx512bf16", "avx512f,avx512vl"), ("avx512bf16", "avx2")] {
+        assert!(matches!(compile(SYSV, &ir.replace(from, to)), Err(CodegenError::Unsupported(_))), "{to} must not select BF16");
+    }
+}
+
+#[test]
+fn bf16_dot_keeps_the_accumulator_in_its_register() {
+    let ir = r#"decl @__forge_x86_vdpbf16ps_512(v512, v512, v512) -> v512 import
+func @dot_loop(i64, i64, v512, v512) -> v512 export target_features "avx512bf16" {
+block0(p: i64, n: i64, a: v512, seed: v512):
+  jump block1(p, n, seed)
+block1(q: i64, m: i64, acc: v512):
+  b = load.v512 q
+  r = call @__forge_x86_vdpbf16ps_512(acc, a, b)
+  step = iconst.i64 64
+  one = iconst.i64 -1
+  zero = iconst.i64 0
+  q2 = iadd q, step
+  m2 = iadd m, one
+  c = icmp ne m2, zero
+  brif c, block1(q2, m2, r), block2
+block2:
+  return r
+}
+"#;
+    let cf = ok(SYSV, ir);
+    let Some(lines) = expect("bf16-dot-loop", &cf, &[("vdpbf16ps", "zmmword ptr")]) else { return };
+    let body = loop_body(&lines);
+    assert!(!body.iter().any(is_reg_move), "bf16 dot loop should keep a tied accumulator:\n{}", listing(&lines));
 }

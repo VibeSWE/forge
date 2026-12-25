@@ -6,6 +6,8 @@
 //! whose every byte is known: a store that moved past an access it may
 //! not pass shows in the buffer or in the result.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -92,7 +94,7 @@ fn run(name: &str, funcs: &[(&CompiledFunction, Run)]) {
     let mut main = String::from("int main(void) {\n int bad = 0;\n");
     for (i, (f, run)) in funcs.iter().enumerate() {
         let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
-        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f).iter().map(|b| b.to_string()).collect();
         writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
         writeln!(c, "uint64_t f{i}(uint64_t, uint64_t);").unwrap();
         match run {
@@ -1939,6 +1941,76 @@ block0(bits: i64, _unused: i64):
             ),
         ],
     );
+}
+
+/// With `unordered_float_zeros`, `fmin`/`fmax` of two unknown values are one
+/// `minss`/`maxss`, and so they are without a NaN check when one operand is
+/// known not to be a NaN. A form that keeps the order of zeros is still taken
+/// where one exists. The result plus +0 reads either zero as +0.
+#[test]
+fn unordered_float_zeros_take_one_min_or_max() {
+    let vals = [0.0f32, -0.0, 1.5, -2.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut funcs = Vec::new();
+    for features in ["", " target_features \"avx2\""] {
+        for op in ["fmin", "fmax"] {
+            let ir = |header: &str, y: &str| {
+                format!(
+                    "{header}func @f(i64, i64) -> i64 export{features} {{
+block0(p: i64, q: i64):
+  xi = trunc.i32 p
+  x = bitcast.f32 xi
+  yi = trunc.i32 q
+  y = {y}
+  m = {op} x, y
+  z = fconst.f32 0x0
+  s = fadd m, z
+  i = bitcast.i32 s
+  r = uext.i64 i
+  return r
+}}"
+                )
+            };
+            let apply = |x: f32, y: f32| if op == "fmin" { x.min(y) } else { x.max(y) };
+            let mins_and_tests = |f: &CompiledFunction| {
+                // `ucomiss` and `minss`/`maxss`, as SSE and as VEX.
+                let opcode = if op == "fmin" { 0x5d } else { 0x5f };
+                let tests = f.code.windows(2).filter(|w| matches!(w[0], 0x0f | 0xf8 | 0x78) && w[1] == 0x2e).count();
+                (f.code.iter().filter(|&&b| b == opcode).count(), tests)
+            };
+            let strict = compile(&ir("", "bitcast.f32 yi"));
+            let relaxed = compile(&ir("unordered_float_zeros\n", "bitcast.f32 yi"));
+            assert_eq!(mins_and_tests(&strict).0, 2, "{op}{features}: {:02x?}", strict.code);
+            assert_eq!(mins_and_tests(&relaxed).0, 1, "{op}{features}: {:02x?}", relaxed.code);
+            let pairs = || vals.iter().flat_map(|&x| vals.iter().map(move |&y| (x, y))).filter(|(x, y)| !(x.is_nan() && y.is_nan()));
+            let want = |(x, y): (f32, f32)| (x.to_bits() as u64, y.to_bits() as u64, (apply(x, y) + 0.0).to_bits() as u64);
+            for f in [strict, relaxed] {
+                funcs.push((f, pairs().map(want).collect::<Vec<_>>()));
+            }
+
+            // `y` is an integer as a float: never a NaN, and +0 or not zero.
+            let number = compile(&ir("unordered_float_zeros\n", "stof.f32 yi"));
+            assert_eq!(mins_and_tests(&number), (1, 0), "{op}{features}: {:02x?}", number.code);
+            let cases = vals.iter().flat_map(|&x| [0i32, 3, -3].map(|y| (x.to_bits() as u64, y as u32 as u64, (apply(x, y as f32) + 0.0).to_bits() as u64)));
+            funcs.push((number, cases.collect()));
+        }
+    }
+    // Neither operand is a NaN, and `maxss n, z` alone gives +0 for -0 and +0.
+    let exact = compile(
+        "unordered_float_zeros
+func @f(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  x = stof.f32 p
+  n = fneg.f32 x
+  z = fconst.f32 0x0
+  m = fmax z, n
+  i = bitcast.i32 m
+  r = uext.i64 i
+  return r
+}",
+    );
+    funcs.push((exact, vec![(0, 0, 0), (2, 0, 0), (-2i64 as u64, 0, 2.0f32.to_bits() as u64)]));
+    let runs: Vec<_> = funcs.iter().map(|(f, values)| (f, Run::Values(values.clone()))).collect();
+    run("unordered_float_zeros", &runs);
 }
 
 #[test]
@@ -4841,4 +4913,105 @@ block0(x: i64, _y: i64):
             (&cf_cmp3, Run::Values(cmp3_cases)),
         ],
     );
+}
+
+#[test]
+fn compatible_nonzero_ctz_and_defined_zero_for_generic_and_bmi1() {
+    let guarded = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif x, block1, block2
+block1:
+  v = nonnull.i64 x
+  t = ctz.i64 v
+  z = iconst.i64 0
+  eq = icmp eq t, z
+  r = select eq, y, t
+  return r
+block2:
+  n = iconst.i64 64
+  return n
+}
+"#;
+    let arbitrary = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  t = ctz.i64 x
+  return t
+}
+"#;
+    let f = compile(guarded);
+    let g = compile(arbitrary);
+    let bmi = |ir: &str| compile(&ir.replace("export {", "export target_features \"bmi1\" {"));
+    let fb = bmi(guarded);
+    let gb = bmi(arbitrary);
+
+    // Known nonzero: generic and BMI1 both use F3 0F BC (with optional
+    // REX). Unknown zero: generic retains plain BSF + CMOVE, BMI1 may
+    // use TZCNT directly because its zero result is defined.
+    let prefixed = |cf: &CompiledFunction| {
+        cf.code.windows(4).any(|w| w[0] == 0xf3 && (0x40..=0x4f).contains(&w[1]) && w[2..] == [0x0f, 0xbc])
+            || count(&cf.code, &[0xf3, 0x0f, 0xbc]) != 0
+    };
+    assert!(prefixed(&f) && prefixed(&fb) && prefixed(&gb));
+    assert!(!prefixed(&g));
+    assert_eq!(count(&g.code, &[0x0f, 0x44]), 1);
+    assert_eq!(count(&gb.code, &[0x0f, 0x44]), 0);
+
+    let mut cases = vec![(0, 101, 64), (1, 101, 101), (3, 101, 101)];
+    cases.extend((1..64).map(|n| (1u64 << n, 101, n)));
+    let mut arbitrary_cases = vec![(0, 0, 64), (1, 0, 0), (3, 0, 0)];
+    arbitrary_cases.extend((1..64).map(|n| (1u64 << n, 0, n)));
+    // The generic encoding executes on either CPU class; on older x86
+    // the result-dependent select also checks that we did not use BSF's
+    // different condition flags. Only run forced-BMI code on BMI1 hosts.
+    let mut refs = vec![(&f, Run::Values(cases.clone())), (&g, Run::Values(arbitrary_cases.clone()))];
+    #[cfg(target_arch = "x86_64")]
+    let bmi1 = std::arch::is_x86_feature_detected!("bmi1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let bmi1 = false;
+    if bmi1 {
+        refs.extend([(&fb, Run::Values(cases)), (&gb, Run::Values(arbitrary_cases))]);
+    }
+    run("compatible-ctz", &refs);
+}
+
+#[test]
+fn dynamic_bit_set_and_test_wrap_32_and_64_bit_counts() {
+    let mut functions = Vec::new();
+    for ty in ["i32", "i64"] {
+        let bits = if ty == "i32" { 32 } else { 64 };
+        let mask = if bits == 32 { u64::from(u32::MAX) } else { u64::MAX };
+        let inputs = [0, 1, 0xfeed_face_1234_5678, u64::MAX, 1 << 63];
+        let counts = (0..130).chain([255, 256, u64::MAX, 1 << 63]);
+        for operation in ["set", "test", "clear"] {
+            let combine = match operation {
+                "set" if bits == 32 => "  r = bor x, m\n  z = uext.i64 r",
+                "set" => "  z = bor x, m",
+                "test" => "  b = band x, m\n  c = icmp ne b, zval\n  z = uext.i64 c",
+                _ => "  b = band x, m\n  c = icmp eq b, zval\n  z = uext.i64 c",
+            };
+            let src = format!("func @f(i64, i64) -> i64 export {{\nblock0(a: i64, n: i64):\n  zero = iconst.i64 0\n  zval = iconst.{ty} 0\n  x = {}\n  k = {}\n  one = iconst.{ty} 1\n  m = ishl one, k\n{combine}\n  return z\n}}",
+                if bits == 32 { "trunc.i32 a" } else { "iadd a, zero" },
+                if bits == 32 { "trunc.i32 n" } else { "iadd n, zero" });
+            let f = compile(&src);
+            let opcode = if operation == "set" { 0xab } else { 0xa3 };
+            assert_eq!(count(&f.code, &[0x0f, opcode]), 1, "{ty} {operation}: {:02x?}", f.code);
+            let mut cases = Vec::new();
+            for a in inputs {
+                for n in counts.clone() {
+                    let bit = 1u64 << (n % bits);
+                    let want = match operation {
+                        "set" => (a | bit) & mask,
+                        "test" => u64::from((a & mask & bit) != 0),
+                        _ => u64::from((a & mask & bit) == 0),
+                    };
+                    cases.push((a, n, want));
+                }
+            }
+            functions.push((f, Run::Values(cases)));
+        }
+    }
+    let refs: Vec<_> = functions.iter().map(|(f, cases)| (f, cases.clone())).collect();
+    run("dynamic_bitops", &refs);
 }

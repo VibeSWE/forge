@@ -42,9 +42,13 @@
 //! path when the edge is cold, and off a loop's back edge when the edge
 //! leaves the loop.
 //!
-//! `FORGE_X86_NO_EDGE_HOIST=1` turns it off.
+//! The other side, when the branch is its only way in, then drops the moves
+//! of its own that the hoisted ones already made (`drop_repeated_moves`).
+//!
+//! `FORGE_X86_NO_EDGE_HOIST=1` turns it off, `FORGE_X86_NO_EDGE_DEDUP=1`
+//! the dropping alone.
 
-use forge_codegen::{Edit, Loc, OperandKind, PReg, Reg};
+use forge_codegen::{Edit, Loc, OperandKind, PReg, PRegSet, Reg, RegClass, RegEnv};
 
 use super::NONE;
 use crate::inst::*;
@@ -258,8 +262,10 @@ fn edge_moves(lc: &LowerCtx, edits: &[Edit], li: usize, reloads: bool) -> Option
 /// them (see the module comment). `forward` is the branch forwarding of
 /// `compute_forwarding`, to compute again afterwards: the edge blocks left
 /// without moves are lone jumps. `reloads`: reloads of spill slots move
-/// too. Returns the number of edge blocks emptied.
-pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, reloads: bool) -> u32 {
+/// too. `env`: the allocation's register environment. `remat_def`: the
+/// defining instruction of each rematerialized value (by virtual register).
+/// Returns the number of edge blocks emptied.
+pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, reloads: bool, env: &RegEnv, remat_def: &[u32]) -> u32 {
     let nb = lc.mblocks.len();
     if nb < 3 || edits.is_empty() {
         return 0;
@@ -351,6 +357,7 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
     // branch to redirect.
     let mut removed = vec![false; edits.len()];
     let mut ins: Vec<Edit> = Vec::new();
+    let mut others: Vec<(usize, usize, usize)> = Vec::new();
     let mut count = 0;
     for (p, side, e, m) in &cands {
         let (p, e) = (*p, *e);
@@ -400,10 +407,19 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
         if let MInst::CondBr { taken, not_taken, .. } = &mut lc.insts[last as usize] {
             *(if *side { taken } else { not_taken }) = m.target;
         }
+        if dedup_enabled() && refs[s as usize] == 1 && si != 0 {
+            others.push((si, m.first, m.last));
+        }
         count += 1;
     }
     if count == 0 {
         return 0;
+    }
+    // The moves now also run on the other side, which often begins with
+    // the same moves of its own (the allocator reloads a value for both
+    // successors): those find their register already holding the value.
+    for &(si, first, last) in &others {
+        drop_repeated_moves(lc, edits, &mut removed, &edits[first..last], si, &ins, env, remat_def);
     }
     // The moves of a site keep their order and follow the edits already in
     // their gap (one site per branching block, so one run per gap).
@@ -730,11 +746,107 @@ pub(super) fn hoist_insts(
     count
 }
 
+/// `FORGE_X86_NO_EDGE_DEDUP=1`: the other side of a branch keeps the moves
+/// that hoisted ones already made.
+fn dedup_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_X86_NO_EDGE_DEDUP").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// The value of a rematerialized integer constant, as its register gets it.
+fn konst(lc: &LowerCtx, remat_def: &[u32], v: u32) -> Option<u64> {
+    match *lc.insts.get(*remat_def.get(v as usize)? as usize)? {
+        MInst::MovImm { sz: Sz::L, value, .. } => Some(value & 0xffff_ffff),
+        MInst::MovImm { sz: Sz::Q, value, .. } => Some(value),
+        _ => None,
+    }
+}
+
+/// Whether writing `w` (of class `wc`) changes what `l` (of class `l_class`)
+/// holds: a vector takes `vector_units` spill slots.
+fn overlaps(l: Loc, l_class: RegClass, w: Loc, wc: RegClass, vector_units: u32) -> bool {
+    let units = |c: RegClass| if c == RegClass::Vector { vector_units } else { 1 };
+    match (l, w) {
+        (Loc::Stack(a), Loc::Stack(b)) => a < b + units(wc) && b < a + units(l_class),
+        _ => l == w,
+    }
+}
+
+/// After `hoisted` (in order) ran right before the branch into block `si`,
+/// which nothing else enters, the edits of `si` that copy what a location
+/// already holds are marked `removed`. A fact `to == from` lasts until
+/// something writes `to` or `from`; `from` is an allocator register, a
+/// spill slot or a constant (not the base register of a rematerialized
+/// value); two integer constants of the same value are the same source.
+/// A call ends the facts of a vector in a register it saves only partly
+/// (`RegEnv::partially_saved`, e.g. the upper halves of `ymm6`..`ymm15`
+/// across a Win64 call). Edits hoisted into `si` itself (`ins`, at its
+/// end) bound the walk.
+#[allow(clippy::too_many_arguments)]
+fn drop_repeated_moves(lc: &LowerCtx, edits: &[Edit], removed: &mut [bool], hoisted: &[Edit], si: usize, ins: &[Edit], env: &RegEnv, remat_def: &[u32]) {
+    type Fact = (Loc, Loc, RegClass);
+    let mb = &lc.mblocks[si];
+    let vector_units = env.vector_units;
+    let src = |a: Loc, b: Loc| {
+        a == b
+            || matches!((a, b), (Loc::Remat(x), Loc::Remat(y))
+                if konst(lc, remat_def, x).is_some_and(|k| konst(lc, remat_def, y) == Some(k)))
+    };
+    let kill = |facts: &mut Vec<Fact>, w: &Edit| {
+        facts.retain(|&(to, from, c)| !overlaps(to, c, w.to, w.class, vector_units) && !overlaps(from, c, w.to, w.class, vector_units))
+    };
+    let trackable = |e: &Edit| {
+        matches!(e.to, Loc::Reg(p) if is_ra_preg(p))
+            && match e.from {
+                Loc::Reg(p) => is_ra_preg(p) && Loc::Reg(p) != e.to,
+                Loc::Stack(_) | Loc::Remat(_) => true,
+                Loc::Scratch | Loc::RematBase(..) => false,
+            }
+    };
+    let mut facts: Vec<Fact> = Vec::with_capacity(hoisted.len());
+    for h in hoisted {
+        kill(&mut facts, h);
+        if trackable(h) {
+            facts.push((h.to, h.from, h.class));
+        }
+    }
+    let stop = ins.iter().filter(|e| e.gap >= mb.start && e.gap < mb.end).map(|e| e.gap).min().unwrap_or(mb.end);
+    let mut k = edits.partition_point(|e| e.gap < mb.start);
+    for i in mb.start..stop {
+        while k < edits.len() && edits[k].gap == i {
+            let e = edits[k];
+            if !removed[k] {
+                let same = facts.iter().any(|&(to, from, c)| {
+                    c == e.class && ((to == e.to && src(from, e.from)) || (to == e.from && from == e.to))
+                });
+                if same {
+                    removed[k] = true;
+                } else {
+                    kill(&mut facts, &e);
+                    if trackable(&e) {
+                        facts.push((e.to, e.from, e.class));
+                    }
+                }
+            }
+            k += 1;
+        }
+        if facts.is_empty() {
+            return;
+        }
+        let mi = lc.insts[i as usize];
+        let (_, d) = uses_defs(mi, &lc.call_infos);
+        let r = |l: Loc| if let Loc::Reg(p) = l { bit(p) } else { 0 };
+        let partly = if mi.clobbers(&lc.call_infos).is_some() { env.partially_saved } else { PRegSet::EMPTY };
+        let p = |l: Loc| matches!(l, Loc::Reg(q) if partly.contains(q));
+        facts.retain(|&(to, from, c)| (r(to) | r(from)) & d == 0 && !(c == RegClass::Vector && (p(to) || p(from))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lower::MBlock;
-    use forge_codegen::{PRegSet, RegClass, Reg};
+    use forge_codegen::Reg;
 
     fn r(p: PReg) -> Reg {
         Reg::preg(p)
@@ -752,6 +864,8 @@ mod tests {
         // 0: what `ret` returns; 1: a call.
         lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(RAX), ..Default::default() });
         lc.call_infos.push(CallInfo { clobbers: caller_saved(), ..Default::default() });
+        // 2: a Win64 call.
+        lc.call_infos.push(CallInfo { clobbers: call_clobbers(true), ..Default::default() });
         lc
     }
 
@@ -776,7 +890,7 @@ mod tests {
 
     fn run(lc: &mut LowerCtx, edits: &mut Vec<Edit>) -> u32 {
         let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
-        hoist(lc, &forward, edits, true)
+        hoist(lc, &forward, edits, true, &reg_env(), &[])
     }
 
     /// 0: cmp rdi, rsi; je 3, 1    1: S    2: J (reads rdx)    3: E: jmp 2
@@ -894,7 +1008,7 @@ mod tests {
         let (mut lc, _) = diamond(&[add(RAX, RAX, RSI), RET]);
         let mut edits = vec![konst, reload];
         let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
-        assert_eq!(hoist(&mut lc, &forward, &mut edits, false), 0);
+        assert_eq!(hoist(&mut lc, &forward, &mut edits, false, &reg_env(), &[]), 0);
     }
 
     #[test]
@@ -916,6 +1030,149 @@ mod tests {
         // The same edge inside the loop.
         lc.loop_of = vec![0, 0, 0];
         assert_eq!(run(&mut lc, &mut edits), 1);
+    }
+
+    fn reload(gap: u32, slot: u32, to: PReg) -> Edit {
+        Edit { gap, from: Loc::Stack(slot), to: Loc::Reg(to), class: RegClass::Int }
+    }
+
+    #[test]
+    fn the_other_side_drops_the_moves_already_made() {
+        // S begins with the same reload and copy as the edge block.
+        let (mut lc, g) = diamond(&[add(RAX, R8, RDX), RET]);
+        let s = lc.mblocks[1].start;
+        let mut edits = vec![reload(s, 3, R8), edit(s, RCX, RDX), reload(g, 3, R8), edit(g, RCX, RDX)];
+        assert_eq!(run(&mut lc, &mut edits), 1);
+        assert_eq!(edits, [reload(0, 3, R8), edit(0, RCX, RDX)]);
+    }
+
+    #[test]
+    fn the_other_side_keeps_moves_whose_value_changed() {
+        let s = 2;
+        let hoisted = |g| [reload(g, 3, R8), edit(g, RCX, RDX)];
+        // The source, the destination, or the slot is written first.
+        let cases: [(&[MInst], Edit); 4] = [
+            (&[add(RCX, RAX, RAX), add(RAX, RCX, RDX), RET], edit(s + 1, RCX, RDX)),
+            (&[add(RDX, RAX, RAX), add(RAX, RAX, RDX), RET], edit(s + 1, RCX, RDX)),
+            (&[MInst::CallInd { rn: r(R10), info: 1 }, add(RAX, RAX, RDX), RET], edit(s + 1, RCX, RDX)),
+            (&[add(RAX, RAX, R8), RET], reload(s, 3, R8)),
+        ];
+        for (body, kept) in cases {
+            let (mut lc, g) = diamond(body);
+            let mut edits = vec![kept];
+            edits.extend(hoisted(g));
+            if kept.gap == s {
+                // A spill of another value to the slot (a vector over slots
+                // 2 and 3) before the reload.
+                edits.insert(0, Edit { gap: s, from: Loc::Reg(xmm(0)), to: Loc::Stack(2), class: RegClass::Vector });
+            }
+            let before = edits.clone();
+            assert_eq!(run(&mut lc, &mut edits), 1);
+            assert_eq!(edits.len(), before.len(), "{kept:?}");
+            assert!(edits.contains(&kept), "{kept:?}");
+        }
+        // A value rematerialized from a register that changed since.
+        let (mut lc, g) = diamond(&[add(RBX, RBX, RBX), add(RAX, RAX, R9), add(RDX, RAX, RAX), RET]);
+        let remat = |gap| Edit { gap, from: Loc::RematBase(5, Some(RBX)), to: Loc::Reg(R9), class: RegClass::Int };
+        let mut edits = vec![remat(s), remat(s + 1), edit(g, RCX, RDX)];
+        assert_eq!(run(&mut lc, &mut edits), 1);
+        assert_eq!(edits, [edit(0, RCX, RDX), remat(s), remat(s + 1)]);
+    }
+
+    #[test]
+    fn wide_vector_slots_overlap_every_slot_they_cover() {
+        let s = 2;
+        let vreload = |gap, slot, to| Edit { gap, from: Loc::Stack(slot), to: Loc::Reg(to), class: RegClass::Vector };
+        let vspill = |gap, slot| Edit { gap, from: Loc::Reg(xmm(0)), to: Loc::Stack(slot), class: RegClass::Vector };
+        let ispill = |gap, slot| Edit { gap, from: Loc::Reg(RAX), to: Loc::Stack(slot), class: RegClass::Int };
+        // (A write, then the move S repeats after it, the hoisted move.)
+        let cases = |g: u32| {
+            [
+                // A vector over slots 2.. written over a reload of slot 5.
+                (vspill(s, 2), reload(s, 5, R8), reload(g, 5, R8)),
+                // Slot 5 written inside a vector reloaded from slots 2...
+                (ispill(s, 5), vreload(s, 2, xmm(1)), vreload(g, 2, xmm(1))),
+            ]
+        };
+        let g = diamond(&[add(RAX, RAX, RSI), RET]).1;
+        for units in [2, 4, 8] {
+            for (write, again, hoisted) in cases(g) {
+                let (mut lc, _) = diamond(&[add(RAX, RAX, RSI), RET]);
+                let mut edits = vec![write, again, hoisted];
+                let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+                let env = RegEnv { vector_units: units, ..reg_env() };
+                assert_eq!(hoist(&mut lc, &forward, &mut edits, true, &env, &[]), 1);
+                // ...which reach slot 5 only when they are 256 or 512 bits.
+                let kept = edits.contains(&again);
+                assert_eq!(kept, units > 2, "{units} {write:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_win64_call_ends_what_a_wide_vector_register_holds() {
+        // S reloads xmm6 (as the hoisted move did), calls a Win64 function,
+        // and reloads it again.
+        let s = 2;
+        let call = MInst::CallInd { rn: r(R10), info: 2 };
+        let reload = |gap, class| Edit { gap, from: Loc::Stack(2), to: Loc::Reg(xmm(6)), class };
+        let cases = [
+            (RegClass::Vector, win64_avx_reg_env(), true),
+            (RegClass::Vector, avx_reg_env(), true),
+            // A 128-bit vector, or a float: the call keeps the low 128 bits.
+            (RegClass::Vector, win64_reg_env(), false),
+            (RegClass::Float, win64_avx_reg_env(), false),
+        ];
+        for (class, env, kept) in cases {
+            let (mut lc, g) = diamond(&[call, add(RAX, RAX, RSI), RET]);
+            let mut edits = vec![reload(s, class), reload(s + 1, class), reload(g, class)];
+            let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+            assert_eq!(hoist(&mut lc, &forward, &mut edits, true, &env, &[]), 1);
+            let mut want = vec![reload(0, class)];
+            if kept {
+                want.push(reload(s + 1, class));
+            }
+            assert_eq!(edits, want, "{class:?} {}", env.vector_units);
+        }
+    }
+
+    #[test]
+    fn the_other_side_tracks_only_allocator_registers() {
+        // r11 (the emitter's scratch) changes behind the allocator's back.
+        let s = 2;
+        let (mut lc, g) = diamond(&[add(R11, RAX, RAX), add(RAX, RAX, RCX), RET]);
+        let copy = |gap| Edit { gap, from: Loc::Reg(R11), to: Loc::Reg(RCX), class: RegClass::Int };
+        let mut edits = vec![copy(s), copy(s + 1), reload(g, 3, R8)];
+        assert_eq!(run(&mut lc, &mut edits), 1);
+        assert_eq!(edits, [reload(0, 3, R8), copy(s), copy(s + 1)]);
+    }
+
+    #[test]
+    fn two_constants_of_the_same_value_are_the_same_move() {
+        // Values 7, 8 and 9 are rematerialized from `mov rdx, ..`; 7 and 9
+        // put the same value in the register.
+        let s = 2;
+        let (mut lc, g) = diamond(&[add(RAX, RAX, RSI), RET]);
+        let at = lc.insts.len() as u32;
+        lc.insts.push(MInst::MovImm { sz: Sz::Q, rd: r(RDX), value: 0x1_0000_0005 });
+        lc.insts.push(MInst::MovImm { sz: Sz::L, rd: r(RDX), value: 0x1_0000_0005 });
+        let remat_def = [NONE, NONE, NONE, NONE, NONE, NONE, NONE, at, at + 1, at];
+        let konst = |gap, v| Edit { gap, from: Loc::Remat(v), to: Loc::Reg(RCX), class: RegClass::Int };
+        let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+        let mut edits = vec![konst(s, 9), konst(s + 1, 8), konst(g, 7)];
+        assert_eq!(hoist(&mut lc, &forward, &mut edits, true, &reg_env(), &remat_def), 1);
+        // (A 32-bit move clears the upper half: another value.)
+        assert_eq!(edits, [konst(0, 7), konst(s + 1, 8)]);
+    }
+
+    #[test]
+    fn the_other_side_keeps_its_moves_when_entered_elsewhere() {
+        // Block 4 also jumps to S, without the hoisted moves.
+        let mut lc = build(&[&[cmp(RDI, RSI), br(3, 1)], &[add(RAX, R8, RAX), RET], &[add(RAX, RAX, RDX), RET], &[JUMP], &[MInst::Jump { target: 1 }]]);
+        let (s, g) = (lc.mblocks[1].start, lc.mblocks[3].start);
+        let mut edits = vec![reload(s, 3, R8), reload(g, 3, R8)];
+        assert_eq!(run(&mut lc, &mut edits), 1);
+        assert_eq!(edits, [reload(0, 3, R8), reload(s, 3, R8)]);
     }
 
     #[test]

@@ -128,11 +128,11 @@ pub(super) fn try_vectorize(f: &mut Function, cx: &PassCtx, target: Target) -> b
     crate::run_pass("dce", &mut trial, cx);
     expand_mul(&mut trial, b);
     let cfg = Cfg::compute(&trial);
-    let Some(plan) = analyze(&trial, &cfg, &[h, b], target) else { return false };
+    let Some(mut plan) = analyze(&trial, &cfg, &[h, b], target) else { return false };
     if !plan.params.iter().any(|p| matches!(p, ParamKind::Red { op: BinaryOp::Iadd, .. })) {
         return false;
     }
-    transform(&mut trial, &plan);
+    transform(&mut trial, &mut plan, false, false);
     *f = trial;
     true
 }

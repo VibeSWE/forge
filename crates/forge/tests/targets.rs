@@ -438,8 +438,9 @@ fn windows_pdata_is_sorted_per_code_section() {
         assert!(status.success());
         return;
     }
+    // (Each returns another sum: identical functions would share one entry.)
     let calls = |name: &str, attrs: &str| {
-        format!("func @{name}(i64) -> i64 export {attrs} {{\nblock0(v0: i64):\n  v1 = call @opaque(v0)\n  v2 = iadd v1, v0\n  return v2\n}}\n")
+        format!("func @{name}(i64) -> i64 export {attrs} {{\nblock0(v0: i64):\n  v1 = call @opaque(v0)\n  k = iconst.i64 {}\n  v2 = iadd v1, k\n  return v2\n}}\n", name.bytes().map(u32::from).sum::<u32>())
     };
     // A function with MSVC EH funclets: further `.pdata` ranges.
     let funclets = r#"
@@ -781,4 +782,164 @@ fn wasm32_whole_program_body_cache_rebuild_keeps_ptr_32() {
     assert_eq!(from_early, cold, "object rebuilt from .early cache must match cold build");
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A whole program of `n` functions (`@w0` .. `@w<n-1>`), each with a
+/// table naming the next one and the next table, calling two others, after
+/// `@added` and its table when `added`: then every function and data ID of
+/// the rest is one higher.
+fn shifted_ids_program(n: usize, added: bool, ptr32: bool) -> forge::ir::Module {
+    use std::fmt::Write as _;
+    let mut ir = String::from(if ptr32 { "ptr32\n" } else { "" });
+    let body = |ir: &mut String, name: &str, table: &str, seed: usize, callees: &[String]| {
+        writeln!(ir, "func @{name}(i64, i64) -> i64 export noinline {{\nblock0(x: i64, y: i64):").unwrap();
+        writeln!(ir, "  t = symbol_addr @{table}\n  v = load.i64 t+16\n  a0 = iadd x, v").unwrap();
+        for i in 1..=36 {
+            let op = ["iadd", "imul", "bxor", "isub"][(i + seed) % 4];
+            writeln!(ir, "  k{i} = iconst.i64 {}\n  a{i} = {op} a{}, k{i}", (seed * 31 + i * 7) % 1000 + 3, i - 1).unwrap();
+        }
+        writeln!(ir, "  c = icmp ult a36, y\n  brif c, block1, block2\nblock1:").unwrap();
+        let mut last = "a36".to_string();
+        for (j, g) in callees.iter().enumerate() {
+            writeln!(ir, "  r{j} = call @{g}({last}, y)").unwrap();
+            last = format!("r{j}");
+        }
+        writeln!(ir, "  return {last}\nblock2:\n  return a36\n}}").unwrap();
+    };
+    let table = |ir: &mut String, name: &str, func: &str, next: &str, seed: usize| {
+        let value: String = (seed as u64 * 0x9e37_79b9).to_le_bytes().iter().map(|b| format!("\\{b:02x}")).collect();
+        writeln!(ir, "data @{name} local rodata align 8 = \"{}{value}\" reloc 0 @{func} reloc 8 @{next}", "\\00".repeat(16)).unwrap();
+    };
+    if added {
+        table(&mut ir, "added_tab", "w0", "tab0", 999);
+        body(&mut ir, "added", "added_tab", 999, &["w0".into()]);
+    }
+    for k in 0..n {
+        let next = (k + 1) % n;
+        table(&mut ir, &format!("tab{k}"), &format!("w{next}"), &format!("tab{next}"), k);
+        let callees: Vec<String> = [2 * k + 1, 2 * k + 2].into_iter().filter(|&g| g < n).map(|g| format!("w{g}")).collect();
+        body(&mut ir, &format!("w{k}"), &format!("tab{k}"), k, &callees);
+    }
+    let mut m = forge::ir::parse::parse_module(&ir).unwrap();
+    m.decls.whole_program = true;
+    m
+}
+
+/// Adding a function ahead of a whole program's others moves every
+/// function and data ID, which used to change the key of every cached
+/// function. The keys name symbols by position now: the rebuild restores
+/// all but the new function in each phase (`early`, `bodies`, `codegen`),
+/// and its object is the one a build without the cache makes, on each
+/// target.
+#[test]
+fn whole_program_body_cache_survives_an_added_function() {
+    use forge::ir::body_cache::{BodyCacheOptions, with_body_cache_opts};
+    use std::path::PathBuf;
+
+    const N: usize = 600;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("shifted-ids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "wasm32-unknown-unknown"] {
+        let ptr32 = triple.starts_with("wasm32");
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O3, verify: true, ..Default::default() };
+        let cache = dir.join(format!("{triple}.bodies"));
+        let build = |added: bool, cache: Option<PathBuf>| {
+            with_body_cache_opts(cache, BodyCacheOptions::default(), || forge::compile_module(shifted_ids_program(N, added, ptr32), &opts).unwrap())
+        };
+        let (_, cold) = build(false, Some(cache.clone()));
+        for phase in [cold.early, cold.bodies, cold.codegen] {
+            assert_eq!(phase.hits, 0, "{triple}: {cold:?}");
+            assert!(phase.misses >= N, "{triple}: {cold:?}");
+        }
+        let (warm, stats) = build(true, Some(cache.clone()));
+        let (fresh, none) = build(true, None);
+        assert!(!none.any_activity());
+        assert!(warm == fresh, "{triple}: the cached rebuild differs from a clean build");
+        for (phase, s) in [("early", stats.early), ("bodies", stats.bodies), ("codegen", stats.codegen)] {
+            assert!(s.total() > N && s.hits * 100 >= s.total() * 99, "{triple} {phase}: {} hits of {}", s.hits, s.total());
+        }
+        println!("{triple}: early {}/{} bodies {}/{} codegen {}/{}", stats.early.hits, stats.early.total(), stats.bodies.hits, stats.bodies.total(), stats.codegen.hits, stats.codegen.total());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opt_size_x86_64_objects_emit_align_1_and_aarch64_stays_4() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+    let test = "opt_size_x86_64_objects_emit_align_1_and_aarch64_stays_4";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let oz_only = r#"
+func @f_a(i64) -> i64 export {
+  opt_size z
+block0(x: i64):
+  v = iconst.i64 1
+  r = iadd x, v
+  return r
+}
+func @f_b(i64) -> i64 export {
+  opt_size z
+block0(x: i64):
+  v = iconst.i64 2
+  r = iadd x, v
+  return r
+}
+"#;
+    let oz_with_align16 = format!(
+        "{oz_only}\nfunc @f_aligned(i64) -> i64 export align 16 {{\n  opt_size z\nblock0(x: i64):\n  return x\n}}\n"
+    );
+
+    let compile_ir = |triple: &str, ir: &str| {
+        let m = forge::ir::parse::parse_module(ir).unwrap();
+        let opts = forge::CompileOptions {
+            triple: triple.to_string(),
+            opt_level: forge::OptLevel::O2,
+            verify: true,
+            threads: 1,
+            ..Default::default()
+        };
+        forge::compile_module(m, &opts).unwrap()
+    };
+
+    // x86-64 ELF: -Oz functions get sh_addralign = 1, explicit align 16 stays 16.
+    let elf_bytes = compile_ir("x86_64-unknown-linux-gnu", &oz_with_align16);
+    let elf_obj = object::File::parse(&*elf_bytes).unwrap();
+    assert_eq!(elf_obj.section_by_name(".text.f_a").unwrap().align(), 1);
+    assert_eq!(elf_obj.section_by_name(".text.f_b").unwrap().align(), 1);
+    assert_eq!(elf_obj.section_by_name(".text.f_aligned").unwrap().align(), 16);
+
+    // x86-64 Mach-O: -Oz-only __text has align = 1 and packs consecutive functions tightly.
+    let macho_bytes = compile_ir("x86_64-apple-darwin", oz_only);
+    let macho_obj = object::File::parse(&*macho_bytes).unwrap();
+    assert_eq!(macho_obj.section_by_name("__text").unwrap().align(), 1);
+
+    // x86-64 COFF: -Oz COMDAT .text gets IMAGE_SCN_ALIGN_1BYTES (align = 1), explicit align 16 stays 16.
+    let coff_bytes = compile_ir("x86_64-pc-windows-msvc", &oz_with_align16);
+    let coff_obj = object::File::parse(&*coff_bytes).unwrap();
+    let coff_align = |name: &str| {
+        let sym = coff_obj.symbol_by_name(name).unwrap();
+        coff_obj.section_by_index(sym.section_index().unwrap()).unwrap().align()
+    };
+    assert_eq!(coff_align("f_a"), 1);
+    assert_eq!(coff_align("f_b"), 1);
+    assert_eq!(coff_align("f_aligned"), 16);
+
+    // AArch64 ELF and Mach-O: -Oz functions remain 4-byte aligned.
+    let arm_elf_bytes = compile_ir("aarch64-unknown-linux-gnu", oz_only);
+    let arm_elf = object::File::parse(&*arm_elf_bytes).unwrap();
+    assert_eq!(arm_elf.section_by_name(".text.f_a").unwrap().align(), 4);
+
+    let arm_macho_bytes = compile_ir("aarch64-apple-darwin", oz_only);
+    let arm_macho = object::File::parse(&*arm_macho_bytes).unwrap();
+    assert_eq!(arm_macho.section_by_name("__text").unwrap().align(), 4);
 }

@@ -31,5 +31,13 @@ if command -v objdump >/dev/null 2>&1; then
             exit 1
         fi
     done
+    for reg in s d; do
+        for op in frecpe frsqrte frecps frsqrts; do
+            if ! grep -Eq "[[:space:]]$op[[:space:]]+${reg}[0-9]" "$OUT/forge-2.s"; then
+                echo "expected scalar $op (${reg}N) in Forge's neon_pairwise_abd code" >&2
+                exit 1
+            fi
+        done
+    done
     echo "NEON pairwise and abd disassembly check: OK"
 fi

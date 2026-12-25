@@ -117,6 +117,21 @@ const MAX_KEPT: usize = 4;
 const MAX_VEC_PROMOTIONS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    promote_loops(f, cx, None)
+}
+
+pub(crate) fn run_after_vectorize(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut headers = Vec::new();
+    if !promote_loops(f, cx, Some(&mut headers)) {
+        return false;
+    }
+    for h in headers {
+        crate::vectorize::retry_promoted(f, cx, h);
+    }
+    true
+}
+
+fn promote_loops(f: &mut Function, cx: &PassCtx, mut retry: Option<&mut Vec<Block>>) -> bool {
     if !may_have_loops(f) {
         return false;
     }
@@ -125,7 +140,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut unstored: Vec<Block> = Vec::new();
     let mut remaining = MAX_PROMOTIONS;
     while remaining > 0 {
-        match promote_one(f, cx, remaining) {
+        match promote_one(f, cx, remaining, retry.as_deref_mut()) {
             Some((applied, g, u)) => {
                 remaining = remaining.saturating_sub(applied);
                 guarded |= g;
@@ -194,7 +209,12 @@ struct LoopScan {
 
 /// Promotes non-aliasing locations across one or more independent loops in a
 /// single analysis pass, returning `(applied_count, guarded, unstored_blocks)`.
-fn promote_one(f: &mut Function, cx: &PassCtx, max_apply: usize) -> Option<(usize, bool, Vec<Block>)> {
+fn promote_one(
+    f: &mut Function,
+    cx: &PassCtx,
+    max_apply: usize,
+    mut retry: Option<&mut Vec<Block>>,
+) -> Option<(usize, bool, Vec<Block>)> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     if li.loops.is_empty() {
@@ -396,6 +416,19 @@ fn promote_one(f: &mut Function, cx: &PassCtx, max_apply: usize) -> Option<(usiz
                 loop_applied += 1;
             }
             if loop_applied > 0 {
+                // Only sinking stores can turn a memory recurrence into a
+                // load-only reduction. A guarded load or invoke split above
+                // cannot do that. Keep one candidate per promoted self-loop.
+                if !keep_stores
+                    && !unwinds
+                    && l.blocks.len() == 1
+                    && let Some(headers) = retry.as_deref_mut()
+                    && !headers.contains(&l.header)
+                    && let InstData::Jump { dest } = *f.inst(f.terminator(ph).unwrap())
+                    && !crate::rangever::is_vector_tail(f, cfg, dt, li, ph, f.list(dest.args))
+                {
+                    headers.push(l.header);
+                }
                 total_applied += loop_applied;
                 if loop_unstored {
                     unstored_all.extend_from_slice(&l.blocks);
@@ -1471,6 +1504,137 @@ mod tests {
             }
         }
         (text, changed)
+    }
+
+    // The store runs only on the nonempty path. Its exit is shared with
+    // the zero-trip path, so promotion has to split the edge.
+    const BYTE_SUM: &str = r#"
+func @f(i64, i64, i64) export {
+  noalias_args 0 2
+block0(src: i64, n: i64, dst: i64):
+  zero = iconst.i64 0
+  empty = icmp eq n, zero
+  brif empty, block3, block1
+block1:
+  jump block2(zero)
+block2(i: i64):
+  old = load.i32 dst
+  p = iadd src, i
+  x = load.i8 p
+  w = uext.i32 x
+  sum = iadd old, w
+  store sum, dst
+  one = iconst.i64 1
+  next = iadd i, one
+  done = icmp eq next, n
+  brif done, block3, block2(next)
+block3:
+  return
+}
+"#;
+
+    fn run_sum(src: &str, passes: &[&str]) -> String {
+        let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        m.decls.aarch64 = true;
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(passes, f, &cx);
+        let text = forge_ir::print::function_to_string(f, Some(&m.decls));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        text
+    }
+
+    #[test]
+    fn only_a_promoted_reduction_gets_a_second_vectorization_attempt() {
+        for src in [BYTE_SUM.to_string(), BYTE_SUM.replace("uext", "sext")] {
+            for passes in [&["loop_vectorize"][..], &["promote"]] {
+                let t = run_sum(&src, passes);
+                assert!(!t.contains("load.v128"), "{t}");
+            }
+            let t = run_sum(&src, &["loop_vectorize", "promote"]);
+            assert!(t.contains("load.v128"), "{t}");
+            assert_eq!(t.matches("store ").count(), 1, "{t}");
+            assert_eq!(t.matches("load.i8 ").count(), 1, "{t}");
+        }
+        let previous = crate::VECTORIZE_OVERRIDE.with(|o| o.replace(Some(false)));
+        let t = run_sum(BYTE_SUM, &["loop_vectorize", "promote"]);
+        crate::VECTORIZE_OVERRIDE.with(|o| o.set(previous));
+        assert!(!t.contains("load.v128"), "{t}");
+    }
+
+    #[test]
+    fn promotion_leaves_an_unrelated_vectorizable_loop_alone() {
+        // A second reduction became eligible after the first SIMD visit.
+        // Its store was already outside the loop.
+        let src = BYTE_SUM.replace("block3:\n  return", r#"block3:
+  init = iconst.i32 0
+  brif empty, block5(init), block4(zero, init)
+block4(j: i64, acc: i32):
+  q = iadd src, j
+  y = load.i8 q
+  z = uext.i32 y
+  add = iadd acc, z
+  step = iconst.i64 1
+  j2 = iadd j, step
+  stop = icmp eq j2, n
+  brif stop, block5(add), block4(j2, add)
+block5(result: i32):
+  store result, dst+4
+  return"#);
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[0].as_mut().unwrap();
+        let other = f.layout[4];
+        assert!(crate::vectorize::takes(f, &cx, other));
+        let before = Cfg::compute(f);
+        assert!(run_after_vectorize(f, &cx));
+        forge_ir::verify::verify_function(f, Some(cx.decls)).unwrap();
+        // The second reduction still has its original entry edge.
+        assert_eq!(Cfg::compute(f).preds(other), before.preds(other));
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })));
+    }
+
+    #[test]
+    fn a_rejected_retry_keeps_the_scalar_exit() {
+        // The last update can also be used directly in a dedicated exit.
+        // Neither the preceding sum nor the last input is available when
+        // a whole number of vector iterations bypasses the scalar tail.
+        let live = BYTE_SUM.replace("brif done, block3,", "brif done, block4,")
+            .replace("block3:", "block4:\n  store sum, dst+4\n  jump block3\nblock3:");
+        let t = run_sum(&live, &["loop_vectorize", "promote"]);
+        assert!(t.contains("load.v128"), "{t}");
+        for v in ["old", "w"] {
+            let src = live.replace("store sum, dst+4", &format!("store {v}, dst+4"));
+            let scalar = run_sum(&src, &["promote"]);
+            assert_eq!(run_sum(&src, &["loop_vectorize", "promote"]), scalar);
+        }
+    }
+
+    #[test]
+    fn memory_and_control_dependencies_still_block_the_retry() {
+        let alias = BYTE_SUM.replace("noalias_args 0 2", "");
+        let t = run_sum(&alias, &["loop_vectorize", "promote"]);
+        // Forwarding the load is fine, but the store must stay in the loop
+        // since it can change what a later source load sees.
+        let body = &t[t.find("load.i8").unwrap()..];
+        assert!(body[..body.find("brif").unwrap()].contains("store "), "{t}");
+        let early = BYTE_SUM.replace("  one =", "  brif x, block4, block5\nblock5:\n  one =")
+            .replace("block3:", "block4:\n  return\nblock3:");
+        for src in [
+            alias,
+            BYTE_SUM.replace("load.i32 dst", "load.i32 volatile dst"),
+            BYTE_SUM.replace("store sum", "store volatile sum"),
+            BYTE_SUM.replace("load.i32 dst", "atomic_load.i32 relaxed dst"),
+            BYTE_SUM.replace("store sum", "atomic_store relaxed sum"),
+            BYTE_SUM.replace("load.i8 p", "load.i8 volatile p"),
+            early,
+            BYTE_SUM.replace("load.i32 dst", "load.f32 dst").replace("uext.i32 x", "utof.f32 x").replace("iadd old", "fadd old"),
+        ] {
+            let t = run_sum(&src, &["loop_vectorize", "promote"]);
+            assert!(!t.contains("load.v128"), "{src}\n{t}");
+            assert_eq!(t, run_sum(&src, &["promote"]), "{src}");
+        }
     }
 
     /// `@main(n)` gives `@f` a slot holding 5 and returns what it holds after.

@@ -8176,3 +8176,61 @@ block2:
         assert.strictEqual(e.icmp_eq_zero_i64_any(P), 1);
     "#);
 }
+
+#[test]
+fn deep_reducible_brif_chain_does_not_stack_overflow() {
+    use std::fmt::Write as _;
+    const N: usize = 4000;
+    let mut ir = String::from("ptr32\nfunc @deep_brif_chain(i32) -> i32 export {\nblock0(v0: i32):\n");
+    for i in 0..N {
+        let next = i + 1;
+        let trap_b = 2 * i + 1;
+        let next_b = 2 * i + 2;
+        let _ = writeln!(
+            ir,
+            "  c{i} = iconst.i32 1\n  v{next} = iadd v{i}, c{i}\n  z{i} = iconst.i32 0\n  k{i} = icmp eq v{next}, z{i}\n  brif k{i}, block{trap_b}, block{next_b}\nblock{trap_b}:\n  trap 1\nblock{next_b}:"
+        );
+    }
+    let _ = writeln!(ir, "  return v{N}\n}}");
+    let m = forge_ir::parse::parse_module(&ir).unwrap();
+    let f = m.body(m.decls.func_by_name("deep_brif_chain").unwrap()).unwrap();
+    let decls = m.decls.clone();
+    let f = f.clone();
+    let compiled = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || crate::lower::compile_function(&decls, &f).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!compiled.code.is_empty());
+}
+
+#[test]
+fn deep_reducible_merge_chain_does_not_stack_overflow() {
+    use std::fmt::Write as _;
+    const N: usize = 4000;
+    let mut ir = String::from("ptr32\nfunc @deep_merge_chain(i32) -> i32 export {\nblock0(v0: i32):\n");
+    for i in 0..N {
+        let next = i + 1;
+        let imm = i & 1;
+        let then_b = 3 * i + 1;
+        let else_b = 3 * i + 2;
+        let merge_b = 3 * i + 3;
+        let _ = writeln!(
+            ir,
+            "  c{i} = iconst.i32 {imm}\n  k{i} = icmp eq v{i}, c{i}\n  brif k{i}, block{then_b}, block{else_b}\nblock{then_b}:\n  o{i} = iconst.i32 1\n  tv{i} = iadd v{i}, o{i}\n  jump block{merge_b}(tv{i})\nblock{else_b}:\n  w{i} = iconst.i32 2\n  ev{i} = iadd v{i}, w{i}\n  jump block{merge_b}(ev{i})\nblock{merge_b}(v{next}: i32):"
+        );
+    }
+    let _ = writeln!(ir, "  return v{N}\n}}");
+    let m = forge_ir::parse::parse_module(&ir).unwrap();
+    let f = m.body(m.decls.func_by_name("deep_merge_chain").unwrap()).unwrap();
+    let decls = m.decls.clone();
+    let f = f.clone();
+    let compiled = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || crate::lower::compile_function(&decls, &f).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!compiled.code.is_empty());
+}

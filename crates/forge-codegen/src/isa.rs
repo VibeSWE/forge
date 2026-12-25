@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::fmt;
 
-use forge_ir::{DataId, FuncId, Function, ModuleDecls};
+use forge_ir::{DataId, FuncId, Function, ModuleDecls, Symbol};
 
 use crate::triple::Triple;
 
@@ -367,6 +367,17 @@ pub struct Literal {
     pub offset: u32,
 }
 
+impl Literal {
+    /// Bytes `0..64`; the literal is the first `size` of them.
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0; 64];
+        for (chunk, word) in out.as_chunks_mut().0.iter_mut().zip([self.bits, self.hi, self.upper[0], self.upper[1]]) {
+            *chunk = word.to_le_bytes();
+        }
+        out
+    }
+}
+
 /// Append each literal at its natural alignment and record its code offset.
 pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) -> u32 {
     let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
@@ -375,16 +386,7 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
     for size in [64, 32, 16, 8, 4] {
         for c in pool.iter_mut().filter(|c| c.size == size) {
             c.offset = code.len() as u32;
-            if size >= 32 {
-                code.extend_from_slice(&c.bits.to_le_bytes());
-                code.extend_from_slice(&c.hi.to_le_bytes());
-                if size == 64 {
-                    code.extend_from_slice(&c.upper[0].to_le_bytes());
-                    code.extend_from_slice(&c.upper[1].to_le_bytes());
-                }
-            } else {
-                code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
-            }
+            code.extend_from_slice(&c.to_bytes()[..size as usize]);
         }
     }
     align
@@ -438,6 +440,24 @@ pub struct JumpTable {
     pub targets: Vec<u32>,
 }
 
+/// A constant that x86-64 code reads: a literal or a table of values. The
+/// object writer places it in read-only data, outside the function, so that
+/// the function's bytes are instructions only.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Constant {
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+    /// Required alignment in bytes (legacy SSE memory operands fault on a
+    /// misaligned address).
+    pub align: u32,
+    /// Function-relative offsets of the RIP-relative displacements that name
+    /// the constant's first byte. Each one ends its instruction.
+    pub refs: Vec<u32>,
+    /// Like `refs`, of the instructions with an 8-bit immediate after the
+    /// displacement (`vpternlogd zmm, zmm, [rip + c]{1to16}, imm8`).
+    pub imm8_refs: Vec<u32>,
+}
+
 /// The output of compiling one function.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -470,38 +490,40 @@ pub struct CompiledFunction {
     pub debug_slots: Vec<(u32, i64)>,
     #[serde(default)]
     pub jump_tables: Vec<JumpTable>,
+    /// Read-only data the code refers to, placed by the object writer.
+    #[serde(default)]
+    pub constants: Vec<Constant>,
 }
 
-/// The module-level names of compiled code, for `FunctionCache`: it stores
-/// code with every function, data object and debug file renamed to its
-/// local index in the input's symbol table, and renames a hit back to the
-/// current module's ids. Relocations to functions and data, the files of
-/// the line-table rows, and the type descriptors of MSVC C++ catch clauses
-/// name them; nothing else in the code does.
-impl forge_ir::body_cache::SymRemap for CompiledFunction {
-    fn map_syms(
-        &mut self,
-        f: &mut dyn FnMut(forge_ir::body_cache::SymRef) -> Option<forge_ir::body_cache::SymRef>,
-    ) -> Option<()> {
-        use forge_ir::body_cache::{remap_data, remap_func, remap_loc};
+/// The symbols compiled code names: the targets of its relocations and the
+/// types its MSVC C++ EH handlers catch. The function cache saves them by
+/// position in the function's key and maps them back on restore.
+impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
+    fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
         for r in &mut self.relocs {
             r.target = match r.target {
-                RelocTarget::Func(g) => RelocTarget::Func(remap_func(g, f)?),
-                RelocTarget::Data(d) => RelocTarget::Data(remap_data(d, f)?),
+                RelocTarget::Func(id) => match map(Symbol::Func(id)) {
+                    Some(Symbol::Func(g)) => RelocTarget::Func(g),
+                    _ => return false,
+                },
+                RelocTarget::Data(id) => match map(Symbol::Data(id)) {
+                    Some(Symbol::Data(d)) => RelocTarget::Data(d),
+                    _ => return false,
+                },
                 other => other,
             };
         }
-        for (_, loc) in &mut self.lines {
-            *loc = remap_loc(*loc, f)?;
-        }
-        if let UnwindInfo::WindowsX64 { cxx: Some(info), .. } = &mut self.unwind {
-            for h in info.try_blocks.iter_mut().flat_map(|t| &mut t.handlers) {
-                if let Some(d) = h.type_descriptor {
-                    h.type_descriptor = Some(remap_data(d, f)?);
+        if let UnwindInfo::WindowsX64 { cxx: Some(cxx), .. } = &mut self.unwind {
+            for handler in cxx.try_blocks.iter_mut().flat_map(|t| &mut t.handlers) {
+                if let Some(td) = &mut handler.type_descriptor {
+                    match map(Symbol::Data(*td)) {
+                        Some(Symbol::Data(d)) => *td = d,
+                        _ => return false,
+                    }
                 }
             }
         }
-        Some(())
+        true
     }
 }
 
@@ -696,6 +718,11 @@ pub trait TargetIsa: Send + Sync {
     fn cache_features(&self) -> Option<u64> {
         None
     }
+    /// Whether bytes summed into 32-bit lanes take one instruction (AArch64
+    /// `udot`). The optimizer reads it as `ModuleDecls::dot_product`.
+    fn dot_product(&self) -> bool {
+        false
+    }
     fn pointer_bytes(&self) -> u32 {
         8
     }
@@ -809,12 +836,12 @@ mod literal256_tests {
 }
 
 #[cfg(test)]
-mod sym_remap_tests {
+mod symbol_refs_tests {
     use super::*;
-    use forge_ir::body_cache::{SymRef, SymRemap};
+    use forge_ir::body_cache::SymbolRefs;
 
     #[test]
-    fn compiled_function_renames_relocations_lines_and_catch_types() {
+    fn compiled_function_renames_relocations_and_catch_types() {
         let reloc = |target| Reloc { offset: 0, kind: RelocKind::X86CallPc32, target, addend: 0 };
         let handler = |d: Option<u32>| CxxHandler { adjectives: 0, type_descriptor: d.map(DataId), catch_obj: 0, handler: 0, frame: 0 };
         let mut cf = CompiledFunction {
@@ -823,7 +850,6 @@ mod sym_remap_tests {
                 reloc(RelocTarget::Data(DataId(7))),
                 reloc(RelocTarget::LibCall(LibCall::Memcpy)),
             ],
-            lines: vec![(0, forge_ir::pack_loc(3, 10, 2)), (4, 0), (8, forge_ir::pack_loc(3, 0, 0))],
             unwind: UnwindInfo::WindowsX64 {
                 record: Vec::new(),
                 code_len: 0,
@@ -835,31 +861,28 @@ mod sym_remap_tests {
             },
             ..Default::default()
         };
-        // Module ids to local indices (files: local index + 1), and back.
+        // Module ids to local indices and back.
         let local = |r| match r {
-            SymRef::Func(FuncId(5)) => Some(SymRef::Func(FuncId(0))),
-            SymRef::Data(DataId(7)) => Some(SymRef::Data(DataId(0))),
-            SymRef::File(3) => Some(SymRef::File(1)),
+            Symbol::Func(FuncId(5)) => Some(Symbol::Func(FuncId(0))),
+            Symbol::Data(DataId(7)) => Some(Symbol::Data(DataId(0))),
             _ => None,
         };
         let shifted = |r| match r {
-            SymRef::Func(FuncId(0)) => Some(SymRef::Func(FuncId(9))),
-            SymRef::Data(DataId(0)) => Some(SymRef::Data(DataId(2))),
-            SymRef::File(1) => Some(SymRef::File(4)),
+            Symbol::Func(FuncId(0)) => Some(Symbol::Func(FuncId(9))),
+            Symbol::Data(DataId(0)) => Some(Symbol::Data(DataId(2))),
             _ => None,
         };
-        cf.map_syms(&mut |r| local(r)).unwrap();
+        assert!(cf.map_symbols(&mut |r| local(r)));
         assert_eq!(cf.relocs[0].target, RelocTarget::Func(FuncId(0)));
         assert_eq!(cf.relocs[1].target, RelocTarget::Data(DataId(0)));
-        cf.map_syms(&mut |r| shifted(r)).unwrap();
+        assert!(cf.map_symbols(&mut |r| shifted(r)));
         assert_eq!(cf.relocs[0].target, RelocTarget::Func(FuncId(9)));
         assert_eq!(cf.relocs[1].target, RelocTarget::Data(DataId(2)));
         assert_eq!(cf.relocs[2].target, RelocTarget::LibCall(LibCall::Memcpy));
-        assert_eq!(cf.lines, [(0, forge_ir::pack_loc(4, 10, 2)), (4, 0), (8, forge_ir::pack_loc(4, 0, 0))]);
         let UnwindInfo::WindowsX64 { cxx: Some(info), .. } = &cf.unwind else { unreachable!() };
         assert_eq!(info.try_blocks[0].handlers[0].type_descriptor, Some(DataId(2)));
         assert_eq!(info.try_blocks[0].handlers[1].type_descriptor, None);
         // A name outside the table: refused.
-        assert!(cf.clone().map_syms(&mut |r| local(r)).is_none());
+        assert!(!cf.clone().map_symbols(&mut |r| local(r)));
     }
 }

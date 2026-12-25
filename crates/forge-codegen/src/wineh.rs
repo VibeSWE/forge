@@ -91,8 +91,9 @@ pub struct Pad {
     pub kind: PadKind,
     /// The block whose `invoke` unwinds to the pad.
     pub invoker: Block,
-    /// Where the invoking call runs: the parent or a catch funclet (a pad
-    /// that a cleanup's resume unwinds to takes that cleanup's region).
+    /// Where the invoking call runs: the parent or a catch funclet. For a
+    /// resume, only the innermost common region of the cleanups that reach
+    /// it is valid.
     pub region: Color,
     /// Where an exception continues that the pad's code lets through;
     /// `None` when that code cannot unwind.
@@ -711,19 +712,40 @@ pub fn analyze(f: &Function, decls: &ModuleDecls) -> Result<Option<WinEh>, Strin
             };
         }
     }
-    // Regions: the color of the invoking call; through a resume, the
-    // region of the cleanup that resumes.
-    let mut region: Vec<Option<Color>> = c.pads.iter().map(|&(p, _)| color[invoker[&p].index()].filter(|&r| r != Color::Cleanup)).collect();
-    for _ in 0..=n {
+    // A resume shared by several cleanups belongs to their innermost
+    // common enclosing funclet. An inner handler unwinds out to that
+    // region through its catch state (see dest_of_catch below). Choosing
+    // the first cleanup instead makes the tables depend on block order.
+    let mut incoming = vec![SmallVec::<[usize; 1]>::new(); n];
+    for (k, &d) in dest.iter().enumerate() {
+        if let Some(Dest::Pad(p)) = d {
+            incoming[index[&p]].push(k);
+        }
+    }
+    let mut region = vec![None; n];
+    loop {
         let mut more = false;
-        for k in 0..n {
-            if let (Some(Dest::Pad(t)), Some(r)) = (dest[k], region[k]) {
-                let t = index[&t];
-                if region[t].is_none() {
-                    region[t] = Some(r);
-                    more = true;
-                }
+        for (k, &(p, _)) in c.pads.iter().enumerate() {
+            if region[k].is_some() {
+                continue;
             }
+            // Resolve enclosing regions first so each chain is complete
+            // when we intersect it with another.
+            let r = match color[invoker[&p].index()] {
+                Some(Color::Parent) => Some(Color::Parent),
+                Some(r @ Color::Catch(q)) => region[index[&q]].map(|_| r),
+                Some(Color::Cleanup) => {
+                    let Some((&first, rest)) = incoming[k].split_first() else { continue };
+                    let ancestors = |j: usize| std::iter::successors(region[j], |r| match r {
+                        Color::Catch(q) => region[index[q]],
+                        _ => None,
+                    });
+                    ancestors(first).find(|r| rest.iter().all(|&j| ancestors(j).any(|a| a == *r)))
+                }
+                None => None,
+            };
+            region[k] = r;
+            more |= r.is_some();
         }
         if !more {
             break;

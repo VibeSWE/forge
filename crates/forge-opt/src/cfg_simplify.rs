@@ -265,8 +265,9 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let mut changed = false;
     let mut alias_bloom = 0u64;
     let mut round_changed = false;
+    let traps = cx.is_some_and(|cx| cx.decls.unreachable_traps);
     for round in 0..6 {
-        let fb = fold_branches_inner(f, if round == 0 { cx } else { None });
+        let fb = fold_branches_inner(f, if round == 0 { cx } else { None }, traps);
         round_changed = fb | thread_and_merge(f, &mut alias_bloom);
         if !round_changed {
             break;
@@ -422,7 +423,6 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
             return false;
         }
     };
-
     // Switch selectors are at most 64 bits, so every immediate fits.
     let mut x = arg;
     let mut new_insts: SmallVec<[Inst; 6]> = SmallVec::new();
@@ -444,6 +444,335 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     let at = f.block_insts(b).len() - 1;
     f.blocks[b.index()].insts.splice(at..at, new_insts);
     f.insts[t.index()] = InstData::Brif { cond, then_dest: hit, else_dest: default };
+    true
+}
+
+/// Replaces switch `t` (ending `b`) with `brif (arg op imm) cc limit, hit, miss`.
+#[allow(clippy::too_many_arguments)]
+fn range_brif(
+    f: &mut Function,
+    b: Block,
+    t: Inst,
+    arg: Value,
+    adjust: Option<(BinaryOp, u64)>,
+    cc: IntCC,
+    limit: u64,
+    hit: BlockCall,
+    default: BlockCall,
+) {
+    let ty = f.value_type(arg);
+    // Switch selectors are at most 64 bits, so every immediate fits.
+    let at = f.block_insts(b).len() - 1;
+    let x = if let Some((op, imm)) = adjust {
+        let (ki, k) = make_const(f, ty, imm as u128).unwrap();
+        let (i, x) = make1(f, InstData::Binary { op, args: [arg, k] }, ty);
+        f.blocks[b.index()].insts.splice(at..at, [ki, i]);
+        x
+    } else {
+        arg
+    };
+    let (ki, k) = make_const(f, ty, limit as u128).unwrap();
+    let (cmp, cond) = make1(f, InstData::Icmp { cc, args: [x, k] }, Type::I8);
+    let at = f.block_insts(b).len() - 1;
+    f.blocks[b.index()].insts.splice(at..at, [ki, cmp]);
+    f.insts[t.index()] = InstData::Brif { cond, then_dest: hit, else_dest: default };
+}
+
+fn arm_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_ARM_MERGE").is_none())
+}
+
+/// Instructions an arm may have for [`equal_arms`] to compare it.
+const MAX_ARM_INSTS: usize = 8;
+
+/// Edges to `a` and to `b` do the same thing: the two blocks have no
+/// parameters and the same instructions on the same outside operands, and
+/// leave the same way (with the same values). Rust lowers a `match` arm
+/// per variant, so `TypeData::A(d) | TypeData::B(d) | TypeData::C(d) => d`
+/// (each variant's payload as one shared base type) is one block per
+/// variant, each computing the same reference.
+///
+/// Sending an edge to `a` instead of `b` is sound when neither block's
+/// values are used outside it ([`ArmFacts::redirect_ok`]): the outside
+/// operands of `b` are defined above `b`, so they are available where the
+/// edge leaves, and run at the same point both blocks read the same memory.
+/// A value used outside its block would keep the result of an earlier
+/// visit through the edge to `b`, and run `a` again through the one to `a`.
+fn equal_arms(f: &Function, a: BlockCall, b: BlockCall) -> bool {
+    if a.block == b.block {
+        return same_args(f, &a, &b);
+    }
+    if !a.args.is_empty()
+        || !b.args.is_empty()
+        || !f.block_params(a.block).is_empty()
+        || !f.block_params(b.block).is_empty()
+    {
+        return false;
+    }
+    let (ia, ib) = (f.block_insts(a.block), f.block_insts(b.block));
+    if ia.len() != ib.len() || ia.is_empty() || ia.len() > MAX_ARM_INSTS {
+        return false;
+    }
+    // `b`'s results -> `a`'s.
+    let mut map: SmallVec<[(Value, Value); 8]> = SmallVec::new();
+    let same = |map: &SmallVec<[(Value, Value); 8]>, x: Value, y: Value| {
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        x == map.iter().find(|p| p.0 == y).map_or(y, |p| p.1)
+    };
+    let same_list = |map: &SmallVec<[(Value, Value); 8]>, x: &[Value], y: &[Value]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(&u, &w)| same(map, u, w))
+    };
+    let n = ia.len();
+    for (k, (&x, &y)) in ia.iter().zip(ib).enumerate() {
+        let (dx, dy) = (*f.inst(x), *f.inst(y));
+        if k + 1 == n {
+            return match (dx, dy) {
+                (InstData::Jump { dest: p }, InstData::Jump { dest: q }) => {
+                    p.block == q.block
+                        && p.block != a.block
+                        && p.block != b.block
+                        && same_list(&map, f.list(p.args), f.list(q.args))
+                }
+                (InstData::Return { args: p }, InstData::Return { args: q }) => same_list(&map, f.list(p), f.list(q)),
+                (InstData::Trap { code: p }, InstData::Trap { code: q }) => p == q,
+                _ => false,
+            };
+        }
+        if matches!(
+            dx,
+            InstData::Call { .. }
+                | InstData::CallIndirect { .. }
+                | InstData::Invoke { .. }
+                | InstData::Switch { .. }
+                | InstData::Brif { .. }
+                | InstData::Jump { .. }
+                | InstData::Return { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::TlsAddr { .. }
+                | InstData::VariadicStart
+        ) {
+            return false;
+        }
+        let z = Value::new(0);
+        let (mut sx, mut sy) = (dx, dy);
+        crate::inline::remap_fixed(&mut sx, |_| z);
+        crate::inline::remap_fixed(&mut sy, |_| z);
+        if sx != sy || f.num_results(x) != f.num_results(y) || !same_list(&map, &f.inst_args(x), &f.inst_args(y)) {
+            return false;
+        }
+        for (rx, ry) in f.inst_results(x).zip(f.inst_results(y)) {
+            if f.value_type(rx) != f.value_type(ry) {
+                return false;
+            }
+            map.push((ry, rx));
+        }
+    }
+    false
+}
+
+/// What arm merging needs to know about each block, from one walk over
+/// the function: whether it defines a value used in another block, and how
+/// many edges enter it.
+struct ArmFacts {
+    shared: Vec<bool>,
+    preds: Vec<u32>,
+}
+
+impl ArmFacts {
+    fn compute(f: &Function) -> Self {
+        let mut home = vec![u32::MAX; f.insts.len()];
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                home[i.index()] = b.index() as u32;
+            }
+        }
+        let mut shared = vec![false; f.blocks.len()];
+        let mut preds = vec![0u32; f.blocks.len()];
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |v| {
+                    if let ValueDef::Result(d, _) = f.value_def(v) {
+                        let h = home[d.index()];
+                        if h != u32::MAX && h != b.index() as u32 {
+                            shared[h as usize] = true;
+                        }
+                    }
+                });
+            }
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| preds[bc.block.index()] += 1);
+            }
+        }
+        ArmFacts { shared, preds }
+    }
+
+    /// The `k` edges of one terminator to `b` may go to `a` ([`equal_arms`])
+    /// instead: no value of either block is used outside it, both are as
+    /// cold, and with a profile the edges are all of `b`'s, so its count
+    /// moves to `a` whole.
+    fn redirect_ok(&self, f: &Function, a: Block, b: Block, k: u32) -> bool {
+        let n = self.preds.len();
+        a != b
+            && a.index() < n
+            && b.index() < n
+            && !self.shared[a.index()]
+            && !self.shared[b.index()]
+            && f.blocks[a.index()].cold == f.blocks[b.index()].cold
+            && (f.pgo_block_counts.is_empty() || self.preds[b.index()] == k)
+    }
+
+    fn redirect(&mut self, f: &mut Function, a: Block, b: Block, k: u32) {
+        self.preds[a.index()] += k;
+        self.preds[b.index()] -= k;
+        // What `a`'s loads promise about their slices holds on its own path only.
+        if !f.ro_slice_loads.is_empty() {
+            let insts = f.block_insts(a).to_vec();
+            crate::util::drop_ro_slice_loads(f, &insts);
+        }
+        let counts = &mut f.pgo_block_counts;
+        if counts.is_empty() {
+            return;
+        }
+        use crate::pgo::{PGO_COUNT_MAX, PGO_COUNT_UNKNOWN};
+        let get = |c: &Vec<u64>, x: Block| c.get(x.index()).copied().unwrap_or(PGO_COUNT_UNKNOWN);
+        let (ca, cb) = (get(counts, a), get(counts, b));
+        let sum = if ca == PGO_COUNT_UNKNOWN || cb == PGO_COUNT_UNKNOWN { PGO_COUNT_UNKNOWN } else { ca.saturating_add(cb).min(PGO_COUNT_MAX) };
+        if counts.len() <= a.index().max(b.index()) {
+            counts.resize(a.index().max(b.index()) + 1, PGO_COUNT_UNKNOWN);
+        }
+        counts[a.index()] = sum;
+        counts[b.index()] = 0;
+        f.blocks[a.index()].pgo_trust = f.blocks[a.index()].pgo_trust.max(f.blocks[b.index()].pgo_trust);
+    }
+}
+
+/// [`ArmFacts`] of one [`fold_branches_inner`] walk: computed when first
+/// needed. Arm merges keep them up to date, and folds that only drop edges
+/// or uses leave them conservative; a fold that adds an edge or a use makes
+/// them stale. Stale facts are not recomputed in the same walk, to keep it
+/// linear; the next round merges what is left.
+enum Facts {
+    Unknown,
+    Known(ArmFacts),
+    Stale,
+}
+
+impl Facts {
+    fn invalidate(&mut self) {
+        if matches!(self, Facts::Known(_)) {
+            *self = Facts::Stale;
+        }
+    }
+
+    fn get(&mut self, f: &Function) -> Option<&mut ArmFacts> {
+        if matches!(self, Facts::Unknown) {
+            *self = Facts::Known(ArmFacts::compute(f));
+        }
+        match self {
+            Facts::Known(fa) => Some(fa),
+            _ => None,
+        }
+    }
+}
+
+/// Cases of a switch whose arms do the same ([`equal_arms`]) go to one of
+/// them: to the default when it is one of them (such cases are then
+/// dropped), otherwise to the first.
+fn merge_equal_arms(f: &mut Function, table: SwitchRef, facts: &mut Facts) -> bool {
+    let sw = &f.switches[table.index()];
+    if sw.cases.len() > 256 {
+        return false;
+    }
+    let mut reps: SmallVec<[BlockCall; 8]> = smallvec::smallvec![sw.default];
+    let mut cases = sw.cases.clone();
+    // Arms sent to a representative.
+    let mut moved: SmallVec<[(Block, BlockCall); 8]> = SmallVec::new();
+    for ci in 0..cases.len() {
+        let c = cases[ci].1;
+        if let Some(&(_, r)) = moved.iter().find(|m| m.0 == c.block) {
+            cases[ci].1 = r;
+            continue;
+        }
+        if reps.iter().any(|r| same_args(f, r, &c)) {
+            continue;
+        }
+        let k = cases.iter().filter(|x| x.1.block == c.block).count() as u32;
+        if let Some(r) = reps.iter().copied().find(|r| reps.len() <= 32 && equal_arms(f, *r, c))
+            && let Some(fa) = facts.get(f)
+            && fa.redirect_ok(f, r.block, c.block, k)
+        {
+            fa.redirect(f, r.block, c.block, k);
+            moved.push((c.block, r));
+            cases[ci].1 = r;
+        } else {
+            reps.push(c);
+        }
+    }
+    let changed = !moved.is_empty();
+    if changed {
+        f.switches[table.index()].cases = cases;
+    }
+    changed
+}
+
+/// A switch whose default is a point the program never reaches (Rust's
+/// `match` on an enum discriminant) and whose cases go two places, one of
+/// them for a run of consecutive labels, is that range test:
+/// `match tag { 4 | 5 | 6 => a, _ => b }` is `tag - 4 <= 2`. A jump table
+/// costs a load and an indirect jump; arm merging ([`merge_equal_arms`])
+/// leaves many such switches.
+fn two_way_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
+    let sw = &f.switches[table.index()];
+    let d = sw.default;
+    if !(d.args.is_empty()
+        && matches!(*f.block_insts(d.block), [i] if matches!(*f.inst(i), InstData::Trap { code } if code.0 == 1)))
+    {
+        return false;
+    }
+    let first = sw.cases[0].1;
+    let ty_mask = f.value_type(arg).mask();
+    let mut other: Option<BlockCall> = None;
+    let mut ka: SmallVec<[u64; 16]> = SmallVec::new();
+    let mut kb: SmallVec<[u64; 16]> = SmallVec::new();
+    for &(k, bc) in &sw.cases {
+        // The first case of a key wins; out-of-width keys never match.
+        if k > ty_mask || ka.contains(&k) || kb.contains(&k) {
+            continue;
+        }
+        if same_args(f, &bc, &first) {
+            ka.push(k);
+        } else if other.is_none_or(|o| same_args(f, &bc, &o)) {
+            other = Some(bc);
+            kb.push(k);
+        } else {
+            return false;
+        }
+    }
+    let Some(other) = other else {
+        f.insts[t.index()] = InstData::Jump { dest: first };
+        return true;
+    };
+    let run = |keys: &mut SmallVec<[u64; 16]>| {
+        keys.sort_unstable();
+        keys.windows(2).all(|w| w[0] + 1 == w[1]).then(|| (keys[0], *keys.last().unwrap()))
+    };
+    let (lo, hi, hit, miss) = if let Some((lo, hi)) = run(&mut ka) {
+        (lo, hi, first, other)
+    } else if let Some((lo, hi)) = run(&mut kb) {
+        (lo, hi, other, first)
+    } else {
+        return false;
+    };
+    let (adjust, cc, limit) = if lo == 0 {
+        (None, IntCC::Ule, hi)
+    } else if hi == ty_mask {
+        (None, IntCC::Uge, lo)
+    } else {
+        (Some((BinaryOp::Isub, lo)), IntCC::Ule, hi - lo)
+    };
+    range_brif(f, b, t, arg, adjust, cc, limit, hit, miss);
     true
 }
 
@@ -501,10 +830,14 @@ fn covered_default(f: &mut Function, t: Inst, arg: Value, table: SwitchRef) -> b
 
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
-    fold_branches_inner(f, None)
+    fold_branches_inner(f, None, false)
 }
 
-fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
+/// `traps`: a `trap 1` marks a point the program never reaches
+/// ([`ModuleDecls::unreachable_traps`]).
+fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> bool {
+    let arms = arm_merge_enabled();
+    let mut facts = Facts::Unknown;
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -528,8 +861,35 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                 } else if same_args(f, &then_dest, &else_dest) {
                     f.insts[t.index()] = InstData::Jump { dest: then_dest };
                     changed = true;
+                } else if arms
+                    && equal_arms(f, then_dest, else_dest)
+                    && let Some(fa) = facts.get(f)
+                    && fa.redirect_ok(f, then_dest.block, else_dest.block, 1)
+                {
+                    fa.redirect(f, then_dest.block, else_dest.block, 1);
+                    // Both edges are one jump now.
+                    fa.preds[then_dest.block.index()] -= 1;
+                    f.insts[t.index()] = InstData::Jump { dest: then_dest };
+                    changed = true;
                 } else if let Some(dest) = fold_div_ceil(f, b, cond, then_dest, else_dest) {
                     f.insts[t.index()] = InstData::Jump { dest };
+                    facts.invalidate();
+                    changed = true;
+                } else if let Some(cx) = cx
+                    && let Some((nz, zero)) = implied_zero_test(f, cx.decls, b, cond, then_dest, else_dest)
+                    // Last: the first call walks the whole function.
+                    && let Some(fa) = facts.get(f)
+                    && fa.preds.get(nz.block.index()) == Some(&1)
+                {
+                    // The zero edge is one of the comparison's now.
+                    fa.preds[zero.index()] -= 1;
+                    f.insts[t.index()] = InstData::Jump { dest: nz };
+                    if let Some(&c) = f.pgo_block_counts.get(b.index())
+                        && let Some(n) = f.pgo_block_counts.get_mut(nz.block.index())
+                        && c != crate::pgo::PGO_COUNT_UNKNOWN
+                    {
+                        *n = c;
+                    }
                     changed = true;
                 }
             }
@@ -541,6 +901,9 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                     continue;
+                }
+                if arms {
+                    changed |= merge_equal_arms(f, table, &mut facts);
                 }
                 // Drop cases that can never match or that behave like the default.
                 // Never mutate a shared switch table in place; clone via `switch_mut`
@@ -584,10 +947,13 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     let dest = f.switches[table.index()].default;
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
+                } else if arms && traps && two_way_switch(f, b, t, arg, table) {
+                    changed = true;
                 } else {
                     if absorb_u8_switch_default(f, b, t, arg, table) {
                         let InstData::Switch { table: nt, .. } = f.insts[t.index()] else { unreachable!() };
                         table = nt;
+                        facts.invalidate();
                         changed = true;
                     }
                     changed |= small_switch(f, b, t, arg, table);
@@ -597,6 +963,54 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
         }
     }
     changed
+}
+
+/// `brif x, nz, zero` where `nz`, entered only from here, compares `x`
+/// with a value that is never zero and sends the unequal case to `zero`
+/// as well: `x == 0` fails that comparison anyway, so the zero test is
+/// redundant and `nz` can be entered directly. This is how
+/// `opt == Some(p)` comes out for an `Option` of a non-null handle or
+/// reference (the niche is 0): `opt != 0 && opt == p`.
+///
+/// `nz` must hold only the comparison (and constants), so that running it
+/// when `x` is zero does nothing more than pick the same destination. The
+/// comparison then also runs when `x` is zero, so `y` must be nonzero
+/// there too ([`nonzero_anywhere`]): a `nonnull` proves nothing, wherever
+/// it is now, because it may have been emitted below this test.
+/// Returns the edge to take and the zero block; the caller checks that
+/// `nz` has no other predecessor.
+fn implied_zero_test(f: &Function, decls: &ModuleDecls, b: Block, cond: Value, then_dest: BlockCall, else_dest: BlockCall) -> Option<(BlockCall, Block)> {
+    let is_zero = |k: Value| iconst_of(f, f.resolve(k)).is_some_and(|(_, c)| c == 0);
+    let (x, nz, zero) = match f.value_inst_data(f.resolve(cond)) {
+        Some(&InstData::Icmp { cc: IntCC::Eq, args: [a, k] }) if is_zero(k) => (a, else_dest, then_dest),
+        Some(&InstData::Icmp { cc: IntCC::Ne, args: [a, k] }) if is_zero(k) => (a, then_dest, else_dest),
+        _ => (cond, then_dest, else_dest),
+    };
+    let x = f.resolve(x);
+    if nz.block == zero.block
+        || nz.block == b
+        || !f.list(nz.args).is_empty()
+        || !f.value_type(x).is_int()
+        || (f.blocks[nz.block.index()].cold && !f.blocks[b.index()].cold)
+    {
+        return None;
+    }
+    let insts = f.block_insts(nz.block);
+    let (&t, body) = insts.split_last()?;
+    let InstData::Brif { cond: c2, then_dest: t2, else_dest: e2 } = f.insts[t.index()] else { return None };
+    let c2 = f.resolve(c2);
+    let &InstData::Icmp { cc, args: [p, q] } = f.value_inst_data(c2)? else { return None };
+    let unequal = match cc {
+        IntCC::Eq => e2,
+        IntCC::Ne => t2,
+        _ => return None,
+    };
+    let (p, q) = (f.resolve(p), f.resolve(q));
+    let y = if p == x { q } else if q == x { p } else { return None };
+    let ok = body.iter().all(|&i| f.inst_results(i).next().is_some_and(|r| f.resolve(r) == c2) || matches!(f.insts[i.index()], InstData::Iconst { .. }))
+        && same_args(f, &unequal, &zero)
+        && nonzero_anywhere(f, decls, y);
+    ok.then_some((nz, zero.block))
 }
 
 /// When a dense `i8` switch (`cases.len() >= 8`, non-size opt) sends its
@@ -919,6 +1333,29 @@ fn reachable_predecessor_counts(f: &mut Function, entry: Block, npreds: &mut Vec
     (has_forwarder, has_jump, has_single_exit)
 }
 
+/// A jumping predecessor whose terminator is replaced by an exit no longer
+/// executes that shared exit. Keep the remaining block's profile consistent.
+/// A preceding forwarding rewrite makes a positive source count unknown
+/// if it bypasses any of its incoming edges.
+fn subtract_duplicated_exit_count(f: &mut Function, source: Block, dest: Block) {
+    use crate::pgo::PGO_COUNT_UNKNOWN;
+    let counts = &mut f.pgo_block_counts;
+    if counts.is_empty() {
+        return;
+    }
+    let from = counts.get(source.index()).copied().unwrap_or(PGO_COUNT_UNKNOWN);
+    let to = counts.get(dest.index()).copied().unwrap_or(PGO_COUNT_UNKNOWN);
+    if dest.index() >= counts.len() {
+        counts.resize(dest.index() + 1, PGO_COUNT_UNKNOWN);
+    }
+    counts[dest.index()] = if from == PGO_COUNT_UNKNOWN || to == PGO_COUNT_UNKNOWN {
+        PGO_COUNT_UNKNOWN
+    } else {
+        to.checked_sub(from).unwrap_or(PGO_COUNT_UNKNOWN)
+    };
+    f.blocks[dest.index()].pgo_trust = f.blocks[dest.index()].pgo_trust.max(f.blocks[source.index()].pgo_trust);
+}
+
 fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
     let before = f.layout.len();
     if before <= 1 {
@@ -962,6 +1399,16 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                         args_buf.extend(f.list(bc.args).iter().copied());
                         subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
                         let l = f.make_list(&buf);
+                        // The forwarded block no longer receives this edge.
+                        // Its old positive count cannot be used for subsequent
+                        // exit duplication, including in a later cleanup round.
+                        // A known zero stays zero: removing an incoming edge
+                        // cannot make a never-executed block hot.
+                        if let Some(count) = f.pgo_block_counts.get_mut(bc.block.index())
+                            && *count != 0
+                        {
+                            *count = crate::pgo::PGO_COUNT_UNKNOWN;
+                        }
                         sc.npreds[bc.block.index()] -= 1;
                         sc.npreds[fwd.block.index()] += 1;
                         *edge_mut(f, t, e) = BlockCall { block: fwd.block, args: l };
@@ -996,11 +1443,17 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                             subst_params(f, d, &args_buf, f.list(args), &mut buf);
                             let l = f.make_list(&buf);
                             f.insts[t.index()] = InstData::Return { args: l };
+                            if p == entry || sc.npreds[p.index()] > 0 {
+                                subtract_duplicated_exit_count(f, p, d);
+                            }
                             sc.npreds[d.index()] -= 1;
                             changed = true;
                         }
                         InstData::Trap { code } => {
                             f.insts[t.index()] = InstData::Trap { code };
+                            if p == entry || sc.npreds[p.index()] > 0 {
+                                subtract_duplicated_exit_count(f, p, d);
+                            }
                             sc.npreds[d.index()] -= 1;
                             changed = true;
                         }
@@ -1100,6 +1553,20 @@ fn remove_trivial_params_bloom(f: &mut Function, alias_bloom: &mut u64) -> bool 
                         break;
                     }
                     same = Some(a);
+                }
+                // Cloning a loop can send distinct copies of one TLS address
+                // to its exit. Inline asm needs the literal symbol for @tpoff.
+                if !trivial && let Some(&addr @ InstData::TlsAddr { .. }) = same.and_then(|v| f.value_inst_data(v))
+                    && inc.iter().all(|&(t, e)| {
+                        let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi]);
+                        a == p || f.value_inst_data(a) == Some(&addr)
+                    })
+                {
+                    let (i, v) = make1(f, addr, f.value_type(p));
+                    let at = usize::from(matches!(f.block_insts(b).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)));
+                    f.blocks[b.index()].insts.insert(at, i);
+                    same = Some(v);
+                    trivial = true;
                 }
                 if trivial && let Some(s) = same {
                     f.replace_uses(p, s);
@@ -2101,6 +2568,326 @@ block2(result: i8):
         }
     }
 
+    /// Runs [`fold_branches_inner`] (after `licm` when asked) on `@f(x, h)`
+    /// and checks it refines the original; returns whether the block at
+    /// layout position `b` now jumps. `h == 0` is undefined when `h` is
+    /// declared nonzero (`deref_args 1 0`), and without `licm` when a
+    /// `nonnull` of it runs on every path.
+    fn fold_zero_test(src: &str, licm: bool, b: usize) -> bool {
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        if licm {
+            assert!(crate::licm::licm(f, &cx), "{f}");
+        }
+        fold_branches_inner(f, Some(&cx), false);
+        let jumps = matches!(f.insts[f.terminator(f.layout[b]).unwrap().index()], InstData::Jump { .. });
+        verify_module(&m).unwrap();
+        let ub_h0 = src.contains("deref_args 1 0") || (!licm && src.contains("nonnull.i32 h"));
+        for (x, h) in [(0u128, 0u128), (0, 3), (5, 0), (5, 5), (9, 3)] {
+            if ub_h0 && h == 0 {
+                continue;
+            }
+            let args = [Val::new(Type::I32, x), Val::new(Type::I32, h)];
+            check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
+        }
+        jumps
+    }
+
+    #[test]
+    fn a_zero_test_before_an_equality_with_a_nonzero_value_goes() {
+        // `opt == Some(p)` with a 0 niche: `opt != 0 && opt == p`.
+        let src = |facts: &str, pre: &str, at_test: &str, test: &str, cmp: &str| format!(r#"
+func @f(i32, i32) -> i32 export {{
+{facts}
+block0(x: i32, h: i32):
+  z = iconst.i32 0
+  {pre}
+  jump block1
+block1:
+  {at_test}
+  {test}
+block2:
+  {cmp}
+block3:
+  k = iconst.i32 7
+  return k
+block4:
+  return x
+}}
+"#);
+        let ne = "brif x, block2, block3";
+        let eqz = "t = icmp eq x, z\n  brif t, block3, block2";
+        let eq = "c = icmp eq x, y\n  brif c, block4, block3";
+        for (pre, at_test, test, cmp, folded) in [
+            ("y = nonnull.i32 h", "", ne, eq, true),
+            ("y = iconst.i32 5", "", ne, eq, true),
+            ("y = iconst.i32 5", "", eqz, eq, true),
+            ("y = iconst.i32 5", "", ne, "c = icmp ne y, x\n  brif c, block3, block4", true),
+            ("n = nonnull.i32 h\n  y = bor n, h", "", ne, eq, true),
+            ("y = iadd h, h", "", ne, eq, false),
+            ("y = nonnull.i32 x", "", ne, eq, false),
+            // A `NonZero` argument compared in the entry block.
+            ("", "y = nonnull.i32 h", ne, eq, true),
+            ("", "n = nonnull.i32 h\n  y = bor n, h", eqz, eq, true),
+            // The comparison's unequal edge differs from the zero edge.
+            ("y = iconst.i32 5", "", ne, "c = icmp eq x, y\n  brif c, block4, block4", false),
+            ("y = iconst.i32 5", "", ne, "c = icmp eq x, y\n  brif c, block3, block4", false),
+        ] {
+            // `h` nonzero for the whole call is a proof; a `nonnull` of it is
+            // not, wherever it stands (see `nonzero_anywhere`).
+            for (facts, sure) in [("  deref_args 1 0", true), ("", false)] {
+                let folded = folded && (sure || !(pre.contains("nonnull") || at_test.contains("nonnull")));
+                assert_eq!(fold_zero_test(&src(facts, pre, at_test, test, cmp), false, 1), folded, "{facts} | {pre} | {at_test} | {test} | {cmp}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_test_stays_when_the_comparison_block_does_more_or_is_colder() {
+        let src = |zero_args: &str, extra: &str, cold: &str| format!(r#"
+func @f(i32, i32) -> i32 export {{
+  ss0 = slot 4 align 4
+block0(x: i32, h: i32):
+  y = iconst.i32 5
+  s = stack_addr ss0
+  store h, s
+  jump block1
+block1:
+  brif x, block2, block3({zero_args})
+block2:{cold}
+  {extra}
+  c = icmp eq x, y
+  brif c, block4, block3(h)
+block3(r: i32):
+  v = load.i32 s
+  w = iadd r, v
+  return w
+block4:
+  return x
+}}
+"#);
+        for (zero_args, extra, cold, folded) in [
+            ("h", "", "", true),
+            ("x", "", "", false),
+            ("h", "store y, s", "", false),
+            ("h", "", " cold", false),
+        ] {
+            assert_eq!(fold_zero_test(&src(zero_args, extra, cold), false, 1), folded, "{zero_args} | {extra} | {cold}");
+        }
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_nonnull_licm_hoisted_out_of_its_guard() {
+        // `y` is only sure when `x != 0`; `licm` moves it (and the
+        // comparison) to the preheader, where the fold must not trust it.
+        let src = |facts: &str, header: &str, at_test: &str, guarded: &str| format!(r#"
+func @f(i32, i32) -> i32 export {{
+{facts}
+block0(x: i32, h: i32):
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  {header}
+  jump block6
+block6:
+  {at_test}
+  brif x, block2, block3
+block2:
+  {guarded}
+  c = icmp eq x, y
+  brif c, block4, block3
+block3:
+  one = iconst.i32 1
+  i2 = iadd i, one
+  n = iconst.i32 3
+  c2 = icmp ult i2, n
+  brif c2, block1(i2), block5
+block4:
+  return x
+block5:
+  k = iconst.i32 7
+  return k
+}}
+"#);
+        let y = "y = nonnull.i32 h";
+        for (header, at_test, guarded, licm) in [("", "", y, true), (y, "", "", false), ("", y, "", false)] {
+            assert!(!fold_zero_test(&src("", header, at_test, guarded), licm, 2));
+            // Sure on every trip, and wherever `licm` puts the marker.
+            assert!(fold_zero_test(&src("  deref_args 1 0", header, at_test, guarded), licm, 2));
+        }
+    }
+
+    #[test]
+    fn a_dropped_zero_test_gives_the_comparison_block_its_count() {
+        let mut m = parse_module(r#"
+func @f(i32) -> i32 export {
+block0(x: i32):
+  y = iconst.i32 5
+  brif x, block1, block2
+block1:
+  c = icmp eq x, y
+  brif c, block3, block2
+block2:
+  k = iconst.i32 7
+  return k
+block3:
+  return x
+}
+"#).unwrap();
+        let orig = m.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.pgo_block_counts = vec![100, 30, 75, 25];
+        assert!(fold_branches_inner(f, Some(&cx), false));
+        assert_eq!(f.pgo_block_counts, vec![100, 100, 75, 25], "{f}");
+    }
+
+    /// A `nonnull` proves nothing where it stands: it is pure, and passes
+    /// move it above the check that guards it. Runs `passes`, then the O3
+    /// pipeline, on a call of `@f` that is defined because that check fails
+    /// (`None`: it ends in `trap 7`).
+    fn defined_with_a_zero_handle(src: &str, passes: &[&str], args: &[u128], want: Option<u128>) {
+        let orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        let args: Vec<Val> = args.iter().map(|&a| Val::new(Type::I32, a)).collect();
+        let before = run_outcome(&orig, id, &args, 1000);
+        assert_eq!(before.result, want.map(|k| vec![Val::new(Type::I32, k)]).ok_or(forge_interp::Trap::User(7)));
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+        for p in passes {
+            crate::run_pass(p, m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+        }
+        check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap_or_else(|e| panic!("{passes:?}: {e}\n{m}"));
+        let mut m = orig.clone();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap_or_else(|e| panic!("O3: {e}\n{m}"));
+    }
+
+    /// `y` is only built on trips where `x != 0`.
+    const GUARDED_LOOP: &str = r#"
+func @f(i32, i32, i32, i32) -> i32 export {
+block0(x: i32, h: i32, w: i32, t: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, n: i32):
+  k = TRIPS
+  c = icmp ult i, k
+  brif c, block2, block7
+block2:
+  brif x, block3, block5
+block3:
+  y = nonnull.i32 h
+  e = icmp eq x, y
+  brif e, block4, block5
+block4:
+  one = iconst.i32 1
+  a = iadd n, one
+  jump block6(a)
+block5:
+  ten = iconst.i32 10
+  b = iadd n, ten
+  jump block6(b)
+block6(m: i32):
+  s = iconst.i32 1
+  i2 = iadd i, s
+  jump block1(i2, m)
+block7:
+  EXIT
+}
+"#;
+
+    #[test]
+    fn a_zero_test_stays_for_a_hoisted_nonnull_once_its_loop_is_unrolled() {
+        // One trip: the preheader even merges into the block of the test.
+        for trips in [1u128, 3] {
+            let src = GUARDED_LOOP.replace("TRIPS", &format!("iconst.i32 {trips}")).replace("EXIT", "return n");
+            defined_with_a_zero_handle(&src, &["licm", "unroll"], &[0, 0, 0, 0], Some(10 * trips));
+        }
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_hoisted_nonnull_reused_after_the_loop() {
+        let exit = "brif w, block8, block10\nblock8:\n  y2 = nonnull.i32 h\n  e2 = icmp eq w, y2\n  brif e2, block9, block10\nblock9:\n  k9 = iconst.i32 1000\n  return k9\nblock10:\n  return n";
+        let src = GUARDED_LOOP.replace("TRIPS", "bor t, zero").replace("EXIT", exit);
+        defined_with_a_zero_handle(&src, &["licm", "cse", "cfg_simplify"], &[0, 0, 0, 2], Some(20));
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_nonnull_hoisted_over_a_call_that_may_not_return() {
+        let src = r#"
+func @chk(i32) local noinline {
+block0(v: i32):
+  brif v, block1, block2
+block1:
+  return
+block2:
+  trap 7
+}
+func @f(i32, i32) -> i32 export {
+block0(x: i32, h: i32):
+  brif x, block1, block3
+block1:
+  y = nonnull.i32 h
+  e = icmp eq x, y
+  brif e, block2, block3
+block2:
+  k = iconst.i32 1000
+  return k
+block3:
+  call @chk(h)
+  y2 = nonnull.i32 h
+  k3 = iconst.i32 3
+  r = imul y2, k3
+  return r
+}
+"#;
+        defined_with_a_zero_handle(src, &["hoist", "cfg_simplify"], &[0, 5], Some(15));
+        defined_with_a_zero_handle(src, &["hoist", "cfg_simplify"], &[0, 0], None);
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_nonnull_moved_by_a_range_check_merge() {
+        let src = r#"
+decl @tick(i32) import
+func @f(i32, i32, i32) -> i32 export {
+block0(x: i32, h: i32, w: i32):
+  z = iconst.i32 0
+  a = icmp sge w, z
+  brif a, block1, block3
+block1:
+  y = nonnull.i32 h
+  m = iconst.i32 255
+  b = band y, m
+  c = icmp slt w, b
+  brif c, block2, block3
+block2:
+  k = iconst.i32 500
+  return k
+block3:
+  call @tick(x)
+  brif x, block4, block6
+block4:
+  y2 = nonnull.i32 h
+  e = icmp eq x, y2
+  brif e, block5, block6
+block5:
+  k5 = iconst.i32 1000
+  return k5
+block6:
+  k6 = iconst.i32 6
+  return k6
+}
+"#;
+        defined_with_a_zero_handle(src, &["jump_thread", "cse", "cfg_simplify"], &[0, 0, 0xffff_ffff], Some(6));
+    }
+
     #[test]
     fn shared_return_keeps_frame_teardown_and_exposes_a_tail_call() {
         let make_module = |frame, cases| {
@@ -2229,6 +3016,319 @@ block1(result: i64):
             let args = [Val::new(ty, n as u128), Val::i64(37), Val::i64(-5)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
+    }
+
+    /// One arm per variant that all compute the same reference
+    /// (`A(d) | B(d) | C(d) => Some(d)`), the rest `None`.
+    const UPCAST_MATCH: &str = r#"
+func @f(i8, i64) -> i64 export {
+block0(tag: i8, idx: i64):
+  switch tag, DEFAULT [0: block4, 1: block4, 2: block1, 3: block2, 4: block3, 5: block4, 6: block4]
+block1:
+  k1 = iconst.i64 70373039144984
+  a1 = iadd idx, k1
+  jump block5(a1)
+block2:
+  k2 = iconst.i64 70373039144984
+  a2 = iadd idx, k2
+  jump block5(a2)
+block3:
+  k3 = iconst.i64 70373039144984
+  a3 = iadd idx, k3
+  jump block5(a3)
+block4:
+  z = iconst.i64 0
+  jump block5(z)
+block5(r: i64):
+  return r
+block9: cold
+  trap 1
+}
+"#;
+
+    fn check_upcast(default: &str, traps: bool, expected: &str, inputs: impl IntoIterator<Item = u64>) {
+        let orig = parse_module(&UPCAST_MATCH.replace("DEFAULT", default)).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let mut rounds = 0;
+        while fold_branches_inner(f, None, traps) {
+            rounds += 1;
+            assert!(rounds < 4);
+        }
+        let text = forge_ir::print::function_to_string(f, None);
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("switch "), "{text}");
+        verify_module(&m).unwrap();
+        for n in inputs {
+            let args = [Val::new(Type::I8, n as u128), Val::i64(37)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn equal_arms_of_a_switch_become_one_range_test() {
+        // The default is a real arm: the equal arms 2..=4 are one range.
+        check_upcast("block4", false, "icmp ule", 0..=255);
+        // The default never runs (Rust's `unreachable`): two places left.
+        check_upcast("block9", true, "icmp ule", 0..=6);
+    }
+
+    /// `first` is loaded again on a restart only; `block1` and `block2`
+    /// look the same, but `block1`'s load is used past it, so the edge to
+    /// `block2` must not run it (nor the edge to `block1` skip it).
+    const RESTART_LOOP: &str = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(restart: i64, stop: i64):
+  p = stack_addr ss0
+  one = iconst.i64 1
+  store one, p
+  jump block1
+block1:
+  first = load.i64 p
+  jump block3
+block2:
+  again = load.i64 p
+  jump block3
+block3:
+  old = load.i64 p
+  three = iconst.i64 3
+  t = imul old, three
+  store t, p
+  done = icmp uge old, stop
+  brif done, block5, block4
+block4:
+  r = icmp eq old, restart
+  brif r, THEN, ELSE
+block5:
+  return first
+}
+"#;
+
+    #[test]
+    fn equal_arms_whose_values_are_used_outside_stay_apart() {
+        for (then, other) in [("block1", "block2"), ("block2", "block1")] {
+            let orig = parse_module(&RESTART_LOOP.replace("THEN", then).replace("ELSE", other)).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            while fold_branches_inner(f, None, false) {}
+            let restart_test = f.terminator(f.layout[4]).unwrap();
+            assert!(matches!(f.inst(restart_test), InstData::Brif { .. }), "{}", forge_ir::print::function_to_string(f, None));
+            for (restart, stop) in [(3, 27), (1, 9), (9, 81), (0, 5)] {
+                let args = [Val::i64(restart), Val::i64(stop)];
+                check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
+            }
+        }
+    }
+
+    /// Folds [`UPCAST_MATCH`] (default `block4`), edited by `edit` and with
+    /// the blocks at `cold` in the layout cold, with counts `block0..=block5`
+    /// `[100, 30, 20, 10, 40, 100]`; returns those of `block0..=block4`.
+    fn upcast_with_counts(edit: impl Fn(&str) -> String, cold: &[usize]) -> (String, Vec<u64>) {
+        let mut m = parse_module(&edit(&UPCAST_MATCH.replace("DEFAULT", "block4"))).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(100);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&b, c) in f.layout.iter().zip([100, 30, 20, 10, 40, 100]) {
+            f.pgo_block_counts[b.index()] = c;
+        }
+        for &c in cold {
+            f.blocks[f.layout[c].index()].cold = true;
+        }
+        while fold_branches_inner(f, None, false) {}
+        verify_module(&m).unwrap();
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        let counts = f.layout[..5].iter().map(|b| f.pgo_block_counts[b.index()]).collect();
+        (forge_ir::print::function_to_string(f, None), counts)
+    }
+
+    #[test]
+    fn merged_arms_keep_block_counts_and_cold_marks() {
+        // Arms 3 and 4 run `block1`: it takes their counts.
+        let (text, counts) = upcast_with_counts(|s| s.to_string(), &[]);
+        assert_eq!(counts, [100, 60, 0, 0, 40], "{text}");
+        // A cold arm is not merged with a hot one.
+        let (text, counts) = upcast_with_counts(|s| s.to_string(), &[2]);
+        assert!(text.contains("block2"), "{text}");
+        assert_eq!(counts, [100, 40, 20, 0, 40], "{text}");
+        // `block2` has another predecessor: its count would not all move.
+        let (text, counts) = upcast_with_counts(|s| s.replace("block9: cold", "block6:\n  jump block2\nblock9: cold"), &[]);
+        assert!(text.contains("block2"), "{text}");
+        assert_eq!(counts, [100, 40, 20, 0, 40], "{text}");
+        // A sum with a guess is a guess.
+        let mut m = parse_module(&UPCAST_MATCH.replace("DEFAULT", "block4")).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        (f.pgo_entry_count, f.pgo_block_counts) = (Some(100), vec![100; f.blocks.len()]);
+        let (to, from) = (f.layout[1].index(), f.layout[2].index());
+        f.blocks[from].pgo_trust = PgoTrust::Guess;
+        while fold_branches_inner(f, None, false) {}
+        assert_eq!((f.pgo_block_counts[from], f.blocks[to].pgo_trust), (0, PgoTrust::Guess));
+    }
+
+    #[test]
+    fn duplicated_shared_exits_preserve_remaining_profile_counts() {
+        let src = r#"
+func @f(i32, i32, i64) export {
+block0(c1: i32, c2: i32, p: i64):
+  brif c1, block1, block3
+block1:
+  brif c2, block2, block4
+block2:
+  v1 = iconst.i32 7
+  store volatile v1, p
+  jump block3
+block4:
+  v2 = iconst.i32 8
+  store volatile v2, p
+  jump block3
+block3:
+  EXIT
+}
+"#;
+        for exit in ["return", "trap 1"] {
+            for (initial, expected) in [
+                ([100, 95, 90, 5, 100], Some(5)),
+                ([100, 95, 90, 5, 95], Some(0)),
+                ([100, 95, 90, 5, 89], Some(crate::pgo::PGO_COUNT_UNKNOWN)),
+                ([100, 95, crate::pgo::PGO_COUNT_UNKNOWN, 5, 100], Some(crate::pgo::PGO_COUNT_UNKNOWN)),
+                ([100, 95, 90, 5, crate::pgo::PGO_COUNT_UNKNOWN], Some(crate::pgo::PGO_COUNT_UNKNOWN)),
+                ([0; 5], None),
+            ] {
+                let mut m = parse_module(&src.replace("EXIT", exit)).unwrap();
+                let f = m.bodies.iter_mut().flatten().next().unwrap();
+                let blocks = f.layout.clone();
+                if expected.is_some() {
+                    f.pgo_entry_count = Some(initial[0]);
+                    f.pgo_block_counts = vec![0; f.blocks.len()];
+                    for (&b, c) in blocks.iter().zip(initial) {
+                        f.pgo_block_counts[b.index()] = c;
+                    }
+                    f.blocks[blocks[2].index()].pgo_trust = PgoTrust::Guess;
+                }
+                let mut alias_bloom = 0;
+                assert!(thread_and_merge(f, &mut alias_bloom));
+                assert!(matches!(f.inst(f.terminator(blocks[2]).unwrap()), InstData::Return { .. } | InstData::Trap { .. }));
+                assert!(matches!(f.inst(f.terminator(blocks[3]).unwrap()), InstData::Return { .. } | InstData::Trap { .. }));
+                assert_eq!(f.pgo_block_counts.get(blocks[4].index()).copied(), expected);
+                // What a guess leaves is a guess.
+                assert_eq!(f.blocks[blocks[4].index()].pgo_trust == PgoTrust::Guess, expected.is_some());
+                verify_module(&m).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn bypassed_dead_forwarder_does_not_subtract_profile_flow_twice() {
+        let mut m = parse_module(r#"
+func @f(i32, i32, i64) export {
+block0(c1: i32, c2: i32, p: i64):
+  brif c1, block1, block2
+block1:
+  jump block3
+block2:
+  brif c2, block3, block4
+block4:
+  v1 = iconst.i32 7
+  store volatile v1, p
+  jump block3
+block3:
+  return
+}
+"#).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let blocks = f.layout.clone();
+        f.pgo_entry_count = Some(100);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&b, c) in blocks.iter().zip([100, 60, 40, 5, 100]) {
+            f.pgo_block_counts[b.index()] = c;
+        }
+        let mut alias_bloom = 0;
+        assert!(thread_and_merge(f, &mut alias_bloom));
+        assert_eq!(f.pgo_block_counts[blocks[4].index()], 95);
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn bypassed_forwarder_preserves_known_zero_count() {
+        let mut src = String::from(r#"
+func @f(i32, i32) export {
+block0(c1: i32, c2: i32):
+  brif c1, block1, block12
+"#);
+        // More forwarding blocks than the per-edge hop budget. The
+        // entry edge therefore still reaches block10, while the other
+        // incoming edge from block12 is forwarded past it.
+        for i in 1..=10 {
+            src.push_str(&format!("block{i}:\n  jump block{}\n", i + 1));
+        }
+        src.push_str(r#"
+block12:
+  brif c2, block10, block11
+block11:
+  return
+}
+"#);
+        for (forwarder_count, expected) in [
+            (0, 0),
+            (60, crate::pgo::PGO_COUNT_UNKNOWN),
+            (crate::pgo::PGO_COUNT_UNKNOWN, crate::pgo::PGO_COUNT_UNKNOWN),
+        ] {
+            let mut m = parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let blocks = f.layout.clone();
+            f.pgo_entry_count = Some(100);
+            f.pgo_block_counts = vec![forwarder_count; f.blocks.len()];
+            f.pgo_block_counts[blocks[0].index()] = 100;
+            f.pgo_block_counts[blocks[11].index()] = if forwarder_count == 60 { 40 } else { 100 };
+            f.pgo_block_counts[blocks[12].index()] = 100;
+            let remaining = blocks[10];
+            let mut alias_bloom = 0;
+            assert!(thread_and_merge(f, &mut alias_bloom));
+            assert!(f.layout.contains(&remaining));
+            let cfg = forge_ir::analysis::Cfg::compute(f);
+            assert!(cfg.preds(remaining).contains(&blocks[0]));
+            assert_eq!(f.pgo_block_counts[remaining.index()], expected);
+            if forwarder_count == 0 {
+                assert_eq!(f.pgo_block_counts[blocks[12].index()], 100);
+                crate::pgo::repair_block_counts(f);
+                assert_eq!(f.pgo_block_counts[remaining.index()], 0);
+                assert_eq!(f.pgo_block_counts[blocks[12].index()], 100);
+            }
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicated_hot_return_is_laid_out_as_fallthrough() {
+        let mut m = parse_module(r#"
+func @f(i32, i64) export {
+block0(c: i32, p: i64):
+  brif c, block2, block1
+block1:
+  v1 = iconst.i32 7
+  store volatile v1, p
+  jump block2
+block2:
+  return
+}
+"#).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let blocks = f.layout.clone();
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&b, c) in blocks.iter().zip([1000, 999, 1000]) {
+            f.pgo_block_counts[b.index()] = c;
+        }
+        let mut alias_bloom = 0;
+        assert!(thread_and_merge(f, &mut alias_bloom));
+        assert_eq!(f.pgo_block_counts[blocks[2].index()], 1);
+        crate::layout::layout(f, Some(&m.decls));
+        assert_eq!(f.emit_order, blocks);
+        verify_module(&m).unwrap();
     }
 
     #[test]

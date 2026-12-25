@@ -2,6 +2,9 @@
 
 #[cfg(unix)]
 mod common;
+#[cfg(unix)]
+#[path = "common/installation.rs"]
+mod installation;
 
 use std::collections::HashMap;
 use std::fs;
@@ -414,7 +417,12 @@ fn forge_cmd(home: &Path, cwd: &Path) -> Command {
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR");
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        // `cargo test` sets the loader's path to its own toolchain's libraries.
+        // They would replace those of the rustc a test names, which then
+        // rightly shares nothing with an identical one.
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH");
     cmd
 }
 
@@ -1128,6 +1136,248 @@ mod e2e_builds {
         let c = build("c", &explained);
         assert_eq!(count_lines(&compile_log), 1, "not taken from S3");
         assert_eq!(records(&c), 1);
+    }
+
+    /// Two machines have one release under two names (issue #1771): what one
+    /// uploads serves the other if the files of the installations are the
+    /// same. What an earlier Forge uploaded, under the path of rustc, still
+    /// serves that path.
+    #[test]
+    fn identical_installations_share_the_remote_cache() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new("installations");
+        let Some(roots) = installation::install(tmp.path(), &["stable-test", "1.0.0-test", "modified-test"], true) else {
+            eprintln!("skipped: not a toolchain of rustup's");
+            return;
+        };
+        let [stable, numeric, modified] = &roots[..] else { unreachable!() };
+        fs::write(installation::libstd(modified).with_file_name("libextra-0.rlib"), "").unwrap();
+        let builds = std::cell::Cell::new(0);
+        // A build on a new machine: did it take the crate from S3, and which
+        // units did it ask for, in order?
+        let build = |root: &Path, env: &[(&str, &str)]| {
+            builds.set(builds.get() + 1);
+            let dir = tmp.path().join(format!("machine-{}", builds.get()));
+            let home = dir.join("home");
+            write_trusted_config(
+                &home,
+                &format!("[store.s3]\nbucket = \"{TEST_BUCKET}\"\nregion = \"us-east-1\"\nendpoint = \"{}\"\nprefix = \"{TEST_PREFIX}\"\n", server.endpoint()),
+            );
+            create_demo_crate(&dir.join("project"), "pub fn value() -> u32 { 1 }\n");
+            server.clear_requests();
+            let env = [&[("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID), ("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET)], env].concat();
+            let (cargo, rustc) = (installation::tool(root, "cargo"), installation::tool(root, "rustc"));
+            let out = run_build(&home, &dir.join("store"), &dir.join("project"), &dir.join("target"), &cargo, &rustc, &env);
+            let text = combined(&out);
+            assert!(out.status.success(), "{text}");
+            let gets = server.requests().into_iter().filter(|r| r.method == "GET" && r.path.contains("/v2/units/"));
+            let asked: Vec<String> = gets.map(|r| r.path.strip_prefix(&format!("/{TEST_BUCKET}/")).unwrap().to_owned()).collect();
+            (text.contains("remote S3: 1 hit"), asked)
+        };
+        // Where the one unit in S3 is among `keys`. A unit has two keys, the
+        // second for one whose compilation printed something: Cargo 1.100
+        // makes rustc report unused dependencies, even none, and 1.99 does not.
+        let stored = |keys: &[String]| {
+            let units: Vec<String> = server.object_keys().into_iter().filter(|key| key.contains("/v2/units/")).collect();
+            assert_eq!(units.len(), 1, "{units:?}");
+            keys.iter().position(|key| *key == units[0]).unwrap_or_else(|| panic!("{units:?} is not one of {keys:?}"))
+        };
+        let distinct = |keys: &[String]| keys.iter().collect::<std::collections::HashSet<_>>().len();
+        let read_only = [("FORGE_STORE_S3_READ_ONLY", "true")];
+
+        // Nothing there: the two keys of the contents, and the two with the
+        // path, of earlier versions.
+        let (hit, of_stable) = build(stable, &[]);
+        assert_eq!((hit, of_stable.len(), distinct(&of_stable)), (false, 4, 4), "{of_stable:?}");
+        let (contents, path) = of_stable.split_at(2);
+        // The other name asks for the same keys, up to the one that has it.
+        let at = stored(contents);
+        assert_eq!(build(numeric, &read_only), (true, contents[..=at].to_vec()));
+        // Other contents have no key in common with them.
+        let (hit, of_modified) = build(modified, &read_only);
+        assert_eq!((hit, of_modified.len()), (false, 4), "{of_modified:?}");
+        assert_eq!(distinct(&[&of_stable[..], &of_modified].concat()), 8, "{of_stable:?} {of_modified:?}");
+
+        // With something else loaded into rustc, the path is in the key, as
+        // in earlier versions.
+        server.clear_objects();
+        let preload = if cfg!(target_os = "macos") { ("DYLD_INSERT_LIBRARIES", "/usr/lib/libSystem.B.dylib") } else { ("LD_PRELOAD", "libc.so.6") };
+        assert_eq!(build(stable, &[preload]), (false, path.to_vec()));
+        let at = stored(path);
+        assert_eq!(build(stable, &read_only), (true, of_stable[..=2 + at].to_vec()));
+        // The other name asks for its own path, not for that one.
+        let (hit, of_numeric) = build(numeric, &read_only);
+        assert_eq!((hit, of_numeric.len(), &of_numeric[..2]), (false, 4, contents), "{of_numeric:?}");
+        assert_eq!(distinct(&[&of_stable[..], &of_numeric[2..]].concat()), 6, "{of_stable:?} {of_numeric:?}");
+    }
+
+    /// A build on a machine of its own (`dir`): no local store, only S3.
+    fn build_on(server: &MockS3Server, dir: &Path, root: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
+        let home = dir.join("home");
+        write_trusted_config(
+            &home,
+            &format!("[store.s3]\nbucket = \"{TEST_BUCKET}\"\nregion = \"us-east-1\"\nendpoint = \"{}\"\nprefix = \"{TEST_PREFIX}\"\n", server.endpoint()),
+        );
+        let mut cmd = forge_cmd(&home, &dir.join("project"));
+        for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("CARGO_PROFILE_")) {
+            cmd.env_remove(name);
+        }
+        cmd.args(["build", "--llvm"]).args(args).env("FORGE_STORE", dir.join("store")).env("CARGO_TARGET_DIR", dir.join("target"));
+        cmd.env("FORGE_CARGO", installation::tool(root, "cargo")).env("FORGE_RUSTC", installation::tool(root, "rustc"));
+        cmd.env("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID).env("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET);
+        cmd.env("CARGO_INCREMENTAL", "0").env("FORGE_VERBOSE", "1").envs(env.iter().copied());
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", combined(&out));
+        combined(&out)
+    }
+
+    /// What `FORGE_VERBOSE` says of a crate: `s3-hit`, or `miss` if it was
+    /// compiled.
+    fn is(log: &str, what: &str, name: &str) -> bool {
+        log.lines().any(|line| line.trim_start_matches("forge:").trim_start().starts_with(&format!("{what} {name} ")))
+    }
+
+    /// The files of the target directory named `lib<name>-*<ext>`, without
+    /// the ids of the same names, or those ids: what a dependent's key holds.
+    fn built(dir: &Path, name: &str, ext: &str, ids: bool) -> Vec<Vec<u8>> {
+        let (mut dirs, mut found) = (vec![dir.join("target")], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for path in fs::read_dir(dir).unwrap().flatten().map(|entry| entry.path()) {
+                let file = path.file_name().unwrap().to_str().unwrap();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if file.starts_with(&format!("lib{name}-")) && file.ends_with(ext) && ids == path.parent().unwrap().ends_with(".forge-ids") {
+                    found.push((file.to_owned(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        found.sort();
+        assert!(!found.is_empty(), "no lib{name}-*{ext}");
+        found.into_iter().map(|(_, data)| data).collect()
+    }
+
+    /// Two machines with one release under two names, and a proc-macro. S3
+    /// has no linked files, so each machine links the proc-macro, and the
+    /// crate that uses it is shared if both wrote the same bytes. On macOS
+    /// they never do with debug information, where the proc-macro names the
+    /// installation. (Two builds with one *local* store share the proc-macro
+    /// itself, which says nothing of S3.)
+    #[test]
+    fn a_crate_that_uses_a_proc_macro_is_shared_if_the_proc_macro_is_the_same() {
+        let tmp = TempDir::new("proc-macro");
+        let Some(roots) = installation::install(tmp.path(), &["stable-test", "1.0.0-test"], true) else {
+            eprintln!("skipped: not a toolchain of rustup's");
+            return;
+        };
+        let package = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}");
+        let macro_code = r#"
+            #[proc_macro_derive(Name)]
+            pub fn name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                let name = input.into_iter().skip_while(|t| t.to_string() != "struct").nth(1).unwrap();
+                format!("impl {name} {{ pub const NAME: &'static str = \"{name}\"; }}").parse().unwrap()
+            }"#;
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"names\", \"derive\", \"model\", \"app\"]\nresolver = \"2\"\n".to_owned()),
+            ("names/Cargo.toml", package("names", "")),
+            ("names/src/lib.rs", "pub fn joined(names: &[&str]) -> String { names.join(\",\") }\n".to_owned()),
+            ("derive/Cargo.toml", package("derive", "[lib]\nproc-macro = true\n")),
+            ("derive/src/lib.rs", macro_code.to_owned()),
+            ("model/Cargo.toml", package("model", "[dependencies]\nnames = { path = \"../names\" }\nderive = { path = \"../derive\" }\n")),
+            ("model/src/lib.rs", "#[derive(derive::Name)]\npub struct User;\npub fn user() -> String { names::joined(&[\"model\", User::NAME]) }\n".to_owned()),
+            ("app/Cargo.toml", package("app", "[dependencies]\nmodel = { path = \"../model\" }\n")),
+            ("app/src/main.rs", "fn main() { println!(\"{}\", model::user()); }\n".to_owned()),
+        ];
+        for (profile, args) in [("release", &["--release"][..]), ("debug", &[])] {
+            let server = MockS3Server::start();
+            let empty = MockS3Server::start();
+            let build = |name: &str, server: &MockS3Server, root: &Path| {
+                let dir = tmp.path().join(format!("{profile}-{name}"));
+                for (file, text) in &files {
+                    write_file(&dir.join("project").join(file), text);
+                }
+                let log = build_on(server, &dir, root, args, &[]);
+                let program = Command::new(dir.join("target").join(profile).join("app")).output().unwrap();
+                assert_eq!(program.stdout, b"model,User\n", "{log}");
+                (dir, log)
+            };
+            let (first, log) = build("first", &server, &roots[0]);
+            for name in ["names", "derive", "model", "app"] {
+                assert!(is(&log, "miss", name), "{name}: {log}");
+            }
+            // Only the two libraries are there.
+            assert_eq!(server.object_keys().iter().filter(|key| key.contains("/v2/units/")).count(), 2, "{log}");
+
+            let (second, log) = build("second", &server, &roots[1]);
+            assert!(is(&log, "s3-hit", "names"), "{log}");
+            assert!(is(&log, "miss", "derive") && is(&log, "miss", "app"), "{log}");
+            // An id is `3 <digest> <key> <complete> <stamp of the file>`.
+            let id = |dir: &Path| -> Vec<String> {
+                let ids = built(dir, "derive", std::env::consts::DLL_SUFFIX, true);
+                ids.into_iter().map(|id| String::from_utf8(id).unwrap().split('\t').take(4).collect::<Vec<_>>().join(" ")).collect()
+            };
+            let same = id(&first) == id(&second);
+            eprintln!("{profile}: the proc-macros are {}", if same { "the same" } else { "different" });
+            assert_eq!((is(&log, "s3-hit", "model"), is(&log, "miss", "model")), (same, !same), "{log}");
+            if cfg!(target_os = "macos") && profile == "debug" {
+                assert!(!same, "{log}");
+            }
+
+            // Shared or not, the libraries are those this installation writes.
+            let (alone, log) = build("alone", &empty, &roots[1]);
+            assert!(!log.contains("s3-hit"), "{log}");
+            for name in ["names", "model"] {
+                for ext in [".rlib", ".rmeta"] {
+                    assert!(built(&second, name, ext, false) == built(&alone, name, ext, false), "{profile}: lib{name}{ext}");
+                }
+            }
+
+            // What the second machine compiled serves the next one like it.
+            let (_, log) = build("third", &server, &roots[1]);
+            assert!(is(&log, "s3-hit", "names"), "{log}");
+            eprintln!("{profile}: a third machine {} the crate that uses it", if is(&log, "s3-hit", "model") { "shares" } else { "compiles" });
+        }
+    }
+
+    /// Units of earlier versions are under the path of rustc. A build looks
+    /// there until eight units in a row are missing, so a late unit can be
+    /// compiled again although S3 has it.
+    #[test]
+    fn units_of_earlier_versions_are_not_looked_up_after_eight_misses() {
+        let tmp = TempDir::new("path-keys");
+        let Some(roots) = installation::install(tmp.path(), &["stable-test"], true) else {
+            eprintln!("skipped: not a toolchain of rustup's");
+            return;
+        };
+        let server = MockS3Server::start();
+        // `c0` <- `c1` <- ... <- `c7` <- the build script of `kept`, so `kept` is
+        // looked up last. An edited crate and those above it are not in S3.
+        let build = |machine: &str, edited: Option<usize>, env: &[(&str, &str)]| {
+            let dir = tmp.path().join(machine);
+            let project = dir.join("project");
+            let package = |name: &str, table: &str, below: Option<usize>| {
+                let below = below.map_or(String::new(), |i| format!("[{table}]\nc{i} = {{ path = \"../c{i}\" }}\n"));
+                write_file(&project.join(name).join("Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{below}"));
+            };
+            write_file(&project.join("Cargo.toml"), "[workspace]\nmembers = [\"c*\", \"kept\"]\nresolver = \"2\"\n");
+            for i in 0..8usize {
+                package(&format!("c{i}"), "dependencies", i.checked_sub(1));
+                write_file(&project.join(format!("c{i}/src/lib.rs")), &format!("pub fn edited() -> bool {{ {} }}\n", edited == Some(i)));
+            }
+            package("kept", "build-dependencies", Some(7));
+            write_file(&project.join("kept/build.rs"), "fn main() { println!(\"cargo::rerun-if-changed=build.rs\"); }\n");
+            write_file(&project.join("kept/src/lib.rs"), "pub fn kept() -> u32 { 1 }\n");
+            build_on(&server, &dir, &roots[0], &[], env)
+        };
+        // As earlier versions did: with something else loaded into rustc.
+        let preload = if cfg!(target_os = "macos") { ("DYLD_INSERT_LIBRARIES", "/usr/lib/libSystem.B.dylib") } else { ("LD_PRELOAD", "libc.so.6") };
+        let log = build("earlier", None, &[preload]);
+        assert!(is(&log, "miss", "kept"), "{log}");
+        let read_only = [("FORGE_STORE_S3_READ_ONLY", "true")];
+        for (edited, misses) in [(None, 0), (Some(1), 7), (Some(0), 8)] {
+            let log = build(&format!("later-{misses}"), edited, &read_only);
+            assert_eq!((0..8).filter(|i| is(&log, "miss", &format!("c{i}"))).count(), misses, "{log}");
+            assert_eq!((is(&log, "s3-hit", "kept"), is(&log, "miss", "kept")), (misses < 8, misses == 8), "{misses}: {log}");
+        }
     }
 
     #[test]

@@ -855,6 +855,19 @@ fn run_loop_vec_for_target(src: &str, x86_64: bool, level: OptLevel) -> (Module,
     (orig, opt, changed)
 }
 
+fn run_loop_vec_for_arch(src: &str, arch: &str, level: OptLevel) -> (Module, Module, bool) {
+    let orig = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    verify_module(&orig).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut opt = orig.clone();
+    opt.decls.x86_64 = arch == "x86_64";
+    opt.decls.aarch64 = arch == "aarch64";
+    let id = opt.decls.func_by_name("kernel").unwrap();
+    let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+    let changed = run_pass("loop_vectorize", opt.bodies[id.index()].as_mut().unwrap(), &cx);
+    verify_module(&opt).unwrap_or_else(|e| panic!("{e}\n{}", opt.body(id).unwrap()));
+    (orig, opt, changed)
+}
+
 fn has_v256(m: &Module, name: &str) -> bool {
     let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
     f.uses_v256()
@@ -4990,6 +5003,113 @@ fn wave31_saturating_add_lookalikes_are_not_saturating_adds() {
     }
 }
 
+fn triple_split_source() -> String {
+    r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 1 2 3
+block0(src: i64, r: i64, g: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  sn = nonnull.i64 src
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  next = iadd i, one
+  i3 = imul i, three
+  sp = iadd sn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned sp
+  v1 = load.i8 notrap aligned sp+1
+  v2 = load.i8 notrap aligned sp+2
+  store notrap aligned v0, rp
+  store notrap aligned v1, gp
+  store notrap aligned v2, bp
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  n1 = umax n, one
+  n3 = imul n, three
+  s3 = umax n3, one
+  src = call @malloc(s3)
+  r = call @malloc(n1)
+  g = call @malloc(n1)
+  b = call @malloc(n1)
+  jump block1(z)
+block1(i: i64):
+  go0 = icmp ult i, n3
+  brif go0, block2, block3
+block2:
+  v = trunc.i8 i
+  k = iconst.i8 37
+  x = imul v, k
+  c = iconst.i8 11
+  y = iadd x, c
+  p = iadd src, i
+  store y, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  jump block4(z)
+block4(j: i64):
+  go1 = icmp ult j, n
+  brif go1, block5, block6
+block5:
+  rp1 = iadd r, j
+  gp1 = iadd g, j
+  bp1 = iadd b, j
+  sentinel = iconst.i8 170
+  store sentinel, rp1
+  store sentinel, gp1
+  store sentinel, bp1
+  nj = iadd j, one
+  jump block4(nj)
+block6:
+  call @kernel(src, r, g, b, n)
+  jump block7(z, z)
+block7(j2: i64, acc: i64):
+  go2 = icmp ult j2, n
+  brif go2, block8, block9
+block8:
+  rp2 = iadd r, j2
+  gp2 = iadd g, j2
+  bp2 = iadd b, j2
+  b0 = load.i8 rp2
+  b1 = load.i8 gp2
+  b2 = load.i8 bp2
+  f0 = uext.i64 b0
+  f1 = uext.i64 b1
+  f2 = uext.i64 b2
+  prime = iconst.i64 257
+  h0 = imul acc, prime
+  h1 = iadd h0, f0
+  h2 = imul h1, prime
+  h3 = iadd h2, f1
+  h4 = imul h3, prime
+  acc2 = iadd h4, f2
+  nj2 = iadd j2, one
+  jump block7(nj2, acc2)
+block9:
+  return acc
+}
+"#
+    .to_string()
+}
+
 #[test]
 fn wave31_byte_swaps_are_lane_shuffles() {
     for ty in [Type::I16, Type::I32, Type::I64] {
@@ -5010,6 +5130,111 @@ fn wave31_byte_swaps_are_lane_shuffles() {
     // A byte has nothing to swap: `bswap.i8` is not vectorized as a shuffle.
     let (_, opt, _) = run_loop_vec_for_target(&w31_map_src("", Type::I8, "r = bswap.i8 x"), true, OptLevel::O3);
     assert!(!w31_kernel_insts(&opt).iter().any(|d| matches!(d, InstData::Shuffle { .. })));
+}
+
+fn triple_merge_source() -> String {
+    r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 1 2 3
+block0(r: i64, g: i64, b: i64, dst: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  dn = nonnull.i64 dst
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  next = iadd i, one
+  i3 = imul i, three
+  dp = iadd dn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned rp
+  v1 = load.i8 notrap aligned gp
+  v2 = load.i8 notrap aligned bp
+  store notrap aligned v0, dp
+  store notrap aligned v1, dp+1
+  store notrap aligned v2, dp+2
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  n1 = umax n, one
+  n3 = imul n, three
+  s3 = umax n3, one
+  dst = call @malloc(s3)
+  r = call @malloc(n1)
+  g = call @malloc(n1)
+  b = call @malloc(n1)
+  jump block1(z)
+block1(i: i64):
+  go0 = icmp ult i, n
+  brif go0, block2, block3
+block2:
+  v = trunc.i8 i
+  k1 = iconst.i8 37
+  k2 = iconst.i8 91
+  k3 = iconst.i8 163
+  x1 = imul v, k1
+  x2 = imul v, k2
+  x3 = imul v, k3
+  c1 = iconst.i8 11
+  c2 = iconst.i8 29
+  c3 = iconst.i8 47
+  y1 = iadd x1, c1
+  y2 = iadd x2, c2
+  y3 = iadd x3, c3
+  rp1 = iadd r, i
+  gp1 = iadd g, i
+  bp1 = iadd b, i
+  store y1, rp1
+  store y2, gp1
+  store y3, bp1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  jump block4(z)
+block4(j: i64):
+  go1 = icmp ult j, n3
+  brif go1, block5, block6
+block5:
+  dj = iadd dst, j
+  c4 = iconst.i8 170
+  store c4, dj
+  nj = iadd j, one
+  jump block4(nj)
+block6:
+  call @kernel(r, g, b, dst, n)
+  jump block7(z, z)
+block7(j2: i64, acc: i64):
+  go2 = icmp ult j2, n3
+  brif go2, block8, block9
+block8:
+  dj2 = iadd dst, j2
+  b0 = load.i8 dj2
+  e0 = uext.i64 b0
+  prime = iconst.i64 257
+  hash = imul acc, prime
+  acc2 = iadd hash, e0
+  nj2 = iadd j2, one
+  jump block7(nj2, acc2)
+block9:
+  return acc
+}
+"#
+    .to_string()
 }
 
 #[test]
@@ -5045,6 +5270,60 @@ fn wave31_256_bit_byte_popcount() {
     assert!(insts.iter().any(|d| matches!(d, InstData::VUnary { op: UnaryOp::Popcnt, shape: VecShape::I8x32, .. })), "{what}: {insts:?}");
     let opt = w31_check_map(&w31_map_src("", Type::I8, "r = popcnt.i8 x"), true, Type::I8, "popcnt.i8 sse");
     assert!(!has_v256(&opt, "kernel"));
+}
+
+#[test]
+fn triple_structural_gate_and_non_vacuous_refinement() {
+    for (label, src) in [("split", triple_split_source()), ("merge", triple_merge_source())] {
+        for (arch, expect) in [("aarch64", true), ("x86_64", false), ("wasm", false)] {
+            let (orig, opt, changed) = run_loop_vec_for_arch(&src, arch, OptLevel::O3);
+            assert_eq!(changed, expect, "{label} {arch}");
+            let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            let vloads = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })).count();
+            let vstores = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)).count();
+            let shuffles = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Shuffle { .. })).count();
+            let selects = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::VSelect { .. })).count();
+            let scalar_loads = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I8, .. })).count();
+            if expect {
+                assert_eq!((vloads, vstores, shuffles, selects, scalar_loads), (3, 3, 6, 0, 3), "{label} {arch}:\n{f}");
+                assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })), "{label} introduced a call:\n{f}");
+                // Guard keeps the exact scalar tail loop for up to 15 remaining iterations.
+                let guard = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Band, .. }));
+                assert!(guard, "{label} missing vector guard:\n{f}");
+            } else {
+                assert_eq!((vloads, vstores, shuffles, selects), (0, 0, 0, 0), "{label} {arch}:\n{f}");
+            }
+            if expect {
+                let drv = orig.decls.func_by_name("drive").unwrap();
+                for &n in &[0i64, 1, 2, 3, 15, 16, 17, 31, 32, 33, 47, 48, 49, 64, 65] {
+                    let before = run_outcome(&orig, drv, &[Val::i64(n)], 2_000_000);
+                    assert!(before.result.is_ok(), "{label} n={n}: {:?}", before.result);
+                    let after = run_outcome(&opt, drv, &[Val::i64(n)], 2_000_000);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{label} n={n}: {e}"));
+                    if n >= 16 {
+                        // Non-vacuous: the result depends on every output byte.
+                        let expected: i64 = if label == "split" {
+                            (0..3 * n)
+                                .map(|j| ((j * 37 + 11) as u8) as i64)
+                                .fold(0i64, |h, x| h.wrapping_mul(257).wrapping_add(x))
+                        } else {
+                            (0..n)
+                                .flat_map(|j| {
+                                    [
+                                        ((j * 37 + 11) as u8) as i64,
+                                        ((j * 91 + 29) as u8) as i64,
+                                        ((j * 163 + 47) as u8) as i64,
+                                    ]
+                                })
+                                .fold(0i64, |h, x| h.wrapping_mul(257).wrapping_add(x))
+                        };
+                        assert_eq!(before.result.as_ref().unwrap(), &[Val::i64(expected)], "{label} driver n={n}");
+                        assert_eq!(after.result.as_ref().unwrap(), &[Val::i64(expected)], "{label} opt n={n}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `kernel(p, n) -> ty`: `acc = op(acc, p[i])` (`acc_rhs`: `op(p[i], acc)`)
@@ -5279,4 +5558,979 @@ fn wave31_byte_sad_is_umax_minus_umin() {
                 .unwrap_or_else(|e| panic!("sad lookalike {k} {args:?}: {e}"));
         }
     }
+}
+
+#[test]
+fn triple_permuted_lanes_vectorize_and_refine() {
+    let src = triple_split_source()
+        .replacen("  store notrap aligned v0, rp\n  store notrap aligned v1, gp\n", "  store notrap aligned v0, gp\n  store notrap aligned v1, rp\n", 1);
+    let (orig, opt, changed) = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O2);
+    assert!(changed, "permuted split should vectorize at O2:\n{opt}");
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+    assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })), "{f}");
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for &n in &[0i64, 1, 15, 16, 17, 33] {
+        let before = run_outcome(&orig, drv, &[Val::i64(n)], 2_000_000);
+        assert!(before.result.is_ok(), "{:?}", before.result);
+        let after = run_outcome(&opt, drv, &[Val::i64(n)], 2_000_000);
+        check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}"));
+    }
+}
+
+#[test]
+fn triple_negatives_reject_partial_holes_stride_alias_flags_overflow_effects() {
+    let split = triple_split_source();
+    let merge = triple_merge_source();
+    let cases: Vec<(&str, String)> = vec![
+        ("split-noalias-unknown", split.replacen("  noalias_args 0 1 2 3\n", "", 1)),
+        ("merge-noalias-unknown", merge.replacen("  noalias_args 0 1 2 3\n", "", 1)),
+        (
+            "split-partial-triple",
+            split
+                .replacen("  v1 = load.i8 notrap aligned sp+1\n", "", 1)
+                .replacen("  store notrap aligned v1, gp\n", "", 1),
+        ),
+        ("split-hole", split.replacen("load.i8 notrap aligned sp+2", "load.i8 notrap aligned sp+3", 1)),
+        ("merge-hole", merge.replacen("store notrap aligned v2, dp+2", "store notrap aligned v2, dp+3", 1)),
+        (
+            "split-source-stride-4",
+            split
+                .replacen("three = iconst.i64 3", "four = iconst.i64 4", 1)
+                .replacen("i3 = imul i, three", "i3 = imul i, four", 1),
+        ),
+        (
+            "split-planar-stride-2",
+            split.replacen(
+                "  rp = iadd rn, i\n",
+                "  two = iconst.i64 2\n  i2 = imul i, two\n  rp = iadd rn, i2\n",
+                1,
+            ),
+        ),
+        ("split-no-notrap", split.replacen("load.i8 notrap aligned sp", "load.i8 aligned sp", 1)),
+        ("split-mixed-flags", split.replacen("store notrap aligned v1, gp", "store notrap v1, gp", 1)),
+        ("merge-mixed-flags", merge.replacen("store notrap aligned v2, dp+2", "store notrap v2, dp+2", 1)),
+        ("split-volatile", split.replacen("load.i8 notrap aligned sp+1", "load.i8 notrap volatile sp+1", 1)),
+        (
+            "split-shared-load",
+            split.replacen("store notrap aligned v1, gp", "store notrap aligned v0, gp", 1),
+        ),
+        (
+            "split-overlapping-source-dest",
+            split.replacen("rp = iadd rn, i", "rp = iadd sn, i", 1),
+        ),
+        (
+            "split-overlapping-planar-stores",
+            split.replacen("gp = iadd gn, i", "gp = iadd rn, i", 1),
+        ),
+        (
+            "merge-overlapping-source-dest",
+            merge.replacen("dp = iadd dn, i3", "dp = iadd rn, i3", 1),
+        ),
+        (
+            "split-offset-overflow",
+            split
+                .replacen("load.i8 notrap aligned sp\n", "load.i8 notrap aligned sp+2147483645\n", 1)
+                .replacen("load.i8 notrap aligned sp+1\n", "load.i8 notrap aligned sp+2147483646\n", 1)
+                .replacen("load.i8 notrap aligned sp+2\n", "load.i8 notrap aligned sp+2147483647\n", 1),
+        ),
+        (
+            "split-side-effect-call",
+            split.replacen("  v0 = load.i8 notrap aligned sp\n", "  dummy = call @malloc(one)\n  v0 = load.i8 notrap aligned sp\n", 1),
+        ),
+        (
+            "split-extra-store",
+            split.replacen("  jump block1(next)\n", "  store notrap aligned v0, rp\n  jump block1(next)\n", 1),
+        ),
+        (
+            "bottom-tested-triple",
+            r#"
+func @kernel(i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 1 2 3
+block0(src: i64, r: i64, g: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  sn = nonnull.i64 src
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  jump block1(z)
+block1(i: i64):
+  i3 = imul i, three
+  sp = iadd sn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned sp
+  v1 = load.i8 notrap aligned sp+1
+  v2 = load.i8 notrap aligned sp+2
+  store notrap aligned v0, rp
+  store notrap aligned v1, gp
+  store notrap aligned v2, bp
+  next = iadd i, one
+  go = icmp ult next, n
+  brif go, block1(next), block2
+block2:
+  return
+}
+"#
+            .to_string(),
+        ),
+    ];
+    for (label, src) in cases {
+        let (_, opt, changed) = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O3);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(!changed, "{label} must stay scalar:\n{f}");
+        assert!(
+            !f.layout_insts().any(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty: Type::V128, .. } => true,
+                InstData::Store { value, .. } => f.value_type(value) == Type::V128,
+                _ => false,
+            }),
+            "{label} emitted vectors:\n{f}"
+        );
+    }
+}
+
+#[test]
+fn triple_o2_o3_pipeline_gate_and_scalar_controls() {
+    for (label, src) in [("split", triple_split_source()), ("merge", triple_merge_source())] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut m = parse_module(&src).unwrap();
+            crate::optimize_module_hooked_for_target(&mut m, level, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "{label} {level:?} did not vectorize:\n{f}"
+            );
+            let drv = m.decls.func_by_name("drive").unwrap();
+            let before = run_outcome(&m, drv, &[Val::i64(33)], 2_000_000);
+            assert!(before.result.is_ok());
+        }
+        for level in [OptLevel::O0, OptLevel::O1] {
+            let mut m = parse_module(&src).unwrap();
+            crate::optimize_module_hooked_for_target(&mut m, level, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(
+                !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "{label} {level:?} must not vectorize:\n{f}"
+            );
+        }
+        // Function-level size controls also keep the vectorizer off.
+        let sized = src.replacen("func @kernel(i64, i64, i64, i64, i64) local noinline {\n", "func @kernel(i64, i64, i64, i64, i64) local noinline {\n  opt_size z\n", 1);
+        let mut m = parse_module(&sized).unwrap();
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })), "{label} opt_size z vectorized:\n{f}");
+    }
+}
+
+
+#[test]
+fn triple_min_lengths_offsets_and_exact_tail_refine() {
+    let src = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 2 4 6
+block0(src: i64, sl: i64, r: i64, rl: i64, g: i64, gl: i64, b: i64, bl: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  sn = nonnull.i64 src
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  m1 = umin sl, rl
+  m2 = umin gl, m1
+  m3 = umin bl, m2
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, m3
+  brif go, block2, block3
+block2:
+  next = iadd i, one
+  i3 = imul i, three
+  sp = iadd sn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned sp
+  v1 = load.i8 notrap aligned sp+1
+  v2 = load.i8 notrap aligned sp+2
+  store notrap aligned v0, rp
+  store notrap aligned v1, gp
+  store notrap aligned v2, bp
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  three = iconst.i64 3
+  five = iconst.i64 5
+  sl = iadd n, five
+  rl = iadd n, two
+  bl = iadd n, three
+  n3 = imul n, three
+  sbytes = imul sl, three
+  salloc = iadd sbytes, one
+  ralloc = iadd rl, one
+  galloc = iadd n, one
+  balloc = iadd bl, one
+  sbase = call @malloc(salloc)
+  rbase = call @malloc(ralloc)
+  gbase = call @malloc(galloc)
+  bbase = call @malloc(balloc)
+  sp = iadd sbase, one
+  r = iadd rbase, one
+  g = iadd gbase, one
+  b = iadd bbase, one
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p0 = iadd r, i
+  p1 = iadd g, i
+  p2 = iadd b, i
+  c = iconst.i8 170
+  store c, p0
+  store c, p1
+  store c, p2
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  jump block4(z)
+block4(j: i64):
+  go2 = icmp ult j, sbytes
+  brif go2, block5, block6
+block5:
+  v = trunc.i8 j
+  k = iconst.i8 37
+  x = imul v, k
+  c2 = iconst.i8 11
+  y = iadd x, c2
+  ps = iadd sp, j
+  store y, ps
+  nj = iadd j, one
+  jump block4(nj)
+block6:
+  call @kernel(sp, sl, r, rl, g, n, b, bl)
+  jump block7(z, z)
+block7(j2: i64, acc: i64):
+  go3 = icmp ult j2, n
+  brif go3, block8, block9
+block8:
+  q0 = iadd r, j2
+  q1 = iadd g, j2
+  q2 = iadd b, j2
+  a0 = load.i8 q0
+  a1 = load.i8 q1
+  a2 = load.i8 q2
+  e0 = uext.i64 a0
+  e1 = uext.i64 a1
+  e2 = uext.i64 a2
+  s0 = iadd e0, e1
+  s1 = iadd s0, e2
+  acc2 = iadd acc, s1
+  nj2 = iadd j2, one
+  jump block7(nj2, acc2)
+block9:
+  return acc
+}
+"#;
+    let (orig, opt, changed) = run_loop_vec_for_arch(src, "aarch64", OptLevel::O3);
+    assert!(changed, "unequal-length offset split should vectorize:\n{opt}");
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+    assert!(
+        f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })).count() == 3,
+        "{f}"
+    );
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for &n in &[0i64, 1, 2, 15, 16, 17, 31, 32, 33] {
+        let before = run_outcome(&orig, drv, &[Val::i64(n)], 2_000_000);
+        assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+        let after = run_outcome(&opt, drv, &[Val::i64(n)], 2_000_000);
+        check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}"));
+        let expected: i64 = (0..3 * n).map(|j| ((j * 37 + 11) as u8) as i64).sum();
+        assert_eq!(before.result.as_ref().unwrap(), &[Val::i64(expected)], "n={n}");
+        assert_eq!(after.result.as_ref().unwrap(), &[Val::i64(expected)], "n={n}");
+    }
+}
+
+// ------------------------------------------------- records of 3 or 4 elements
+
+/// A loop over `n` records of `factor` elements of type `ty`. It loads the
+/// fields `fields` of record `i` (in that order, as `f0`, `f1`, ..; a field
+/// past `factor` belongs to a later record), computes `r` with `compute`, and
+/// stores `r` to `dst[i]`, or adds it to an ordered sum.
+struct Records<'a> {
+    ty: &'a str,
+    factor: i64,
+    fields: &'a [i64],
+    compute: &'a str,
+    sum: bool,
+    /// Function attributes, `noalias_args` line, flags of the loads.
+    feat: &'a str,
+    noalias: &'a str,
+    flags: &'a str,
+    /// The loop stops at record `len` too, as a bounds check does.
+    checked: bool,
+}
+
+const NOALIAS: &str = "  noalias_args 0 1\n";
+
+impl Default for Records<'_> {
+    fn default() -> Self {
+        Records {
+            ty: "f32",
+            factor: 3,
+            fields: &[0, 1, 2],
+            compute: NORM3,
+            sum: false,
+            feat: "",
+            noalias: NOALIAS,
+            flags: "notrap aligned",
+            checked: false,
+        }
+    }
+}
+
+/// `(f0*f0 + f1*f1 + f2*f2).sqrt()`, and the same of four fields (`T` is the
+/// element type).
+const NORM3: &str = "a = fmul f0, f0\n  b = fmul f1, f1\n  c = fmul f2, f2\n  ab = fadd a, b\n  s = fadd ab, c\n  r = sqrt.T s";
+const NORM4: &str = "a = fmul f0, f0\n  b = fmul f1, f1\n  c = fmul f2, f2\n  d = fmul f3, f3\n  ab = fadd a, b\n  cd = fadd c, d\n  s = fadd ab, cd\n  r = sqrt.T s";
+const DOT3: &str = "a = fmul f0, f0\n  b = fmul f1, f1\n  c = fmul f2, f2\n  ab = fadd a, b\n  r = fadd ab, c";
+
+impl Records<'_> {
+    fn bytes(&self) -> i64 {
+        if self.ty.ends_with("64") { 8 } else { 4 }
+    }
+
+    /// `@kernel(dst, src, n, len)`, then two drivers. `@drive(n, len)` gives
+    /// it heap blocks that end with the last element the scalar loop reads or
+    /// writes over `len` records: one byte further is a trap. `@overlap(n, d)`
+    /// puts `dst` `d` bytes after `src` in one block.
+    fn source(&self) -> String {
+        let Records { ty, factor, compute, feat, noalias, flags, .. } = *self;
+        let b = self.bytes();
+        let record = factor * b;
+        let loads: String =
+            self.fields.iter().enumerate().map(|(k, f)| format!("  f{k} = load.{ty} {flags} p+{}\n", f * b)).collect();
+        let compute = compute.replace(".T ", &format!(".{ty} "));
+        let sink = if self.sum { "  acc2 = fadd acc, r\n" } else { "  q4 = imul i, size\n  q = iadd dst, q4\n  store notrap aligned r, q\n" };
+        let next = if self.sum { "acc2" } else { "acc" };
+        let check = if self.checked { "  ok = icmp ult i, len\n  brif ok, block4, block3(acc)\nblock4:\n" } else { "" };
+        // Bytes from the start of the first record to the end of the last field read.
+        let end = (self.fields.iter().max().unwrap() + 1) * b - record;
+        let (int, conv) = if ty.starts_with('f') { ("i64", format!("utof.{ty} m")) } else { (ty, "iadd m, m".to_string()) };
+        let trunc = if int == "i32" { "trunc.i32 k" } else { "iadd k, z" };
+        let c63 = format!("iconst.{int} 63");
+        format!(
+            r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64) -> {ty} local{feat} {{
+{noalias}block0(dst: i64, src: i64, n: i64, len: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 {b}
+  record = iconst.i64 {record}
+  init = {konst}.{ty} 0x0
+  jump block1(z, init)
+block1(i: i64, acc: {ty}):
+  go = icmp ult i, n
+  brif go, block2, block3(acc)
+block2:
+{check}  off = imul i, record
+  p = iadd src, off
+{loads}  {compute}
+{sink}  ni = iadd i, one
+  jump block1(ni, {next})
+block3(res: {ty}):
+  return res
+}}
+func @fill(i64, i64) local noinline {{
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 {b}
+  mul = iconst.i64 37
+  c63 = {c63}
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  k = imul i, mul
+  t = {trunc}
+  m = band t, c63
+  v = {conv}
+  off = imul i, size
+  q = iadd p, off
+  store v, q
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}}
+func @drive(i64, i64) -> {ty} export {{
+block0(n: i64, len: i64):
+  z = iconst.i64 0
+  size = iconst.i64 {b}
+  record = iconst.i64 {record}
+  end = iconst.i64 {end}
+  all = imul len, record
+  e = iadd all, end
+  none = icmp eq len, z
+  src_bytes = select none, z, e
+  dst_bytes = imul n, size
+  src = call @malloc(src_bytes)
+  dst = call @malloc(dst_bytes)
+  elems = udiv src_bytes, size
+  call @fill(src, elems)
+  r = call @kernel(dst, src, n, len)
+  return r
+}}
+func @overlap(i64, i64) -> {ty} export {{
+block0(n: i64, d: i64):
+  bytes = iconst.i64 2048
+  size = iconst.i64 {b}
+  mid = iconst.i64 512
+  buf = call @malloc(bytes)
+  elems = udiv bytes, size
+  call @fill(buf, elems)
+  src = iadd buf, mid
+  dst = iadd src, d
+  r = call @kernel(dst, src, n, n)
+  return r
+}}
+"#,
+            konst = if ty.starts_with('f') { "fconst" } else { "iconst" },
+        )
+    }
+
+    /// Vectorizes `@kernel` (it must) and compares both programs on every
+    /// length in `lens`. Returns the optimized module.
+    fn check(&self, x86_64: bool, lens: std::ops::RangeInclusive<i64>) -> Module {
+        let src = self.source();
+        let (orig, opt, changed) = run_loop_vec_for_target(&src, x86_64, OptLevel::O3);
+        assert!(changed, "not vectorized:\n{src}");
+        let f = kernel_of(&opt);
+        assert!(count(f, |d| matches!(d, InstData::Shuffle { .. })) > 0, "{f}");
+        // The whole pipeline as well: what the other passes make of the result.
+        let mut full = orig.clone();
+        full.decls.x86_64 = x86_64;
+        optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for n in lens {
+            let spare = if self.checked { -2..=2 } else { 0..=0 };
+            for len in spare.map(|s| (n + s).max(0)) {
+                let args = [Val::i64(n), Val::i64(len)];
+                let before = run_outcome(&orig, drv, &args, 200_000);
+                assert!(before.result.is_ok(), "n={n} len={len}: {:?}\n{src}", before.result);
+                for (what, m) in [("loop_vectorize", &opt), ("O3", &full)] {
+                    let drv = m.decls.func_by_name("drive").unwrap();
+                    check_refines(&before, &run_outcome(m, drv, &args, 200_000))
+                        .unwrap_or_else(|e| panic!("{what} n={n} len={len}: {e}\n{src}\n--- {}", kernel_of(&opt)));
+                }
+            }
+        }
+        opt
+    }
+
+    fn vectorizes(&self, x86_64: bool) -> bool {
+        run_loop_vec_for_target(&self.source(), x86_64, OptLevel::O3).2
+    }
+}
+
+fn kernel_of(m: &Module) -> &Function {
+    m.body(m.decls.func_by_name("kernel").unwrap()).unwrap()
+}
+
+fn count(f: &Function, is: impl Fn(&InstData) -> bool) -> usize {
+    f.layout_insts().filter(|&(_, i)| is(f.inst(i))).count()
+}
+
+/// The flags of every `v128` load.
+fn v128_load_flags(f: &Function) -> Vec<MemFlags> {
+    f.layout_insts()
+        .filter_map(|(_, i)| match *f.inst(i) {
+            InstData::Load { ty: Type::V128, flags, .. } => Some(flags),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The shuffles of two different vectors, as 32-bit lanes (`4..8` are the
+/// second's), then the number of those that permute one vector.
+fn shuffles32(f: &Function) -> (Vec<[u8; 4]>, usize) {
+    let (mut two, mut one) = (Vec::new(), 0);
+    for (_, i) in f.layout_insts() {
+        if let InstData::Shuffle { args, idx } = *f.inst(i) {
+            if args[0] == args[1] {
+                one += 1;
+            } else {
+                two.push(std::array::from_fn(|k| idx[4 * k] / 4));
+            }
+        }
+    }
+    (two, one)
+}
+
+/// Every way to read one to three fields of `[f32; 3]`, with a loop body that
+/// is worth vectorizing.
+const F32X3_FIELDS: [(&[i64], &str); 7] = [
+    (&[0], "r = fmul f0, f0"),
+    (&[1], "r = fmul f0, f0"),
+    (&[2], "r = fmul f0, f0"),
+    (&[0, 1], "a = fmul f0, f1\n  r = fsub a, f0"),
+    (&[2, 0], "a = fmul f0, f1\n  r = fsub a, f0"),
+    (&[1, 2], "a = fmul f0, f1\n  r = fsub a, f0"),
+    (&[0, 1, 2], "a = fmul f0, f1\n  r = fsub a, f2"),
+];
+
+#[test]
+fn f32x3_fields_take_one_shufps_a_step_on_x86_64() {
+    // A lone field is the first of its record, whichever it is.
+    for ((fields, compute), shuffles) in F32X3_FIELDS.into_iter().zip([2, 2, 2, 4, 4, 4, 5]) {
+        let opt = Records { fields, compute, ..Default::default() }.check(true, 0..=25);
+        let f = kernel_of(&opt);
+        let parts = v128_load_flags(f).len() / 3;
+        let (two, one) = shuffles32(f);
+        assert_eq!((two.len(), one), (shuffles * parts, 0), "{fields:?}\n{f}");
+        for lanes in two {
+            // Two lanes of one input, then two of the other.
+            let [a, b, c, d] = lanes.map(|l| l < 4);
+            assert!(a == b && c == d && a != c, "{fields:?} {lanes:?}\n{f}");
+        }
+    }
+}
+
+#[test]
+fn f32x3_fields_gather_one_lane_a_step_elsewhere() {
+    for (fields, compute) in F32X3_FIELDS {
+        let opt = Records { fields, compute, ..Default::default() }.check(false, 0..=25);
+        let f = kernel_of(&opt);
+        let parts = v128_load_flags(f).len() / 3;
+        let (two, one) = shuffles32(f);
+        assert_eq!((two.len(), one), (2 * fields.len() * parts, fields.len() * parts), "{fields:?}\n{f}");
+        for lanes in two {
+            // All lanes but one stay where they are: an `ins`, not a `tbl` of
+            // two vectors.
+            assert_eq!((0..4).filter(|&k| lanes[k as usize] != k).count(), 1, "{fields:?} {lanes:?}\n{f}");
+        }
+    }
+}
+
+#[test]
+fn f32x3_length_vectorizes_and_refines() {
+    for fields in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let opt = Records { fields: &fields, ..Default::default() }.check(false, 0..=25);
+        let f = kernel_of(&opt);
+        let sqrt = |d: &InstData| matches!(d, InstData::VUnary { op: UnaryOp::Sqrt, shape: VecShape::F32x4, .. });
+        assert_eq!(count(f, sqrt), 2, "{f}");
+        assert_eq!(v128_load_flags(f).len(), 6, "two parts of three vectors\n{f}");
+        assert_eq!(count(f, |d| matches!(d, InstData::Shuffle { .. })), 18, "nine shuffles a part\n{f}");
+        // Every byte is read by the scalar loop too: no iteration is held back.
+        assert_eq!(count(f, |d| matches!(d, InstData::Binary { op: BinaryOp::Isub, .. })), 1, "{f}");
+    }
+    let opt = Records::default().check(true, 0..=25);
+    let f = kernel_of(&opt);
+    assert_eq!(shuffles32(f).0.len() * 3, v128_load_flags(f).len() * 5, "five shuffles a part\n{f}");
+}
+
+#[test]
+fn aarch64_f32x3_keeps_portable_deinterleave_ir_and_refines() {
+    // The AArch64 LD3 fast path lives in lowering, not in the optimizer: the
+    // portable three-load/nine-shuffle IR must stay and refine.
+    let src = Records::default().source();
+    let (orig, opt, changed) = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O3);
+    assert!(changed, "aarch64 f32x3 record loop should vectorize:\n{opt}");
+    let f = kernel_of(&opt);
+    assert_eq!(v128_load_flags(f).len(), 6, "two parts of three vectors\n{f}");
+    assert_eq!(count(f, |d| matches!(d, InstData::Shuffle { .. })), 18, "{f}");
+    let mut full = orig.clone();
+    crate::optimize_module_hooked_for_target(&mut full, OptLevel::O3, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+    verify_module(&full).unwrap();
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for n in [0i64, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 25] {
+        let args = [Val::i64(n), Val::i64(n)];
+        let before = run_outcome(&orig, drv, &args, 200_000);
+        assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+        for (what, m) in [("loop", &opt), ("O3", &full)] {
+            let drv = m.decls.func_by_name("drive").unwrap();
+            check_refines(&before, &run_outcome(m, drv, &args, 200_000)).unwrap_or_else(|e| panic!("{what} n={n}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn f64x3_length_vectorizes_and_refines() {
+    for fields in [[0, 1, 2], [2, 0, 1]] {
+        let opt = Records { ty: "f64", fields: &fields, ..Default::default() }.check(false, 0..=15);
+        let f = kernel_of(&opt);
+        let sqrt = |d: &InstData| matches!(d, InstData::VUnary { op: UnaryOp::Sqrt, shape: VecShape::F64x2, .. });
+        assert_eq!(count(f, sqrt), 2, "{f}");
+        assert_eq!(count(f, |d| matches!(d, InstData::Shuffle { .. })), 6, "one shuffle a field\n{f}");
+    }
+}
+
+#[test]
+fn f32x3_ordered_dot_product_vectorizes_and_refines() {
+    for x86_64 in [false, true] {
+        let opt = Records { compute: DOT3, sum: true, ..Default::default() }.check(x86_64, 0..=25);
+        let f = kernel_of(&opt);
+        assert!(count(f, |d| matches!(d, InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x4, .. })) > 0, "{f}");
+        // The sum keeps its order: no vector accumulator.
+        assert_eq!(count(f, |d| matches!(d, InstData::VReduce { .. })), 0, "{f}");
+    }
+}
+
+#[test]
+fn records_of_four_vectorize_and_refine() {
+    let fields = [0, 1, 2, 3];
+    for (ty, shuffles) in [("f32", 8), ("f64", 4)] {
+        let opt = Records { ty, factor: 4, fields: &fields, compute: NORM4, ..Default::default() }.check(false, 0..=25);
+        let f = kernel_of(&opt);
+        assert_eq!(count(f, |d| matches!(d, InstData::Shuffle { .. })), 2 * shuffles, "{f}");
+    }
+    // An alpha nobody reads, and a colour without its green.
+    Records { factor: 4, ..Default::default() }.check(false, 0..=25);
+    Records { factor: 4, fields: &[3, 0, 2], ..Default::default() }.check(false, 0..=25);
+    Records { ty: "f64", factor: 4, fields: &[1, 3, 0], ..Default::default() }.check(false, 0..=15);
+    // `b` of two records is in two of the four vectors.
+    let opt = Records { ty: "f64", factor: 4, fields: &[1], compute: "r = fmul f0, f0", ..Default::default() }.check(false, 0..=15);
+    assert_eq!(v128_load_flags(kernel_of(&opt)).len(), 4);
+}
+
+#[test]
+fn integer_records_and_avx2_vectorize_and_refine() {
+    let mix = "a = imul f0, f1\n  b = bxor f2, f0\n  r = iadd a, b";
+    let mix64 = "a = iadd f0, f1\n  b = bxor f2, f0\n  c = isub b, a\n  d = bor c, f1\n  e = iadd d, f2\n  r = bxor e, a";
+    let avx2 = " target_features \"avx2\"";
+    Records { ty: "i32", compute: mix, ..Default::default() }.check(true, 0..=25);
+    Records { ty: "i64", compute: mix64, ..Default::default() }.check(true, 0..=15);
+    for (ty, factor, fields) in [("f32", 3, [0, 1, 2]), ("f32", 4, [2, 0, 1]), ("f64", 3, [1, 2, 0]), ("f64", 4, [3, 0, 2])] {
+        let opt = Records { ty, factor, fields: &fields, feat: avx2, ..Default::default() }.check(true, 0..=33);
+        assert!(has_v256(&opt, "kernel"), "{ty} {factor}");
+    }
+}
+
+#[test]
+fn partial_records_never_read_past_the_last_field() {
+    // The vector loads of `x, y` cover the `z` of their last record, which the
+    // block handed to the kernel does not have.
+    let product = "a = fmul f0, f1\n  r = fadd a, f0";
+    let mul_add = "a = fmul f0, f0\n  b = fmul f1, f1\n  c = fadd a, b\n  d = fsub c, f0\n  r = sqrt.T d";
+    for (ty, factor, fields, compute) in [
+        ("f32", 3, [0, 1], product),
+        ("f32", 3, [1, 2], product),
+        ("f32", 3, [1, 0], product),
+        ("f32", 4, [0, 1], product),
+        ("f32", 4, [1, 2], product),
+        ("f64", 3, [0, 1], mul_add),
+        ("f64", 4, [1, 2], mul_add),
+    ] {
+        for checked in [false, true] {
+            let records = Records { ty, factor, fields: &fields, compute, checked, ..Default::default() };
+            for x86_64 in [false, true] {
+                let opt = records.check(x86_64, 0..=25);
+                let f = kernel_of(&opt);
+                assert!(count(f, |d| matches!(d, InstData::Binary { op: BinaryOp::Umax, .. })) >= 2, "{f}");
+            }
+        }
+    }
+    // The last field is there, the one before it is not: nothing to hold back.
+    let opt = Records { fields: &[0, 2], compute: product, ..Default::default() }.check(false, 0..=25);
+    let f = kernel_of(&opt);
+    assert_eq!(count(f, |d| matches!(d, InstData::Binary { op: BinaryOp::Umax, .. })), 1, "{f}");
+}
+
+#[test]
+fn neighbouring_records_are_two_groups() {
+    // The length of `v[i + 1] - v[i]`.
+    let compute = "x = fsub f3, f0\n  y = fsub f4, f1\n  w = fsub f5, f2\n  a = fmul x, x\n  b = fmul y, y\n  c = fmul w, w\n  ab = fadd a, b\n  s = fadd ab, c\n  r = sqrt.T s";
+    let opt = Records { fields: &[0, 1, 2, 3, 4, 5], compute, ..Default::default() }.check(false, 0..=25);
+    assert_eq!(v128_load_flags(kernel_of(&opt)).len(), 12);
+    // Without the last `z` the second group is partial.
+    let partial = "x = fsub f3, f0\n  y = fsub f4, f1\n  a = fmul x, x\n  b = fmul y, y\n  ab = fadd a, b\n  s = fadd ab, f2\n  r = sqrt.T s";
+    Records { fields: &[0, 1, 2, 3, 4], compute: partial, ..Default::default() }.check(false, 0..=25);
+}
+
+#[test]
+fn records_overlapping_the_output_run_scalar() {
+    let product = "a = fmul f0, f1\n  r = fadd a, f0";
+    for (ty, factor, fields, compute) in
+        [("f32", 3, &[0, 1, 2][..], NORM3), ("f32", 3, &[0, 1][..], product), ("f64", 3, &[2, 0, 1][..], NORM3), ("f32", 4, &[0, 1, 2][..], NORM3)]
+    {
+        let records = Records { ty, factor, fields, compute, noalias: "", ..Default::default() };
+        records.check(false, 0..=25);
+        let src = records.source();
+        let (orig, opt, changed) = run_loop_vec_for_target(&src, true, OptLevel::O3);
+        assert!(changed);
+        let b = records.bytes();
+        let drv = orig.decls.func_by_name("overlap").unwrap();
+        for n in [0, 1, 2, 4, 5, 8, 9, 12, 16, 17, 20] {
+            // Around both ends of what the loop reads: `n * factor * b` bytes.
+            let ends = [0, n * b, n * factor * b, -n * b];
+            for d in ends.iter().flat_map(|e| (-5..=5).map(move |k| e + k * b)) {
+                let args = [Val::i64(n), Val::i64(d)];
+                let before = run_outcome(&orig, drv, &args, 200_000);
+                assert!(before.result.is_ok(), "n={n} d={d}: {:?}", before.result);
+                check_refines(&before, &run_outcome(&opt, drv, &args, 200_000))
+                    .unwrap_or_else(|e| panic!("n={n} d={d}: {e}\n{}", kernel_of(&opt)));
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_record_loads_keep_only_the_flags_they_can() {
+    let flags_of = |fields: &[i64], flags: &str| {
+        let opt = Records { fields, flags, compute: if fields.len() == 3 { NORM3 } else { "a = fmul f0, f1\n  r = fadd a, f0" }, ..Default::default() }
+            .check(false, 0..=9);
+        v128_load_flags(kernel_of(&opt))
+    };
+    // `[f32; 3]` is aligned to 4 bytes, and even a record aligned to 16 says
+    // nothing about the vectors after the first.
+    for flags in flags_of(&[0, 1, 2], "notrap aligned align16 readonly") {
+        assert_eq!(flags, MemFlags::NOTRAP.with(MemFlags::READONLY));
+    }
+    for flags in flags_of(&[0, 1, 2], "aligned") {
+        assert_eq!(flags, MemFlags::default());
+    }
+    // Somebody else may write the fields in between.
+    for flags in flags_of(&[0, 1], "notrap aligned readonly") {
+        assert_eq!(flags, MemFlags::NOTRAP);
+    }
+    // One load that may trap makes the whole record one that may.
+    let src = Records::default().source().replace("f1 = load.f32 notrap aligned", "f1 = load.f32 aligned");
+    let (_, opt, changed) = run_loop_vec_for_target(&src, true, OptLevel::O3);
+    assert!(changed);
+    assert!(v128_load_flags(kernel_of(&opt)).iter().all(|&flags| flags == MemFlags::default()));
+}
+
+#[test]
+fn wasm32_record_loops_bound_the_checked_length() {
+    // `dst` may overlap `src`: the guard compares lengths of `12 * K` bytes,
+    // which must not wrap 32 bits.
+    let src = r#"
+ptr32
+wasm_simd
+data @buf local data align 16 zero 1024
+func @kernel(i32, i32, i32) local {
+block0(dst: i32, src: i32, n: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  size = iconst.i32 4
+  record = iconst.i32 12
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  off = imul i, record
+  p = iadd src, off
+  f0 = load.f32 notrap aligned p
+  f1 = load.f32 notrap aligned p+4
+  a = fmul f0, f1
+  r = fadd a, f1
+  q4 = imul i, size
+  q = iadd dst, q4
+  store notrap aligned r, q
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+func @drive(i32, i32) export {
+block0(n: i32, d: i32):
+  z = iconst.i32 0
+  one = iconst.i32 1
+  size = iconst.i32 4
+  elems = iconst.i32 256
+  mid = iconst.i32 256
+  buf = symbol_addr @buf
+  jump block1(z)
+block1(i: i32):
+  go = icmp ult i, elems
+  brif go, block2, block3
+block2:
+  v = utof.f32 i
+  off = imul i, size
+  q = iadd buf, off
+  store v, q
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  src = iadd buf, mid
+  dst = iadd src, d
+  call @kernel(dst, src, n)
+  return
+}
+"#;
+    let (orig, opt, changed) = run_loop_vec_for_target(src, false, OptLevel::O3);
+    assert!(changed);
+    let f = kernel_of(&opt);
+    assert_eq!(v128_load_flags(f).len(), 6, "{f}");
+    let is_limit = |d: &InstData| matches!(*d, InstData::Iconst { imm, .. } if imm as u32 == u32::MAX / 12);
+    assert_eq!(count(f, is_limit), 1, "{f}");
+    assert!(f.layout_insts().all(|(_, i)| crate::vectorize::wasm_simd_ok(f.inst(i))), "{f}");
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for n in [0, 1, 8, 9, 16, 17, 20] {
+        for d in (-96..=256).step_by(4) {
+            let args = [Val::i32(n), Val::i32(d)];
+            let before = run_outcome(&orig, drv, &args, 50_000);
+            assert!(before.result.is_ok(), "n={n} d={d}: {:?}", before.result);
+            check_refines(&before, &run_outcome(&opt, drv, &args, 50_000)).unwrap_or_else(|e| panic!("n={n} d={d}: {e}\n{f}"));
+        }
+    }
+}
+
+#[test]
+fn unprofitable_record_loops_stay_scalar() {
+    let copy = "a = bitcast.i32 f0\n  r = bitcast.f32 a";
+    let scale = "r = fmul f0, f0";
+    let product = "r = fmul f0, f1";
+    let add3 = "a = fadd f0, f1\n  r = fadd a, f2";
+    let on = |records: Records| [true, false].map(|x86_64| records.vectorizes(x86_64));
+    // One field of four takes four loads and three shuffles for four lanes.
+    // A shuffle counts twice on x86-64.
+    assert_eq!(on(Records { factor: 4, fields: &[1], compute: copy, ..Default::default() }), [false, false]);
+    assert_eq!(on(Records { factor: 4, fields: &[1], compute: scale, ..Default::default() }), [false, true]);
+    assert_eq!(on(Records { fields: &[1], compute: copy, ..Default::default() }), [false, true]);
+    assert_eq!(on(Records { ty: "f64", fields: &[0, 1], compute: product, ..Default::default() }), [false, true]);
+    assert_eq!(on(Records { fields: &[0, 1], compute: product, ..Default::default() }), [true, true]);
+    assert_eq!(on(Records { compute: add3, ..Default::default() }), [true, true]);
+    assert_eq!(on(Records::default()), [true, true]);
+    // An ordered sum takes its lanes apart again.
+    assert_eq!(on(Records { fields: &[0, 1], compute: product, sum: true, ..Default::default() }), [false, false]);
+    assert_eq!(on(Records { ty: "f64", fields: &[1], compute: scale, sum: true, ..Default::default() }), [false, false]);
+    // Longer records.
+    assert_eq!(on(Records { factor: 5, ..Default::default() }), [false, false]);
+    assert_eq!(on(Records { factor: 6, ..Default::default() }), [false, false]);
+}
+
+#[test]
+fn records_next_to_a_widening_product_stay_scalar() {
+    // `acc += x[i] as i64 * y[i] as i64` takes vectors that fill whole parts,
+    // which a sum of the fields of records in the same loop does not give it.
+    // Either of the two may be classified first.
+    let kernel = |params: &str, init: &str, next: &str, records: bool| {
+        let stride = if records { 12 } else { 4 };
+        format!(
+            r#"
+func @kernel(i64, i64, i64, i64) -> i64 local {{
+block0(a: i64, b: i64, src: i64, n: i64):
+  z = iconst.i64 0
+  z32 = iconst.i32 0
+  one = iconst.i64 1
+  four = iconst.i64 4
+  record = iconst.i64 {stride}
+  jump block1(z, {init})
+block1(i: i64, {params}):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  off = imul i, four
+  pa = iadd a, off
+  pb = iadd b, off
+  x = load.i32 notrap aligned pa
+  y = load.i32 notrap aligned pb
+  wx = sext.i64 x
+  wy = sext.i64 y
+  prod = imul wx, wy
+  acc2 = iadd acc, prod
+  roff = imul i, record
+  p = iadd src, roff
+  f0 = load.i32 notrap aligned p
+  f1 = load.i32 notrap aligned p+4
+  f2 = load.i32 notrap aligned p+8
+  s01 = iadd f0, f1
+  s = iadd s01, f2
+  sum2 = iadd sum, s
+  ni = iadd i, one
+  jump block1(ni, {next})
+block3:
+  t = sext.i64 sum
+  r = iadd acc, t
+  return r
+}}
+"#
+        )
+    };
+    for (params, init, next) in [("acc: i64, sum: i32", "z, z32", "acc2, sum2"), ("sum: i32, acc: i64", "z32, z", "sum2, acc2")] {
+        for records in [false, true] {
+            let src = kernel(params, init, next, records);
+            let changed = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O3).2;
+            // Contiguous loads instead of the records do vectorize.
+            assert_eq!(changed, !records, "{src}");
+        }
+    }
+}
+
+#[test]
+fn avx2_joins_the_halves_of_records_only_when_it_pays() {
+    let feat = " target_features \"avx2\"";
+    let is_join = |d: &InstData| matches!(d, InstData::VConcat { .. });
+    // Seven operations on three fields: 256-bit vectors save more than the
+    // three joins cost.
+    let opt = Records { feat, ..Default::default() }.check(true, 0..=33);
+    let f = kernel_of(&opt);
+    assert!(has_v256(&opt, "kernel"), "{f}");
+    assert_eq!(count(f, is_join) * 6, v128_load_flags(f).len() * 3, "a join a field\n{f}");
+    // Two additions and a store do not: 128-bit vectors.
+    let opt = Records { compute: "a = fadd f0, f1\n  r = fadd a, f2", feat, ..Default::default() }.check(true, 0..=33);
+    let f = kernel_of(&opt);
+    assert!(!has_v256(&opt, "kernel"), "{f}");
+    assert_eq!(count(f, is_join), 0, "{f}");
+}
+
+#[test]
+fn fuzz_record_loops() {
+    let mut vectorized = 0;
+    for seed in 0..150u64 {
+        let mut rng = Rng::new(seed ^ 0x3a05);
+        let ty = ["f32", "f64", "i32", "i64"][rng.below(4) as usize];
+        let factor = 3 + rng.below(2) as i64;
+        // Any fields in any order, some of the next record, some twice.
+        let reach = if rng.chance(1, 4) { 2 * factor } else { factor };
+        let fields: Vec<i64> = (0..2 + rng.below(4)).map(|_| rng.below(reach as u64) as i64).collect();
+        let ops: &[&str] = if ty.starts_with('f') { &["fadd", "fsub", "fmul"] } else { &["iadd", "isub", "bxor", "umin"] };
+        let mut compute = String::from("t0 = ") + ops[0] + " f0, f1\n";
+        let steps = 4 + rng.below(6);
+        for k in 1..=steps {
+            let op = ops[rng.below(ops.len() as u64) as usize];
+            let f = rng.below(fields.len() as u64);
+            writeln!(compute, "  t{k} = {op} t{}, f{f}", k - 1).unwrap();
+        }
+        write!(compute, "  r = {} t{steps}, f0", ops[1]).unwrap();
+        let records = Records {
+            ty,
+            factor,
+            fields: &fields,
+            compute: &compute,
+            sum: ty.starts_with('f') && rng.chance(1, 4),
+            feat: if rng.chance(1, 3) { " target_features \"avx2\"" } else { "" },
+            noalias: if rng.chance(1, 2) { NOALIAS } else { "" },
+            checked: rng.chance(1, 3),
+            ..Default::default()
+        };
+        // It may decline: `umin` of 64-bit lanes has no x86-64 form.
+        let x86_64 = rng.chance(1, 2);
+        if records.vectorizes(x86_64) {
+            vectorized += 1;
+            records.check(x86_64, 0..=20);
+        }
+    }
+    assert!(vectorized >= 75, "only {vectorized} of 150 record loops vectorized");
 }

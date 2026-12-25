@@ -13,6 +13,7 @@ use forge_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Trip
 use forge_ir::{FuncId, ModuleDecls};
 
 mod codeview;
+mod constants;
 mod coff;
 mod dwarf;
 mod elf;
@@ -56,6 +57,10 @@ pub struct ObjectOptions {
     /// ELF, AMD64 COFF and WebAssembly; off for unoptimized builds, where
     /// every function keeps its own code).
     pub fold_identical: bool,
+    /// Every function keeps its own body, whatever `fold_identical` says,
+    /// so that a backtrace names the function that was called. Identical
+    /// constants still fold.
+    pub keep_functions: bool,
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF lives in `.rodata` rather than `.data.rel.ro`,
     /// since no dynamic relocations are applied at load time.
@@ -79,6 +84,7 @@ impl Default for ObjectOptions {
         ObjectOptions {
             unwind_info: false,
             fold_identical: false,
+            keep_functions: false,
             static_reloc: false,
             no_unique_section_names: false,
             function_sections: true,
@@ -90,6 +96,19 @@ impl Default for ObjectOptions {
 /// usual word alignment for tables that reference catch types.
 fn lsda_align(table: &[u8]) -> u64 {
     if table.starts_with(&[0xff, 0xff, 0x01]) { 1 } else { 4 }
+}
+
+/// Minimum function alignment in bytes for `arch`.
+///
+/// x86-64 instructions are variable-length and byte-aligned, so size-optimized
+/// functions (`-Os`/`-Oz`) can align to 1 byte (matching LLVM). Fixed-width
+/// instruction sets such as AArch64 require at least 4-byte alignment.
+#[inline]
+pub(crate) fn min_func_align(arch: object::Architecture) -> u32 {
+    match arch {
+        object::Architecture::X86_64 => 1,
+        _ => 4,
+    }
 }
 
 /// Pads an x86-64 executable section to `align` bytes with `int3` (`0xCC`) so
@@ -136,7 +155,7 @@ fn write_wasm(
     let (fcanon, dcanon) = if opts.fold_identical {
         let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;
         let data_aligns: Vec<u32> = decls.datas.iter().map(|d| d.align).collect();
-        fold::fold_identical_tagged(decls, funcs, true, &tags, &data_aligns)
+        fold::fold_identical_tagged(decls, funcs, true, opts.keep_functions, &tags, &data_aligns)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -207,6 +226,17 @@ fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, Compiled
             }
             if !inside(table.lea, 4, cf.code.len()) || table.targets.iter().any(|&t| !inside(t, 1, cf.code.len())) {
                 return Err(ObjectError(format!("{name}: jump table reference outside the function")));
+            }
+        }
+        for c in &cf.constants {
+            if triple.arch != forge_codegen::Arch::X86_64 {
+                return Err(ObjectError(format!("{name}: out-of-line constants require x86-64")));
+            }
+            if c.bytes.is_empty() || !c.align.is_power_of_two() {
+                return Err(ObjectError(format!("{name}: constant of {} bytes aligned to {}", c.bytes.len(), c.align)));
+            }
+            if c.refs.iter().any(|&at| !inside(at, 4, cf.code.len())) || c.imm8_refs.iter().any(|&at| !inside(at, 5, cf.code.len())) {
+                return Err(ObjectError(format!("{name}: constant reference outside the function")));
             }
         }
         for r in &cf.relocs {
@@ -410,6 +440,7 @@ mod streaming_tests {
             debug_frame_base: DebugFrameBase::Cfa,
             debug_slots: Vec::new(),
             jump_tables: Vec::new(),
+            constants: Vec::new(),
         }
     }
 
@@ -600,6 +631,57 @@ mod streaming_tests {
                 assert!(
                     err.0.contains("simulated write failure"),
                     "{triple_str} limit={limit}: unexpected error: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_object_to_matches_write_object_for_align1_on_elf_macho_and_coff() {
+        let targets = [
+            ("x86_64-unknown-linux-gnu", true),
+            ("x86_64-unknown-linux-gnu", false),
+            ("aarch64-unknown-linux-gnu", true),
+            ("x86_64-apple-darwin", true),
+            ("aarch64-apple-darwin", true),
+            ("x86_64-pc-windows-msvc", true),
+            ("x86_64-pc-windows-msvc", false),
+            ("x86_64-pc-windows-gnu", true),
+            ("aarch64-pc-windows-msvc", true),
+        ];
+
+        for (triple_str, function_sections) in targets {
+            let triple = Triple::parse(triple_str).unwrap();
+            let (decls, mut funcs) = sample_module(&triple, true, true, triple.format != BinaryFormat::Coff, 2);
+            for (idx, (_, cf)) in funcs.iter_mut().enumerate() {
+                cf.align = 1;
+                if triple.arch == forge_codegen::Arch::X86_64 {
+                    // Use odd lengths on x86-64 so streaming matches odd offsets too.
+                    if idx % 2 == 0 {
+                        cf.code.push(0x90);
+                    }
+                }
+            }
+            for unwind_info in [true, false] {
+                let opts = ObjectOptions {
+                    unwind_info,
+                    fold_identical: true,
+                    function_sections,
+                    ..Default::default()
+                };
+                let expected = write_object(&triple, &decls, &funcs, &opts).unwrap();
+                let mut streamed = Vec::new();
+                write_object_to(&triple, &decls, &funcs, &opts, &mut streamed).unwrap();
+                assert_eq!(
+                    streamed, expected,
+                    "{triple_str} fs={function_sections} unwind={unwind_info}: align=1 streamed output differed"
+                );
+
+                let mut chunked = ChunkedVec { inner: Vec::new(), max_chunk: 5 };
+                write_object_to(&triple, &decls, &funcs, &opts, &mut chunked).unwrap();
+                assert_eq!(
+                    chunked.inner, expected,
+                    "{triple_str} fs={function_sections} unwind={unwind_info}: align=1 chunked output differed"
                 );
             }
         }

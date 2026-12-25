@@ -303,6 +303,33 @@ fn check_and_build_share_their_units_in_a_release_profile() {
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 148");
 }
 
+/// Cargo must see the selected profile's LTO override without mistaking
+/// part of its name for a setting on the parent profile (#1679).
+#[test]
+fn custom_release_profiles_build_and_run() {
+    let Some(plugin) = find_matching_backend() else { return };
+    let sb = Sandbox::new("custom-release", r#"
+        [profile.foo]
+        inherits = "release"
+
+        [profile.release-lto]
+        inherits = "release"
+        lto = "thin"
+        codegen-units = 1
+        strip = true
+        panic = "abort"
+    "#);
+    for profile in ["foo", "release-lto"] {
+        let build = sb.forge(&["build", "--profile", profile, "-v"], Some(&plugin), &[]);
+        recompiled(profile, &build);
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(!stderr.contains("-C lto=thin") && !stderr.contains("-C linker-plugin-lto"), "{stderr}");
+        let run = sb.forge(&["run", "--profile", profile], Some(&plugin), &[]);
+        recompiled(profile, &run);
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 148");
+    }
+}
+
 /// One line of the workspace crate changes between two runs of a command:
 /// that crate is compiled again, and no dependency is.
 fn editing_the_workspace_crate_recompiles_no_dependency(sb: &Sandbox, backend: Option<&Path>) {

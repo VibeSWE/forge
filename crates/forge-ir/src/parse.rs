@@ -627,6 +627,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "unreachable_traps" => m.decls.unreachable_traps = true,
                 "no_builtins" => m.decls.no_builtins = true,
                 "commute_float_nans" => m.decls.commute_float_nans = true,
+                "unordered_float_zeros" => m.decls.unordered_float_zeros = true,
                 "home" => {
                     while !p.at_eol() {
                         m.decls.home.push(p.integer("home module")?);
@@ -1035,6 +1036,9 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             p.expect_punct(':')?;
             if p.eat_ident("cold") {
                 f.blocks[b.index()].cold = true;
+            }
+            if p.eat_ident("aside") {
+                f.blocks[b.index()].aside = true;
             }
             cur = Some(b);
             continue;

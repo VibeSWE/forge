@@ -491,6 +491,159 @@ fn try_in_catch_inner_landing_sits_in_outer_funclet() {
     assert!(cxx.ip_to_state.contains(&(inner_call + 1, inner_try.try_low)), "{:?}", cxx.ip_to_state);
 }
 
+// Both calls that run the cleanup are in catch funclets. There is no
+// invoke edge to the final handler's landing in the parent itself.
+const SIBLING_CALLS: &str = "
+  x = call @thrower(a)
+  invoke block1, catch block3
+block1:
+  y = call @thrower(b)
+  invoke block2, catch block4
+block3: cold
+  e = landingpad
+  z = call @thrower(b)
+  invoke block9, unwind block5
+block4: cold
+  f = landingpad
+  w = call @thrower(a)
+  invoke block9, unwind block6
+";
+
+const SHARED_RESUME: &str = "
+block5: cold
+  g = landingpad
+  jump block7(g)
+block6: cold
+  h = landingpad
+  jump block7(h)
+block7(p: ptr): cold
+  call @note(a)
+  call @_Unwind_Resume(p)
+  invoke block9, catch block8
+block9: cold
+  trap 1
+block8: cold
+  i = landingpad
+";
+
+/// The continuation address returned by the shared catch handler.
+fn shared_landing(m: &Module, cf: &CompiledFunction) -> usize {
+    let (parent_len, ranges, cxx) = parts(cf);
+    let start = cxx.try_blocks.last().unwrap().handlers[0].handler;
+    let handler = ranges.iter().find(|r| r.start == start).unwrap();
+    let id = m.decls.func_by_name("siblings").unwrap();
+    let landing = cf
+        .relocs
+        .iter()
+        .find(|r| r.target == RelocTarget::Func(id) && r.kind == RelocKind::X86PcRel32 && (start..handler.end).contains(&r.offset))
+        .expect("shared catch handler must return a landing address");
+    assert!((1..i64::from(parent_len)).contains(&landing.addend));
+    landing.addend as usize
+}
+
+#[test]
+fn a_shared_landing_reached_only_from_handlers_has_code_in_the_parent() {
+    let m = module(&format!("func @siblings(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+{SIBLING_CALLS}
+block2:
+  return y
+{SHARED_RESUME}
+  return a
+}}"));
+    let cf = compile(&m, "siblings").unwrap();
+    let (_, _, cxx) = parts(&cf);
+    let [left, right, shared] = &cxx.try_blocks[..] else { panic!("{cxx:?}") };
+    assert!(shared.try_low < left.try_low && left.catch_high < right.try_low && right.catch_high <= shared.try_high);
+    shared_landing(&m, &cf);
+}
+
+fn check_loop_after_shared_resume(calls: &str) {
+    let m = module(&format!("func @siblings(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+{calls}
+block2:
+  z0 = iconst.i64 0
+  jump block10(z0, y)
+{SHARED_RESUME}
+  z1 = iconst.i64 0
+  z2 = iconst.i64 7
+  jump block10(z1, z2)
+block10(j: i64, s: i64):
+  v0 = load.v128 volatile a
+  v1 = load.v128 volatile a+16
+  f0 = vfabs.f32x4 v0
+  f1 = vfabs.f32x4 v1
+  sum = vfadd.f32x4 f0, f1
+  store volatile sum, a+32
+  k = iconst.i64 81985529216486895
+  m = imul s, k
+  q = bxor m, j
+  one = iconst.i64 1
+  j2 = iadd j, one
+  c = icmp ult j2, b
+  brif c, block10(j2, q), block11
+block11:
+  return q
+}}"));
+    let cf = compile(&m, "siblings").unwrap();
+    let landing = shared_landing(&m, &cf);
+    let parent = &cf.code[..parts(&cf).0 as usize];
+    // The cold landing reloads the two block arguments and jumps back
+    // into the loop. Its target must include the movabs before imul.
+    let jump = landing + parent[landing..].iter().position(|&b| b == 0xEB).expect("short jump into the loop");
+    let header = (jump + 2).checked_add_signed(parent[jump + 1] as i8 as isize).unwrap();
+    let body = &parent[header..landing];
+    let mul = body.windows(2).position(|w| w == [0x0F, 0xAF]).expect("imul");
+    assert!(has(&body[..mul], &0x0123_4567_89ab_cdef_u64.to_le_bytes()), "{body:02x?}");
+    // Both vfabs instructions must read their sign mask inside the loop.
+    let [mask] = &cf.constants[..] else { panic!("{:?}", cf.constants) };
+    assert_eq!(mask.refs.len(), 2);
+    assert!(mask.refs.iter().all(|&at| (header..landing).contains(&(at as usize))));
+}
+
+#[test]
+fn a_loop_after_sibling_catches_materializes_its_constants() {
+    check_loop_after_shared_resume(SIBLING_CALLS);
+}
+
+#[test]
+fn a_loop_after_parent_cleanups_materializes_its_constants() {
+    // The CRT skips the individual cleanup pads on the way back to the
+    // parent and jumps straight to the shared landing.
+    check_loop_after_shared_resume(
+        "  x = call @thrower(a)
+  invoke block1, unwind block5
+block1:
+  y = call @thrower(b)
+  invoke block2, unwind block6
+",
+    );
+}
+
+#[test]
+fn a_shared_landing_returns_the_original_struct_return_pointer() {
+    let m = module(&format!("func @siblings(ptr sret, i64, i64) export {{
+block0(r: ptr, a: i64, b: i64):
+{SIBLING_CALLS}
+block2:
+  call @note(y)
+  trap 1
+{SHARED_RESUME}
+  seven = iconst.i64 7
+  store seven, r
+  return
+}}"));
+    let cf = compile(&m, "siblings").unwrap();
+    let landing = shared_landing(&m, &cf);
+    // mov rax, [rbp+d] must read the same slot that mov [rbp+d], rcx
+    // filled before the first call, even when only the handler returns.
+    let first_call = calls_to(&m, &cf, "thrower")[0] as usize;
+    assert!(find(&cf.code, landing as u32, &[0x48, 0x8B, 0x45]));
+    let disp = cf.code[landing + 3];
+    assert!(has(&cf.code[..first_call], &[0x48, 0x89, 0x4D, disp]));
+}
+
 fn xmm_saving_catch_ir() -> String {
     let mut s = String::from(
         "func @xmm_catch(i64, f64, f64) -> f64 export {\n\

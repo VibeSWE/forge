@@ -18,7 +18,7 @@ use crate::{
     BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, DebugLevel,
     DebugTypeKind, DebugVar, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
-    ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
+    ModuleDecls, OverflowOp, PgoTrust, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
 
@@ -27,21 +27,44 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Forge IR binary data")
 }
 
+#[cold]
+fn budget_exceeded(required: usize, limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Forge IR decode budget exceeded: {required} bytes required, limit {limit} bytes"),
+    )
+}
+
+/// Index of each symbol in a function's own symbol table (see
+/// [`Writer::positional`]).
+pub(crate) type SymbolPositions = rustc_hash::FxHashMap<Symbol, u32>;
+
 pub(crate) struct Writer<'a, const COUNT: bool = false> {
     buf: &'a mut Vec<u8>,
     len: usize,
+    /// When set, symbols are written as their index in this table instead
+    /// of their module ID.
+    positions: Option<&'a SymbolPositions>,
 }
 
 impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn new(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf, len: 0 }
+        Self { buf, len: 0, positions: None }
+    }
+
+    /// Writes each function and data symbol as its index in `positions`
+    /// (`u32::MAX` for one the table lacks), so that the bytes do not
+    /// depend on where the symbols sit in the module.
+    #[inline]
+    pub(crate) fn positional(buf: &'a mut Vec<u8>, positions: &'a SymbolPositions) -> Self {
+        Self { buf, len: 0, positions: Some(positions) }
     }
 }
 
 impl<'a> Writer<'a, true> {
     pub(crate) fn counting(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf, len: 0 }
+        Self { buf, len: 0, positions: None }
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
@@ -50,6 +73,17 @@ impl<'a> Writer<'a, true> {
 }
 
 impl<const COUNT: bool> Writer<'_, COUNT> {
+    #[inline(always)]
+    fn symbol_index(&self, sym: Symbol) -> u32 {
+        match self.positions {
+            None => match sym {
+                Symbol::Func(id) => id.0,
+                Symbol::Data(id) => id.0,
+            },
+            Some(positions) => positions.get(&sym).copied().unwrap_or(u32::MAX),
+        }
+    }
+
     #[inline(always)]
     fn extend(&mut self, data: &[u8]) {
         if COUNT {
@@ -164,10 +198,12 @@ impl<const COUNT: bool> Writer<'_, COUNT> {
 
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
-    allocation_left: usize,
+    allocated: usize,
+    budget: usize,
 }
 
-// Limit decoded allocations for one index/body and eager reservation per table.
+// Fixed budget for one body and baseline for the wire index. Keep eager
+// reservations small even when decoding a large index.
 pub(crate) const MAX_DECODE_BYTES: usize = 512 << 20;
 const MAX_INITIAL_RESERVE: usize = 1 << 20;
 
@@ -182,10 +218,18 @@ impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn new(data: &'a [u8]) -> Self {
         #[cfg(test)]
-        let allocation_left = TEST_DECODE_BUDGET.with(|b| b.get()).unwrap_or(MAX_DECODE_BYTES);
+        let budget = TEST_DECODE_BUDGET.with(|b| b.get()).unwrap_or(MAX_DECODE_BYTES);
         #[cfg(not(test))]
-        let allocation_left = MAX_DECODE_BYTES;
-        Self { data, allocation_left }
+        let budget = MAX_DECODE_BYTES;
+        Self::with_budget(data, budget)
+    }
+
+    pub(crate) fn with_budget(data: &'a [u8], budget: usize) -> Self {
+        Self {
+            data,
+            allocated: 0,
+            budget,
+        }
     }
 
     #[inline]
@@ -194,11 +238,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Bytes this reader may still allocate: what is left of
-    /// [`MAX_DECODE_BYTES`] after what it decoded. Work done on the decoded
+    /// its budget after what it decoded. Work done on the decoded
     /// body before it is accepted (pool unsharing) draws on the same budget.
     #[inline]
     pub(crate) fn allocation_left(&self) -> usize {
-        self.allocation_left
+        self.budget - self.allocated
     }
 
     #[inline(always)]
@@ -315,25 +359,26 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn len_min(&mut self, min_item_bytes: usize) -> io::Result<usize> {
+    fn charged_len<T>(&mut self, min_item_bytes: usize) -> io::Result<usize> {
         let n = self.varu32()? as usize;
+        let bytes = n
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(invalid)?;
+        let total = self.allocated.checked_add(bytes).ok_or_else(invalid)?;
+        if total > self.budget {
+            return Err(budget_exceeded(total, self.budget));
+        }
         if n > self.data.len() / min_item_bytes {
             return Err(invalid());
         }
+        self.allocated = total;
         Ok(n)
     }
 
     #[inline]
-    fn charge(&mut self, bytes: usize) -> io::Result<()> {
-        self.allocation_left = self.allocation_left.checked_sub(bytes).ok_or_else(invalid)?;
-        Ok(())
-    }
-
-    #[inline]
     fn collection_len<T>(&mut self, min_item_bytes: usize) -> io::Result<(usize, usize)> {
-        let n = self.len_min(min_item_bytes)?;
+        let n = self.charged_len::<T>(min_item_bytes)?;
         let item_size = std::mem::size_of::<T>();
-        self.charge(n.checked_mul(item_size).ok_or_else(invalid)?)?;
         Ok((n, n.min(MAX_INITIAL_RESERVE / item_size.max(1))))
     }
 
@@ -345,15 +390,13 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        let n = self.len_min(1)?;
-        self.charge(n)?;
+        let n = self.charged_len::<u8>(1)?;
         Ok(self.take(n)?.to_vec())
     }
 
     #[inline]
     pub(crate) fn string(&mut self) -> io::Result<String> {
-        let n = self.len_min(1)?;
-        self.charge(n)?;
+        let n = self.charged_len::<u8>(1)?;
         let s = std::str::from_utf8(self.take(n)?).map_err(|_| invalid())?;
         Ok(s.to_owned())
     }
@@ -700,16 +743,11 @@ fn dec_data_kind(b: u8) -> io::Result<DataKind> {
 
 #[inline]
 fn enc_symbol<const COUNT: bool>(w: &mut Writer<'_, COUNT>, sym: Symbol) {
-    match sym {
-        Symbol::Func(id) => {
-            w.u8(0);
-            w.varu32(id.0);
-        }
-        Symbol::Data(id) => {
-            w.u8(1);
-            w.varu32(id.0);
-        }
-    }
+    w.u8(match sym {
+        Symbol::Func(_) => 0,
+        Symbol::Data(_) => 1,
+    });
+    w.varu32(w.symbol_index(sym));
 }
 
 #[inline]
@@ -943,11 +981,11 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
         }
         InstData::TlsAddr { data } => {
             w.u8(13);
-            w.varu32(data.0);
+            w.varu32(w.symbol_index(Symbol::Data(data)));
         }
         InstData::Call { callee, args } => {
             w.u8(14);
-            w.varu32(callee.0);
+            w.varu32(w.symbol_index(Symbol::Func(callee)));
             enc_value_list_exact(w, args);
         }
         InstData::CallIndirect { sig, callee, args } => {
@@ -1360,7 +1398,8 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | (((wasm_ext != 0) as u8) << 2)
         | ((has_debug_vars as u8) << 3)
         | ((has_debug_level as u8) << 4)
-        | ((decls.no_builtins as u8) << 5);
+        | ((decls.no_builtins as u8) << 5)
+        | ((decls.unordered_float_zeros as u8) << 6);
     w.u8(flags2);
     if wasm_ext != 0 {
         w.u8(wasm_ext);
@@ -1429,7 +1468,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x3f != 0 {
+    if flags2 & !0x7f != 0 {
         return Err(invalid());
     }
     let has_debug_vars = (flags2 & 0x08) != 0;
@@ -1532,6 +1571,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     decls.wasm_features = wasm_features;
     decls.commute_float_nans = (flags2 & 0x01) != 0;
     decls.no_builtins = (flags2 & 0x20) != 0;
+    decls.unordered_float_zeros = (flags2 & 0x40) != 0;
     decls.home = home;
     decls.debug = debug;
     Ok(decls)
@@ -1730,7 +1770,7 @@ pub(crate) fn write_function_mapped<M: IdMap>(w: &mut Writer<'_>, f: &Function, 
 
     w.len(f.blocks.len());
     for b in &f.blocks {
-        w.bool(b.cold);
+        w.u8(b.cold as u8 | (b.aside as u8) << 1);
         w.len(b.params.len());
         for p in &b.params {
             w.varu32(p.0);
@@ -1945,7 +1985,10 @@ pub(crate) fn read_function(
 
     let (n_blocks, mut blocks) = r.vec(3)?;
     for _ in 0..n_blocks {
-        let cold = r.bool()?;
+        let flags = r.u8()?;
+        if flags > 3 {
+            return Err(invalid());
+        }
         let (np, initial) = r.collection_len::<Value>(1)?;
         let mut params = SmallVec::with_capacity(initial);
         for _ in 0..np {
@@ -1959,7 +2002,7 @@ pub(crate) fn read_function(
             binsts.push(Inst(id));
             prev = id.wrapping_add(1);
         }
-        blocks.push(BlockData { params, insts: binsts, cold });
+        blocks.push(BlockData { params, insts: binsts, cold: flags & 1 != 0, aside: flags & 2 != 0, pgo_trust: PgoTrust::Exact });
     }
 
     let (n_layout, mut layout) = r.vec(1)?;

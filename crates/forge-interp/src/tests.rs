@@ -262,6 +262,74 @@ block0(v0: i64, v1: f64):
 }
 
 #[test]
+fn bitrev_vector_reverses_bits_within_bytes() {
+    use eval::*;
+    use forge_ir::{Type::*, UnaryOp::*, VecShape::*};
+    let bytes = [
+        0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x80, 0x7f, 0xff, 0x00, 0x55, 0xaa, 0x37,
+    ];
+    let x = u128::from_le_bytes(bytes);
+    let expected_bytes: [u8; 16] = std::array::from_fn(|i| bytes[i].reverse_bits());
+    let want = u128::from_le_bytes(expected_bytes);
+    assert_eq!(vunary(Bitrev, I8x16, x), want);
+    for (i, &b) in expected_bytes.iter().enumerate() {
+        assert_eq!(lane(I8x16, vunary(Bitrev, I8x16, x), i as u32), b as u128, "byte {i}");
+    }
+    // The interpreter helper applies the same byte-wise operation to each
+    // 128-bit word; these wide shapes are helper coverage, not valid VUnary IR
+    // shapes (verification admits Bitrev only on I8x16).
+    let hi_bytes: [u8; 16] = std::array::from_fn(|i| (!bytes[i]).reverse_bits());
+    let hi = u128::from_le_bytes(hi_bytes);
+    assert_eq!(vunary_wide(Bitrev, I8x32, [x, !x, 0, 0]), [want, hi, 0, 0]);
+    let words = [x, !x, x ^ want, want];
+    let want_words: [u128; 4] = words.map(|w| {
+        let b = w.to_le_bytes();
+        u128::from_le_bytes(std::array::from_fn(|i| b[i].reverse_bits()))
+    });
+    assert_eq!(vunary_wide(Bitrev, I8x64, words), want_words);
+
+    // Byte shuffle + byte bit-reversal equals scalar bitrev of each word lane.
+    for (w, ty, shape) in [(2usize, I16, I16x8), (4, I32, I32x4)] {
+        let mask = std::array::from_fn(|i| i as u8 ^ (w as u8 - 1));
+        let mut expected = [0u8; 16];
+        for lane_idx in 0..16 / w {
+            let mut value = 0u64;
+            for b in 0..w {
+                value |= (bytes[lane_idx * w + b] as u64) << (8 * b);
+            }
+            let reversed = value.reverse_bits() >> (64 - 8 * w);
+            for b in 0..w {
+                expected[lane_idx * w + b] = (reversed >> (8 * b)) as u8;
+            }
+        }
+        let shuffled = shuffle(x, x, &mask);
+        let got = vunary(Bitrev, I8x16, shuffled);
+        assert_eq!(got, u128::from_le_bytes(expected), "width {w}");
+        for lane_idx in 0..16 / w {
+            assert_eq!(
+                lane(shape, got, lane_idx as u32),
+                unary(Bitrev, ty, ty, lane(shape, x, lane_idx as u32)),
+                "width {w} lane {lane_idx}"
+            );
+        }
+    }
+
+    let src = r#"
+func @f(v128) -> v128 export {
+block0(v0: v128):
+  v1 = vbitrev.i8x16 v0
+  return v1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let printed = forge_ir::print::module_to_string(&m);
+    assert!(printed.contains("vbitrev.i8x16"), "{printed}");
+    let r = run(&printed, "f", &[Val::new(Type::V128, x)]).unwrap();
+    assert_eq!(r, vec![Val::new(Type::V128, want)]);
+}
+
+#[test]
 #[cfg(debug_assertions)]
 fn stack_object_provenance_allows_accesses_within_an_object() {
     let mut m = Memory::default();

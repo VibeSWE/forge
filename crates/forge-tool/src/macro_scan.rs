@@ -29,26 +29,66 @@ pub(crate) fn is_proc_macro_dylib_bytes(data: &[u8]) -> bool {
 /// Non-proc-macro shared libraries (e.g. regular runtime `dylib` crates) always
 /// return `false`.
 pub(crate) fn dylib_is_impure(data: &[u8]) -> bool {
+    scan(data, &mut |_| true)
+}
+
+/// At most this many matched symbols are reported by [`impure_symbols`].
+const MAX_REPORTED_SYMBOLS: usize = 4;
+
+/// The imports and `std::fs` symbols that make `data` an impure proc-macro
+/// dylib, as `--explain-misses` shows them (`mkdir`, `std::fs::write`):
+/// the first few distinct ones, empty when it is pure or not a proc-macro.
+pub(crate) fn impure_symbols(data: &[u8]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    scan(data, &mut |sym| {
+        if !found.iter().any(|f| f == sym) {
+            found.push(sym.to_owned());
+        }
+        found.len() >= MAX_REPORTED_SYMBOLS
+    });
+    found
+}
+
+/// Runs the scanner of `data`'s format, giving `hit` each matched symbol
+/// (readable form) until it returns `true`. Returns whether any matched.
+fn scan(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
     if !is_proc_macro_dylib_bytes(data) {
         return false;
     }
+    let mut any = false;
+    let mut hit = |sym: &str| {
+        any = true;
+        hit(sym)
+    };
     if data.starts_with(b"\x7fELF") {
-        return scan_elf(data);
-    }
-    if data.starts_with(b"MZ") {
-        return scan_pe(data);
-    }
-    if data.len() >= 4 {
+        scan_elf(data, &mut hit);
+    } else if data.starts_with(b"MZ") {
+        scan_pe(data, &mut hit);
+    } else if data.len() >= 4 {
         let le = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if matches!(le, 0xfeed_facf | 0xfeed_face) {
-            return scan_macho(data);
-        }
         let be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        if matches!(be, 0xcafe_babe | 0xcafe_babf) {
-            return scan_fat_macho(data);
+        if matches!(le, 0xfeed_facf | 0xfeed_face) {
+            scan_macho(data, &mut hit);
+        } else if matches!(be, 0xcafe_babe | 0xcafe_babf) {
+            scan_fat_macho(data, &mut hit);
         }
     }
-    false
+    any
+}
+
+/// What a matched defined Rust symbol does, as people know it.
+fn rust_symbol_label(sym: &str) -> &'static str {
+    const LABELS: &[(&str, &str)] = &[
+        ("3std2fs14create_dir_all", "std::fs::create_dir_all"),
+        ("3std2fs14remove_dir_all", "std::fs::remove_dir_all"),
+        ("3std2fs10create_dir", "std::fs::create_dir"),
+        ("3std2fs10remove_dir", "std::fs::remove_dir"),
+        ("3std2fs11remove_file", "std::fs::remove_file"),
+        ("3std2fs6rename", "std::fs::rename"),
+        ("3std2fs4copy", "std::fs::copy"),
+        ("3std2fs5write", "std::fs::write"),
+    ];
+    LABELS.iter().find(|(token, _)| sym.contains(token)).map_or("<std::fs::File as std::io::Write>", |(_, label)| label)
 }
 
 /// Normalizes a POSIX imported symbol name by stripping one leading Mach-O `_`,
@@ -214,7 +254,7 @@ fn read_u64(data: &[u8], off: usize, be: bool) -> Option<u64> {
 
 // ------------------------------------------------------------------- Mach-O
 
-fn scan_fat_macho(data: &[u8]) -> bool {
+fn scan_fat_macho(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
     let Some(magic) = read_u32(data, 0, true) else { return false };
     let is_fat64 = magic == 0xcafe_babf;
     let Some(nfat) = read_u32(data, 4, true) else { return false };
@@ -237,7 +277,7 @@ fn scan_fat_macho(data: &[u8]) -> bool {
         }
         if let Some(end) = off.checked_add(size)
             && let Some(slice) = data.get(off..end)
-            && scan_macho(slice)
+            && scan_macho(slice, hit)
         {
             return true;
         }
@@ -245,7 +285,7 @@ fn scan_fat_macho(data: &[u8]) -> bool {
     false
 }
 
-fn scan_macho(data: &[u8]) -> bool {
+fn scan_macho(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
     const LC_SYMTAB: u32 = 0x2;
     const N_STAB: u8 = 0xe0;
     const N_TYPE: u8 = 0x0e;
@@ -311,10 +351,10 @@ fn scan_macho(data: &[u8]) -> bool {
                     let Some(name) = cstr_at(strtab, n_strx) else { continue };
                     let kind = n_type & N_TYPE;
                     if kind == N_UNDF && (n_type & N_EXT) != 0 {
-                        if is_impure_posix_import(name) {
+                        if is_impure_posix_import(name) && hit(normalize_posix_symbol(name)) {
                             return true;
                         }
-                    } else if kind == N_SECT && is_impure_rust_defined_symbol(name) {
+                    } else if kind == N_SECT && is_impure_rust_defined_symbol(name) && hit(rust_symbol_label(name)) {
                         return true;
                     }
                 }
@@ -327,7 +367,7 @@ fn scan_macho(data: &[u8]) -> bool {
 
 // ------------------------------------------------------------------- ELF
 
-fn scan_elf(data: &[u8]) -> bool {
+fn scan_elf(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
     const SHT_SYMTAB: u32 = 2;
     const SHT_DYNSYM: u32 = 11;
 
@@ -449,10 +489,10 @@ fn scan_elf(data: &[u8]) -> bool {
                 };
                 let Some(name) = cstr_at(strtab, st_name) else { continue };
                 if st_shndx == 0 {
-                    if is_impure_posix_import(name) {
+                    if is_impure_posix_import(name) && hit(normalize_posix_symbol(name)) {
                         return true;
                     }
-                } else if sh_type == SHT_SYMTAB && is_impure_rust_defined_symbol(name) {
+                } else if sh_type == SHT_SYMTAB && is_impure_rust_defined_symbol(name) && hit(rust_symbol_label(name)) {
                     return true;
                 }
             }
@@ -463,7 +503,7 @@ fn scan_elf(data: &[u8]) -> bool {
 
 // ------------------------------------------------------------------- PE
 
-fn scan_pe(data: &[u8]) -> bool {
+fn scan_pe(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
     const MAX_PE_IMPORT_DESCRIPTORS: usize = 512;
     const MAX_PE_IMPORT_THUNKS: usize = 65_536;
 
@@ -543,6 +583,7 @@ fn scan_pe(data: &[u8]) -> bool {
                         if let Some(name_off) = rva_to_off(name_rva)
                             && let Some(dll) = cstr_at(data, name_off)
                             && is_impure_windows_dll(dll)
+                            && hit(dll)
                         {
                             return true;
                         }
@@ -569,6 +610,7 @@ fn scan_pe(data: &[u8]) -> bool {
                                         && let Some(sym_off) = hn_off.checked_add(2)
                                         && let Some(sym) = cstr_at(data, sym_off)
                                         && is_impure_windows_import(sym)
+                                        && hit(sym.strip_prefix('_').unwrap_or(sym))
                                     {
                                         return true;
                                     }
@@ -604,6 +646,7 @@ fn scan_pe(data: &[u8]) -> bool {
                         if let Some(name_off) = rva_to_off(dll_rva)
                             && let Some(dll) = cstr_at(data, name_off)
                             && is_impure_windows_dll(dll)
+                            && hit(dll)
                         {
                             return true;
                         }
@@ -629,6 +672,7 @@ fn scan_pe(data: &[u8]) -> bool {
                                         && let Some(sym_off) = hn_off.checked_add(2)
                                         && let Some(sym) = cstr_at(data, sym_off)
                                         && is_impure_windows_import(sym)
+                                        && hit(sym.strip_prefix('_').unwrap_or(sym))
                                     {
                                         return true;
                                     }
@@ -661,6 +705,7 @@ fn scan_pe(data: &[u8]) -> bool {
                     let str_off = read_u32(data, off + 4, false).unwrap_or(0) as usize;
                     if let Some(name) = cstr_at(strtab, str_off)
                         && is_impure_rust_defined_symbol(name)
+                        && hit(rust_symbol_label(name))
                     {
                         return true;
                     }
@@ -881,6 +926,40 @@ mod tests {
         // Regular runtime dylib (no proc-macro decls marker) is never flagged.
         let non_pm = synthetic_macho(&[("_socket", true), ("_connect", true)], false);
         assert!(!dylib_is_impure(&non_pm));
+    }
+
+    /// `--explain-misses` names what matched: imports without their
+    /// platform decorations, `std::fs` symbols by their path, each once and
+    /// at most a few, and nothing for a pure or non-proc-macro dylib.
+    #[test]
+    fn impure_symbols_name_what_matched() {
+        let pure = synthetic_macho(&[("_open", true), ("_read", true)], true);
+        assert!(impure_symbols(&pure).is_empty());
+        let mixed = synthetic_macho(
+            &[
+                ("_open", true),
+                ("_mkdir", true),
+                ("_connect$UNIX2003", true),
+                ("_mkdir", true),
+                ("__RNvNvNtCs2kfvueaKveG_3std2fs14create_dir_all5inner", false),
+            ],
+            true,
+        );
+        assert_eq!(impure_symbols(&mixed), ["mkdir", "connect", "std::fs::create_dir_all"]);
+        let many = synthetic_macho(
+            &[("_socket", true), ("_bind", true), ("_listen", true), ("_accept", true), ("_unlink", true)],
+            true,
+        );
+        assert_eq!(impure_symbols(&many), ["socket", "bind", "listen", "accept"]);
+        let file_write = synthetic_macho(
+            &[("__RNvXsb_NtCs2kfvueaKveG_3std2fsNtB5_4FileNtNtNtCsjccnkZYuDsx_4core2io5write5Write5write", false)],
+            true,
+        );
+        assert_eq!(impure_symbols(&file_write), ["<std::fs::File as std::io::Write>"]);
+        let elf = synthetic_elf(&["open@GLIBC_2.2.5", "getaddrinfo@GLIBC_2.2.5"], &[], true);
+        assert_eq!(impure_symbols(&elf), ["getaddrinfo"]);
+        let non_pm = synthetic_macho(&[("_socket", true)], false);
+        assert!(impure_symbols(&non_pm).is_empty());
     }
 
     #[test]

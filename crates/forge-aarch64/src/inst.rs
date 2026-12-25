@@ -482,6 +482,10 @@ pub enum VecOp3 {
     Add,
     Sub,
     Uqsub,
+    /// Unsigned rounding halving add, for 8-, 16- and 32-bit lanes.
+    Urhadd,
+    Uabd,
+    Sabd,
     Mul,
     And,
     Orr,
@@ -535,11 +539,15 @@ pub enum VecOp3 {
 /// NEON two-register (misc) ops on full 128-bit vectors.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VecOp2 {
+    Abs,
     Neg,
+    Clz,
     /// mvn / not (`.16b`)
     Not,
     /// cnt (`.16b`)
     Cnt,
+    /// rbit (`.16b`)
+    Rbit,
     Rev16,
     Rev32,
     Rev64,
@@ -583,6 +591,9 @@ pub enum VecAccOp {
     Umlal,
     /// `smlal`: the same with sign extension.
     Smlal,
+    /// `umlsl` / `smlsl`: subtract the widening product.
+    Umlsl,
+    Smlsl,
     /// `uadalp`: lanes `2k` and `2k + 1` of `rn`, zero-extended and added.
     Uadalp,
     /// `sadalp`: the same with sign extension.
@@ -596,7 +607,7 @@ pub enum VecAccOp {
 
 impl VecAccOp {
     pub fn signed(self) -> bool {
-        matches!(self, VecAccOp::Smlal | VecAccOp::Sadalp | VecAccOp::Sdot)
+        matches!(self, VecAccOp::Smlal | VecAccOp::Smlsl | VecAccOp::Sadalp | VecAccOp::Sdot)
     }
 }
 
@@ -678,6 +689,9 @@ pub enum VecShiftOp {
     Shl,
     Ushr,
     Sshr,
+    /// Round and narrow into the low 64 bits, clearing the high half.
+    /// `size` denotes the narrow lane size.
+    Rshrn,
 }
 
 /// An operand of [`MInst::MemInline`]: a register (an address, or the
@@ -756,7 +770,7 @@ pub enum MInst {
     CCmpImm { sz: Size, rn: Reg, imm: u8, nzcv: u8, cond: Cond, neg: bool },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     Store { op: StoreOp, rt: Reg, mem: AMode },
-    /// ldp (`op` is X64, F64 or Q128): rd1 = [mem], rd2 = [mem + size]
+    /// ldp (ldpsw for S32): rd1 = [mem], rd2 = [mem + size]
     /// (two loads if the offset does not fit).
     LoadPair { op: LoadOp, rd1: Reg, rd2: Reg, mem: AMode },
     /// stp: [mem] = rt1, [mem + size] = rt2.
@@ -799,6 +813,10 @@ pub enum MInst {
     /// Horizontal reduction; `rd` holds a scalar (Float class).
     VecReduce { op: VecRedOp, size: u8, rd: Reg, rn: Reg },
     VecShiftImm { op: VecShiftOp, size: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// `usra` / `ssra`: `rd = acc + (rn >> amt)`, with same-width lanes.
+    VecShiftAccum { signed: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, amt: u8 },
+    /// ORR/BIC with a vector modified immediate; reads the old destination.
+    VecLogicImm { bic: bool, cmode: u8, imm: u8, rd: Reg, rn: Reg },
     /// ext vd.16b, vn.16b, vm.16b, #imm
     VecExt { rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// dup vd.T, wn/xn
@@ -806,8 +824,10 @@ pub enum MInst {
     /// dup vd.T, vn.T[lane] (`scalar`: dup s/d/h/b, vn.T[lane], i.e. a
     /// scalar `mov`)
     VecDupElem { size: u8, rd: Reg, rn: Reg, lane: u8, scalar: bool },
-    /// fmul.2d vd, vn, vm.d[lane] (`scalar`: fmul dd, dn, vm.d[lane])
-    VecFmulElem { rd: Reg, rn: Reg, rm: Reg, lane: u8, scalar: bool },
+    /// fmul vd.T, vn.T, vm.T[lane] (`scalar`: fmul s/d, s/d, vm.s/d[lane])
+    VecFmulElem { size: u8, rd: Reg, rn: Reg, rm: Reg, lane: u8, scalar: bool },
+    /// mul vd.4s, vn.4s, vm.s[lane]
+    VecMulElem { rd: Reg, rn: Reg, rm: Reg, lane: u8 },
     /// umov wd/xd, vn.T[lane] (zero-extends)
     VecUmov { size: u8, rd: Reg, rn: Reg, lane: u8 },
     /// rd = rn with lane `lane` = GPR rm (`mov rd, rn` first if they differ).
@@ -834,6 +854,10 @@ pub enum MInst {
     /// rd shares acc's register (`INST_REUSE_HINT`), mov+op when rd shares
     /// none, or x16/x17-assisted save/restore of acc when rd aliases rn or rm.
     VecDotMmla { op: DotMmlaOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// Register-only NEON operation with an optional two-address accumulator.
+    /// The register fields in `enc` are zero. The accumulator is a reuse
+    /// hint, not an early-def constraint; emission handles an aliasing result.
+    Neon { enc: u32, rd: Reg, rn: Reg, rm: Option<Reg>, acc: Option<Reg> },
     /// One instruction given by its encoding (register fields zero) with up
     /// to four registers put into fields at `shifts`: `regs[..ndef]` are
     /// written (early defs), `regs[ndef..n]` read. Stands for an instruction
@@ -979,6 +1003,7 @@ impl MInst {
             | MInst::VecRR { rd, rn, .. }
             | MInst::VecReduce { rd, rn, .. }
             | MInst::VecShiftImm { rd, rn, .. }
+            | MInst::VecLogicImm { rd, rn, .. }
             | MInst::VecDupGpr { rd, rn, .. }
             | MInst::VecDupElem { rd, rn, .. }
             | MInst::VecUmov { rd, rn, .. }
@@ -987,7 +1012,7 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use)
             }
-            MInst::VecRRR { rd, rn, rm, .. } | MInst::VecExt { rd, rn, rm, .. } | MInst::VecFmulElem { rd, rn, rm, .. } => {
+            MInst::VecRRR { rd, rn, rm, .. } | MInst::VecExt { rd, rn, rm, .. } | MInst::VecFmulElem { rd, rn, rm, .. } | MInst::VecMulElem { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -1026,10 +1051,21 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::VecShiftAccum { rd, acc, rn, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use)
+            }
             MInst::VecMull { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Neon { rd, rn, rm, acc, .. } => {
+                v(rd, Def);
+                if let Some(acc) = acc { v(acc, Use); }
+                v(rn, Use);
+                if let Some(rm) = rm { v(rm, Use); }
             }
             MInst::Raw { regs, n, ndef, tied, .. } => {
                 let (n, ndef) = (*n as usize + usize::from(*tied != 0), *ndef as usize);
@@ -1218,6 +1254,7 @@ impl MInst {
             | MInst::VecRR { rd, rn, .. }
             | MInst::VecReduce { rd, rn, .. }
             | MInst::VecShiftImm { rd, rn, .. }
+            | MInst::VecLogicImm { rd, rn, .. }
             | MInst::VecDupGpr { rd, rn, .. }
             | MInst::VecDupElem { rd, rn, .. }
             | MInst::VecUmov { rd, rn, .. }
@@ -1229,6 +1266,7 @@ impl MInst {
             MInst::VecRRR { rd, rn, rm, .. }
             | MInst::VecExt { rd, rn, rm, .. }
             | MInst::VecFmulElem { rd, rn, rm, .. }
+            | MInst::VecMulElem { rd, rn, rm, .. }
             | MInst::VecInsGpr { rd, rn, rm, .. }
             | MInst::VecInsElem { rd, rn, rm, .. }
             | MInst::BfmInsert { rd, base: rn, src: rm, .. } => {
@@ -1264,10 +1302,21 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::VecShiftAccum { rd, acc, rn, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use)
+            }
             MInst::VecMull { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Neon { rd, rn, rm, acc, .. } => {
+                v(rd, Def);
+                if let Some(acc) = acc { v(acc, Use); }
+                v(rn, Use);
+                if let Some(rm) = rm { v(rm, Use); }
             }
             MInst::Raw { regs, n, ndef, tied, .. } => {
                 let (n, ndef) = (n as usize + usize::from(tied != 0), ndef as usize);
@@ -1422,9 +1471,12 @@ impl MInst {
                 | MInst::VecInsElem { .. }
                 | MInst::VecBsl { .. }
                 | MInst::VecMla { .. }
+                | MInst::VecLogicImm { .. }
                 | MInst::VecEorMul { .. }
                 | MInst::VecAccum { .. }
+                | MInst::VecShiftAccum { .. }
                 | MInst::VecDotMmla { .. }
+                | MInst::Neon { acc: Some(_), .. }
         )
     }
 

@@ -1047,7 +1047,7 @@ fn unroll_once(src: &str, lim: &crate::unroll::Limits) -> Module {
 /// The O3 limits without the call, nesting and cold rules (what
 /// `FORGE_UNROLL=legacy` gives).
 const UNROLL_LEGACY: crate::unroll::Limits =
-    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false };
+    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false };
 
 /// Four trips over a body that calls `@use`: copies would repeat the call to
 /// save three loop tests. They are made when the whole unrolled loop is
@@ -2178,6 +2178,33 @@ block0(v0: i64):
     assert_eq!(count(&t, "vimul"), 1, "{t}");
     assert_has(&t, "vimul.i32x8 v1, v10");
     check_runs(src, &m, &[("f", vec![Val::i64(0x1234_5678_9abc_def1)]), ("f", vec![Val::i64(-3)])]);
+}
+
+#[test]
+fn large_memmove_becomes_a_copy_only_between_distinct_slots() {
+    let src = r#"
+func @shift(i8) -> i8 export {
+  ss0 = slot 128 align 1
+  ss1 = slot 129 align 1
+block0(x: i8):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  c = stack_addr ss1+1
+  n = iconst.i64 128
+  memset a, x, n
+  memmove b, a, n
+  memmove c, b, n
+  v = load.i8 b+128
+  return v
+}
+"#;
+    let m = passes(src, &["instcombine"]);
+    let t = text(&m, "shift");
+    assert_has(&t, "memcpy v2, v1, v4");
+    assert_has(&t, "memmove v3, v2, v4");
+    let runs = [("shift", vec![Val::i8(42)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
 }
 
 #[test]
@@ -17229,6 +17256,33 @@ block0:
     let t = text(&m, "f");
     assert_eq!(count(&t, "tls_addr"), 1, "{t}");
     check_runs(src, &m, &[("f", vec![])]);
+}
+
+#[test]
+fn cloned_tls_addresses_fold_only_for_the_same_symbol() {
+    let src = r#"
+data @a local tls align 8 zero 8
+data @b local tls align 8 zero 8
+func @f(i8) -> i64 export {
+block0(c: i8):
+  brif c, block1, block2
+block1:
+  x = tls_addr @a
+  jump block3(x)
+block2:
+  y = tls_addr @b
+  jump block3(y)
+block3(p: i64):
+  v = load.i64 p
+  return v
+}
+"#;
+    for (input, expected) in [(src.to_owned(), 2), (src.replace("tls_addr @b", "tls_addr @a"), 1)] {
+        let m = passes(&input, &["cfg_simplify", "dce"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "tls_addr"), expected, "{t}");
+        check_runs(&input, &m, &[("f", vec![Val::i8(0)]), ("f", vec![Val::i8(1)])]);
+    }
 }
 
 /// A thread-local lookup may lower to a runtime call, so LICM leaves it on

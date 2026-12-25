@@ -1618,6 +1618,219 @@ fn emit_table_addr(f: &mut Function, seq: &mut Vec<Inst>, table: DataId, idx_ptr
     addr
 }
 
+/// A single field read and direct return (or return-only join). No address
+/// arithmetic, effects, or speculative memory access is allowed in an arm.
+#[derive(Clone, Copy)]
+struct FieldArm {
+    base: Value,
+    offset: u16,
+    ty: Type,
+    flags: MemFlags,
+    nonnull: bool,
+}
+
+fn inspect_field_arm(f: &Function, bc: BlockCall) -> Option<FieldArm> {
+    if !f.list(bc.args).is_empty() || !f.block_params(bc.block).is_empty() {
+        return None;
+    }
+    let insts = f.block_insts(bc.block);
+    let (&term, body) = insts.split_last()?;
+    let (&load, rest) = body.split_first()?;
+    let InstData::Load { ty, addr, offset, flags } = *f.inst(load) else { return None };
+    if flags.contains(MemFlags::VOLATILE) || flags.contains(MemFlags::STACK)
+        || !ty.is_int() || ty.bits() > 64 || f.value_type(addr) != f.ptr_ty()
+    {
+        return None;
+    }
+    let result = f.inst_results(load).next()?;
+    let (result, nonnull) = match rest {
+        [] => (result, false),
+        &[i] if matches!(*f.inst(i), InstData::Unary { op: UnaryOp::NonNull, arg, .. } if f.resolve(arg) == result) => {
+            (f.inst_results(i).next()?, true)
+        }
+        _ => return None,
+    };
+    let returns_one = |args: ValueList| f.list(args).len() == 1 && f.resolve(f.list(args)[0]) == result;
+    match *f.inst(term) {
+        InstData::Return { args } if returns_one(args) => {}
+        InstData::Jump { dest } if returns_one(dest.args) => {
+            let params = f.block_params(dest.block);
+            let body = f.block_insts(dest.block);
+            if params.len() != 1 || body.len() != 1 {
+                return None;
+            }
+            let InstData::Return { args } = *f.inst(body[0]) else { return None };
+            if f.list(args).len() != 1 || f.resolve(f.list(args)[0]) != params[0] {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(FieldArm { base: f.resolve(addr), offset: u16::try_from(offset).ok()?, ty, flags, nonnull })
+}
+
+/// Generated sum-type accessors often have many tags selecting one of a few
+/// fields of the same object. Encode the displacement instead of an indirect
+/// branch target. The table's sentinel only reaches the original fallback;
+/// the selected field is read only after the tag is known to match an arm.
+fn try_lower_field_switch(
+    f: &mut Function, b: Block, arg: Value, sw: &SwitchData,
+    decls: &mut ModuleDecls, data_refs: &mut Option<DataRefInfo>,
+) -> bool {
+    const MIN_FIELDS: usize = 8;
+    if !decls.x86_64 || decls.ptr_32 || f.has_invoke() || sw.cases.len() < MIN_FIELDS {
+        return false;
+    }
+    let tag_ty = f.value_type(arg);
+    if !tag_ty.is_int() || tag_ty.bits() > 64 {
+        return false;
+    }
+    let mut arms = Vec::new();
+    let mut fallback = Vec::new();
+    let mut common: Option<FieldArm> = None;
+    let mut groups = FxHashSet::default();
+    let mut offsets = FxHashSet::default();
+    for &(key, bc) in &sw.cases {
+        if key > tag_ty.mask() { return false; }
+        let Some(a) = inspect_field_arm(f, bc) else {
+            fallback.push((key, bc));
+            continue;
+        };
+        if let Some(c) = common
+            && (a.base, a.ty, a.flags) != (c.base, c.ty, c.flags)
+        {
+            // Select exactly one uniform load family. A different
+            // family stays on the original dispatch.
+            fallback.push((key, bc));
+            continue;
+        }
+        common = Some(FieldArm { nonnull: common.is_none_or(|c| c.nonnull) && a.nonnull, ..a });
+        arms.push((key, a.offset));
+        groups.insert(bc.block);
+        offsets.insert(a.offset);
+    }
+    let Some(c) = common else { return false; };
+    if arms.len() < MIN_FIELDS || groups.len() < 3 || offsets.len() < 2 || arms.len() * 4 < sw.cases.len() * 3 || fallback.len() > 4 {
+        return false;
+    }
+    // Restrict the common address to a definition available before the
+    // switch. This also excludes arm-local values without building a CFG
+    // analysis for each rejected switch. The arms contain no effects other
+    // than the load; their only successor is a return-only block, so removing
+    // the old dispatch edges cannot destroy a definition used by fallback.
+    let Some(entry) = f.entry_block() else { return false; };
+    let base_available = match f.value_def(c.base) {
+        ValueDef::Param(bb, _) => bb == b || bb == entry,
+        ValueDef::Result(i, _) => f.block_insts(b).contains(&i) || f.block_insts(entry).contains(&i),
+        ValueDef::Alias(_) => false,
+    };
+    if !base_available { return false; }
+    let min = arms.iter().map(|&(k, _)| k).min().unwrap();
+    let max = arms.iter().map(|&(k, _)| k).max().unwrap();
+    let Some(span) = (max - min).checked_add(1) else { return false; };
+    if span > MAX_SPAN || span > arms.len() as u64 * 8 { return false; }
+    // An 8-bit tag can use a complete table without a range branch, when
+    // its density justifies the extra bytes.
+    let (first, count, full) = if tag_ty == Type::I8 && arms.len() * 8 >= 256 {
+        (0, 256usize, true)
+    } else { (min, span as usize, false) };
+    let max_off = *offsets.iter().max().unwrap();
+    let (store_ty, sentinel) = if max_off < 256 && !offsets.contains(&0) {
+        (Type::I8, 0u16)
+    } else if max_off < 255 {
+        (Type::I8, 255u16)
+    } else if !offsets.contains(&0) {
+        (Type::I16, 0u16)
+    } else if !offsets.contains(&u16::MAX) {
+        (Type::I16, u16::MAX)
+    } else { return false; };
+    let mut values = vec![sentinel; count];
+    for &(k, off) in &arms {
+        values[(k-first) as usize] = off;
+    }
+    let bytes = if store_ty == Type::I8 {
+        values.into_iter().map(|x| x as u8).collect()
+    } else {
+        values.into_iter().flat_map(u16::to_le_bytes).collect()
+    };
+    if std::env::var_os("FORGE_FIELD_LUT_STATS").is_some() {
+        eprintln!("field-lut {}: {} of {} keys, {} load blocks, {} offsets, {} entries x {} bytes, {} fallback keys",
+            f.name, arms.len(), sw.cases.len(), groups.len(), offsets.len(), count, store_ty.bytes(), fallback.len());
+    }
+    let data = define_lut_data(decls, store_ty.bytes(), bytes, Vec::new());
+    if let Some(dr) = data_refs.as_mut() { dr.inc(data); }
+    let ptr_ty = f.ptr_ty();
+    let old_term = f.terminator(b).unwrap();
+    let mut head_seq = Vec::new();
+    let mut table_seq = Vec::new();
+    let cold = f.blocks[b.index()].cold;
+    let table_blk = if full { b } else { f.create_block() };
+    let field_blk = f.create_block();
+    let fallback_blk = f.create_block();
+    for nb in [table_blk, field_blk, fallback_blk] { f.blocks[nb.index()].cold = cold; }
+    let idx = if first == 0 { arg } else {
+        let k = emit_const(f, &mut head_seq, ConstVal::Int(tag_ty, first), ptr_ty);
+        let (i, v) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, k] }, tag_ty);
+        head_seq.push(i);
+        v
+    };
+    let slow = f.block_call(fallback_blk, &[]);
+    if !full {
+        let lim = emit_const(f, &mut head_seq, ConstVal::Int(tag_ty, count as u64 - 1), ptr_ty);
+        let (i, cond) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [idx, lim] }, Type::I8);
+        head_seq.push(i);
+        let hit = f.block_call(table_blk, &[]);
+        head_seq.push(f.make_inst(InstData::Brif { cond, then_dest: hit, else_dest: slow }, &[]));
+    }
+    let ip = widen_to_ptr(f, &mut table_seq, idx, tag_ty, ptr_ty);
+    let addr = emit_table_addr(f, &mut table_seq, data, ip, store_ty.bytes(), ptr_ty);
+    let flags = MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::READONLY.0);
+    let (i, off) = make1(f, InstData::Load { ty: store_ty, addr, offset: 0, flags }, store_ty);
+    table_seq.push(i);
+    let invalid = emit_const(f, &mut table_seq, ConstVal::Int(store_ty, u64::from(sentinel)), ptr_ty);
+    let (i, valid) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [off, invalid] }, Type::I8);
+    table_seq.push(i);
+    let hit = f.block_call(field_blk, &[]);
+    table_seq.push(f.make_inst(InstData::Brif { cond: valid, then_dest: hit, else_dest: slow }, &[]));
+    if full { head_seq.append(&mut table_seq); }
+    let mut field_seq = Vec::new();
+    let optr = widen_to_ptr(f, &mut field_seq, off, store_ty, ptr_ty);
+    let (i, addr) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [c.base, optr] }, ptr_ty);
+    field_seq.push(i);
+    let (i, val) = make1(f, InstData::Load { ty: c.ty, addr, offset: 0, flags: c.flags }, c.ty);
+    field_seq.push(i);
+    // NonNull is a value assertion, not a transformation. Preserve it
+    // when all matched cases have it; otherwise omit the extra assumption.
+    let val = if c.nonnull {
+        let (i, v) = make1(f, InstData::Unary { op: UnaryOp::NonNull, ty: c.ty, arg: val }, c.ty);
+        field_seq.push(i);
+        v
+    } else { val };
+    let args = f.make_list(&[val]);
+    field_seq.push(f.make_inst(InstData::Return { args }, &[]));
+    let fallback_term = if fallback.is_empty() {
+        f.make_inst(InstData::Jump { dest: sw.default }, &[])
+    } else {
+        let table = f.create_switch(SwitchData { cases: fallback, default: sw.default });
+        f.make_inst(InstData::Switch { arg, table }, &[])
+    };
+    for &i in &head_seq { f.copy_loc(old_term, i); }
+    let pos = f.block_insts(b).len()-1;
+    f.blocks[b.index()].insts.splice(pos..pos+1, head_seq);
+    let mut layout = Vec::new();
+    if !full { layout.push(table_blk); }
+    layout.extend([field_blk, fallback_blk]);
+    for (blk, seq) in [(table_blk, table_seq), (field_blk, field_seq), (fallback_blk, vec![fallback_term])] {
+        for i in seq {
+            f.copy_loc(old_term, i);
+            f.append_inst(blk, i);
+        }
+    }
+    let at = f.layout.iter().position(|&x| x==b).unwrap();
+    f.layout.splice(at+1..at+1, layout);
+    true
+}
+
 fn layout_set(f: &Function) -> BitSet {
     let mut set = BitSet::new(f.blocks.len());
     for &blk in &f.layout {
@@ -1668,7 +1881,8 @@ fn run_on_func(
             InstData::Switch { arg, table } => {
                 let sw = f.switches[table.index()].clone();
                 if sw.cases.len() >= MIN_INT_CASES
-                    && try_lower_switch_like(
+                    && (try_lower_field_switch(f, b, f.resolve(arg), &sw, decls, data_refs)
+                    || try_lower_switch_like(
                         f,
                         b,
                         f.resolve(arg),
@@ -1678,7 +1892,7 @@ fn run_on_func(
                         decls,
                         other_bodies,
                         data_refs,
-                    )
+                    ))
                 {
                     remove_unreachable_blocks(f);
                     in_layout = layout_set(f);
@@ -1837,6 +2051,170 @@ pub fn run(m: &mut Module) -> bool {
 mod tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn field_switch_full_byte_table_preserves_guard_and_default_without_speculative_load() {
+        let cases = (0..34).map(|k| format!("{k}: block{}", if k == 11 {4} else { k % 3 + 1 })).collect::<Vec<_>>().join(", ");
+        let src = format!(r#"
+decl @note(i8) import
+func @get(i64, i8, i8) -> i32 export {{
+block0(p: i64, tag: i8, guard: i8):
+  switch tag, block6 [{cases}]
+block1:
+  a = load.i32 aligned p+4
+  na = nonnull.i32 a
+  jump block7(na)
+block2:
+  b = load.i32 aligned p+8
+  jump block7(b)
+block3:
+  c = load.i32 aligned p+12
+  return c
+block4:
+  brif guard, block5, block6
+block5:
+  call @note(guard)
+  d = load.i32 aligned p+16
+  return d
+block6:
+  trap 2
+block7(r: i32):
+  return r
+}}
+"#);
+        let mut orig = forge_ir::parse::parse_module(&src).unwrap();
+        orig.decls.x86_64 = true;
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        assert_eq!(opt.decls.datas.len(), 1);
+        assert_eq!(opt.decls.datas[0].bytes.len(), 256);
+        assert_eq!(opt.decls.datas[0].bytes[11], 0);
+        assert_eq!(opt.decls.datas[0].bytes[255], 0);
+        assert!(!run(&mut opt), "must not repeatedly lower fallback: {opt}");
+        let mut a = Interpreter::new(&orig);
+        let mut b = Interpreter::new(&opt);
+        let pa = a.mem.malloc(20).unwrap();
+        let pb = b.mem.malloc(20).unwrap();
+        for (i, val) in [123, 0, 999, 77].into_iter().enumerate() {
+            let off = (i as u64 + 1) * 4;
+            a.mem.write_uint(pa + off, 4, val).unwrap();
+            b.mem.write_uint(pb + off, 4, val).unwrap();
+        }
+        for tag in 0..=255 {
+            for guard in 0..=1 {
+                let valid = tag < 34 && (tag != 11 || guard != 0);
+                for live_base in [true, false] {
+                    if valid && !live_base { continue; }
+                    let args = |p| [Val::u64(if live_base {p} else {0}), Val::new(Type::I8, tag), Val::new(Type::I8, guard)];
+                    assert_eq!(a.call("get", &args(pa)), b.call("get", &args(pb)), "tag={tag} guard={guard} live_base={live_base}");
+                    assert_eq!(a.log.len(), b.log.len(), "guard side effect must occur on the same path");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_switch_wide_tags_and_offsets_keep_out_of_range_fallback() {
+        let cases = (100..116).map(|k| format!("{k}: block{}", k % 3 + 1)).collect::<Vec<_>>().join(", ");
+        let src = format!(r#"
+func @get(i64, i16) -> i32 export {{
+block0(p: i64, tag: i16):
+  switch tag, block4 [{cases}]
+block1:
+  a = load.i32 aligned p
+  return a
+block2:
+  b = load.i32 aligned p+300
+  return b
+block3:
+  c = load.i32 aligned p+400
+  return c
+block4:
+  z = iconst.i32 876
+  return z
+}}
+"#);
+        let mut orig = forge_ir::parse::parse_module(&src).unwrap();
+        orig.decls.x86_64 = true;
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        assert_eq!(opt.decls.datas[0].bytes.len(), 32);
+        let mut a = Interpreter::new(&orig);
+        let mut b = Interpreter::new(&opt);
+        let pa = a.mem.malloc(404).unwrap();
+        let pb = b.mem.malloc(404).unwrap();
+        for (off, val) in [(0, 123), (300, 999), (400, 77)] {
+            a.mem.write_uint(pa+off, 4, val).unwrap();
+            b.mem.write_uint(pb+off, 4, val).unwrap();
+        }
+        for tag in (98..=117).chain([0, 255, 256, 65535]) {
+            let args = |p| [Val::u64(if (100..116).contains(&tag) {p} else {0}), Val::new(Type::I16, tag)];
+            assert_eq!(a.call("get", &args(pa)), b.call("get", &args(pb)), "tag={tag}");
+        }
+    }
+
+    #[test]
+    fn field_switch_rejects_volatile_and_unrelated_load_families() {
+        let cases = (0..12).map(|k| format!("{k}: block{}", k%3+1)).collect::<Vec<_>>().join(", ");
+        let src = format!(r#"
+func @get(i64, i64, i8) -> i32 export {{
+block0(p: i64, q: i64, tag: i8):
+  switch tag, block4 [{cases}]
+block1:
+  a = load.i32 volatile p+4
+  return a
+block2:
+  b = load.i32 aligned p+8
+  return b
+block3:
+  c = load.i32 aligned q+12
+  return c
+block4:
+  trap 2
+}}
+"#);
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.x86_64 = true;
+        assert!(!run(&mut m));
+        assert!(m.decls.datas.is_empty());
+        // Even the same common base cannot merge different guarantee sets.
+        let src = src.replace("volatile p+4", "readonly p+4").replace("aligned q+12", "notrap aligned p+12");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.x86_64 = true;
+        assert!(!run(&mut m));
+        assert!(m.decls.datas.is_empty());
+    }
+
+    #[test]
+    fn field_switch_rejects_excessive_fallback_keys() {
+        let cases = (0..20).map(|k| format!("{k}: block{}", if k < 15 {k%3+1} else {4})).collect::<Vec<_>>().join(", ");
+        let src = format!(r#"
+func @get(i64, i8) -> i32 export {{
+block0(p: i64, tag: i8):
+  switch tag, block5 [{cases}]
+block1:
+  a = load.i32 aligned p+4
+  return a
+block2:
+  b = load.i32 aligned p+8
+  return b
+block3:
+  c = load.i32 aligned p+12
+  return c
+block4:
+  d = load.i32 volatile p+16
+  return d
+block5:
+  trap 2
+}}
+"#);
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.x86_64 = true;
+        assert!(!run(&mut m));
+        assert!(m.decls.datas.is_empty());
+    }
 
     #[test]
     fn folds_brif_equality_chain_to_linear_range_check() {

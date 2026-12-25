@@ -1062,6 +1062,99 @@ fn msvc_cleanup_funclets_copy_the_panic_path_they_share() {
     }
 }
 
+/// #1705: the parent and a catch handler share a cleanup that resumes
+/// into a terminate pad. Exercise the full MSVC pipeline on any host.
+#[test]
+fn msvc_parent_and_handler_share_a_resume() {
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "msvc_parent_and_handler_share_a_resume"])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let ir = r#"
+unwind
+personality @rust_eh_personality
+decl @rust_eh_personality() import
+decl @work() import
+decl @recover() import
+decl @fail() import
+decl @guard() import nounwind
+decl @stop() import nounwind
+decl @_Unwind_Resume(i64) import cold
+func @execute(i64) export nounwind {
+block0(v0: i64):
+  brif v0, block1, block4
+block1:
+  call @work()
+  invoke block3, catch block2
+block2: cold
+  v1 = landingpad
+  call @recover()
+  invoke block3, unwind block5
+block3:
+  return
+block4: cold
+  call @fail()
+  invoke block8, unwind block6
+block5: cold
+  v2 = landingpad
+  jump block7(v2)
+block6: cold
+  v3 = landingpad
+  jump block7(v3)
+block7(v5: i64): cold
+  call @guard()
+  call @_Unwind_Resume(v5)
+  invoke block8, catch block9
+block8: cold
+  trap 1
+block9: cold
+  v4 = landingpad
+  call @stop()
+  trap 1
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+extern "C" void execute(int64_t);
+extern "C" void work() { throw 1; }
+extern "C" void recover() { std::puts("recover"); throw 2; }
+extern "C" void fail() { std::puts("fail"); throw 3; }
+extern "C" void guard() { std::puts("guard"); }
+extern "C" void stop() { std::puts("stop"); std::exit(0); }
+int main(int argc, char **) {
+  execute(argc - 1);
+  return 1;
+}
+"#;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O1, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let opts = forge::CompileOptions { triple: "x86_64-pc-windows-msvc".to_string(), opt_level: opt, verify: true, threads: 1, ..Default::default() };
+        let obj = common::compile_ir_with(ir, &opts);
+        let file = object::File::parse(&*obj).unwrap();
+        let xdata = file.section_by_name(".xdata").unwrap();
+        assert!(
+            xdata.relocations().any(|(_, r)| {
+                let RelocationTarget::Symbol(s) = r.target() else { return false };
+                file.symbol_by_index(s).unwrap().name() == Ok("__CxxFrameHandler3")
+            }),
+            "{opt:?}"
+        );
+        assert!(!file.symbols().any(|s| s.name() == Ok("_Unwind_Resume")), "{opt:?}");
+        if msvc() && common::have_cc() {
+            let driver = common::link_objects("msvc_shared_resume", vec![obj], cpp, "cpp");
+            assert_eq!(driver.run(&[]), "fail\nguard\nstop\n", "{opt:?}");
+            assert_eq!(driver.run(&["catch"]), "recover\nguard\nstop\n", "{opt:?}");
+        }
+    }
+}
+
 /// For `x86_64-pc-windows-msvc`, on any host: a body with a cleanup inlined
 /// under a call whose pad is a terminate pad (a function that cannot
 /// unwind) keeps its cleanup a cleanup, inside the try block of that pad.

@@ -16,7 +16,10 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    layout(f, Some(cx.decls))
+    let sunk = crate::sink::sink_probe_bounds(f, cx);
+    let placed = layout(f, Some(cx.decls));
+    let cloned = crate::sink::clone_cold_cmp_constants(f, cx);
+    sunk || placed || cloned
 }
 
 pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
@@ -61,7 +64,9 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
         } else if has_pgo {
             ext_tsp_emission_order(f, &order, cfg, dt, li, &cold, latch_weight)
         } else {
-            emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight)
+            let mut emit = emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight);
+            move_aside(f, cfg, &cold, &mut emit);
+            emit
         };
         changed |= emit != f.emit_order;
         f.emit_order = emit;
@@ -72,6 +77,21 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
     }
     f.layout = order;
     changed
+}
+
+/// Moves the [`BlockData::aside`] blocks after the other warm ones, which then
+/// fall through as if the extra loop were not there. Not when all paths go
+/// through them (the test that chose between the versions was folded).
+fn move_aside(f: &Function, cfg: &Cfg, cold: &BitSet, order: &mut [Block]) {
+    let entry = order[0];
+    let aside = |b: Block| f.blocks[b.index()].aside && b != entry && !cold.contains(b.index());
+    if !order.iter().any(|&b| aside(b)) {
+        return;
+    }
+    let chosen = |b: Block| cfg.preds(b).iter().all(|&p| aside(p) || cfg.succs(p).iter().any(|&s| !aside(s)));
+    if order.iter().all(|&b| !aside(b) || chosen(b)) {
+        order.sort_by_key(|&b| (b != entry && cold.contains(b.index()), aside(b)));
+    }
 }
 
 pub fn compute_cold(f: &Function, decls: Option<&ModuleDecls>, post: &[Block]) -> BitSet {
@@ -1129,6 +1149,50 @@ mod tests {
     fn next(f: &Function, b: Block) -> Option<Block> {
         let k = f.emit_order.iter().position(|&x| x == b).unwrap();
         f.emit_order.get(k + 1).copied()
+    }
+
+    /// Two versions of a loop meet before the scalar one: the first falls
+    /// through to it, and the one set aside comes after the return.
+    #[test]
+    fn aside_loop_leaves_the_main_path_contiguous() {
+        let src = |test: &str| format!(r#"
+func @test(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = iconst.i64 128
+  v2 = icmp ult v0, v1
+  {test}
+block1:
+  v3 = iconst.i64 0
+  jump block2(v3)
+block2(v4: i64):
+  v5 = iconst.i64 2
+  v6 = iadd v4, v5
+  v7 = icmp ult v6, v0
+  brif v7, block2(v6), block3
+block3:
+  jump block7(v6)
+block4: aside
+  v8 = iconst.i64 0
+  jump block5(v8)
+block5(v9: i64): aside
+  v10 = iconst.i64 8
+  v11 = iadd v9, v10
+  v12 = icmp ult v11, v0
+  brif v12, block5(v11), block6
+block6: aside
+  jump block7(v11)
+block7(v13: i64):
+  return v13
+}}
+"#);
+        let (f, b) = lay_out(&src("brif v2, block1, block4"));
+        assert_eq!(f.emit_order, [b[0], b[1], b[2], b[3], b[7], b[4], b[5], b[6]]);
+        // The hint survives printing.
+        let text = f.to_string();
+        assert_eq!(text.matches(" aside").count(), 3, "{text}");
+        // The only path left keeps its place.
+        let (f, b) = lay_out(&src("jump block4"));
+        assert_eq!(f.emit_order, [b[0], b[4], b[5], b[6], b[7]]);
     }
 
     /// A copy of a decoder loop's shape (`str::split_whitespace` inside

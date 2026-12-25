@@ -16,10 +16,9 @@
 //!   stay behind. A build script's own `OUT_DIR` in
 //!   what it told Cargo is rewritten, as Cargo itself does.
 //!
-//! Incremental state, final binaries and documentation are not copied from
-//! the source checkout: the first `forge build` in the seeded worktree treats
-//! workspace crates as cold (hitting the shared build store, and staging lazy
-//! portable incremental session pointers when `FORGE_STORE_INCREMENTAL=1`).
+//! Final binaries, documentation and live incremental directories stay
+//! behind. Small per-profile references let a divergent first build start
+//! from an immutable portable session after checking its own unit key.
 //! Files are copy-on-write clones where the filesystem has them, and keep
 //! their modification times, which Cargo compares with each other.
 
@@ -36,7 +35,8 @@ use crate::store::{self, Method};
 
 const USAGE: &str = "usage: forge worktree seed [FROM] [--force]\n\n\
     Clones the dependencies built in another checkout of this repository\n\
-    (default: the main worktree) into this worktree's target directory.\n\n\
+    (default: the main worktree) into this worktree's target directory.\n\
+    Also seeds references to portable incremental snapshots in the store.\n\n\
     \x20 --force   replace an existing target directory";
 
 pub fn cmd(args: &[String]) -> i32 {
@@ -186,7 +186,11 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     foreign.sort();
     foreign.dedup();
 
-    let units: Vec<Unit> = profiles(&real).iter().flat_map(|profile| units(profile)).collect();
+    let source_profiles = profiles(&real);
+    let units: Vec<Unit> = source_profiles
+        .iter()
+        .flat_map(|profile| units(profile))
+        .collect();
     let cargo_home = cargo_homes();
     let states: Vec<State> = units.iter().map(|u| u.state(&real, &cargo_home)).collect();
     // A build script's run says nothing about where its package is from:
@@ -206,15 +210,14 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
         .map(|(u, _)| u)
         .filter(|u| u.relocatable(&foreign))
         .collect();
-    if keep.is_empty() {
-        return Err(format!("{} has no dependency that can be reused", source_target.display()));
-    }
 
     // Another machine or container can have this process id in the same
     // directory. Only a directory made here is removed below.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let staging = workspace.join(format!(".forge-seed-{}-{nanos}", std::process::id()));
     fs::create_dir(&staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
+    let store = store::Store::new(&store::Store::default_root());
+    let mut snapshots = 0;
     let mut total = Copied::default();
     let result = (|| -> io::Result<()> {
         for unit in &keep {
@@ -224,12 +227,21 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
             }
             unit.rewrite(&real, &staging, &foreign, &dest)?;
         }
-        // Mark each seeded profile directory so the first `forge build` treats
-        // workspace crates as cold (hits the shared store, and stages lazy
-        // portable incremental pointers when `FORGE_STORE_INCREMENTAL=1`) while
-        // Cargo skips the seeded dependencies.
-        for profile in profiles(&staging) {
-            fs::write(profile.join(front::SEEDED_MARKER), b"")?;
+        // A workspace with no third-party dependencies may still have
+        // portable sessions. Keep Cargo's first build cold in both cases.
+        for profile in &source_profiles {
+            let dest_profile = staging.join(profile.strip_prefix(&real).map_err(io::Error::other)?);
+            let count = crate::wrapper::snapshot::seed(&store, profile, &dest_profile);
+            snapshots += count;
+            if count > 0 || real_dir(&dest_profile) {
+                fs::write(dest_profile.join(front::SEEDED_MARKER), b"")?;
+            }
+        }
+        if keep.is_empty() && snapshots == 0 {
+            return Err(io::Error::other(format!(
+                "{} has no dependency or snapshot that can be reused",
+                source_target.display()
+            )));
         }
         // Cargo's mark of a target directory, which the wrapper looks for.
         let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
@@ -242,7 +254,7 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     }
     let how = if total.copied == 0 { "cloned, no extra disk" } else { "copied" };
     Ok(format!(
-        "seeded {} of {} units from {} ({} {how}); cargo builds the others (this repository's crates, and what names the other checkout)",
+        "seeded {} of {} units from {} ({} {how}, {snapshots} snapshot references); cargo builds the others (this repository's crates, and what names the other checkout)",
         keep.len(),
         units.len(),
         source.display(),

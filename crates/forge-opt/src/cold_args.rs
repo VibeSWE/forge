@@ -17,7 +17,7 @@ fn const_cost(d: InstData) -> usize {
     }
 }
 
-fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool) -> FuncId {
+fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool, opt_cap: u8, opt_size: OptSize) -> FuncId {
     let target = m.decls.func(callee);
     let orig_sig = target.sig.clone();
     let mut fixed_mask = 0u16;
@@ -38,6 +38,8 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool) -
         name.push('_');
     }
     let mut f = Function::new_with_ptr(&name, sig.clone(), m.decls.ptr_32);
+    f.opt_cap = opt_cap;
+    f.opt_size = opt_size;
     let entry = f.append_block();
     let dyn_params: SmallVec<[Value; 8]> = sig.params.iter().map(|p| f.append_block_param(entry, p.ty)).collect();
     let mut dyn_iter = dyn_params.into_iter();
@@ -266,7 +268,8 @@ fn apply(m: &mut Module, planned: Vec<PlannedGroup>, cold: bool) {
     }
     let mut changed = vec![false; m.bodies.len()];
     for (callee, fixed, sites) in planned {
-        let helper = thunk(m, callee, &fixed, cold);
+        let (opt_cap, opt_size) = crate::util::combine_opt_meta(sites.iter().filter_map(|&(id, _)| m.body(id)));
+        let helper = thunk(m, callee, &fixed, cold, opt_cap, opt_size);
         let mut mask = 0u16;
         for &(pos, _) in &fixed {
             mask |= 1u16 << pos;
@@ -467,5 +470,49 @@ block0(v0: i64):
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(m.decls.funcs.len(), 3, "expected cold_args helper even when !whole_program + debug");
         assert_eq!(call(&m), expected);
+    }
+
+    #[test]
+    fn cold_args_thunk_propagates_opt_size_and_opt_cap() {
+        let make = |second_attr: &str| {
+            let mut m = forge_ir::parse::parse_module(&format!(
+                r#"
+func @cold(i64, i64, i64) -> i64 local cold {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = isub v0, v1
+  v4 = imul v3, v2
+  return v4
+}}
+func @caller_a(i64) -> i64 export {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = iconst.i64 3
+  v3 = call @cold(v0, v1, v2)
+  v4 = call @cold(v3, v1, v2)
+  return v4
+}}
+func @caller_b(i64) -> i64 export {{
+{second_attr}block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = iconst.i64 3
+  v3 = call @cold(v0, v1, v2)
+  v4 = call @cold(v3, v1, v2)
+  return v4
+}}
+"#
+            ))
+            .unwrap();
+            run(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            m.defined_funcs()
+                .find(|(id, _)| m.decls.func(*id).name.starts_with("forge_cold_args_"))
+                .map(|(_, f)| (f.opt_cap, f.opt_size))
+                .expect("expected cold_args thunk")
+        };
+
+        assert_eq!(make("  opt_cap 2\n  opt_size z\n"), (2, OptSize::MinSize));
+        assert_eq!(make(""), (0, OptSize::None));
     }
 }

@@ -1,5 +1,5 @@
 //! A rotation of vector lanes by whole bytes is one `pshufb` with its
-//! control in the literal pool: BLAKE3's `rot16` and `rot8`.
+//! control read from memory: BLAKE3's `rot16` and `rot8`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -38,7 +38,7 @@ fn disasm(tag: &str, code: &[u8]) -> Option<String> {
     od.status.success().then(|| String::from_utf8_lossy(&od.stdout).to_ascii_lowercase())
 }
 
-/// The instructions of `asm` (the literal pool decodes as anything) that have `mnemonic`.
+/// The instructions of `asm` that have `mnemonic`.
 fn uses(asm: &str, mnemonic: &str) -> usize {
     asm.lines().filter(|l| l.split_whitespace().any(|w| w == mnemonic)).count()
 }
@@ -59,8 +59,8 @@ fn control(lane: usize, left: u32) -> [u8; 16] {
     out
 }
 
-fn holds(code: &[u8], bytes: &[u8]) -> bool {
-    code.windows(bytes.len()).any(|w| w == bytes)
+fn holds(cf: &CompiledFunction, bytes: &[u8]) -> bool {
+    cf.constants.iter().any(|c| c.bytes == bytes)
 }
 
 /// `ty` is `v128` or `v256`; `lanes` its shape of 32-bit lanes.
@@ -101,7 +101,7 @@ fn blake3_rot16_and_rot8_are_one_pshufb_each() {
         for left in [16, 24] {
             let half = control(4, left);
             let pool = if ty == "v256" { [half, half].concat() } else { half.to_vec() };
-            assert!(holds(&cf.code, &pool), "{tag}: no control for a rotation by {left}");
+            assert!(holds(&cf, &pool), "{tag}: no control for a rotation by {left}");
         }
         let Some(asm) = disasm(tag, &cf.code) else { continue };
         assert!(!asm.contains("<bad>"), "{tag}: invalid encoding:\n{asm}");
@@ -142,7 +142,7 @@ block0(x: v128):
 "
         );
         let cf = compile(&ir);
-        assert!(holds(&cf.code, &control(lane, left)), "{lanes} {join} by {left}");
+        assert!(holds(&cf, &control(lane, left)), "{lanes} {join} by {left}");
         if let Some(asm) = disasm(&format!("{lanes}-{join}-{left}"), &cf.code) {
             assert_eq!(uses(&asm, "pshufb"), 1, "{lanes} {join} by {left}:\n{asm}");
         }

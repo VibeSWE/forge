@@ -179,7 +179,7 @@ fn is_simd_straight_body(f: &Function, cfg: &forge_ir::analysis::Cfg, mut b: Blo
 /// emitted by `loop_vectorize` (directly after a SIMD loop, behind a `licm`
 /// merge preheader, after a `runroll`-cloned SIMD loop, or after a
 /// fully-unrolled straight-line SIMD body).
-fn is_vector_tail(
+pub(crate) fn is_vector_tail(
     f: &Function,
     cfg: &forge_ir::analysis::Cfg,
     dt: &forge_ir::analysis::DomTree,

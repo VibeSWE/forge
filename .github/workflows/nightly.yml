@@ -1,8 +1,9 @@
 name: Nightly
 
 on:
-  schedule:
-    - cron: "0 3 * * *"
+  # Uncomment the next two lines to resume daily automatic nightlies.
+  # schedule:
+  #   - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -26,23 +27,54 @@ jobs:
     outputs:
       build: ${{ steps.check.outputs.build }}
       sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force || false }}
         run: |
-          set -eu
-          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          last=$(gh api "repos/$GITHUB_REPOSITORY/commits/nightly" --jq .sha 2>/dev/null || true)
-          echo "main: $head, last nightly: ${last:-none}"
-          echo "sha=$head" >> "$GITHUB_OUTPUT"
-          if [ "$head" = "$last" ] && [ "$FORCE" != "true" ]; then
-            echo "main has not changed since the last nightly: skipping"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          head=$(gh api "$repo/commits/main" --jq .sha)
+          # Reserve visible release names and Git tags. This read-only token
+          # cannot list drafts. Only published prereleases count as builds.
+          releases=$(gh api --paginate "$repo/releases?per_page=100" \
+            --jq '.[] | {tag_name, draft, prerelease, published_at, id}')
+          latest=$(jq -sr '
+            map(select(.prerelease and (.draft | not) and
+              (.tag_name | test("^nightly(-[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(-[A-Za-z0-9][A-Za-z0-9._+-]*)?)?$"))))
+            | max_by(.tag_name[:18], .published_at, .id) | .tag_name // empty
+          ' <<< "$releases")
+          if [ -n "$latest" ]; then
+            last=$(gh api "$repo/commits/refs/tags/$latest" --jq .sha)
+            if [ "$head" = "$last" ] && [ "$FORCE" != "true" ]; then
+              echo "::notice::Skipping build and publish: main is still at $latest ($head)"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
+
+          base="nightly-$(date -u +%F)"
+          tags=$(gh api "$repo/git/matching-refs/tags/$base" --jq '.[].ref | ltrimstr("refs/tags/")')
+          reserved=$(jq -r '.tag_name' <<< "$releases")
+          taken() { grep -Fxq "$1" <<< "$tags" || grep -Fxq "$1" <<< "$reserved"; }
+          tag=$base
+          if taken "$tag"; then
+            tag="$base-${head:0:8}"
+            # Repeated forced builds of the same commit also need fresh tags.
+            n=2
+            while taken "$tag"; do
+              tag="$base-${head:0:8}-$n"
+              n=$((n + 1))
+            done
+          fi
+          echo "Building $tag from main at $head"
+          {
+            echo "sha=$head"
+            echo "tag=$tag"
+            echo "build=true"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -51,7 +83,7 @@ jobs:
     permissions:
       contents: read
     with:
-      tag: nightly
+      tag: ${{ needs.check.outputs.tag }}
       channel: nightly
       ref: ${{ needs.check.outputs.sha }}
 
@@ -72,7 +104,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt and manifest.json
         env:
-          TAG: nightly
+          TAG: ${{ needs.check.outputs.tag }}
           CHANNEL: nightly
           GIT_SHA: ${{ needs.check.outputs.sha }}
         run: |
@@ -124,19 +156,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
           GIT_SHA: ${{ needs.check.outputs.sha }}
         run: |
           set -eu
           # shellcheck disable=SC2016 # literal backticks in the notes
-          notes=$(printf 'Rolling nightly build of `main`.\n\nCommit: %s\nBuilt: %s\n\nInstall:\n\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh -s -- --nightly\n' \
+          notes=$(printf 'Nightly build of `main`.\n\nCommit: %s\nBuilt: %s\n\nInstall:\n\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh -s -- --nightly\n' \
             "$GIT_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$GITHUB_REPOSITORY")
-          # Assets first, tag last: nightly.yml skips a build only when the
-          # tag already points at main, so a failed upload is retried next run.
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release upload nightly dist/* --clobber
-            gh release edit nightly --prerelease --title "Forge nightly" --notes "$notes"
-          else
-            gh release create nightly dist/* --prerelease --title "Forge nightly" --notes "$notes" --target "$GIT_SHA"
+          # A rerun of just this job can reuse the original check outputs.
+          existing=$(git ls-remote --tags origin "refs/tags/$TAG")
+          if [ -n "$existing" ]; then
+            echo "::error::$TAG already exists. Dispatch a new run to choose a fresh tag."
+            exit 1
           fi
-          git tag -f nightly "$GIT_SHA"
-          git push -f origin refs/tags/nightly
+          gh release create "$TAG" dist/* --prerelease --target "$GIT_SHA" --title "Forge $TAG" --notes "$notes"

@@ -251,7 +251,8 @@ fn a_retry_leaves_the_metadata_cargo_used_and_the_next_build_does_nothing() {
     assert_eq!(sb.calls("mid"), ["forge"], "{stderr}");
     assert!(sync.join("mid-done").exists(), "{stderr}");
     // The file cargo announced, and `mid` read: not replaced, not written.
-    let rmeta = PathBuf::from(fs::read_to_string(sync.join("dep.rmeta.path")).expect("the retry of `dep` ran"));
+    // `--out-dir` can be relative to the directory rustc runs in, the workspace.
+    let rmeta = sb.0.join("ws").join(fs::read_to_string(sync.join("dep.rmeta.path")).expect("the retry of `dep` ran"));
     let (before, after) = (fs::metadata(sync.join("dep.rmeta.before")).unwrap(), fs::metadata(&rmeta).unwrap());
     assert_eq!((after.ino(), after.modified().unwrap(), after.len()), (before.ino(), before.modified().unwrap(), before.len()), "{}", rmeta.display());
     assert_eq!(after.nlink(), 2, "{}", rmeta.display());

@@ -2,6 +2,16 @@
 //! its object together with its IR sidecar. A Wasm build can also reuse
 //! an object without a sidecar, and the result of shrinking a linked
 //! module. Rustc still generates metadata and runs the linker.
+//!
+//! A library's record normally holds the object and the address of its IR
+//! sidecar, which the wrapper puts in the store's blobs when it stores the
+//! unit. A unit the store does not keep (one that runs an impure
+//! proc-macro, say) never gets there, so for it the wrapper asks
+//! (`__FORGE_LTO_LOCAL=1`) for a self-contained local record instead:
+//! the object and the sidecar in one bounded file, with a format version,
+//! both lengths and the sidecar's digest. Such records stay in this
+//! machine's `lto/` directory: nothing uploads them, and `forge store gc`
+//! collects them with the other backend records.
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +19,16 @@ use std::path::{Path, PathBuf};
 pub(super) const MAX_RECORD: usize = 256 << 20;
 const ENVELOPE: usize = 32 + 32; // input digest, record checksum
 const OVERHEAD: usize = ENVELOPE + 32; // also the IR blob address for libraries
+/// The format of a self-contained local record, and its version.
+const LOCAL_MAGIC: &[u8; 16] = b"forge local lib1";
+/// Magic, the sidecar's length and the object's, the sidecar's digest.
+const LOCAL_HEADER: usize = 16 + 8 + 8 + 32;
+
+/// Does this rustc keep self-contained local records for its libraries?
+/// The wrapper asks for them for the units the store will not keep.
+pub(crate) fn local_records() -> bool {
+    std::env::var_os("__FORGE_LTO_LOCAL").is_some_and(|v| v == "1")
+}
 
 /// A bounded slot for the latest backend result. The input digest and
 /// output share one checksum and one atomic rename. A concurrent build
@@ -94,7 +114,27 @@ impl Record {
 
 pub(crate) struct Entry {
     record: Record,
+    /// The same input, self-contained: the object and the IR sidecar.
+    local: Record,
     blobs: PathBuf,
+}
+
+/// Where a restored library came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reuse {
+    /// The record, with the sidecar from the store's blobs.
+    Store,
+    /// A self-contained local record.
+    Local,
+}
+
+impl Reuse {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Reuse::Store => "store",
+            Reuse::Local => "local",
+        }
+    }
 }
 
 impl Entry {
@@ -139,7 +179,8 @@ impl Entry {
             module,
             ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
         )?;
-        Some(Self { record: Record { path, input }, blobs: root.parent()?.join("blobs") })
+        let local = Record { path: path.with_extension("local"), input };
+        Some(Self { record: Record { path, input }, local, blobs: root.parent()?.join("blobs") })
     }
 
     /// Without an LTO sidecar the compiler inputs are the same, but the
@@ -149,7 +190,17 @@ impl Entry {
         self.record
     }
 
-    pub(crate) fn restore(&self, sidecar: &Path) -> Option<Vec<u8>> {
+    /// The object of this input, with its sidecar written to `sidecar`:
+    /// from the record and the store's blobs, else from the local record.
+    /// Anything missing, damaged or for another input is a miss.
+    pub(crate) fn restore(&self, sidecar: &Path) -> Option<(Vec<u8>, Reuse)> {
+        if let Some(object) = self.restore_from_store(sidecar) {
+            return Some((object, Reuse::Store));
+        }
+        self.restore_local(sidecar).map(|object| (object, Reuse::Local))
+    }
+
+    fn restore_from_store(&self, sidecar: &Path) -> Option<Vec<u8>> {
         let payload = self.record.read()?;
         let (digest, object) = payload.split_first_chunk::<32>()?;
         // The wrapper places the original sidecar in its BLAKE3 blob
@@ -165,15 +216,16 @@ impl Entry {
         if ir.len() != size || blake3::hash(&ir).as_bytes() != digest {
             return None;
         }
-        let tmp = sidecar.with_extension(format!("library.tmp{}", std::process::id()));
-        let mut file = File::create_new(&tmp).ok()?;
-        let written = file.write_all(&ir);
-        drop(ir);
-        drop(file);
-        if written.and_then(|_| fs::rename(&tmp, sidecar)).is_err() {
-            let _ = fs::remove_file(tmp);
-            return None;
-        }
+        write_sidecar(sidecar, &ir)?;
+        Some(object.to_vec())
+    }
+
+    /// The local record: magic, both lengths and the sidecar's digest
+    /// must all match what follows, to the byte.
+    fn restore_local(&self, sidecar: &Path) -> Option<Vec<u8>> {
+        let payload = self.local.read()?;
+        let (ir, object) = split_local(&payload)?;
+        write_sidecar(sidecar, ir)?;
         Some(object.to_vec())
     }
 
@@ -203,6 +255,61 @@ impl Entry {
     pub(crate) fn publish_with_digest(&self, digest: &[u8; 32], object: &[u8]) {
         self.record.write(digest, object);
     }
+
+    /// Keeps the object and the sidecar now at `sidecar` in the local
+    /// record. Too large, or a sidecar that cannot be read whole: nothing
+    /// is written, and the next build compiles.
+    pub(crate) fn publish_local(&self, sidecar: &Path, object: &[u8]) {
+        let Ok(file) = File::open(sidecar) else { return };
+        let Ok(metadata) = file.metadata() else { return };
+        let Ok(size) = usize::try_from(metadata.len()) else { return };
+        if size.saturating_add(object.len()).saturating_add(LOCAL_HEADER) > MAX_RECORD - ENVELOPE {
+            return;
+        }
+        let mut ir = Vec::with_capacity(size);
+        if file.take(size as u64 + 1).read_to_end(&mut ir).is_err() || ir.len() != size {
+            return;
+        }
+        let mut prefix = Vec::with_capacity(LOCAL_HEADER + ir.len());
+        prefix.extend_from_slice(LOCAL_MAGIC);
+        prefix.extend_from_slice(&(ir.len() as u64).to_le_bytes());
+        prefix.extend_from_slice(&(object.len() as u64).to_le_bytes());
+        prefix.extend_from_slice(blake3::hash(&ir).as_bytes());
+        prefix.extend_from_slice(&ir);
+        self.local.write(&prefix, object);
+    }
+}
+
+/// The sidecar and the object of a local record's payload, when its
+/// header is this format's and describes exactly what follows.
+fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (header, rest) = payload.split_at_checked(LOCAL_HEADER)?;
+    let (magic, header) = header.split_first_chunk::<16>()?;
+    if magic != LOCAL_MAGIC {
+        return None;
+    }
+    let (ir_len, header) = header.split_first_chunk::<8>()?;
+    let (object_len, digest) = header.split_first_chunk::<8>()?;
+    let ir_len = usize::try_from(u64::from_le_bytes(*ir_len)).ok()?;
+    let object_len = usize::try_from(u64::from_le_bytes(*object_len)).ok()?;
+    if ir_len.checked_add(object_len)? != rest.len() {
+        return None;
+    }
+    let (ir, object) = rest.split_at(ir_len);
+    (blake3::hash(ir).as_bytes() == digest).then_some((ir, object))
+}
+
+/// Writes the sidecar under a temporary name, then renames it into place.
+fn write_sidecar(sidecar: &Path, ir: &[u8]) -> Option<()> {
+    let tmp = sidecar.with_extension(format!("library.tmp{}", std::process::id()));
+    let mut file = File::create_new(&tmp).ok()?;
+    let written = file.write_all(ir);
+    drop(file);
+    if written.and_then(|_| fs::rename(&tmp, sidecar)).is_err() {
+        let _ = fs::remove_file(tmp);
+        return None;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -242,7 +349,7 @@ mod tests {
     fn restore_requires_both_outputs_from_the_expected_input() {
         let dir = std::env::temp_dir().join(format!("forge-library-cache-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let entry = Entry { record: Record { path: dir.join("cache/library"), input: [7; 32] }, blobs: dir.join("blobs") };
+        let entry = Entry { record: Record { path: dir.join("cache/library"), input: [7; 32] }, local: Record { path: dir.join("cache/local"), input: [7; 32] }, blobs: dir.join("blobs") };
         let sidecar = dir.join("source.forge-lto");
         fs::write(&sidecar, b"first IR").unwrap();
         entry.publish(&sidecar, b"machine code");
@@ -254,7 +361,7 @@ mod tests {
         assert!(entry.restore(&sidecar).is_none());
         fs::write(&blob, b"first IR").unwrap();
         let bytes = fs::read(&entry.record.path).unwrap();
-        let other = Entry { record: Record { path: entry.record.path.clone(), input: [9; 32] }, blobs: entry.blobs.clone() };
+        let other = Entry { record: Record { path: entry.record.path.clone(), input: [9; 32] }, local: Record { path: entry.local.path.clone(), input: [9; 32] }, blobs: entry.blobs.clone() };
         assert!(other.restore(&sidecar).is_none());
         for len in [0, OVERHEAD - 1, bytes.len() - 1] {
             fs::write(&entry.record.path, &bytes[..len]).unwrap();
@@ -266,8 +373,70 @@ mod tests {
         assert!(entry.restore(&sidecar).is_none());
         assert!(!sidecar.exists());
         fs::write(&entry.record.path, bytes).unwrap();
-        assert_eq!(entry.restore(&sidecar).unwrap(), b"machine code");
+        assert_eq!(entry.restore(&sidecar).unwrap(), (b"machine code".to_vec(), Reuse::Store));
         assert_eq!(fs::read(&sidecar).unwrap(), b"first IR");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A unit the store does not keep: the local record alone restores the
+    /// object and the sidecar, and anything short of an exact, intact
+    /// record for this input is a miss that leaves no sidecar behind.
+    #[test]
+    fn local_record_restores_without_the_store_and_rejects_damage() {
+        let dir = std::env::temp_dir().join(format!("forge-library-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let record = |input: [u8; 32]| Entry {
+            record: Record { path: dir.join("libraries/slot.library"), input },
+            local: Record { path: dir.join("libraries/slot.local"), input },
+            blobs: dir.join("blobs"),
+        };
+        let entry = record([3; 32]);
+        let sidecar = dir.join("libdep.forge-lto");
+        assert!(entry.restore(&sidecar).is_none());
+        fs::write(&sidecar, b"lowered IR").unwrap();
+        entry.publish_local(&sidecar, b"optimized object");
+        // No store record and no blob: only the local record can serve it.
+        assert!(!entry.record.path.exists());
+        fs::remove_file(&sidecar).unwrap();
+        assert_eq!(entry.restore(&sidecar).unwrap(), (b"optimized object".to_vec(), Reuse::Local));
+        assert_eq!(fs::read(&sidecar).unwrap(), b"lowered IR");
+        // Other lowered IR (a macro expanded differently) is another input.
+        fs::remove_file(&sidecar).unwrap();
+        assert!(record([4; 32]).restore(&sidecar).is_none());
+        let good = fs::read(&entry.local.path).unwrap();
+        // Truncated anywhere, or a flipped byte in the checksum, the
+        // header, the sidecar or the object: a miss, and no sidecar.
+        for len in [0, 31, 32 + LOCAL_HEADER - 1, good.len() - 33, good.len() - 1] {
+            fs::write(&entry.local.path, &good[..len]).unwrap();
+            assert!(entry.restore(&sidecar).is_none(), "truncated to {len}");
+        }
+        for at in [32, 32 + 16, 32 + 24, 32 + 32, 32 + LOCAL_HEADER, good.len() - 33, good.len() - 1] {
+            let mut damaged = good.clone();
+            damaged[at] ^= 1;
+            fs::write(&entry.local.path, damaged).unwrap();
+            assert!(entry.restore(&sidecar).is_none(), "byte {at} flipped");
+        }
+        assert!(!sidecar.exists());
+        // A record whose checksum holds but whose header lies about the
+        // lengths or the digest is refused too.
+        let payload = &good[32..good.len() - 32];
+        assert!(split_local(payload).is_some());
+        let mut lying = payload.to_vec();
+        lying[16] += 1;
+        assert!(split_local(&lying).is_none());
+        let mut wrong_digest = payload.to_vec();
+        wrong_digest[24 + 8] ^= 1;
+        assert!(split_local(&wrong_digest).is_none());
+        let mut old_format = payload.to_vec();
+        old_format[15] = b'0';
+        assert!(split_local(&old_format).is_none());
+        // Evicted by `forge store gc`: compile again.
+        fs::remove_file(&entry.local.path).unwrap();
+        assert!(entry.restore(&sidecar).is_none());
+        // Restored intact once rewritten.
+        fs::write(&entry.local.path, &good).unwrap();
+        assert_eq!(entry.restore(&sidecar).unwrap().1, Reuse::Local);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -304,6 +473,7 @@ mod tests {
         let expected_blob = store_v2.join("blobs").join(&hex[..2]).join(hex.as_str());
         let entry = Entry {
             record: Record { path: lto_root.join("libraries/sample.library"), input: [0x42; 32] },
+            local: Record { path: lto_root.join("libraries/sample.local"), input: [0x42; 32] },
             blobs: lto_root.parent().unwrap().join("blobs"),
         };
         assert_eq!(entry.blob_path(&digest), expected_blob);
@@ -315,12 +485,12 @@ mod tests {
         // Both in-memory digest publishing and on-disk sidecar publishing must hit on restore().
         entry.publish_with_digest(&digest, b"object via digest");
         fs::remove_file(&sidecar).unwrap();
-        assert_eq!(entry.restore(&sidecar).as_deref(), Some(b"object via digest".as_slice()));
+        assert_eq!(entry.restore(&sidecar).map(|(o, _)| o).as_deref(), Some(b"object via digest".as_slice()));
         assert_eq!(fs::read(&sidecar).unwrap(), on_disk);
 
         entry.publish(&sidecar, b"object via file");
         fs::remove_file(&sidecar).unwrap();
-        assert_eq!(entry.restore(&sidecar).as_deref(), Some(b"object via file".as_slice()));
+        assert_eq!(entry.restore(&sidecar).map(|(o, _)| o).as_deref(), Some(b"object via file".as_slice()));
         assert_eq!(fs::read(&sidecar).unwrap(), on_disk);
 
         fs::remove_dir_all(dir).unwrap();

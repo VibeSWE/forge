@@ -3187,6 +3187,113 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
     f.layout.insert(at + 1, tb);
 }
 
+/// Replace a sparse three-way byte switch in a call-free natural loop with
+/// an upper-bound check and two bit tests. Treat distinct edge arguments
+/// as distinct destinations even when both edges target the same block.
+fn two_sparse_masks(
+    f: &mut Function, b: Block, t: Inst, arg: Value, cases: &[(u64, BlockCall)],
+    default: BlockCall, analysis: (&forge_ir::analysis::DomTree, &forge_ir::analysis::LoopInfo, &mut [usize]),
+) -> bool {
+    let (dt, loops, added_blocks) = analysis;
+    if !matches!(f.value_type(arg), Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+        return false;
+    }
+    let same = |a: BlockCall, c: BlockCall| a.block == c.block && f.list(a.args) == f.list(c.args);
+    let mut groups: Vec<(BlockCall, u64)> = Vec::new();
+    let mut seen = 0u64;
+    for &(key, dest) in cases {
+        let bit = 1u64 << key;
+        // The first of duplicate case labels wins; leave unusual switches
+        // alone rather than changing their ordering.
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+        if same(dest, default) {
+            continue;
+        }
+        if let Some((_, mask)) = groups.iter_mut().find(|(d, _)| same(*d, dest)) {
+            *mask |= bit;
+        } else {
+            groups.push((dest, bit));
+            if groups.len() > 2 {
+                return false;
+            }
+        }
+    }
+    if groups.len() != 2 || groups.iter().any(|(_, mask)| mask.count_ones() < 2) {
+        return false;
+    }
+    // Check both masks can pay for their extra register. Only the
+    // innermost call-free loop is eligible; don't hoist through a call.
+    let Some(li) = loops.block_loop[b.index()] else { return false };
+    let lp = &loops.loops[li as usize];
+    if lp.blocks.len() + added_blocks[li as usize] > 12 || lp.blocks.iter().any(|&bb| f.block_insts(bb).iter().any(|&i| f.inst(i).is_call())) {
+        return false;
+    }
+    let Some(pre) = dt.idom(lp.header) else { return false };
+    if lp.blocks.contains(&pre) || f.blocks[pre.index()].cold {
+        return false;
+    }
+
+    // Test the larger group first. For whitespace this is the common
+    // space/tab path, so line break and reject pay for the second mask.
+    groups.sort_by_key(|(_, mask)| std::cmp::Reverse(mask.count_ones()));
+    let top = u64::from(63 - (groups[0].1 | groups[1].1).leading_zeros());
+    let ty = f.value_type(arg);
+    let first = f.create_block();
+    let second = f.create_block();
+    for bb in [first, second] {
+        f.blocks[bb.index()].cold = f.blocks[b.index()].cold;
+    }
+    let (ki, kv) = make_const(f, ty, top.into()).unwrap();
+    let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [arg, kv] }, Type::I8);
+    let first_call = f.block_call(first, &[]);
+    // Each branch owns its argument lists (two of them can go to `default`).
+    let miss = f.copy_block_call(default);
+    let guard = f.make_inst(InstData::Brif { cond: cv, then_dest: first_call, else_dest: miss }, &[]);
+    let at = f.block_insts(b).iter().position(|&i| i == t).unwrap();
+    f.blocks[b.index()].insts.splice(at..at + 1, [ki, ci, guard]);
+
+    let mut masks = Vec::new();
+    for (_, bits) in &groups {
+        let (mi, mv) = make_const(f, Type::I64, u128::from(*bits)).unwrap();
+        let at = f.end_insert_pos(pre);
+        f.blocks[pre.index()].insts.insert(at, mi);
+        masks.push(mv);
+    }
+    let idx = if ty == Type::I64 {
+        arg
+    } else {
+        let (ci, cv) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg }, Type::I64);
+        f.append_inst(first, ci);
+        cv
+    };
+    let second_call = f.block_call(second, &[]);
+    for (k, bb) in [first, second].into_iter().enumerate() {
+        let (oi, ov) = make_const(f, Type::I64, 1).unwrap();
+        let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [ov, idx] }, Type::I64);
+        let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [masks[k], sv] }, Type::I64);
+        for i in [oi, si, bi] {
+            f.append_inst(bb, i);
+        }
+        let hit = f.copy_block_call(groups[k].0);
+        let miss = if k == 0 { second_call } else { f.copy_block_call(default) };
+        let branch = f.make_inst(InstData::Brif { cond: bv, then_dest: hit, else_dest: miss }, &[]);
+        f.append_inst(bb, branch);
+    }
+    let at = f.layout.iter().position(|&bb| bb == b).unwrap();
+    f.layout.splice(at + 1..at + 1, [first, second]);
+    // The split preserves reachability and dominance between original
+    // blocks. Account for its growth in this loop and its ancestors.
+    let mut current = Some(li);
+    while let Some(id) = current {
+        added_blocks[id as usize] += 2;
+        current = loops.loops[id as usize].parent;
+    }
+    true
+}
+
 /// The values `v` can have, when they are few: a constant, a three-way
 /// comparison (`instcombine::ord3`), or a block parameter that only
 /// receives such values (`depth` levels of parameters). False if unknown.
@@ -3645,6 +3752,7 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let mut dropped = false;
     changed |= fold_ordering_tests(f);
+    let mut sparse = Vec::new();
     for b in f.layout.clone() {
         let Some(t) = f.terminator(b) else { continue };
         if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
@@ -3825,6 +3933,17 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
         if data.cases.len() < 4 && !is_ord3 {
             continue;
         }
+        // A sparse switch with two non-default destinations needs two
+        // membership masks, not a compare tree, on a hot call-free loop.
+        // Use a common upper-bound guard and keep the mask constants at
+        // the loop entry so the backend can retain them in registers.
+        if cx.decls.x86_64 && cx.level >= crate::OptLevel::O3
+            && f.opt_size == OptSize::None && f.pgo_entry_count.is_none()
+            && clusters.len() >= 4 && cases.last().unwrap().0 < 64
+        {
+            sparse.push((b, t, arg, cases, data.default));
+            continue;
+        }
         if clusters.len() > 3 {
             continue;
         }
@@ -3897,6 +4016,19 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
         }
         changed = true;
     }
+    // Analyze once, after the other CFG-changing rewrites. A bitmap split
+    // only subdivides existing switch edges, so dominance and loop
+    // membership for the original blocks remain valid for later candidates.
+    if !sparse.is_empty() {
+        use forge_ir::analysis::{DomTree, LoopInfo};
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        let loops = LoopInfo::compute(f, &cfg, &dt);
+        let mut added_blocks = vec![0; loops.loops.len()];
+        for (b, t, arg, cases, default) in sparse {
+            changed |= two_sparse_masks(f, b, t, arg, &cases, default, (&dt, &loops, &mut added_blocks));
+        }
+    }
     if dropped {
         // The traps nothing branches to any more.
         crate::util::remove_unreachable_blocks(f);
@@ -3928,6 +4060,112 @@ block1(result: i8):
         let changed = switch_to_branches(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
         forge_ir::verify::verify_module(&m).unwrap();
         (m, changed)
+    }
+
+    #[test]
+    fn sparse_two_destination_switch_in_loop_preserves_edges() {
+        let src = r#"
+func @class(i8, i32) -> i8 export {
+block0(x: i8, n: i32):
+  zero = iconst.i8 0
+  one = iconst.i8 1
+  two = iconst.i8 2
+  jump block1(n, zero)
+block1(left: i32, flag: i8):
+  done = iconst.i32 0
+  stop = icmp eq left, done
+  brif stop, block4(flag), block2
+block2:
+  switch x, block4(flag) [32: block3(two), 9: block3(two), 11: block3(two), 12: block3(two), 10: block3(one), 13: block3(one)]
+block3(next: i8):
+  dec = iconst.i32 1
+  left2 = isub left, dec
+  jump block1(left2, next)
+block4(result: i8):
+  return result
+}
+"#;
+        let mut orig = forge_ir::parse::parse_module(src).unwrap();
+        orig.decls.x86_64 = true;
+        let mut m = orig.clone();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(switch_to_branches(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None }));
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let mut orig_vm = Interpreter::new(&orig);
+        let mut opt_vm = Interpreter::new(&m);
+        for x in 0..=255u64 {
+            for n in [0, 1, 7] {
+                let args = [Val::new(Type::I8, x.into()), Val::i32(n)];
+                assert_eq!(orig_vm.call("class", &args).unwrap(), opt_vm.call("class", &args).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_masks_dominate_both_invoke_edges() {
+        let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+func @maybe_throw(i64) local {
+block0(throw: i64):
+  brif throw, block1, block2
+block1:
+  call @__forge_test_throw(throw)
+  trap 1
+block2:
+  return
+}
+func @class(i8, i32, i64) -> i8 export {
+block0(x: i8, n: i32, throw: i64):
+  zero = iconst.i8 0
+  one = iconst.i8 1
+  two = iconst.i8 2
+  call @maybe_throw(throw)
+  invoke block_normal, catch block_catch
+block_normal:
+  jump block1(n, zero)
+block_catch: cold
+  exception = landingpad
+  jump block1(n, zero)
+block1(left: i32, flag: i8):
+  done = iconst.i32 0
+  stop = icmp eq left, done
+  brif stop, block4(flag), block2
+block2:
+  switch x, block4(flag) [32: block3(two), 9: block3(two), 11: block3(two), 12: block3(two), 10: block3(one), 13: block3(one)]
+block3(next: i8):
+  dec = iconst.i32 1
+  left2 = isub left, dec
+  jump block1(left2, next)
+block4(result: i8):
+  return result
+}
+"#;
+        let mut orig = forge_ir::parse::parse_module(src).unwrap();
+        orig.decls.x86_64 = true;
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("class").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(switch_to_branches(f, &cx));
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { .. })));
+        let entry = f.entry_block().unwrap();
+        let insts = f.block_insts(entry);
+        assert!(matches!(f.inst(insts[insts.len() - 2]), InstData::Call { .. }), "{f}");
+        forge_ir::verify::verify_module(&m).unwrap();
+        for x in 0..=255u64 {
+            for n in [0, 1, 7] {
+                for throw in [0, 1] {
+                    let args = [Val::new(Type::I8, x.into()), Val::i32(n), Val::i64(throw)];
+                    let before = forge_interp::run_outcome(&orig, id, &args, 10_000);
+                    let after = forge_interp::run_outcome(&m, id, &args, 10_000);
+                    forge_interp::check_refines(&before, &after).unwrap();
+                    assert_eq!(before.result, after.result, "x={x}, n={n}, throw={throw}");
+                }
+            }
+        }
     }
 
     #[test]

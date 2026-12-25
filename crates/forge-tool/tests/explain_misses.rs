@@ -181,6 +181,75 @@ fn misses_are_explained_by_the_input_that_differs() {
     }
 }
 
+/// The path of rustc is in the key when its installation is not one of
+/// rustup's, so the same toolchain under another path misses. The explanation
+/// says that the path or launcher changed, not that rustc did, and never that
+/// the compilers are the same. It shows no path. (The two aliases are links to
+/// the toolchain of the tests.)
+#[test]
+fn another_path_to_rustc_is_told_apart_from_another_rustc_version() {
+    let s = Sandbox::new("rustc-path");
+    let checkout = s.checkout("a");
+    let cargo = PathBuf::from(std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into()));
+    let sysroot = cargo.parent().and_then(Path::parent).unwrap();
+    let tools = |name: &str| {
+        let bin = s.0.join(name).join("bin");
+        (bin.join("cargo").to_str().unwrap().to_owned(), bin.join("rustc").to_str().unwrap().to_owned())
+    };
+    for alias in ["alias-one", "alias-two"] {
+        std::os::unix::fs::symlink(sysroot, s.0.join(alias)).unwrap();
+    }
+    let build = |name: &str| {
+        let (cargo, rustc) = tools(name);
+        s.build(&checkout, &["--explain-misses"], &[("FORGE_CARGO", &cargo), ("FORGE_RUSTC", &rustc)])
+    };
+    let path_only = ["2  toolchain: rustc path or launcher changed (`rustc -vV` output is the same)"];
+
+    let (_, summary) = build("alias-one");
+    assert!(summary.contains("0 units from the store, 2 compiled"), "{summary}");
+    let (why, summary) = build("alias-two");
+    assert!(summary.contains("0 units from the store, 2 compiled"), "{summary}");
+    assert_eq!(why, path_only);
+    let report = String::from_utf8(s.explain(&["base"]).stdout).unwrap();
+    assert!(report.contains("the newest differs in toolchain: rustc path or launcher changed (`rustc -vV` output is the same)\n"), "{report}");
+    assert!(!report.contains("alias-"), "{report}");
+    // Each path still finds its own units.
+    let (why, summary) = build("alias-one");
+    assert!(summary.contains("2 units from the store") && summary.contains(" 0 compiled"), "{summary}");
+    assert!(why.is_empty(), "{why:?}");
+
+    // A script that starts the same rustc is another launcher. One that
+    // prints another `-vV` is another rustc, whatever its path.
+    let real = sysroot.join("bin/rustc");
+    for (name, filter) in [("script", ""), ("other-version", "[ \"$1\" = -vV ] && { REAL -vV | sed 's/^commit-date: .*/commit-date: 1999-01-01/'; exit; }\n")] {
+        let bin = s.0.join(name).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&cargo, bin.join("cargo")).unwrap();
+        let script = format!("#!/bin/sh\n{filter}exec REAL \"$@\"\n").replace("REAL", &format!("'{}'", real.display()));
+        fs::write(bin.join("rustc"), script).unwrap();
+        fs::set_permissions(bin.join("rustc"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(build("script").0, path_only);
+    assert_eq!(build("other-version").0, ["2  toolchain: rustc changed"]);
+
+    // Records of an older Forge do not say what `rustc -vV` printed: all
+    // that is known is that rustc is another one.
+    for record in s.store_files("keys") {
+        let text = fs::read_to_string(&record).unwrap();
+        let old: String = text
+            .lines()
+            .map(|line| match line.strip_prefix("item\ttoolchain\trustc\t") {
+                Some(rest) => format!("item\ttoolchain\trustc\t{}\t\n", rest.split('\t').next().unwrap()),
+                None => format!("{line}\n"),
+            })
+            .collect();
+        fs::write(&record, old).unwrap();
+    }
+    std::os::unix::fs::symlink(sysroot, s.0.join("alias-three")).unwrap();
+    let (why, _) = build("alias-three");
+    assert_eq!(why, ["2  toolchain: rustc changed"]);
+}
+
 /// Without the option nothing is recorded, and `forge store explain` says
 /// how to get records. A first build with it records what it takes from
 /// the store, so the next miss has something to be compared with.
@@ -375,8 +444,16 @@ fn main() {
     assert!(stderr3.contains("3 units from the store") && stderr3.contains(" 1 compiled (1 added to the store)"), "{stderr3}");
     assert!(stderr3.contains("probe/sub.rs changed"), "{stderr3}");
 
+    // Forge stores nothing that depends on a watched file which changed less
+    // than 20 ms before rustc started: a later edit could leave the same
+    // timestamp. A fast machine gets there sooner, so wait after each edit.
+    let edit_watched = |text: &str| {
+        fs::write(root.join("watched/item.txt"), text).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
     // 4. Editing a watched directory still invalidates the main library crate.
-    fs::write(root.join("watched/item.txt"), "v2\n").unwrap();
+    edit_watched("v2\n");
     let stderr4 = s.forge(
         &root,
         &["build", "--explain-misses"],
@@ -389,7 +466,7 @@ fn main() {
     // transcript still exists on disk) still hits the store for the probe.
     let stderr5_init = s.forge(&root, &["build", "--explain-misses"], &[("CARGO_TARGET_DIR", t5.to_str().unwrap())]);
     assert!(stderr5_init.contains("2 units from the store") && stderr5_init.contains(" 1 compiled"), "{stderr5_init}");
-    fs::write(root.join("watched/item.txt"), "v3\n").unwrap();
+    edit_watched("v3\n");
     let stderr5 = s.forge(&root, &["build", "--explain-misses"], &[("CARGO_TARGET_DIR", t5.to_str().unwrap())]);
     assert!(stderr5.contains("1 unit from the store") && stderr5.contains(" 1 compiled"), "{stderr5}");
     assert!(!stderr5.contains("untracked build input"), "{stderr5}");

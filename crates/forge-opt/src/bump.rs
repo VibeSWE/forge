@@ -87,7 +87,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // A round ends at the first candidate that splits an edge: the
     // analyses are computed again for the next ones.
     let mut seen: Vec<Value> = Vec::new();
-    let mut changed = false;
+    let mut changed = exit_counts(f, cx);
     loop {
         let (c, again) = round(f, cx, &mut seen);
         changed |= c;
@@ -95,6 +95,182 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             return changed;
         }
     }
+}
+
+/// Remove a second induction variable that only reports the position on
+/// an early exit. For example an enumerated slice iterator:
+///
+/// ```text
+/// h(p, i):                              h(p):
+///    p1 = p + 1                            p1 = p + 1
+///    i1 = i + 1                            byte = load p1-1
+///    byte = load p1-1       =>              brif more, h(p1), found
+///    brif more, h(p1, i1), found
+/// found: return i1                      found: return p1 - start
+/// ```
+///
+/// With one initial edge `h(start, 0)` and one back edge, equal steps in
+/// the same integer type prove `i == p - start` modulo the type width, even
+/// if an increment wraps. A dedicated exit computes the difference just
+/// once; the other turns no longer increment the count. Require exactly
+/// one exit using the count (or its next value), no in-loop count users
+/// except its update and its own back-edge argument, and a dynamic start.
+/// Holding the start instead of the count may still take a register.
+fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
+    if !cx.decls.x86_64
+        || cx.level < crate::OptLevel::O3
+        || f.opt_size != OptSize::None
+        || !crate::util::may_have_loops(f)
+    {
+        return false;
+    }
+    let a = crate::util::analyses_loops(f);
+    let (cfg, dt) = (&a.cfg, a.dt());
+    let li = a.li();
+    let homes = crate::util::inst_blocks(f);
+    let incoming = crate::util::incoming_edges(f);
+    let ty = f.ptr_ty();
+    // One loop per function, preferring innermost loops. Keep compile work
+    // bounded even when inlining creates a very large loop nest.
+    let mut attempts = 0;
+    for (lk, l) in li.loops.iter().enumerate().rev() {
+        let h = l.header;
+        let [p0, p1] = *f.block_params(h) else { continue };
+        if l.blocks.len() > 8
+            || l.blocks.iter().any(|b| li.block_loop[b.index()] != Some(lk as u32))
+            || f.value_type(p0) != ty
+            || f.value_type(p1) != ty
+            || Some(h) == f.entry_block()
+            || f.blocks[h.index()].cold
+        {
+            continue;
+        }
+        let &[e0, e1] = &incoming[h.index()] else { continue };
+        let in_loop = |b: Block| l.blocks.contains(&b);
+        let inside = |(t, _): (Inst, u32)| in_loop(homes[t.index()]);
+        let (entry, back) = match (inside(e0), inside(e1)) {
+            (true, false) => (e1, e0),
+            (false, true) => (e0, e1),
+            _ => continue,
+        };
+        let latch = homes[back.0.index()];
+        if !dt.dominates(h, latch)
+            || ![entry, back].iter().all(|&(t, _)| matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. }))
+        {
+            continue;
+        }
+        let init = crate::util::edge(f, entry.0, entry.1 as usize);
+        let recur = crate::util::edge(f, back.0, back.1 as usize);
+        let init_args: SmallVec<[Value; 2]> = f.list(init.args).iter().map(|&v| f.resolve(v)).collect();
+        let next_args: SmallVec<[Value; 2]> = f.list(recur.args).iter().map(|&v| f.resolve(v)).collect();
+        let params = [p0, p1];
+        for (i, j) in [(0, 1), (1, 0)] {
+            let ptr = params[i];
+            let count = params[j];
+            let start = init_args[i];
+            if crate::util::iconst_of(f, init_args[j]).is_none_or(|(_, k)| k != 0)
+                || crate::util::iconst_of(f, start).is_some()
+            {
+                continue;
+            }
+            let start_block = match f.value_def(start) {
+                ValueDef::Param(b, _) => b,
+                ValueDef::Result(ins, _) => homes[ins.index()],
+                ValueDef::Alias(_) => continue,
+            };
+            if !start_block.is_valid() || in_loop(start_block) || !dt.dominates(start_block, h) {
+                continue;
+            }
+            let (pn, cn) = (next_args[i], next_args[j]);
+            let (Some((pb, ps)), Some((cb, cs))) = (increment(f, pn), increment(f, cn)) else { continue };
+            if ps != 1 || cs != ps || root(f, pb) != ptr || cb != count {
+                continue;
+            }
+            let (pi, ci) = (f.value_inst(pn).unwrap(), f.value_inst(cn).unwrap());
+            let (ph, ch) = (homes[pi.index()], homes[ci.index()]);
+            if ph != ch || !in_loop(ph) || !dt.dominates(ph, latch) {
+                continue;
+            }
+            attempts += 1;
+            if attempts > 4 {
+                return false;
+            }
+            // One dedicated exit, using either the old or the new count.
+            // The corresponding pointer is defined in the same block; its
+            // definition therefore dominates every use of the count.
+            let mut exit = None;
+            let mut back_uses = 0;
+            let mut ok = true;
+            for (b, ins) in f.layout_insts() {
+                let mut old = 0;
+                let mut next = 0;
+                f.for_each_arg(ins, |v| {
+                    let v = f.resolve(v);
+                    old += usize::from(v == count);
+                    next += usize::from(v == cn);
+                });
+                if old == 0 && next == 0 {
+                    continue;
+                }
+                if ins == ci && old == 1 && next == 0 {
+                    continue;
+                }
+                if ins == back.0 && old == 0 && next == 1 {
+                    // Exactly the own back-edge argument counted above.
+                    back_uses += 1;
+                    continue;
+                }
+                if in_loop(b) || (old != 0 && next != 0) || cfg.preds(b).len() != 1
+                    || !in_loop(cfg.preds(b)[0]) || matches!(f.inst(ins), InstData::Invoke { .. })
+                {
+                    ok = false;
+                    break;
+                }
+                let which = if old != 0 { (count, ptr) } else { (cn, pn) };
+                if exit.is_some_and(|(eb, v, _)| eb != b || v != which.0)
+                    || !dt.dominates(if old != 0 { h } else { ph }, b)
+                {
+                    ok = false;
+                    break;
+                }
+                exit = Some((b, which.0, which.1));
+            }
+            let Some((eb, old, cursor)) = exit else { continue };
+            if !ok || back_uses != 1 {
+                continue;
+            }
+            let (is, vs) = crate::util::make1(f, InstData::Binary { op: BinaryOp::Isub, args: [cursor, start] }, ty);
+            let ins = f.block_insts(eb).to_vec();
+            for u in ins {
+                let values = &f.values;
+                let resolve = |mut v: Value| {
+                    while let ValueDef::Alias(a) = values[v.index()].def {
+                        v = a;
+                    }
+                    v
+                };
+                // Use a local substitution rather than aliasing count
+                // globally: its old definition is needed until the header
+                // parameter and the back-edge update are removed below.
+                let mut used: SmallVec<[Value; 2]> = SmallVec::new();
+                f.for_each_arg(u, |v| {
+                    if resolve(v) == old && !used.contains(&v) {
+                        used.push(v);
+                    }
+                });
+                if !used.is_empty() {
+                    f.map_args(u, |v| if used.contains(&v) { vs } else { v });
+                }
+            }
+            let at = usize::from(f.block_insts(eb).first().is_some_and(|&x| matches!(f.inst(x), InstData::LandingPad)));
+            f.blocks[eb.index()].insts.insert(at, is);
+            let keep = [j != 0, j != 1];
+            crate::util::remove_block_params(f, h, &keep, &[entry, back]);
+            f.blocks[ch.index()].insts.retain(|&ins| ins != ci);
+            return true;
+        }
+    }
+    false
 }
 
 /// The edges of terminator `t` that pass a value of `family`: their
@@ -492,4 +668,82 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
         return (true, true);
     }
     (changed, false)
+}
+
+#[cfg(test)]
+mod exit_count_tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    const SRC: &str = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(start: i64, end: i64, stop: i64):
+  zero = iconst.i64 0
+  jump block1(start, zero)
+block1(p: i64, count: i64):
+  finished = icmp eq p, end
+  brif finished, block3, block2
+block2:
+  base = nonnull.i64 p
+  one = iconst.i64 1
+  pn = iadd base, one
+  cn = iadd count, one
+  found = icmp eq pn, stop
+  brif found, block4, block1(pn, cn)
+block3:
+  miss = iconst.i64 99
+  return miss
+block4:
+  return cn
+}
+"#;
+
+    fn optimize(src: &str, expect: bool) -> Module {
+        let mut m = parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert_eq!(exit_counts(f, &cx), expect, "{f}");
+        verify_module(&m).unwrap();
+        m
+    }
+
+    #[test]
+    fn equal_pointer_and_count_steps_reconstruct_count_only_on_exit() {
+        let orig = parse_module(SRC).unwrap();
+        let after = optimize(SRC, true);
+        let id = after.decls.func_by_name("f").unwrap();
+        let f = after.body(id).unwrap();
+        assert_eq!(f.block_params(f.layout[1]).len(), 1);
+        let text = forge_ir::print::function_to_string(f, Some(&after.decls));
+        assert_eq!(text.matches("iadd ").count(), 1, "{text}");
+        assert_eq!(text.matches("isub ").count(), 1, "{text}");
+        // Without a NonNull assertion, the wrapping case is defined even
+        // when the cursor passes zero. Test both the scanner's NonNull
+        // form and the unrestricted integer form.
+        let wrapping = SRC.replace("  base = nonnull.i64 p\n", "").replace("iadd base, one", "iadd p, one");
+        let orig_wrap = parse_module(&wrapping).unwrap();
+        let after_wrap = optimize(&wrapping, true);
+        for (start, original, optimized) in [(10u64, &orig, &after), (u64::MAX - 4, &orig_wrap, &after_wrap)] {
+            for len in 0..=9u64 {
+                let end = start.wrapping_add(len);
+                for k in 0..=10u64 {
+                    let stop = start.wrapping_add(k);
+                    let args = [Val::u64(start), Val::u64(end), Val::u64(stop)];
+                    check_refines(&run_outcome(original, id, &args, 200), &run_outcome(optimized, id, &args, 200)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exit_count_elimination_leaves_nonzero_different_and_live_counts_alone() {
+        optimize(&SRC.replace("zero = iconst.i64 0", "zero = iconst.i64 1"), false);
+        optimize(&SRC.replace("cn = iadd count, one", "two = iconst.i64 2\n  cn = iadd count, two"), false);
+        optimize(&SRC.replace("found = icmp eq pn, stop", "found = icmp eq cn, stop"), false);
+        optimize(&SRC.replace("return miss", "return count"), false);
+    }
 }

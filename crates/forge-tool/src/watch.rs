@@ -1399,10 +1399,7 @@ impl<'a> Run<'a> {
                 if !group.leader_exited() {
                     return None;
                 }
-                // The step is over. What it left running (a server it put
-                // in the background) is stopped before the next step, and
-                // before its handle is gone: nothing would stop it later.
-                let status = group.stop(STOP_GRACE);
+                let status = group.finish_step(STOP_GRACE);
                 self.child = None;
                 match status {
                     Ok(status) if status.success() => self.index += 1,

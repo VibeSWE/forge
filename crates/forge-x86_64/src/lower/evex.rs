@@ -149,6 +149,11 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "gf2p8affineinvqb" => sel(&VGF2P8AFFINEINVQB, 64),
             _ => None,
         },
+        K::EvexUnary => match base {
+            "vplzcntd" => sel(&VPLZCNTD, 32),
+            "vplzcntq" => sel(&VPLZCNTQ, 64),
+            _ => None,
+        },
         K::EvexUnaryImm => match base {
             "vpshufd" => sel(&VPSHUFD, 32),
             "vpshufhw" => sel(&VPSHUFHW, 16),
@@ -185,6 +190,7 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpternlogq" => sel(&VPTERNLOGQ, 64),
             _ => None,
         },
+        K::EvexDot if base == "vdpbf16ps" => sel(&VDPBF16PS, 32),
         K::EvexMadd52 => match base {
             "vpmadd52luq" => sel(&VPMADD52LUQ, 64),
             "vpmadd52huq" => sel(&VPMADD52HUQ, 64),
@@ -245,7 +251,13 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vexpandpd" => sel(&VEXPANDPD, 64),
             _ => None,
         },
+        K::EvexPermuteZero => match base {
+            "vpermb_zero" => sel(&VPERMB, 8),
+            _ => None,
+        },
         K::EvexUnaryMask => match base {
+            "vpopcntd" => sel(&VPOPCNTD, 32),
+            "vpopcntq" => sel(&VPOPCNTQ, 64),
             "vrcp14ps" => sel(&VRCP14PS, 32),
             "vrcp14pd" => sel(&VRCP14PD, 64),
             "vrsqrt14ps" => sel(&VRSQRT14PS, 32),
@@ -284,6 +296,7 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             let lane = elem_bits(base.strip_prefix("maskload_")?)?;
             sel([&VMOVDQU8, &VMOVDQU16, &VMOVDQU32, &VMOVDQU64][lane.trailing_zeros() as usize - 3], lane)
         }
+        K::EvexMaskStore if base == "compressstore_epi32" => sel(&VPCOMPRESSD, 32),
         K::EvexMaskStore => {
             let lane = elem_bits(base.strip_prefix("maskstore_")?)?;
             sel([&VMOVDQU8_ST, &VMOVDQU16_ST, &VMOVDQU32_ST, &VMOVDQU64_ST][lane.trailing_zeros() as usize - 3], lane)
@@ -359,6 +372,9 @@ impl<'a> Lower<'a> {
             && (!req.avx512vnni() || f.avx512vnni)
             && (!req.gfni() || f.gfni)
             && (!req.avxvnni() || f.avxvnni)
+            && (!req.avx512vpopcntdq() || f.avx512vpopcntdq)
+            && (!req.avx512bf16() || f.avx512bf16)
+            && (!req.avx512cd() || f.avx512cd)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -985,15 +1001,15 @@ impl<'a> Lower<'a> {
         let shape_ok = args.len() == params.len()
             && match spec.kind {
                 K::EvexBinary | K::EvexBinaryImm => params[..] == [vty, vty] && rets[..] == [vty],
-                K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
+                K::EvexUnary | K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
                 K::EvexInsert => params[..] == [vty, Type::V128] && rets[..] == [vty],
-                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => {
+                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexDot | K::EvexFma => {
                     params[..] == [vty, vty, vty] && rets[..] == [vty]
                 }
                 K::EvexShiftCount => params[..] == [vty, Type::V128] && rets[..] == [vty],
                 K::EvexCmpMask => params[..] == [vty, vty] && rets.len() == 1 && is_mask(rets[0]),
                 K::EvexBlendMask => params.len() == 3 && is_mask(params[0]) && params[1..] == [vty, vty] && rets[..] == [vty],
-                K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => {
+                K::EvexCompress | K::EvexExpand | K::EvexUnaryMask | K::EvexPermuteZero => {
                     params.len() == 3 && params[..2] == [vty, vty] && is_mask(params[2]) && rets[..] == [vty]
                 }
                 K::EvexNarrow => {
@@ -1017,6 +1033,15 @@ impl<'a> Lower<'a> {
                 let (a, b) = (self.reg(args[0]), self.reg(args[1]));
                 let (rn, rm) = if s.swap { (b, a) } else { (a, b) };
                 self.emit(MInst::Evex { op: s.op, ll, rd, rn, rm, imm });
+            }
+            K::EvexUnary => {
+                let rd = self.vreg(self.f.first_result(inst));
+                if let Some(mem) = self.mem_operand(args[0], inst, vty) {
+                    self.emit(MInst::EvexUnMem { op: s.op, ll, rd, mem });
+                } else {
+                    let a = self.reg(args[0]);
+                    self.emit(MInst::Evex { op: s.op, ll, rd, rn: a, rm: a, imm: 0 });
+                }
             }
             K::EvexUnaryImm | K::EvexShiftCount | K::EvexInsert => {
                 let rd = self.vreg(self.f.first_result(inst));
@@ -1065,6 +1090,27 @@ impl<'a> Lower<'a> {
                 let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
                 self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
             }
+            K::EvexDot => {
+                let rd = self.vreg(self.f.first_result(inst));
+                let (ra, rb) = (self.overwritten_reg(args[0]), self.reg(args[1]));
+                // Only the last operand can be read from memory. Do not
+                // swap factors: their order selects the propagated NaN.
+                let src = args[2];
+                if let Some(splat) = self.fusable(src, inst)
+                    && let InstData::Splat { shape: VecShape::I32x16, arg } = *self.f.inst(splat)
+                    && let Some(mem) = self.mem_operand(arg, inst, Type::I32)
+                {
+                    // A dword is exactly one packed BF16 pair. The memory
+                    // broadcast has the same four-byte footprint as the load.
+                    self.fuse(splat);
+                    self.emit(MInst::EvexTernMem { op: s.op, ll, rd, ra, rb, mem, bcst: true, imm });
+                } else if let Some(mem) = self.mem_operand(src, inst, vty) {
+                    self.emit(MInst::EvexTernMem { op: s.op, ll, rd, ra, rb, mem, bcst: false, imm });
+                } else {
+                    let rc = self.reg(src);
+                    self.emit(MInst::EvexTern { op: s.op, ll, rd, ra, rb, rc, imm });
+                }
+            }
             K::EvexTernaryImm | K::EvexMadd52 => {
                 // `vpternlog`, `vpmadd52*` and `vpdp*` read their destination:
                 // the first operand (the accumulator of `vpmadd52*`/`vpdp*`).
@@ -1085,6 +1131,26 @@ impl<'a> Lower<'a> {
                 let k = self.reg(args[0]);
                 let (a, b) = (self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexK { op: s.op, ll, kw, mode: KMode::Blend, k, rd, src: a, rn: a, rm: b, imm: 0 });
+            }
+            K::EvexPermuteZero => {
+                let rd = self.vreg(self.f.first_result(inst));
+                if let Some(mask) = self.iconst(args[2]) {
+                    // VPERMB follows the E4NF.nb exception class: masked-off
+                    // results do not suppress a fault in the full vector load.
+                    let source = if self.f.resolve(args[0]) != self.f.resolve(args[1])
+                        && let Some(mem) = self.mem_operand(args[0], inst, vty)
+                    {
+                        PermuteSrc::Mem(mem)
+                    } else {
+                        PermuteSrc::Reg(self.reg(args[0]))
+                    };
+                    self.consume(args[2]);
+                    let index = self.reg(args[1]);
+                    self.emit(MInst::VpermbZeroConst { rd, index, source, mask });
+                } else {
+                    let (rm, rn, k) = (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]));
+                    self.emit(MInst::EvexK { op: s.op, ll, kw, mode: KMode::Zero, k, rd, src: rd, rn, rm, imm: 0 });
+                }
             }
             K::EvexCompress | K::EvexExpand | K::EvexNarrow | K::EvexUnaryMask => {
                 let rd = self.vreg(self.f.first_result(inst));
@@ -1154,12 +1220,12 @@ mod tests {
         };
         match spec.kind {
             K::EvexBinary | K::EvexBinaryImm => (vec![v, v], vec![v]),
-            K::EvexUnaryImm => (vec![v], vec![v]),
+            K::EvexUnary | K::EvexUnaryImm => (vec![v], vec![v]),
             K::EvexInsert | K::EvexShiftCount => (vec![v, Type::V128], vec![v]),
-            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => (vec![v, v, v], vec![v]),
+            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexDot | K::EvexFma => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
-            K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => (vec![v, v, m], vec![v]),
+            K::EvexCompress | K::EvexExpand | K::EvexUnaryMask | K::EvexPermuteZero => (vec![v, v, m], vec![v]),
             K::EvexNarrow => {
                 let out = vec_type((lanes * narrow_out_bits(base)).max(128));
                 (vec![v, out, m], vec![out])
@@ -1186,6 +1252,9 @@ mod tests {
             avx512vnni: req.avx512vnni(),
             gfni: req.gfni(),
             avxvnni: req.avxvnni(),
+            avx512vpopcntdq: req.avx512vpopcntdq(),
+            avx512bf16: req.avx512bf16(),
+            avx512cd: req.avx512cd(),
             ..Default::default()
         }
     }
@@ -1283,12 +1352,61 @@ mod tests {
             if spec.req.gfni() {
                 missing.push(crate::X86Features { gfni: false, ..all });
             }
+            if spec.req.avx512vpopcntdq() {
+                missing.push(crate::X86Features { avx512vpopcntdq: false, ..all });
+            }
+            if spec.req.avx512bf16() {
+                missing.push(crate::X86Features { avx512bf16: false, ..all });
+            }
+            if spec.req.avx512cd() {
+                missing.push(crate::X86Features { avx512cd: false, ..all });
+            }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` without {feat:?}: {err:?}");
             }
         }
         assert!(n > 200);
+    }
+
+    #[test]
+    fn zero_padded_vpermb_folds_only_safe_full_vector_loads() {
+        for (flags, effect, fold) in [("", "", true), ("volatile ", "", false), ("", "  store x, p\n", false)] {
+            let ir = format!(
+                "decl @__forge_x86_vpermb_zero_512(v512, v512, i64) -> v512 import\n\
+                 func @test(i64, v512, v512) -> v512 export {{\n\
+                 block0(p: i64, x: v512, idx: v512):\n  v = load.v512 {flags}p\n\
+                 {effect}  k = iconst.i64 0x7777777777777777\n\
+                   r = call @__forge_x86_vpermb_zero_512(v, idx, k)\n  return r\n}}"
+            );
+            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let c = lower_with(f, &m.decls, features(X86Req::VBMI.with(X86Req::BW))).unwrap();
+            let operands: Vec<_> = c.insts.iter().filter_map(|i| match i {
+                MInst::VpermbZeroConst { source, mask, .. } => Some((source, mask)),
+                _ => None,
+            }).collect();
+            assert_eq!(operands.len(), 1, "{:?}", c.insts);
+            assert_eq!(*operands[0].1, 0x7777777777777777);
+            assert_eq!(matches!(operands[0].0, PermuteSrc::Mem(_)), fold);
+        }
+    }
+
+    #[test]
+    fn packed_lzcnt_load_folding_preserves_memory_order() {
+        for (flags, store, fold) in [("", "", true), ("volatile ", "", false), ("", "  store x, p\n", false)] {
+            let ir = format!(
+                "decl @__forge_x86_vplzcntq_256(v256) -> v256 import\n\
+                 func @test(i64, v256) -> v256 export {{\n\
+                 block0(p: i64, x: v256):\n  v = load.v256 {flags}p\n\
+                 {store}  r = call @__forge_x86_vplzcntq_256(v)\n  return r\n}}"
+            );
+            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let c = lower_with(f, &m.decls, features(X86Req::CD.with(X86Req::VL))).unwrap();
+            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::EvexUnMem { op, .. } if op.name == "vplzcntq")), fold, "{:?}", c.insts);
+            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Evex { op, .. } if op.name == "vplzcntq")), !fold, "{:?}", c.insts);
+        }
     }
 
     #[test]
