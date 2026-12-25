@@ -6505,11 +6505,11 @@ fn read_rmeta_link(
     rlib: &Path,
     is_like_aix: bool,
 ) -> Option<rustc_codegen_ssa::back::rmeta_link::RmetaLink> {
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_rustc_1_101)]
     {
         rustc_codegen_ssa::back::rmeta_link::read_from_data(data, rlib, is_like_aix)
     }
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_rustc_1_101))]
     {
         let _ = is_like_aix;
         rustc_codegen_ssa::back::rmeta_link::read_from_data(data, rlib)

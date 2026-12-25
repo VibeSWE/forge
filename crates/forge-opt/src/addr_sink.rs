@@ -86,10 +86,10 @@ fn loop_steps(f: &Function) -> Vec<Inst> {
     steps
 }
 
-/// The address of a load or store in block `b` to copy: `(kept operand,
-/// other operand)` of an add defined in another block. `wide`: a 64-bit
-/// constant base may be copied. `steps`: the adds to leave alone.
-fn sinkable(f: &Function, def_block: &[Option<Block>], steps: &[Inst], b: Block, wide: bool, i: Inst) -> Option<(Value, Value)> {
+/// The add an address mode can hold that computes the address of the load
+/// or store `i`: `(add, kept operand, other operand, base is a 64-bit
+/// constant)`.
+fn address_add(f: &Function, i: Inst) -> Option<(Inst, Value, Value, bool)> {
     let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = *f.inst(i) else { return None };
     let mut a = f.resolve(addr);
     while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(a) {
@@ -99,33 +99,50 @@ fn sinkable(f: &Function, def_block: &[Option<Block>], steps: &[Inst], b: Block,
         return None;
     }
     let d = f.value_inst(a)?;
-    if def_block.get(d.index()).copied().flatten() == Some(b) {
+    let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(d) else { return None };
+    match (big_const(f, x), big_const(f, y)) {
+        (true, false) => return Some((d, x, y, true)),
+        (false, true) => return Some((d, y, x, true)),
+        _ => {}
+    }
+    match (small_const(f, x), small_const(f, y)) {
+        (true, false) => Some((d, y, x, false)),
+        (false, true) => Some((d, x, y, false)),
+        _ => None,
+    }
+}
+
+/// The address of a load or store in block `b` to copy: `(kept operand,
+/// other operand)` of an add defined in another block. `wide`: a 64-bit
+/// constant base may be copied. `steps`: the adds to leave alone.
+fn sinkable(f: &Function, def_block: &[Option<Block>], steps: &[Inst], b: Block, wide: bool, i: Inst) -> Option<(Value, Value)> {
+    let (d, base, other, big) = address_add(f, i)?;
+    if !big && steps.contains(&d) {
         return None;
     }
-    let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(d) else { return None };
-    if big_const(f, x) != big_const(f, y) {
-        return wide.then(|| if big_const(f, x) { (x, y) } else { (y, x) });
-    }
-    if small_const(f, x) != small_const(f, y) && !steps.contains(&d) {
-        return Some(if small_const(f, x) { (y, x) } else { (x, y) });
-    }
-    None
+    ((wide || !big) && def_block.get(d.index()).copied().flatten() != Some(b)).then_some((base, other))
 }
 
 pub(crate) fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !cx.decls.x86_64 || disabled() {
         return false;
     }
-    let mut def_block: Vec<Option<Block>> = vec![None; f.insts.len()];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            def_block[i.index()] = Some(b);
-        }
-    }
-    let steps = loop_steps(f);
+    // Filled for the first such address: most functions have none left.
+    let mut def_block: Vec<Option<Block>> = Vec::new();
+    let mut steps: Vec<Inst> = Vec::new();
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
+        if !f.block_insts(b).iter().any(|&i| address_add(f, i).is_some()) {
+            continue;
+        }
+        if def_block.is_empty() {
+            def_block.resize(f.insts.len(), None);
+            for (b, i) in f.layout_insts() {
+                def_block[i.index()] = Some(b);
+            }
+            steps = loop_steps(f);
+        }
         let wide = !f.block_insts(b).iter().any(|&i| f.inst(i).is_call() || matches!(f.inst(i), InstData::Invoke { .. }));
         if !f.block_insts(b).iter().any(|&i| sinkable(f, &def_block, &steps, b, wide, i).is_some()) {
             continue;

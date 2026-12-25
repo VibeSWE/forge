@@ -10,14 +10,14 @@
 #   Sanity & smoke     -> log checks, export count, cold sections, unwind execution
 #
 # Required environment:
-#   TOOLCHAIN        rustc toolchain name (e.g. nightly-2026-11-13, 1.100.1, 1.99.1)
+#   TOOLCHAIN        rustc toolchain name (e.g. nightly-2026-11-13, 1.101.0, 1.100.1, 1.99.1)
 #   TARGET           host target triple (aarch64-apple-darwin,
 #                    x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu)
 #   OUT_DIR          directory receiving ONLY final release artifact(s)
 #
 # Optional environment:
 #   BUILD_FORGE_BIN  1 to also build bin/forge (default 0)
-#   RUSTC_BOOTSTRAP  1 for stable toolchains (1.100.1, 1.99.1)
+#   RUSTC_BOOTSTRAP  1 for stable toolchains (1.101.0, 1.100.1, 1.99.1)
 #   FORGE_BUILD_TAG / FORGE_BUILD_CHANNEL / FORGE_BUILD_SHA
 #   WORK_DIR         scratch directory (auto-created and removed unless KEEP_WORK=1)
 #   KEEP_WORK        1 to preserve WORK_DIR after completion (default 0)

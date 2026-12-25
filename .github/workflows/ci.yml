@@ -533,6 +533,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - stable_version: "1.101.0"
+            os: macos-15
+            target: aarch64-apple-darwin
+            plugin: librustc_codegen_forge.dylib
           - stable_version: "1.100.1"
             os: macos-15
             target: aarch64-apple-darwin
@@ -541,6 +545,10 @@ jobs:
             os: macos-15
             target: aarch64-apple-darwin
             plugin: librustc_codegen_forge.dylib
+          - stable_version: "1.101.0"
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
           - stable_version: "1.100.1"
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -548,6 +556,10 @@ jobs:
           - stable_version: "1.99.1"
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - stable_version: "1.101.0"
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
             plugin: librustc_codegen_forge.so
           - stable_version: "1.100.1"
             os: ubuntu-24.04-arm
@@ -583,13 +595,13 @@ jobs:
           RUSTC_BOOTSTRAP: "1"
         run: scripts/ci/forge.sh "+${{ matrix.stable_version }}" build --release --locked -p rustc_codegen_forge --target-dir target-plugin-stable
 
-      - name: Unit-test the stable (1.99.1) backend
-        if: matrix.stable_version == '1.99.1'
+      - name: Unit-test the stable (${{ matrix.stable_version }}) backend
+        if: matrix.stable_version == '1.99.1' || matrix.stable_version == '1.101.0'
         env:
           RUSTC_BOOTSTRAP: "1"
-          FORGE_TOOLCHAIN: "1.99.1"
+          FORGE_TOOLCHAIN: "${{ matrix.stable_version }}"
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
-        run: scripts/ci/forge.sh +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-stable
+        run: scripts/ci/forge.sh +${{ matrix.stable_version }} test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-stable
 
       - name: Smoke test forge build --release on stable ${{ matrix.stable_version }}
         run: |
@@ -616,10 +628,10 @@ jobs:
 
       # `-Zthreads` on stable: only the units Forge compiles (they have
       # RUSTC_BOOTSTRAP=1 for the backend already), never `--llvm`'s.
-      - name: Stable frontend threads (1.100.1)
-        if: matrix.stable_version == '1.100.1'
+      - name: Stable frontend threads (${{ matrix.stable_version }})
+        if: matrix.stable_version == '1.100.1' || matrix.stable_version == '1.101.0'
         env:
-          FORGE_STABLE_TOOLCHAIN: "1.100.1"
+          FORGE_STABLE_TOOLCHAIN: "${{ matrix.stable_version }}"
           FORGE_STABLE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
         run: scripts/ci/forge.sh test --release --locked -p forge-tool --test stable_frontend_threads --target-dir target-plugin
 
@@ -634,11 +646,11 @@ jobs:
 
       # `#[no_mangle]` and other attributes reach the backend differently in
       # rustc 1.100, so the whole-program step needs its own stable run.
-      - name: Whole-program checks on stable 1.100.1
-        if: matrix.stable_version == '1.100.1'
+      - name: Whole-program checks on stable ${{ matrix.stable_version }}
+        if: matrix.stable_version == '1.100.1' || matrix.stable_version == '1.101.0'
         env:
           RUSTC_BOOTSTRAP: "1"
-          FORGE_TOOLCHAIN: "1.100.1"
+          FORGE_TOOLCHAIN: "${{ matrix.stable_version }}"
         run: tests/run_forge_lto_cli.sh "$PWD/target-plugin-stable/release/${{ matrix.plugin }}"
 
       - uses: ./.github/actions/save-ci-forge-store

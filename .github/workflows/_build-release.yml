@@ -60,6 +60,8 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchain
+      - name: Install stable toolchain (1.101.0)
+        run: rustup toolchain install 1.101.0 --profile minimal --component rustc-dev,llvm-tools,rust-src
       - name: Install stable toolchain (1.100.1)
         run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
       - name: Install stable toolchain (1.99.1)
@@ -77,13 +79,21 @@ jobs:
           FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
           FORGE_BUILD_SHA: ${{ inputs.ref }}
         run: scripts/release/build-stage2-pgo.sh
+      - name: Build Stage 2 PGO stable (1.101.0) backend
+        if: matrix.self_host
+        env:
+          TOOLCHAIN: "1.101.0"
+          TARGET: ${{ matrix.target }}
+          RUSTC_BOOTSTRAP: "1"
+          OUT_DIR: target-release-stable/release
+        run: scripts/release/build-stage2-pgo.sh
       - name: Build Stage 2 PGO stable (1.100.1) backend
         if: matrix.self_host
         env:
           TOOLCHAIN: "1.100.1"
           TARGET: ${{ matrix.target }}
           RUSTC_BOOTSTRAP: "1"
-          OUT_DIR: target-release-stable/release
+          OUT_DIR: target-release-1.100.1/release
         run: scripts/release/build-stage2-pgo.sh
       - name: Build Stage 2 PGO stable (1.99.1) backend
         if: matrix.self_host
@@ -102,11 +112,16 @@ jobs:
           FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
           FORGE_BUILD_SHA: ${{ inputs.ref }}
         run: cargo build --release --locked -p forge-tool -p rustc_codegen_forge --target-dir target-release
+      - name: Build the stable (1.101.0) backend (LLVM)
+        if: ${{ !matrix.self_host }}
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.101.0 build --release --locked -p rustc_codegen_forge --target-dir target-release-stable
       - name: Build the stable (1.100.1) backend (LLVM)
         if: ${{ !matrix.self_host }}
         env:
           RUSTC_BOOTSTRAP: "1"
-        run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-stable
+        run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-1.100.1
       - name: Build the stable (1.99.1) backend (LLVM)
         if: ${{ !matrix.self_host }}
         env:
@@ -121,8 +136,8 @@ jobs:
           TARGET: ${{ matrix.target }}
           TARGET_DIR: target-release/release
           STABLE_PLUGIN_DIR: target-release-stable/release
-          STABLE_TOOLCHAIN: "1.100.1"
-          EXTRA_PLUGINS: "1.99.1=target-release-1.99.1/release"
+          STABLE_TOOLCHAIN: "1.101.0"
+          EXTRA_PLUGINS: "1.100.1=target-release-1.100.1/release 1.99.1=target-release-1.99.1/release"
           OUT_DIR: dist
         run: scripts/release/package.sh
       - name: Smoke test the packaged binary and bundled plugins
@@ -147,15 +162,17 @@ jobs:
           esac
           smoke/bin/forge --forge-version
           test -f "smoke/backend/$plugin_file"
+          test -f "smoke/backend/1.100.1/$plugin_file"
           test -f "smoke/backend/1.99.1/$plugin_file"
           test -f "smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
-          # Exercise the packaged bin/forge and primary/nightly/1.99.1 plugins end-to-end.
+          # Exercise the packaged bin/forge and all bundled plugins end-to-end.
           FORGE_HOME=$(mktemp -d)
           export FORGE_HOME
           export FORGE_STORE="$FORGE_HOME/store"
           trap 'rm -rf "$FORGE_HOME" smoke' EXIT
           smoke/bin/forge setup \
             --backend "smoke/backend/$plugin_file" \
+            --backend "smoke/backend/1.100.1/$plugin_file" \
             --backend "smoke/backend/1.99.1/$plugin_file" \
             --backend "smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
           (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
@@ -171,7 +188,8 @@ jobs:
           }
           RS
           for pair in \
-            "1.100.1:smoke/backend/$plugin_file" \
+            "1.101.0:smoke/backend/$plugin_file" \
+            "1.100.1:smoke/backend/1.100.1/$plugin_file" \
             "1.99.1:smoke/backend/1.99.1/$plugin_file" \
             "$FORGE_TOOLCHAIN:smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
           do
@@ -185,6 +203,24 @@ jobs:
             fi
             test "$("$out_bin")" = "release-tarball-smoke-ok"
           done
+          # Stable Cargo must select the packaged plugin without an LLVM fallback.
+          unset FORGE_TOOLCHAIN FORGE_BACKEND RUSTC_BOOTSTRAP CARGO_TARGET_DIR
+          (
+            mkdir -p "$FORGE_HOME/check101/src"
+            cd "$FORGE_HOME/check101"
+            printf '%s\n' '[package]' 'name = "check101"' 'version = "0.1.0"' 'edition = "2024"' > Cargo.toml
+            cat > src/main.rs <<'RS'
+          #[optimize(speed)]
+          fn fast(x: u32) -> u32 { x + 1 }
+          #[optimize(size)]
+          fn small(x: u32) -> u32 { x * 2 }
+          #[optimize(none)]
+          fn plain(x: u32) -> u32 { small(fast(x)) }
+          fn main() { assert_eq!(plain(std::hint::black_box(20)), 42); }
+          RS
+            "$FORGE_HOME/bin/forge" +1.101.0 build --release --no-store --no-llvm-fallback
+            "./target/release/check101$exe"
+          )
       - uses: actions/upload-artifact@v4
         with:
           name: forge-${{ matrix.target }}

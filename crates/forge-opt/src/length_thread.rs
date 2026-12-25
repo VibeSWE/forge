@@ -28,7 +28,7 @@ fn has_length_candidates(f: &Function) -> bool {
     if f.layout.len() < 6 {
         return false;
     }
-    let mut selectors = std::collections::HashMap::<Value, u64>::new();
+    let mut selectors = rustc_hash::FxHashMap::<Value, u64>::default();
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else {
             continue;

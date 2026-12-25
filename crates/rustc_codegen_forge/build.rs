@@ -29,6 +29,7 @@ fn main() {
     }
     println!("cargo::rustc-check-cfg=cfg(forge_sectioned_std)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_100)");
+    println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_101)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_102)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=build/windows_std.rs");
@@ -36,6 +37,9 @@ fn main() {
         Some(v) => {
             if v >= (1, 100) {
                 println!("cargo::rustc-cfg=forge_rustc_1_100");
+            }
+            if v >= (1, 101) {
+                println!("cargo::rustc-cfg=forge_rustc_1_101");
             }
             if v >= (1, 102) {
                 println!("cargo::rustc-cfg=forge_rustc_1_102");

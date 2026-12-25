@@ -265,9 +265,8 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let mut changed = false;
     let mut alias_bloom = 0u64;
     let mut round_changed = false;
-    let traps = cx.is_some_and(|cx| cx.decls.unreachable_traps);
     for round in 0..6 {
-        let fb = fold_branches_inner(f, if round == 0 { cx } else { None }, traps);
+        let fb = fold_branches_inner(f, if round == 0 { cx } else { None });
         round_changed = fb | thread_and_merge(f, &mut alias_bloom);
         if !round_changed {
             break;
@@ -499,20 +498,34 @@ const MAX_ARM_INSTS: usize = 8;
 /// edge leaves, and run at the same point both blocks read the same memory.
 /// A value used outside its block would keep the result of an earlier
 /// visit through the edge to `b`, and run `a` again through the one to `a`.
+#[inline]
 fn equal_arms(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     if a.block == b.block {
         return same_args(f, &a, &b);
     }
-    if !a.args.is_empty()
-        || !b.args.is_empty()
-        || !f.block_params(a.block).is_empty()
-        || !f.block_params(b.block).is_empty()
-    {
+    // Every branch of the function comes here: most fail these tests.
+    if !a.args.is_empty() || !b.args.is_empty() {
         return false;
     }
-    let (ia, ib) = (f.block_insts(a.block), f.block_insts(b.block));
-    if ia.len() != ib.len() || ia.is_empty() || ia.len() > MAX_ARM_INSTS {
+    let (ba, bb) = (&f.blocks[a.block.index()], &f.blocks[b.block.index()]);
+    ba.insts.len() == bb.insts.len()
+        && ba.insts.len() <= MAX_ARM_INSTS
+        && ba.params.is_empty()
+        && bb.params.is_empty()
+        && equal_insts(f, a.block, b.block)
+}
+
+/// [`equal_arms`] for two blocks of as many instructions.
+fn equal_insts(f: &Function, a: Block, b: Block) -> bool {
+    let (ia, ib) = (f.block_insts(a), f.block_insts(b));
+    if ia.is_empty() {
         return false;
+    }
+    // Most blocks already differ in how they leave.
+    match (f.inst(ia[ia.len() - 1]), f.inst(ib[ib.len() - 1])) {
+        (InstData::Jump { dest: p }, InstData::Jump { dest: q }) if p.block == q.block => {}
+        (InstData::Return { .. }, InstData::Return { .. }) | (InstData::Trap { .. }, InstData::Trap { .. }) => {}
+        _ => return false,
     }
     // `b`'s results -> `a`'s.
     let mut map: SmallVec<[(Value, Value); 8]> = SmallVec::new();
@@ -530,8 +543,8 @@ fn equal_arms(f: &Function, a: BlockCall, b: BlockCall) -> bool {
             return match (dx, dy) {
                 (InstData::Jump { dest: p }, InstData::Jump { dest: q }) => {
                     p.block == q.block
-                        && p.block != a.block
-                        && p.block != b.block
+                        && p.block != a
+                        && p.block != b
                         && same_list(&map, f.list(p.args), f.list(q.args))
                 }
                 (InstData::Return { args: p }, InstData::Return { args: q }) => same_list(&map, f.list(p), f.list(q)),
@@ -682,39 +695,35 @@ impl Facts {
 /// dropped), otherwise to the first.
 fn merge_equal_arms(f: &mut Function, table: SwitchRef, facts: &mut Facts) -> bool {
     let sw = &f.switches[table.index()];
-    if sw.cases.len() > 256 {
+    let n = sw.cases.len();
+    if n > 256 {
         return false;
     }
     let mut reps: SmallVec<[BlockCall; 8]> = smallvec::smallvec![sw.default];
-    let mut cases = sw.cases.clone();
     // Arms sent to a representative.
     let mut moved: SmallVec<[(Block, BlockCall); 8]> = SmallVec::new();
-    for ci in 0..cases.len() {
-        let c = cases[ci].1;
+    for ci in 0..n {
+        let c = f.switches[table.index()].cases[ci].1;
         if let Some(&(_, r)) = moved.iter().find(|m| m.0 == c.block) {
-            cases[ci].1 = r;
+            f.switches[table.index()].cases[ci].1 = r;
             continue;
         }
         if reps.iter().any(|r| same_args(f, r, &c)) {
             continue;
         }
-        let k = cases.iter().filter(|x| x.1.block == c.block).count() as u32;
         if let Some(r) = reps.iter().copied().find(|r| reps.len() <= 32 && equal_arms(f, *r, c))
             && let Some(fa) = facts.get(f)
+            && let k = f.switches[table.index()].cases.iter().filter(|x| x.1.block == c.block).count() as u32
             && fa.redirect_ok(f, r.block, c.block, k)
         {
             fa.redirect(f, r.block, c.block, k);
             moved.push((c.block, r));
-            cases[ci].1 = r;
+            f.switches[table.index()].cases[ci].1 = r;
         } else {
             reps.push(c);
         }
     }
-    let changed = !moved.is_empty();
-    if changed {
-        f.switches[table.index()].cases = cases;
-    }
-    changed
+    !moved.is_empty()
 }
 
 /// A switch whose default is a point the program never reaches (Rust's
@@ -723,6 +732,28 @@ fn merge_equal_arms(f: &mut Function, table: SwitchRef, facts: &mut Facts) -> bo
 /// `match tag { 4 | 5 | 6 => a, _ => b }` is `tag - 4 <= 2`. A jump table
 /// costs a load and an indirect jump; arm merging ([`merge_equal_arms`])
 /// leaves many such switches.
+///
+/// Only after inlining: the edges of a switch say which values the tag has
+/// (`3: yes` says it is 3, the trap that it is no other label), and a range
+/// test does not. Threading needs that to drop the tests of the same tag
+/// that inlining brings together, and a range test also counts less than
+/// its switch when the inliner measures the function.
+pub fn two_way_switches(f: &mut Function, cx: &PassCtx) -> bool {
+    if !cx.decls.unreachable_traps || !arm_merge_enabled() {
+        return false;
+    }
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(t) = f.terminator(b) else { continue };
+        if let InstData::Switch { arg, table } = f.insts[t.index()] {
+            changed |= two_way_switch(f, b, t, arg, table);
+        }
+    }
+    changed
+}
+
+/// [`two_way_switches`] for the switch `t` that ends `b`.
 fn two_way_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
     let sw = &f.switches[table.index()];
     let d = sw.default;
@@ -731,7 +762,7 @@ fn two_way_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: Switch
     {
         return false;
     }
-    let first = sw.cases[0].1;
+    let Some(&(_, first)) = sw.cases.first() else { return false };
     let ty_mask = f.value_type(arg).mask();
     let mut other: Option<BlockCall> = None;
     let mut ka: SmallVec<[u64; 16]> = SmallVec::new();
@@ -750,10 +781,10 @@ fn two_way_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: Switch
             return false;
         }
     }
-    let Some(other) = other else {
-        f.insts[t.index()] = InstData::Jump { dest: first };
-        return true;
-    };
+    // One real destination: keep the edge to the trap. `jump_thread` needs
+    // it once the callee that builds the tag is inlined; `switch_branches`
+    // drops what is left of the test.
+    let Some(other) = other else { return false };
     let run = |keys: &mut SmallVec<[u64; 16]>| {
         keys.sort_unstable();
         keys.windows(2).all(|w| w[0] + 1 == w[1]).then(|| (keys[0], *keys.last().unwrap()))
@@ -830,12 +861,10 @@ fn covered_default(f: &mut Function, t: Inst, arg: Value, table: SwitchRef) -> b
 
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
-    fold_branches_inner(f, None, false)
+    fold_branches_inner(f, None)
 }
 
-/// `traps`: a `trap 1` marks a point the program never reaches
-/// ([`ModuleDecls::unreachable_traps`]).
-fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> bool {
+fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let arms = arm_merge_enabled();
     let mut facts = Facts::Unknown;
     let mut changed = false;
@@ -946,8 +975,6 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> b
                     // The default may be a case's edge now.
                     let dest = f.switches[table.index()].default;
                     f.insts[t.index()] = InstData::Jump { dest };
-                    changed = true;
-                } else if arms && traps && two_way_switch(f, b, t, arg, table) {
                     changed = true;
                 } else {
                     if absorb_u8_switch_default(f, b, t, arg, table) {
@@ -2530,6 +2557,7 @@ fn canonicalize_zero_only_params(f: &mut Function, cx: &PassCtx) -> bool {
 mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
+    use crate::OptLevel;
     use forge_ir::{parse::parse_module, verify::verify_module};
 
     #[test]
@@ -2582,7 +2610,7 @@ block2(result: i8):
         if licm {
             assert!(crate::licm::licm(f, &cx), "{f}");
         }
-        fold_branches_inner(f, Some(&cx), false);
+        fold_branches_inner(f, Some(&cx));
         let jumps = matches!(f.insts[f.terminator(f.layout[b]).unwrap().index()], InstData::Jump { .. });
         verify_module(&m).unwrap();
         let ub_h0 = src.contains("deref_args 1 0") || (!licm && src.contains("nonnull.i32 h"));
@@ -2742,7 +2770,7 @@ block3:
         let cx = PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
         let f = m.bodies[id.index()].as_mut().unwrap();
         f.pgo_block_counts = vec![100, 30, 75, 25];
-        assert!(fold_branches_inner(f, Some(&cx), false));
+        assert!(fold_branches_inner(f, Some(&cx)));
         assert_eq!(f.pgo_block_counts, vec![100, 100, 75, 25], "{f}");
     }
 
@@ -3047,14 +3075,22 @@ block9: cold
 "#;
 
     fn check_upcast(default: &str, traps: bool, expected: &str, inputs: impl IntoIterator<Item = u64>) {
-        let orig = parse_module(&UPCAST_MATCH.replace("DEFAULT", default)).unwrap();
+        let mut orig = parse_module(&UPCAST_MATCH.replace("DEFAULT", default)).unwrap();
+        orig.decls.unreachable_traps = traps;
         let mut m = orig.clone();
         let id = m.decls.func_by_name("f").unwrap();
         let f = m.bodies[id.index()].as_mut().unwrap();
         let mut rounds = 0;
-        while fold_branches_inner(f, None, traps) {
+        while fold_branches_inner(f, None) {
             rounds += 1;
             assert!(rounds < 4);
+        }
+        if traps {
+            // Two places left and the trap: a switch until inlining is done.
+            assert!(forge_ir::print::function_to_string(f, None).contains("switch "));
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+            assert!(two_way_switches(f, &cx));
+            assert!(!two_way_switches(f, &cx));
         }
         let text = forge_ir::print::function_to_string(f, None);
         assert!(text.contains(expected), "{text}");
@@ -3072,6 +3108,161 @@ block9: cold
         check_upcast("block4", false, "icmp ule", 0..=255);
         // The default never runs (Rust's `unreachable`): two places left.
         check_upcast("block9", true, "icmp ule", 0..=6);
+    }
+
+    /// `opt.unwrap_unchecked()` as Rust lowers it: `None` and the default are
+    /// both `trap 1`, so `Some` is the only place left.
+    #[test]
+    fn a_switch_with_one_live_arm_keeps_its_trap_edge() {
+        let src = r#"
+unreachable_traps
+func @f(i64, i64) -> i64 export {
+block0(tag: i64, x: i64):
+  switch tag, block1 [0: block2, 1: block3]
+block1: cold
+  trap 1
+block2: cold
+  trap 1
+block3:
+  return x
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        for _ in 0..4 {
+            fold_branches_inner(f, None);
+        }
+        let text = forge_ir::print::function_to_string(f, None);
+        // It says that `tag` is not 0 (see the next test).
+        assert!(!matches!(f.inst(f.terminator(f.layout[0]).unwrap()), InstData::Jump { .. }), "{text}");
+        verify_module(&m).unwrap();
+        let out = run_outcome(&m, id, &[Val::i64(1), Val::i64(37)], 100);
+        check_refines(&run_outcome(&parse_module(src).unwrap(), id, &[Val::i64(1), Val::i64(37)], 100), &out).unwrap();
+    }
+
+    /// A helper that matches on a tag, then a test of the same tag in its
+    /// caller (syn's `peek`, then the next `peek`). The edge the helper
+    /// left by says that the tag is 3; a range test in the helper would
+    /// only say that it is above 2, and the caller would test it again.
+    #[test]
+    fn a_tag_a_helper_matched_is_not_tested_again() {
+        let src = r#"
+unreachable_traps
+func @is_group(i64) -> i8 local {
+block0(p: i64):
+  kind = load.i8 p
+  switch kind, block1 [0: block2, 1: block2, 2: block2, 3: block3]
+block1: cold
+  trap 1
+block2:
+  no = iconst.i8 0
+  return no
+block3:
+  n = load.i32 p+4
+  z = iconst.i32 0
+  yes = icmp ne n, z
+  return yes
+}
+func @f(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  a = call @is_group(p)
+  brif a, block1, block4
+block1:
+  kind = load.i8 p
+  three = iconst.i8 3
+  group = icmp eq kind, three
+  brif group, block2, block3
+block2:
+  r = imul x, x
+  return r
+block3:
+  s = iadd x, x
+  return s
+block4:
+  return x
+}
+"#;
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let orig = parse_module(src).unwrap();
+            let mut m = orig.clone();
+            crate::optimize_module(&mut m, level);
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let text = forge_ir::print::function_to_string(m.bodies[id.index()].as_ref().unwrap(), None);
+            assert!(!text.contains("call ") && !text.contains("switch "), "{level:?}\n{text}");
+            // The tag is tested once, as a range, and `block3` is dead.
+            assert_eq!(text.matches("icmp ").count(), 1, "{level:?}\n{text}");
+            assert!(!text.contains("iadd "), "{level:?}\n{text}");
+        }
+    }
+
+    /// `iter.next().unwrap_unchecked()`, the continuation bytes of
+    /// `str::chars()`: once `next` is inlined, its end test leads to
+    /// `trap 1` on one side and goes away. The other test, whose `None` is a
+    /// real exit, stays.
+    #[test]
+    fn unwrap_unchecked_of_an_inlined_next_drops_the_end_test() {
+        let src = |none: &str| {
+            format!(
+                r#"
+unreachable_traps
+func @next(i64) -> i64 local {{
+block0(it: i64):
+  p = load.i64 it
+  q = nonnull.i64 p
+  end = load.i64 it+8
+  done = icmp eq q, end
+  brif done, block1, block2
+block1:
+  z = iconst.i64 0
+  return z
+block2:
+  o = iconst.i64 1
+  n = iadd q, o
+  store n, it
+  return q
+}}
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(p: i64, end: i64):
+  it = stack_addr ss0
+  store p, it
+  store end, it+8
+  item = call @next(it)
+  z = iconst.i64 0
+  some = icmp ne item, z
+  tag = uext.i64 some
+  switch tag, block1 [0: block2, 1: block3]
+block1: cold
+  trap 1
+block2:{none}
+block3:
+  rest = load.i64 it
+  r = imul item, rest
+  return r
+}}
+"#
+            )
+        };
+        for level in [OptLevel::O2, OptLevel::O3] {
+            for (none, kept) in [(" cold\n  trap 1", false), ("\n  return z", true)] {
+                let orig = parse_module(&src(none)).unwrap();
+                let mut m = orig.clone();
+                crate::optimize_module(&mut m, level);
+                verify_module(&m).unwrap();
+                let id = m.decls.func_by_name("f").unwrap();
+                let text = forge_ir::print::function_to_string(m.bodies[id.index()].as_ref().unwrap(), None);
+                assert!(!text.contains("call "), "{text}");
+                assert_eq!(text.contains("brif ") || text.contains("select"), kept, "{level:?} {none}\n{text}");
+                for (p, end) in [(8, 16), (8, 9), (8, 8), (1, 2)] {
+                    if p != end || kept {
+                        let args = [Val::i64(p), Val::i64(end)];
+                        check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     /// `first` is loaded again on a restart only; `block1` and `block2`
@@ -3113,12 +3304,76 @@ block5:
             let mut m = orig.clone();
             let id = m.decls.func_by_name("f").unwrap();
             let f = m.bodies[id.index()].as_mut().unwrap();
-            while fold_branches_inner(f, None, false) {}
+            while fold_branches_inner(f, None) {}
             let restart_test = f.terminator(f.layout[4]).unwrap();
             assert!(matches!(f.inst(restart_test), InstData::Brif { .. }), "{}", forge_ir::print::function_to_string(f, None));
             for (restart, stop) in [(3, 27), (1, 9), (9, 81), (0, 5)] {
                 let args = [Val::i64(restart), Val::i64(stop)];
                 check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
+            }
+        }
+    }
+
+    /// Two arms, each the target of two cases, that compute the same and
+    /// leave in one of the ways an arm can.
+    #[test]
+    fn equal_arms_merge_however_they_leave() {
+        for (first, second, merged) in [
+            ("jump block4(a)", "jump block4(b)", true),
+            ("jump block4(a)", "jump block4(x)", false),
+            ("jump block4(a)", "jump block5(b)", false),
+            ("return a", "return b", true),
+            ("return a", "return x", false),
+            ("trap 1", "trap 1", true),
+            ("trap 1", "trap 2", false),
+            ("return a", "jump block4(b)", false),
+            ("jump block4(a)", "trap 1", false),
+            ("trap 1", "return b", false),
+        ] {
+            let orig = parse_module(&format!(
+                "func @f(i8, i64) -> i64 export {{
+block0(tag: i8, x: i64):
+  switch tag, block1 [1: block2, 2: block3, 3: block2, 4: block3]
+block1:
+  return x
+block2:
+  a = imul x, x
+  {first}
+block3:
+  b = imul x, x
+  {second}
+block4(v: i64):
+  w = bxor v, x
+  return w
+block5(u: i64):
+  return u
+}}
+"
+            ))
+            .unwrap();
+            for counts in [vec![], vec![100, 10, 40, 30, 0, 0]] {
+                let mut m = orig.clone();
+                let id = m.decls.func_by_name("f").unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                let (b2, b3) = (f.layout[2], f.layout[3]);
+                f.pgo_block_counts = vec![0; if counts.is_empty() { 0 } else { f.blocks.len() }];
+                for (&b, &c) in f.layout.iter().zip(&counts) {
+                    f.pgo_block_counts[b.index()] = c;
+                }
+                let InstData::Switch { table, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { unreachable!() };
+                assert_eq!(merge_equal_arms(f, table, &mut Facts::Unknown), merged, "{first} | {second}");
+                let targets: Vec<Block> = f.switches[table.index()].cases.iter().map(|c| c.1.block).collect();
+                assert_eq!(targets, if merged { [b2; 4] } else { [b2, b3, b2, b3] }, "{first} | {second}");
+                if !counts.is_empty() {
+                    let moved = (f.pgo_block_counts[b2.index()], f.pgo_block_counts[b3.index()]);
+                    assert_eq!(moved, if merged { (70, 0) } else { (40, 30) }, "{first} | {second}");
+                }
+                remove_unreachable_blocks(f);
+                verify_module(&m).unwrap();
+                for tag in 0..=5 {
+                    let args = [Val::new(Type::I8, tag), Val::i64(37)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
             }
         }
     }
@@ -3138,7 +3393,7 @@ block5:
         for &c in cold {
             f.blocks[f.layout[c].index()].cold = true;
         }
-        while fold_branches_inner(f, None, false) {}
+        while fold_branches_inner(f, None) {}
         verify_module(&m).unwrap();
         let f = m.bodies[id.index()].as_ref().unwrap();
         let counts = f.layout[..5].iter().map(|b| f.pgo_block_counts[b.index()]).collect();
@@ -3165,7 +3420,7 @@ block5:
         (f.pgo_entry_count, f.pgo_block_counts) = (Some(100), vec![100; f.blocks.len()]);
         let (to, from) = (f.layout[1].index(), f.layout[2].index());
         f.blocks[from].pgo_trust = PgoTrust::Guess;
-        while fold_branches_inner(f, None, false) {}
+        while fold_branches_inner(f, None) {}
         assert_eq!((f.pgo_block_counts[from], f.blocks[to].pgo_trust), (0, PgoTrust::Guess));
     }
 

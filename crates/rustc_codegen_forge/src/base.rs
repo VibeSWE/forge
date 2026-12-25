@@ -21,7 +21,7 @@ use rustc_middle::ty::layout::{
     self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
     TyAndLayout,
 };
-#[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+#[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
 use rustc_span::{BytePos, SourceFile, Span, Spanned, Symbol};

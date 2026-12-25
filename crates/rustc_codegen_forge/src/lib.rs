@@ -153,11 +153,11 @@ pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
 
 #[inline]
 pub(crate) fn layout_align(layout: rustc_middle::ty::layout::TyAndLayout<'_>) -> rustc_abi::Align {
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_rustc_1_101)]
     {
         layout.align
     }
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_rustc_1_101))]
     {
         *layout.align
     }

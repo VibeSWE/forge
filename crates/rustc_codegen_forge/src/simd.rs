@@ -150,7 +150,7 @@ fn const_int_operand(func: &forge_ir::Function, v: Value) -> Option<i64> {
 /// `const ALIGN: SimdAlign` generic argument (`0 = Unaligned`, `1 = Element`,
 /// `2 = Vector`). Never sets `NOTRAP`: masked-off lanes may point anywhere.
 fn simd_align_flags<'tcx>(args: crate::intrinsics::GenericArgs<'tcx>, idx: usize) -> MemFlags {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     if args.len() <= idx {
         return MemFlags::default();
@@ -198,7 +198,7 @@ fn const_operand_u128<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>) -
 fn shuffle_const_generic_indices<'tcx>(
     generic_args: crate::intrinsics::GenericArgs<'tcx>,
 ) -> Option<Vec<u32>> {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     let c = generic_args.get(2)?.as_const()?;
     let val = c.to_value();
@@ -3582,7 +3582,7 @@ fn validate_simd_intrinsic<'tcx>(
     ret_ty: Ty<'tcx>,
     span: Span,
 ) -> bool {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     use crate::intrinsics::emit_invalid_monomorphization as err;
     let n = name.as_str();

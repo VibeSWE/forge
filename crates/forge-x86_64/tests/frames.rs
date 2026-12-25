@@ -24,6 +24,50 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
 }
 
 #[test]
+fn keep_a_final_one_byte_return_after_a_loop_unless_optimizing_for_size() {
+    // The early exit precedes the loop. Sharing its ret makes a loop
+    // exit jump backwards across any padding inserted at the header.
+    let ir = r#"
+func @sum(i64, i64) -> i64 export {
+block0(n: i64, v: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  brif n, block2(n, v), block1
+block1:
+  return zero
+block2(i: i64, a: i64):
+  m = isub i, one
+  x = iadd a, i
+  brif m, block3, block5
+block3:
+  bit = band i, one
+  brif bit, block2(m, x), block4
+block4:
+  y = iadd x, v
+  jump block2(m, y)
+block5:
+  return x
+}
+"#;
+    let compile_in_order = |src: &str| {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut f = f.clone();
+        f.emit_order = f.layout.clone();
+        let isa = forge_x86_64::isa(Triple::parse(LINUX).unwrap());
+        isa.compile_function(&m.decls, &f, &mut Default::default()).unwrap().code
+    };
+    let code = compile_in_order(ir);
+    assert_eq!(code.last(), Some(&0xc3));
+    assert_eq!(count(&code, &[0xc3]), 2);
+    for mode in ["s", "z"] {
+        let sized = compile_in_order(&ir.replace("export {", &format!("export {{\n  opt_size {mode}")));
+        assert_eq!(count(&sized, &[0xc3]), 1);
+    }
+}
+
+#[test]
 fn size_policy_skips_optional_function_and_loop_padding() {
     let ir = leaf_loop(4, None);
     let speed = compile(&ir, LINUX);
@@ -635,6 +679,37 @@ block2:
                 !code.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes),
                 "{pred} {imm} {label} should not keep imm32: {code:02x?}"
             );
+        }
+    }
+}
+
+/// ADC and SBB read the carry of `cmp x, 128`. The imm8 form `cmp x, 127`
+/// answers `x <= 127` through two flags, and its carry misses x = 127.
+#[test]
+fn a_carry_reader_keeps_the_exact_bound_in_opt_size() {
+    for (ty, compare) in [("i16", vec![0x66, 0x81]), ("i32", vec![0x81]), ("i64", vec![0x48, 0x81])] {
+        for (pred, reader) in [("ult", 0xd0u8), ("uge", 0xd8)] {
+            for policy in ["", "  opt_size s\n", "  opt_size z\n"] {
+                let ir = format!(
+                    r#"
+func @count({ty}, i64) -> i64 export {{
+{policy}block0(x: {ty}, n: i64):
+  k = iconst.{ty} 128
+  c = icmp {pred} x, k
+  one = uext.i64 c
+  r = iadd n, one
+  return r
+}}
+"#
+                );
+                let code = compile(&ir, LINUX).code;
+                let bound: &[u8] = if ty == "i16" { &[128, 0] } else { &[128, 0, 0, 0] };
+                let n = compare.len();
+                let exact = |w: &[u8]| w[..n] == compare[..] && w[n] & 0xf8 == 0xf8 && w[n + 1..] == *bound;
+                assert!(code.windows(n + 1 + bound.len()).any(exact), "{ty} {pred} {policy:?}: {code:02x?}");
+                let carry = |w: &[u8]| w[0] == 0x48 && w[1] == 0x83 && w[2] & 0xf8 == reader;
+                assert!(code.windows(3).any(carry), "{ty} {pred} {policy:?}: {code:02x?}");
+            }
         }
     }
 }

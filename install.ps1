@@ -242,7 +242,7 @@ function Install-Forge {
             Remove-Item -LiteralPath $manifest -Force
         }
 
-        # The primary rustc toolchain the backend needs (stable 1.100.1 on
+        # The primary rustc toolchain the backend needs (stable 1.101.0 on
         # multi-toolchain releases; the other bundled toolchains are picked
         # up when present).
         $toolchain = $null

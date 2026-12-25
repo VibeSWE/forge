@@ -133,6 +133,19 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let Some(entry) = f.entry_block() else { return false; };
+    // A literal and a jump on both sides of a branch: few functions have
+    // such a diamond, and the others need none of the tables below.
+    let literal = |b: Block| {
+        let &[i, t] = f.block_insts(b) else { return false };
+        matches!(f.inst(i), InstData::Iconst { ty: Type::I64, .. }) && matches!(f.inst(t), InstData::Jump { .. })
+    };
+    let diamond = |&h: &Block| match f.terminator(h).map(|t| *f.inst(t)) {
+        Some(InstData::Brif { then_dest: t, else_dest: e, .. }) => t.block != e.block && literal(t.block) && literal(e.block),
+        _ => false,
+    };
+    if !f.layout.iter().any(diamond) {
+        return false;
+    }
     let mut preds = vec![0u32; f.blocks.len()];
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {

@@ -98,6 +98,47 @@ pub unsafe extern "C" fn niche_checked(base: *const NonZeroU32, slot: u32, arena
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `str::chars()` reads the continuation bytes with `unwrap_unchecked`: the
+/// only end test left is the one of the loop, and no address is selected.
+#[test]
+fn chars_loop_tests_the_end_of_the_text_once() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("chars-end-test");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn chars_forward(s: &str) -> u64 {
+    let mut t = 0u64;
+    for c in s.chars() { t += c as u64; }
+    t
+}
+
+#[unsafe(no_mangle)]
+pub fn chars_backward(s: &str) -> u64 {
+    let mut h = 7u64;
+    for c in s.chars().rev() { h = h.wrapping_mul(31).wrapping_add(c as u64); }
+    h
+}
+"#).unwrap();
+    for opt in ["2", "3", "s"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "chars_")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "-Cpanic=abort", "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(format!("-Copt-level={opt}")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        for name in ["chars_forward", "chars_backward"] {
+            let body = ir.rsplit(&format!("func @{name}(")).next().unwrap().split("\n}").next().unwrap();
+            assert!(!body.contains("select"), "O{opt} {name}\n{body}");
+            let end_tests = body.lines().filter_map(|l| l.trim().split_once(" = icmp eq ")).filter(|(v, _)| body.contains(&format!("brif {v},"))).count();
+            assert_eq!(end_tests, 1, "O{opt} {name}\n{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Check actual rustc target-cpu and function-feature propagation, not just
 /// the machine instruction encoder. The script also runs a scalar oracle when
 /// the host supports BMI1/BMI2/LZCNT.

@@ -2973,22 +2973,45 @@ impl AliasInfo {
         (escaped, slot_of)
     }
 
-    /// [`Self::slots`] and the slots that are not [`Self::is_private`] in
-    /// [`Self::compute_cx`]: the same facts from the slot walk alone, for a
-    /// pass that asks nothing else when no shared facts are at hand.
-    pub(crate) fn slots_captured(f: &Function, cx: &crate::PassCtx) -> (BitSet, BitSet, Vec<StackSlot>) {
+    /// [`Self::slots`] and what [`Self::is_private`] and
+    /// [`Self::private_slot_of`] say in [`Self::compute_cx`]: the same facts
+    /// from the slot walk alone, for a pass that asks nothing else when no
+    /// shared facts are at hand. All the others are missing.
+    pub(crate) fn slots_captured(f: &Function, cx: &crate::PassCtx) -> SharedAlias {
         let ana = crate::util::analyses_rpo(f);
-        let SlotFacts { escaped, captured, slot_of, .. } =
+        let SlotFacts { escaped, captured, slot_of, object, .. } =
             slot_facts(f, ana.rpo(), Some(cx).filter(|c| c.attrs.is_some()), true);
         if crate::options().verify_each {
             let full = Self::compute_with_order_cx(f, ana.rpo(), Some(cx));
             assert!(
-                full.escaped == escaped && full.captured == captured && full.slot_of == slot_of,
+                full.escaped == escaped && full.captured == captured && full.slot_of == slot_of && full.object == object,
                 "forge-opt: slot walk facts differ from the alias facts of {}",
                 f.name
             );
         }
-        (escaped, captured, slot_of)
+        SharedAlias(std::rc::Rc::new(AliasInfo {
+            ptr_32: f.ptr_32,
+            escaped,
+            captured,
+            slot_of,
+            object,
+            spans: Spans::default(),
+            root: Vec::new(),
+            taint: Vec::new(),
+            kept: u32::MAX,
+            leaked: u32::MAX,
+            call_cap: Vec::new(),
+            root_bit: Vec::new(),
+            slot_cap_bit: Vec::new(),
+            slot_taint: Vec::new(),
+            slot_block_cap: Vec::new(),
+            slot_mid_cap: Vec::new(),
+            slot_call_cap: Vec::new(),
+            fresh: Vec::new(),
+            seq: Vec::new(),
+            entry: ana.rpo().first().copied().unwrap_or(Block::INVALID),
+            lb: LowerBounds::default(),
+        }))
     }
 
     /// Reuse the slot subset of a preceding pass's alias facts until the

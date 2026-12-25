@@ -7840,9 +7840,10 @@ block9:
     }
 
     #[test]
-    fn word_read_behind_proved_checks_becomes_one_load() {
+    fn word_read_behind_proved_checks_keeps_no_check() {
         // `if i < len && len - i >= 4 { u32::from_le_bytes([a[i], .., a[i + 3]]) }`,
-        // through the whole pipeline: the checks fold and the bytes join.
+        // through the whole pipeline: the checks fold. The bytes stay four
+        // loads, see `vecload::join_bytes`.
         let mut body = String::new();
         let mut cold = String::new();
         for j in 0..4 {
@@ -7902,8 +7903,8 @@ block0(i: i64, len: i64):
         let f = m.body(id).unwrap();
         let insts: Vec<InstData> = f.layout_insts().map(|(_, i)| *f.inst(i)).collect();
         assert!(!insts.iter().any(|d| matches!(d, InstData::Call { .. })), "{f}");
-        assert_eq!(insts.iter().filter(|d| matches!(d, InstData::Load { .. })).count(), 1, "{f}");
-        assert!(insts.iter().any(|d| matches!(d, InstData::Load { ty: Type::I32, .. })), "{f}");
+        assert_eq!(insts.iter().filter(|d| matches!(d, InstData::Load { .. })).count(), 4, "{f}");
+        assert!(!insts.iter().any(|d| matches!(d, InstData::Load { ty: Type::I32, .. })), "{f}");
         let drive = m.decls.func_by_name("drive").unwrap();
         let wrap = |k: u64| u64::MAX - k;
         for i in (0..10).chain((0..4).map(wrap)) {

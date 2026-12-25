@@ -275,13 +275,20 @@ enum Byte {
 /// little-endian), with a `bswap` when they are in the reverse order:
 ///
 /// ```text
-/// a = load.i16 p               w = load.i32 p
-/// b = load.i16 p+2        =>
-/// w = uext a | uext b << 16
+/// a = load.i32 p               w = load.i64 p
+/// b = load.i32 p+4        =>
+/// w = uext a | uext b << 32
 /// ```
 /// The loads are in the block of the `or`, and nothing writes memory or
 /// synchronizes between the first of them and the `or`, where the wide load
 /// goes.
+///
+/// A store of one part is forwarded to a load of that part, not to a wider
+/// load, which waits for the store to reach the cache (about 12 more cycles
+/// on Zen 4). The store may be in a caller or go through another pointer, so
+/// the function alone does not tell. Only the two halves of a 64-bit word
+/// are joined into a wider load: other bytes have to be within one of the
+/// loads they come from.
 pub fn join_bytes(f: &mut Function) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
@@ -359,6 +366,7 @@ fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bo
     let (_, mut flags, addr, _) = load(first)?;
     let mut loads: SmallVec<[Inst; 8]> = SmallVec::new();
     let mut offsets: SmallVec<[i64; 8]> = SmallVec::new();
+    let mut parts: SmallVec<[(i64, i64); 8]> = SmallVec::new();
     for &(v, i) in &bytes {
         let (inst, fl, p, offset) = load(v)?;
         if p != addr {
@@ -368,6 +376,7 @@ fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bo
         offsets.push(offset + i as i64);
         if !loads.contains(&inst) {
             loads.push(inst);
+            parts.push((offset, offset + i64::from(f.value_type(v).bytes())));
         }
     }
     let swapped = offsets[0] > offsets[1];
@@ -377,11 +386,19 @@ fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bo
     if !offsets.windows(2).all(|w| w[1] == w[0] + 1) {
         return None;
     }
+    let (start, end) = (offsets[0], offsets[n - 1] + 1);
+    let window = if parts.iter().any(|&(lo, hi)| lo <= start && end <= hi) {
+        BYTES_WINDOW
+    } else if is_two_halves(f, insts[k], &loads) {
+        WINDOW
+    } else {
+        return None;
+    };
     // Nothing between the first load and the `or` may write memory or
     // synchronize: the wide load goes at the `or`, so a part would move
     // below a synchronizing access, and read what it publishes.
     let mut left = loads.len();
-    for &i in insts[k.saturating_sub(BYTES_WINDOW)..k].iter().rev() {
+    for &i in insts[k.saturating_sub(window)..k].iter().rev() {
         if loads.contains(&i) {
             left -= 1;
             if left == 0 {
@@ -396,6 +413,21 @@ fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bo
         }
     }
     None
+}
+
+/// Whether the `or`, whose bytes are all in `loads`, is
+/// `uext lo | uext hi << 32` of two 4-byte loads.
+fn is_two_halves(f: &Function, or: Inst, loads: &[Inst]) -> bool {
+    let InstData::Binary { op: BinaryOp::Bor, args } = *f.inst(or) else { return false };
+    let data = |v: Value| f.value_inst_data(f.resolve(v)).copied();
+    args.iter().all(|&v| {
+        let v = match data(v) {
+            Some(InstData::Binary { op: BinaryOp::Ishl, args: [x, _] }) => x,
+            _ => v,
+        };
+        matches!(data(v), Some(InstData::Unary { op: UnaryOp::Uext, arg, .. })
+            if f.value_type(arg) == Type::I32 && f.value_inst(f.resolve(arg)).is_some_and(|i| loads.contains(&i)))
+    })
 }
 
 /// The bytes of the integer `v`, the lowest first and zeros past its type.
@@ -624,22 +656,47 @@ block0(p: i64):
   lo = ushr v, s
   hi = ishl v, s
   r = bor hi, lo";
+        const HALVES: &str = "
+  a = load.i32 notrap aligned p
+  b = load.i32 notrap aligned p+4
+  ea = uext.i64 a
+  eb = uext.i64 b
+  s = iconst.i64 32
+  h = ishl eb, s
+  r = bor ea, h";
+        // The two low bytes of a word, the first one on top.
+        const NARROWER: &str = "
+  v = load.i32 notrap p+4
+  s = iconst.i32 8
+  t = ushr v, s
+  a = trunc.i8 t
+  b = trunc.i8 v
+  ea = uext.i16 a
+  eb = uext.i16 b
+  c = iconst.i16 8
+  h = ishl eb, c
+  r = bor ea, h";
         let load = |ty: Type, offset: i32| (ty, offset, false);
         let swapped = |ty: Type, offset: i32| (ty, offset, true);
         for (body, ty, value, joined) in [
-            (U16S.to_string(), Type::I32, 0x0403_0201, Some(load(Type::I32, 0))),
-            (REVERSED.to_string(), Type::I16, 0x0405, Some(swapped(Type::I16, 3))),
+            (HALVES.to_string(), Type::I64, 0x0807_0605_0403_0201, Some(load(Type::I64, 0))),
+            (NARROWER.to_string(), Type::I16, 0x0506, Some(swapped(Type::I16, 4))),
+            // Wider than its parts, one of which a store may just have written.
+            (U16S.to_string(), Type::I32, 0x0403_0201, None),
+            (REVERSED.to_string(), Type::I16, 0x0405, None),
             (VALUE.to_string(), Type::I32, 0x0807_0605, Some(load(Type::I32, 4))),
             (VALUE_REVERSED.to_string(), Type::I16, 0x0102, Some(swapped(Type::I16, 0))),
-            // The bytes p+3, p+5.
-            (REVERSED.replace("p+4", "p+5"), Type::I16, 0x0406, None),
+            // The halves p, p+3.
+            (HALVES.replace("aligned p+4", "p+3"), Type::I64, 0x0706_0504_0403_0201, None),
             // Another base address.
-            (REVERSED.replace("load.i8 notrap p+4", "load.i8 notrap q"), Type::I16, 0x0402, None),
-            (REVERSED.replace("load.i8 notrap p+4", "load.i8 volatile notrap p+4"), Type::I16, 0x0405, None),
-            // The first byte is read before the second is written.
-            (REVERSED.replace("  b = load", "  store a, p+4\n  b = load"), Type::I16, 0x0404, None),
+            (HALVES.replace("aligned p+4", "q"), Type::I64, 0x0504_0302_0403_0201, None),
+            (HALVES.replace("load.i32 notrap aligned p+4", "load.i32 volatile notrap aligned p+4"), Type::I64, 0x0807_0605_0403_0201, None),
+            // The first half is read before the second is written.
+            (HALVES.replace("  b = load", "  store a, p+4\n  b = load"), Type::I64, 0x0403_0201_0403_0201, None),
+            // The halves the other way round.
+            (HALVES.replace("ishl eb", "ishl ea").replace("bor ea", "bor eb"), Type::I64, 0x0403_0201_0807_0605, None),
             // Byte 1 of the `or` comes from both sides.
-            (U16S.replace("iconst.i32 16777215", "iconst.i32 -1").replace("ishl e3, s24", "ishl e3, s16"), Type::I32, 0x0007_0201, None),
+            (VALUE.replace("ishl t, s", "ishl t, e").replace("  t = ", "  e = iconst.i32 8\n  t = "), Type::I32, 0x0008_0705, None),
             // Half a byte is masked away.
             (VALUE.replace("iconst.i32 65535", "iconst.i32 4095"), Type::I32, 0x0807_0605 & 0xffff_0fff, None),
             // A shift by no whole bytes.
@@ -686,6 +743,93 @@ block0:
                 let outcome = run_outcome(m, driver, &[], 1000);
                 assert_eq!(outcome.result.as_ref().unwrap()[0].bits as u64, value, "{source}");
             }
+        }
+    }
+
+    /// A store of one part, then a wider load over it, is not forwarded. The
+    /// store may be in the caller, where `@read` cannot see it, so the parts
+    /// stay apart at every level, in a loop that only reads as well. The
+    /// halves of a 64-bit word are one load.
+    #[test]
+    fn parts_a_store_may_have_just_written_stay_apart() {
+        let m = |name: &str, ty: &str, half: &str, bytes: u32| format!(r#"
+func @{name}(i64) -> {ty} export noinline {{
+block0(p: i64):
+  lo = load.{half} notrap aligned p+8
+  hi = load.{half} notrap aligned p+{}
+  el = uext.{ty} lo
+  eh = uext.{ty} hi
+  s = iconst.{ty} {}
+  sh = ishl eh, s
+  r = bor el, sh
+  return r
+}}
+func @{name}_after_store(i64, i64, i64) -> i64 export {{
+block0(p: i64, n: i64, x: i64):
+  zero = iconst.i64 0
+  jump block1(zero, x)
+block1(i: i64, y: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  part = trunc.{half} y
+  store notrap aligned part, p+8
+  t = call @{name}(p)
+  w = uext.i64 t
+  z = iadd w, i
+  one = iconst.i64 1
+  j = iadd i, one
+  jump block1(j, z)
+block3:
+  return y
+}}
+func @{name}_chain(i64, i64, i64) -> i64 export {{
+block0(p: i64, n: i64, x: i64):
+  zero = iconst.i64 0
+  jump block1(zero, x)
+block1(i: i64, y: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  three = iconst.i64 4
+  scaled = ishl y, three
+  q = iadd p, scaled
+  lo = load.{half} notrap aligned q+8
+  hi = load.{half} notrap aligned q+{}
+  el = uext.{ty} lo
+  eh = uext.{ty} hi
+  s = iconst.{ty} {}
+  sh = ishl eh, s
+  r = bor el, sh
+  w = uext.i64 r
+  one = iconst.i64 1
+  j = iadd i, one
+  jump block1(j, w)
+block3:
+  return y
+}}
+"#, 8 + bytes, bytes * 8, 8 + bytes, bytes * 8);
+        for level in [crate::OptLevel::O1, crate::OptLevel::O2, crate::OptLevel::O3] {
+            for (ty, half, bytes) in [("i32", "i16", 2), ("i16", "i8", 1)] {
+                let mut module = parse_module(&m("read", ty, half, bytes)).unwrap();
+                verify_module(&module).unwrap();
+                crate::optimize_module(&mut module, level);
+                verify_module(&module).unwrap();
+                for (_, f) in module.defined_funcs() {
+                    let wide = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty, .. } if ty.bytes() > bytes));
+                    assert!(!wide, "{level:?}:\n{}", forge_ir::print::function_to_string(f, None));
+                }
+            }
+        }
+        let mut words = parse_module(&m("read", "i64", "i32", 4).replace("uext.i64 t\n", "iadd t, zero\n").replace("uext.i64 r\n", "iadd r, zero\n")).unwrap();
+        verify_module(&words).unwrap();
+        crate::optimize_module(&mut words, crate::OptLevel::O2);
+        for (_, f) in words.defined_funcs() {
+            let loads: Vec<Type> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, .. } => Some(ty),
+                _ => None,
+            }).collect();
+            assert!(loads.iter().all(|&ty| ty == Type::I64), "{}", forge_ir::print::function_to_string(f, None));
         }
     }
 

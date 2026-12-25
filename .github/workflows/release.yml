@@ -326,8 +326,8 @@ jobs:
               "version": os.environ["TAG"],
               "channel": os.environ["CHANNEL"],
               "git_sha": os.environ["GIT_SHA"],
-              "rustc_toolchain": "1.100.1",
-              "rustc_toolchains": ["1.100.1", "1.99.1", nightly_toolchain],
+              "rustc_toolchain": "1.101.0",
+              "rustc_toolchains": ["1.101.0", "1.100.1", "1.99.1", nightly_toolchain],
               "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "signing": {
                   "format": "openssh",
