@@ -768,6 +768,43 @@ block0(p: i64, m64: i64, m16: i16, m8: i8):
     }
 }
 
+/// A compare's mask is still in `k1` at a compress-store that follows it
+/// directly, and the `kmovw` that made the integer cleared its upper bits.
+/// Code in between, or a mask from elsewhere, needs `k1` loaded again.
+#[test]
+fn compress_store_reuses_the_mask_of_the_compare_before_it() {
+    let ir = |between: &str, mask: &str| {
+        format!(
+            r#"decl @__forge_x86_vpcmpd_mask_512_6(v512, v512) -> i16 import
+decl @__forge_x86_compressstore_epi32_512(i64, i16, v512) import
+func @cs(i64, v512, v512, i16) -> i32 export {FULL} {{
+block0(p: i64, a: v512, b: v512, other: i16):
+  k = call @__forge_x86_vpcmpd_mask_512_6(a, b)
+{between}  call @__forge_x86_compressstore_epi32_512(p, {mask}, a)
+  r = uext.i32 k
+  return r
+}}
+"#
+        )
+    };
+    for (tag, between, mask, loads) in [
+        ("adjacent", "", "k", 0),
+        ("between", "  store a, p+64\n", "k", 1),
+        ("clobbered", "  k2 = call @__forge_x86_vpcmpd_mask_512_6(b, a)\n  store k2, p+64\n", "k", 1),
+        ("other", "", "other", 1),
+    ] {
+        let cf = ok(SYSV, &ir(between, mask));
+        let Some(lines) = expect(tag, &cf, &[("vpcmpnled", "k1, zmm"), ("kmovw", ", k1"), ("vpcompressd", "{k1}, zmm")]) else {
+            return;
+        };
+        let into_k1 = lines.iter().filter(|l| l.text.starts_with("kmovw k1, ")).count();
+        assert_eq!(into_k1, loads, "{tag}:\n{}", listing(&lines));
+        if loads == 0 {
+            assert!(!lines.iter().any(|l| l.text.starts_with("movzx")), "{tag}:\n{}", listing(&lines));
+        }
+    }
+}
+
 /// The 128- and 256-bit forms need AVX512VL, and are EVEX.128 / EVEX.256.
 #[test]
 fn evex_vl_pseudo_ops_need_avx512vl() {

@@ -12464,7 +12464,12 @@ impl Emitter<'_> {
                 self.zero_hi64_xmms = saved_hi64 & !(1u16 << d);
             }
             _ => {
+                // `emit_inst` clears this before each instruction: what is
+                // here now, the mask of a compare or compress-store, is for
+                // the next one.
+                let compress_mask = self.compress_mask;
                 self.reset_gpr_state();
+                self.compress_mask = compress_mask;
             }
         }
         self.zero_regs &= !(1u16 << 4);
