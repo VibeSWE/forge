@@ -3629,6 +3629,19 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         true
     };
 
+    let is_dead_pad = |pos: u32| -> bool {
+        if pos < 4 {
+            return false;
+        }
+        let Some(prev) = word_at(&ec.code, pos - 4) else {
+            return false;
+        };
+        let is_uncond = prev & 0xfc00_0000 == 0x1400_0000 // b
+            || prev & 0xffff_fc1f == 0xd65f_0000 // ret
+            || prev & 0xffff_fc1f == 0xd61f_0000; // br
+        is_uncond && !(pos >= 8 && word_at(&ec.code, pos - 8).is_some_and(is_hop))
+    };
+
     let mut raw_headers: Vec<(u32, u32, u32)> = Vec::new();
     let mut superseded: Vec<u32> = Vec::new();
     for fx in &ec.fixups {
@@ -3678,6 +3691,11 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
             _ => None,
         };
         if let Some((cand, loop_id)) = matched && pgo_hot_loop(loop_id) {
+            // Avoid executing alignment NOPs on entry to low-trip loops.
+            // Keep padding after unconditional transfers, where it is free.
+            if lc.few_backedges.get(loop_id as usize) == Some(&true) && !is_dead_pad(cand) {
+                continue;
+            }
             raw_headers.push((cand, fx.at + 4, loop_id));
         }
     }
@@ -3817,19 +3835,6 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
             }
         }
     }
-
-    let is_dead_pad = |pos: u32| -> bool {
-        if pos < 4 {
-            return false;
-        }
-        let Some(prev) = word_at(&ec.code, pos - 4) else {
-            return false;
-        };
-        let is_uncond = prev & 0xfc00_0000 == 0x1400_0000 // b
-            || prev & 0xffff_fc1f == 0xd65f_0000 // ret
-            || prev & 0xffff_fc1f == 0xd61f_0000; // br
-        is_uncond && !(pos >= 8 && word_at(&ec.code, pos - 8).is_some_and(is_hop))
-    };
 
     let n = merged.len();
     let dead_pad: Vec<bool> = merged.iter().map(|&(t, _, _)| is_dead_pad(t)).collect();
@@ -11586,7 +11591,7 @@ mod loop_align_and_large_fn_tests {
 
     #[test]
     fn align_loops_pgo_gates_cold_loops_and_aligns_hot_loops() {
-        let run = |entry_cnt: Option<u64>, loop_cnt: u64| -> (u32, u32) {
+        let run = |entry_cnt: Option<u64>, loop_cnt: u64, few: bool| -> (u32, u32) {
             let mut lc = LowerCtx::default();
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0];
@@ -11594,6 +11599,7 @@ mod loop_align_and_large_fn_tests {
             lc.pgo_entry_count = entry_cnt;
             if entry_cnt.is_some() {
                 lc.loop_pgo = vec![loop_cnt];
+                lc.few_backedges = vec![few];
             }
             let mut ec = EmitCtx {
                 forward: vec![0],
@@ -11607,13 +11613,16 @@ mod loop_align_and_large_fn_tests {
             align_loops(&lc, &mut ec, 0)
         };
         // Cold function -> skip alignment.
-        assert_eq!(run(Some(0), 0), (0, 0));
+        assert_eq!(run(Some(0), 0, false), (0, 0));
         // Hot function, cold loop (count == 0) -> skip alignment.
-        assert_eq!(run(Some(100), 0), (0, 0));
+        assert_eq!(run(Some(100), 0, false), (0, 0));
         // Hot function, rarely executed loop (count 1 <= entry 100) -> skip alignment.
-        assert_eq!(run(Some(100), 1), (0, 0));
+        assert_eq!(run(Some(100), 1, false), (0, 0));
+        assert_eq!(run(Some(100), 110, true), (0, 0));
+        assert!(run(Some(100), 110, false).1 > 0);
+        assert!(run(None, 0, false).1 > 0);
         // Hot function, genuinely hot loop -> align!
-        let (align, added) = run(Some(100), 1000);
+        let (align, added) = run(Some(100), 1000, false);
         assert!(align >= 16 && added > 0, "expected hot loop alignment, got ({align}, {added})");
     }
 
@@ -11623,6 +11632,9 @@ mod loop_align_and_large_fn_tests {
         lc.loop_parent = vec![NONE];
         lc.loop_of = vec![0];
         lc.loop_has_call = vec![false];
+        lc.pgo_entry_count = Some(100);
+        lc.loop_pgo = vec![110];
+        lc.few_backedges = vec![true];
         let mut ec = EmitCtx {
             forward: vec![0],
             loop_header_of: vec![0],
@@ -11654,6 +11666,7 @@ mod loop_align_and_large_fn_tests {
         ec_hop.code[68..72].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
         ec_hop.label_off = vec![8];
         ec_hop.fixups = vec![Fixup { at: 68, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
+        lc.few_backedges[0] = false;
         let (align_hop, added_hop) = align_loops(&lc, &mut ec_hop, 0);
         assert_eq!(align_hop, FN_LOOP_ALIGN);
         assert_eq!(added_hop, 2);

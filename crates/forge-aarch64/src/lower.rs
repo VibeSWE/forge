@@ -102,6 +102,8 @@ pub struct LowerCtx {
     pub(crate) loop_parent: Vec<u32>,
     /// Per-loop PGO execution count of the loop header (`empty` without PGO).
     pub(crate) loop_pgo: Vec<u64>,
+    /// Exact profile counts bound the mean header visits per entry below two.
+    pub(crate) few_backedges: Vec<bool>,
     pub(crate) loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, instruction), materialized before the preheader's terminator.
@@ -412,6 +414,7 @@ impl<'a> Lower<'a> {
         c.loop_of.clear();
         c.loop_parent.clear();
         c.loop_pgo.clear();
+        c.few_backedges.clear();
         c.loop_has_call.clear();
         c.late_consts.clear();
         for h in &mut c.hoisted {
@@ -1285,6 +1288,20 @@ impl<'a> Lower<'a> {
         self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
         if !f.pgo_block_counts.is_empty() {
             self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+            // A latch may branch elsewhere, so summing latch executions is
+            // an upper bound on the number of backedges actually taken.
+            let count = |b: Block| {
+                f.pgo_block_counts.get(b.index()).copied().filter(|&n| {
+                    n != u64::MAX && f.blocks[b.index()].pgo_trust == forge_ir::PgoTrust::Exact
+                })
+            };
+            self.c.few_backedges.extend(li.loops.iter().map(|lp| {
+                let Some(visits) = count(lp.header) else { return false };
+                let bound = self.c.cfg.preds(lp.header).iter().copied()
+                    .filter(|&b| dt.dominates(lp.header, b))
+                    .try_fold(0u64, |sum, b| sum.checked_add(count(b)?));
+                bound.is_some_and(|n| n < visits.div_ceil(2))
+            }));
         }
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
@@ -1488,6 +1505,32 @@ impl<'a> Lower<'a> {
                 let r = f.first_result(inst);
                 if conditional && self.c.uses[r.index()] == 1 && self.is_cheap_const(r) {
                     continue;
+                }
+                // A large loop may exit at its first header test. Materializing
+                // floating-point literals (including multi-instruction bit
+                // patterns) before that test costs work even on zero trips.
+                // Prefer the defining block if it runs less often than the
+                // hoist destination. Without counts, limit this to skippable
+                // single-use values in large, branching loops.
+                if matches!(d, InstData::Fconst { .. })
+                    && b != header
+                    && f.opt_size == forge_ir::OptSize::None
+                    && !has_call[l0 as usize]
+                    && !loop_small_enough[l0 as usize]
+                    && self.c.uses[r.index()] == 1
+                    && let Some(pre) = call_free_pre
+                {
+                    let counts = &f.pgo_block_counts;
+                    let keep_local = if counts.is_empty() {
+                        conditional
+                    } else {
+                        f.blocks[b.index()].pgo_trust == forge_ir::PgoTrust::Exact
+                            && f.blocks[pre.index()].pgo_trust == forge_ir::PgoTrust::Exact
+                            && counts.get(b.index()).zip(counts.get(pre.index())).is_some_and(|(uses, entries)| *entries != u64::MAX && uses < entries)
+                    };
+                    if keep_local {
+                        continue;
+                    }
                 }
                 // Only truly expensive constants (literal-pool 64-bit ints with
                 // `const_cost >= 3`, or non-zero vector constants) are worth
@@ -7390,6 +7433,107 @@ block19:
         let hoist = |b| lc.hoist_to[f.block_insts(f.layout[b])[0].index()];
         assert_eq!(hoist(1), f.layout[0].0);
         assert_eq!(hoist(2), NONE);
+    }
+
+    #[test]
+    fn single_use_float_literals_in_a_large_loop_follow_execution_counts() {
+        // A call-free loop over the 16-block limit. The `skippable` shape
+        // branches around block2; the other exits from its header, so a zero
+        // trip skips block2. block1 is the header and block0 the preheader.
+        let source = |bits: u64, skippable: bool| {
+            let mut src = String::from(
+                "func @scan(i64, i64, f64) -> f64 export {
+block0(n: i64, select: i64, init: f64):
+  zero = iconst.i64 0
+  jump block1(zero, init)
+block1(i: i64, sum: f64):
+",
+            );
+            src.push_str(if skippable {
+                "  other = fconst.f64 0x3fc999999999999a
+  updated = fmul sum, other
+  enter = icmp eq select, i
+  brif enter, block2, block18(updated)
+"
+            } else {
+                "  other = fconst.f64 0x3fc999999999999a
+  updated = fmul sum, other
+  enter = icmp ult i, n
+  brif enter, block2, block19(updated)
+"
+            });
+            src.push_str(&format!("block2:\n  k = fconst.f64 {bits:#x}\n  product = fadd updated, k\n  jump block3\n"));
+            for id in 3..17 {
+                src.push_str(&format!("block{id}:\n  jump block{}\n", id + 1));
+            }
+            src.push_str("block17:\n  jump block18(product)\nblock18(next: f64):\n  one = iconst.i64 1\n  step = iadd i, one\n");
+            src.push_str(if skippable {
+                "  more = icmp ult step, n\n  brif more, block1(step, next), block19(next)\n"
+            } else {
+                "  jump block1(step, next)\n"
+            });
+            src.push_str("block19(result: f64):\n  return result\n}\n");
+            src
+        };
+        // Where the literals of block1 and block2 go. `counts`: executions of
+        // the preheader, the header and block2 (and the blocks after it).
+        let plan = |src: &str, skippable: bool, counts: Option<[u64; 3]>, trust: Option<forge_ir::PgoTrust>| {
+            let mut m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_deref_mut().unwrap();
+            let layout = f.layout.clone();
+            if let Some([pre, header, side]) = counts {
+                f.pgo_entry_count = Some(pre);
+                f.pgo_block_counts = vec![0; f.blocks.len()];
+                for (k, b) in layout.iter().enumerate() {
+                    f.pgo_block_counts[b.index()] = match k {
+                        0 | 19 => pre,
+                        1 => header,
+                        18 if skippable => header,
+                        _ => side,
+                    };
+                }
+            }
+            if let Some(trust) = trust {
+                f.blocks[layout[2].index()].pgo_trust = trust;
+            }
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut lc = LowerCtx::default();
+            Lower {
+                f, decls: &m.decls, c: &mut lc, platform: Platform::Darwin,
+                lse: false, crc: false, dotprod: false, fp16: false, x18: false, cur_block: 0,
+            }.run().unwrap();
+            let literal = |k: usize| {
+                let inst = *f.block_insts(layout[k]).iter().find(|&&i| matches!(f.inst(i), InstData::Fconst { .. })).unwrap();
+                let to = lc.hoist_to[inst.index()];
+                // The plan and the list the preheader materializes agree.
+                assert_eq!(lc.hoisted[layout[0].index()].contains(&inst), to == layout[0].0);
+                to
+            };
+            assert!(!lc.has_calls);
+            if let Some([_, header, side]) = counts {
+                let few = !skippable && side < header.div_ceil(2);
+                assert_eq!(lc.few_backedges, [few]);
+            }
+            [literal(1), literal(2)]
+        };
+
+        // 0.1 takes several instructions; 1.0 is a single `fmov`.
+        for bits in [0x3fb9_9999_9999_999a_u64, 0x3ff0_0000_0000_0000] {
+            for skippable in [true, false] {
+                let src = source(bits, skippable);
+                let case = format!("bits {bits:#x}, skippable {skippable}");
+                let pre = 0; // block0
+                // The header's own literal is hoisted in every case.
+                assert_eq!(plan(&src, skippable, None, None), [pre, if skippable { NONE } else { pre }], "no profile: {case}");
+                assert_eq!(plan(&src, skippable, Some([100, 10_000, 10]), None), [pre, NONE], "rare: {case}");
+                assert_eq!(plan(&src, skippable, Some([100, 10_000, 9_000]), None), [pre, pre], "hot: {case}");
+                assert_eq!(plan(&src, skippable, Some([100, 200, 100]), None), [pre, pre], "equal: {case}");
+                // A guessed count is no evidence that the block is rare.
+                let guess = Some(forge_ir::PgoTrust::Guess);
+                assert_eq!(plan(&src, skippable, Some([100, 10_000, 10]), guess), [pre, pre], "guessed: {case}");
+            }
+        }
     }
 
     #[test]
