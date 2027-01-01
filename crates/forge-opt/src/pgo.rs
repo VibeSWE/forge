@@ -10,7 +10,7 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::builder::{FunctionBuilder, SsaState};
 use forge_ir::pgo::{
     FNV1A_OFFSET_BASIS, FNV1A_PRIME, FPROF_TRAILER_MAGIC, FuncMetaRecord, PgoProfile, build_meta_blob,
-    cfg_hash, cfg_hash_with_cfg, fnv1a_bytes,
+    cfg_hash_with_rpo, fnv1a_bytes,
 };
 use forge_ir::{
     AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall, DataId, DataKind, DataReloc, FuncId,
@@ -129,19 +129,14 @@ impl CfgMst {
     /// vertices), every vertex is reachable from entry and connected to `v_root`, so
     /// any spanning tree has exactly `n` edges and the non-tree counter count is
     /// always `total_edges - n`.
-    fn count_blocks_and_counters(f: &Function) -> (u32, u32) {
-        if f.layout.is_empty() {
-            return (0, 0);
-        }
-        let cfg = Cfg::compute(f);
-        let rpo = reverse_postorder(f, &cfg);
+    fn count_with_rpo(cfg: &Cfg, rpo: &[Block]) -> (u32, u32) {
         let n = rpo.len();
         if n == 0 {
             return (0, 0);
         }
         let mut total_edges = 1usize; // virtual entry edge `v_root -> 0`
         let mut exit_edges = 0usize;
-        for &b in &rpo {
+        for &b in rpo {
             let succ_len = cfg.succs(b).len();
             if succ_len == 0 {
                 total_edges += 1;
@@ -173,16 +168,13 @@ impl CfgMst {
     }
 
     fn build_with_cfg(f: &Function, cfg: &Cfg) -> Self {
-        let rpo = reverse_postorder(f, cfg);
-        let dom = DomTree::compute(f, cfg);
-        let loops = LoopInfo::compute(f, cfg, &dom);
-        let n = rpo.len();
-        let v_root = n;
-        let mut rpo_idx = vec![u32::MAX; f.blocks.len()];
-        for (i, &b) in rpo.iter().enumerate() {
-            rpo_idx[b.index()] = i as u32;
-        }
+        Self::build_with_dom(f, cfg, DomTree::compute(f, cfg))
+    }
 
+    fn build_with_dom(f: &Function, cfg: &Cfg, dom: DomTree) -> Self {
+        let loops = LoopInfo::compute(f, cfg, &dom);
+        let n = dom.rpo.len();
+        let v_root = n;
         let mut edges = Vec::with_capacity(n * 2 + 2);
         // Edge 0: virtual entry edge `v_root -> entry` with minimum weight (0)
         // so an exit edge joins the MaxST instead and `v_root -> entry` is
@@ -197,7 +189,7 @@ impl CfgMst {
         });
 
         let mut exit_edges = 0usize;
-        for (u, &b) in rpo.iter().enumerate() {
+        for (u, &b) in dom.rpo.iter().enumerate() {
             let term = f.terminator(b).map(|t| *f.inst(t));
             let succs = cfg.succs(b);
             if succs.is_empty() {
@@ -219,7 +211,7 @@ impl CfgMst {
                 _ => None,
             };
             for &s in succs {
-                let v = rpo_idx[s.index()] as usize;
+                let v = dom.rpo_index[s.index()] as usize;
                 let is_unwind = unwind_block == Some(s);
                 let is_cold = is_unwind || f.blocks[s.index()].cold;
                 let is_critical = succs.len() > 1 && (cfg.preds(s).len() > 1 || v == 0);
@@ -283,7 +275,7 @@ impl CfgMst {
             }
         }
 
-        CfgMst { rpo, rpo_idx, edges, num_counters: next_counter, v_root }
+        CfgMst { rpo: dom.rpo, rpo_idx: dom.rpo_index, edges, num_counters: next_counter, v_root }
     }
 
     /// Reconstructs exact `(entry_count, block_counts, edge_counts)` from
@@ -1176,7 +1168,12 @@ struct FuncInstrumentSummary {
 }
 
 fn summarize_for_instrument(id: FuncId, f: &Function) -> Option<FuncInstrumentSummary> {
-    let (num_blocks, num_counters) = CfgMst::count_blocks_and_counters(f);
+    if f.layout.is_empty() {
+        return None;
+    }
+    let cfg = Cfg::compute(f);
+    let rpo = reverse_postorder(f, &cfg);
+    let (num_blocks, num_counters) = CfgMst::count_with_rpo(&cfg, &rpo);
     if num_counters == 0 {
         return None;
     }
@@ -1184,7 +1181,7 @@ fn summarize_for_instrument(id: FuncId, f: &Function) -> Option<FuncInstrumentSu
         func_id: id,
         num_blocks,
         num_counters,
-        cfg_hash: cfg_hash(f),
+        cfg_hash: cfg_hash_with_rpo(f, &cfg, &rpo),
     })
 }
 
@@ -1388,13 +1385,34 @@ fn apply_profile_one(f: &mut Function, name: &str, profile: &PgoProfile, stats: 
         return;
     }
     let cfg = Cfg::compute(f);
-    let hash = cfg_hash_with_cfg(f, &cfg);
+    let rpo = reverse_postorder(f, &cfg);
+    let hash = cfg_hash_with_rpo(f, &cfg, &rpo);
     let Some(entry) = profile.get(name, hash) else {
         stats.mismatched += 1;
         return;
     };
-    let mst = CfgMst::build_with_cfg(f, &cfg);
-    if entry.num_counters != mst.num_counters || entry.counters.len() != mst.num_counters as usize {
+    if entry.counters.len() != entry.num_counters as usize {
+        stats.mismatched += 1;
+        return;
+    }
+    // With every measured edge at zero, flow conservation forces every tree
+    // edge to zero too. Validate the counter shape without constructing the
+    // spanning tree. A zero entry counter alone does not imply zero loop counts.
+    if entry.counters.iter().all(|&c| c == 0) {
+        if entry.num_counters != CfgMst::count_with_rpo(&cfg, &rpo).1 {
+            stats.mismatched += 1;
+            return;
+        }
+        f.pgo_entry_count = Some(0);
+        f.pgo_block_counts.resize(f.blocks.len(), 0);
+        stats.matched += 1;
+        stats.cold += 1;
+        return;
+    }
+    let dom = DomTree::compute_in_from_rpo(f, &cfg, &rpo, DomTree::default());
+    drop(rpo);
+    let mst = CfgMst::build_with_dom(f, &cfg, dom);
+    if entry.num_counters != mst.num_counters {
         stats.mismatched += 1;
         return;
     }
@@ -2478,6 +2496,70 @@ block0:
         assert_eq!(pos(warm), 2);
         assert!(pos(cold_a) >= 3);
         assert!(pos(cold_b) >= 3);
+    }
+
+    #[test]
+    fn apply_profile_zero_counts_match_full_reconstruction() {
+        let m = parse_module(r#"
+func @parallel(i32) -> i32 export {
+block0(tag: i32):
+  switch tag, block2 [0: block1, 1: block1]
+block1:
+  return tag
+block2:
+  return tag
+block3:
+  dead = iconst.i32 99
+  return dead
+}
+func @forever() export {
+block0:
+  jump block1
+block1:
+  jump block1
+}
+"#).unwrap();
+        for (_, original) in m.defined_funcs() {
+            let mut f = original.clone();
+            let mst = CfgMst::build(&f);
+            assert!(mst.num_counters > 1);
+            let n = mst.num_counters;
+            let hash = forge_ir::pgo::cfg_hash(&f);
+            let profile = |cfg_hash, num_counters, counters| {
+                PgoProfile::from_entries(vec![forge_ir::pgo::FuncProfile {
+                    name: "f".into(),
+                    cfg_hash,
+                    num_blocks: mst.rpo.len() as u32,
+                    num_counters,
+                    counters,
+                }])
+            };
+
+            // Apply a partial trace first, then overwrite it with a cold profile.
+            let zeros = vec![0; n as usize];
+            let mut partial = zeros.clone();
+            partial[n as usize - 1] = 7;
+            for counters in [partial, zeros.clone()] {
+                let (entry, blocks, _) = mst.reconstruct_counts(f.blocks.len(), &counters);
+                let mut stats = PgoApplyStats::default();
+                apply_profile_one(&mut f, "f", &profile(hash, n, counters), &mut stats);
+                assert_eq!(stats, PgoApplyStats { total: 1, matched: 1, cold: 1, ..Default::default() });
+                assert_eq!(f.pgo_entry_count, Some(entry));
+                assert_eq!(f.pgo_block_counts, blocks);
+            }
+
+            for wrong in [
+                profile(hash ^ 1, n, zeros.clone()),
+                profile(hash, n, vec![0; n as usize - 1]),
+                profile(hash, n - 1, vec![0; n as usize - 1]),
+            ] {
+                let mut stats = PgoApplyStats::default();
+                apply_profile_one(&mut f, "f", &wrong, &mut stats);
+                assert_eq!(stats, PgoApplyStats { total: 1, mismatched: 1, ..Default::default() });
+                assert_eq!(f.pgo_entry_count, None);
+                assert!(f.pgo_block_counts.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -3841,7 +3923,11 @@ block3:
         // Verify fast Pass 1 counter summary matches full CfgMst::build on every function.
         for (_, f) in orig.defined_funcs() {
             let mst = CfgMst::build(f);
-            let (nb, nc) = CfgMst::count_blocks_and_counters(f);
+            let cfg = Cfg::compute(f);
+            let rpo = reverse_postorder(f, &cfg);
+            let (nb, nc) = CfgMst::count_with_rpo(&cfg, &rpo);
+            assert_eq!(mst.rpo, rpo);
+            assert_eq!(cfg_hash_with_rpo(f, &cfg, &rpo), forge_ir::pgo::cfg_hash(f));
             assert_eq!(nb, mst.rpo.len() as u32, "num_blocks mismatch for {}", f.name);
             assert_eq!(nc, mst.num_counters, "num_counters mismatch for {}", f.name);
         }

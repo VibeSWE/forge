@@ -141,14 +141,21 @@ pub fn cfg_hash_with_cfg(f: &Function, cfg: &Cfg) -> u64 {
     if f.layout.is_empty() {
         return FNV1A_OFFSET_BASIS;
     }
-    let rpo = reverse_postorder(f, cfg);
+    cfg_hash_with_rpo(f, cfg, &reverse_postorder(f, cfg))
+}
+
+/// Hash using the reachable reverse postorder of this same CFG.
+pub fn cfg_hash_with_rpo(f: &Function, cfg: &Cfg, rpo: &[crate::Block]) -> u64 {
+    if f.layout.is_empty() {
+        return FNV1A_OFFSET_BASIS;
+    }
     let mut rpo_idx = vec![u32::MAX; f.blocks.len()];
     for (idx, &b) in rpo.iter().enumerate() {
         rpo_idx[b.index()] = idx as u32;
     }
     let mut h = FNV1A_OFFSET_BASIS;
     h = fnv_mix_u64(h, rpo.len() as u64);
-    for &b in &rpo {
+    for &b in rpo {
         let term_tag: u64 = match f.terminator(b).map(|t| f.inst(t)) {
             None => 0,
             Some(InstData::Jump { .. }) => 1,
