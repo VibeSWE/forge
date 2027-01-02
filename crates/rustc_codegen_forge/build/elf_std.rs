@@ -7,6 +7,8 @@ use object::{LittleEndian as Le, Object, ObjectSymbol, SymbolIndex, SymbolKind, 
 use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
+use crate::elf_std_evidence::{self as evidence, Edit};
+
 /// Wave27.Object.promote_refines. Accept only complete, unprefixed FF /2
 /// and FF /4 or REX.W MOV instructions with a RIP-relative zero disp32.
 /// Testing a byte suffix alone would also admit e.g. address-size overrides.
@@ -29,16 +31,20 @@ fn instructions(code: &[u8]) -> BTreeMap<u64, u8> {
     sites
 }
 
-/// Return offsets of the low byte of Elf64_Rela.r_info within the archive.
-/// Neither symbol indices nor addends nor archive member sizes change.
-fn plan(archive: &[u8]) -> Option<Vec<(usize, u8)>> {
+/// The relocations to relax, in archive order, and the offsets of the object
+/// files they are in. Neither symbol indices nor addends nor archive member
+/// sizes change.
+fn plan(archive: &[u8]) -> Option<(Vec<u32>, Vec<Edit>)> {
     let mut edits = Vec::new();
+    let mut members = Vec::new();
     for member in ArchiveFile::parse(archive).ok()?.members() {
         let member = member.ok()?;
         if !member.name().ends_with(b".rcgu.o") {
             continue;
         }
         let bytes = member.data(archive).ok()?;
+        let start = member.file_range().0;
+        let before = edits.len();
         let file = ElfFile64::<Le>::parse(bytes).ok()?;
         if file.elf_header().e_machine.get(Le) != elf::EM_X86_64 || file.elf_header().e_type.get(Le) != elf::ET_REL {
             return None;
@@ -78,14 +84,19 @@ fn plan(archive: &[u8]) -> Option<Vec<(usize, u8)>> {
                 {
                     continue;
                 }
-                let at = (member.file_range().0 + section.sh_offset(Le)) as usize
+                let at = (start + section.sh_offset(Le)) as usize
                     + i * size_of::<elf::Rela64<Le>>()
                     + offset_of!(elf::Rela64<Le>, r_info);
-                edits.push((at, kind));
+                let field = start + text.sh_offset(Le) + r.r_offset.get(Le);
+                edits.push((u32::try_from(at).ok()?, u32::try_from(field).ok()?, kind));
             }
         }
+        if edits.len() > before {
+            members.push(u32::try_from(start).ok()?);
+        }
     }
-    (!edits.is_empty()).then_some(edits)
+    edits.sort_unstable();
+    (!edits.is_empty()).then_some((members, edits))
 }
 
 #[cfg(not(test))]
@@ -115,10 +126,10 @@ pub fn prepare() -> Option<()> {
     let mut result = String::from("&[\n");
     for path in entries {
         let bytes = std::fs::read(&path).ok()?;
-        let Some(edits) = plan(&bytes) else { continue };
+        let Some((members, edits)) = plan(&bytes) else { continue };
         let name = path.file_name()?.to_str()?;
-        let id = blake3::hash(&bytes);
-        writeln!(result, "({name:?}, {:?}, &{edits:?}),", id.as_bytes()).ok()?;
+        let id = evidence::digest(&bytes, &members, &edits)?;
+        writeln!(result, "({name:?}, {id:?}, &{members:?}, &{edits:?}),").ok()?;
     }
     result.push(']');
     std::fs::write(PathBuf::from(std::env::var_os("OUT_DIR")?).join("elf-std.rs"), result).ok()
@@ -207,14 +218,37 @@ mod tests {
         )
         .into_bytes();
         archive.extend_from_slice(&data);
-        let edits = plan(&archive).unwrap();
-        assert_eq!(edits.len(), 3);
-        let before = archive.clone();
-        let id = blake3::hash(&archive);
-        assert!(!crate::elf_std::apply(&mut archive, &[0; 32], &edits));
-        assert_eq!(archive, before);
-        assert!(crate::elf_std::apply(&mut archive, id.as_bytes(), &edits));
+        let (members, edits) = plan(&archive).unwrap();
+        assert_eq!((members.len(), edits.len()), (1, 3));
+        let id = evidence::digest(&archive, &members, &edits).unwrap();
+        let relaxed = |archive: &[u8], id: &[u8; 32]| {
+            let mut out = Vec::new();
+            crate::elf_std::relax(archive, id, &members, &edits, &mut out).then_some(out)
+        };
+        assert_eq!(relaxed(&archive, &[0; 32]), None);
+        let before = archive;
+        let archive = relaxed(&before, &id).unwrap();
+        assert_eq!(archive.len(), before.len());
         assert_eq!(archive.iter().zip(&before).filter(|(x, y)| x != y).count(), 3);
+        // Any change to a relocation, its instruction, the headers or the
+        // length is another archive. One the edits do not depend on is kept.
+        let other = |at: usize| {
+            let mut a = before.clone();
+            a[at] ^= 1;
+            a
+        };
+        for &(at, field, _) in &edits {
+            let (at, field) = (at as usize, field as usize);
+            for at in (at - 8..at + 16).chain(field - 2..field + 4) {
+                assert_eq!(relaxed(&other(at), &id), None, "{at}");
+            }
+        }
+        for at in members[0] as usize - 60..members[0] as usize + 64 {
+            assert_eq!(relaxed(&other(at), &id), None, "{at}");
+        }
+        assert_eq!(relaxed(&before[..before.len() - 1], &id), None);
+        assert_eq!(relaxed(&[&before[..], &[0]].concat(), &id), None);
+        assert_eq!(relaxed(&other(0), &id).unwrap()[1..], archive[1..]);
         let member = ArchiveFile::parse(&*archive)
             .unwrap()
             .members()

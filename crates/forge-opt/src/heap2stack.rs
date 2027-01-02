@@ -2296,7 +2296,6 @@ fn reentrant(m: &Module) -> Vec<bool> {
     let outside = FuncId::new(nf);
     let mut calls: Vec<Vec<FuncId>> = vec![Vec::new(); nf + 1];
     let mut taken = vec![false; nf];
-    let mut itself = vec![false; nf];
     // What has no reason to call back.
     let quiet = |g: FuncId| {
         let d = m.decls.func(g);
@@ -2308,7 +2307,10 @@ fn reentrant(m: &Module) -> Vec<bool> {
             || is_pure_math_libcall(&m.decls, g)
             || matches!(d.name.as_str(), "memcpy" | "memmove" | "memset" | "strlen" | "_Unwind_Resume")
     };
-    for (g, f) in m.bodies.iter().enumerate().filter_map(|(g, b)| Some((g, b.as_ref()?))) {
+    let seen = forge_ir::threads::par_map(m.bodies.len(), 64, |g| {
+        let f = m.bodies[g].as_ref()?;
+        let (mut itself, mut next) = (false, Vec::new());
+        let mut named: SmallVec<[FuncId; 4]> = SmallVec::new();
         // The C `main` hands the program's own to the runtime, which calls
         // it once.
         let start = m.decls.funcs[g].name == "main";
@@ -2316,20 +2318,27 @@ fn reentrant(m: &Module) -> Vec<bool> {
         for (_, i) in f.layout_insts() {
             match *f.inst(i) {
                 InstData::Call { callee, .. } if m.bodies.get(callee.index()).is_some_and(Option::is_some) => {
-                    itself[g] |= callee.index() == g;
-                    calls[g].push(callee);
+                    itself |= callee.index() == g;
+                    next.push(callee);
                 }
                 InstData::Call { callee, .. } => leaves |= !quiet(callee),
                 InstData::CallIndirect { .. } => leaves = true,
-                InstData::SymbolAddr { sym: Symbol::Func(t), .. } if !start => taken[t.index()] = true,
+                InstData::SymbolAddr { sym: Symbol::Func(t), .. } if !start => named.push(t),
                 _ => {}
             }
         }
         if leaves {
-            calls[g].push(outside);
+            next.push(outside);
         }
-        calls[g].sort_unstable();
-        calls[g].dedup();
+        next.sort_unstable();
+        next.dedup();
+        Some((itself, next, named))
+    });
+    let mut itself = vec![false; nf];
+    for (g, (own, next, named)) in seen.into_iter().enumerate().filter_map(|(g, x)| Some((g, x?))) {
+        itself[g] = own;
+        calls[g] = next;
+        named.iter().for_each(|t| taken[t.index()] = true);
     }
     for r in m.decls.datas.iter().flat_map(|d| &d.relocs) {
         if let Symbol::Func(t) = r.target {
@@ -2349,23 +2358,20 @@ fn reentrant(m: &Module) -> Vec<bool> {
 /// optimized for a block of its own, which it still is.
 pub(crate) fn run_bounded_module(m: &mut Module, level: OptLevel, attrs: Option<AttrView<'_>>) {
     let wants = |f: &Function| crate::capped(level, f) >= OptLevel::O2 && f.opt_size == OptSize::None && has_bounded(f, &m.decls);
-    let cands: Vec<usize> = m.bodies.iter().enumerate().filter(|(_, b)| b.as_deref().is_some_and(wants)).map(|(g, _)| g).collect();
-    if cands.is_empty() {
+    let cands = forge_ir::threads::par_map(m.bodies.len(), 64, |g| m.bodies[g].as_deref().is_some_and(wants));
+    if !cands.contains(&true) {
         return;
     }
     let again = reentrant(m);
     let decls = &m.decls;
-    for g in cands {
-        if again[g] {
-            continue;
-        }
-        let f = m.bodies[g].as_mut().expect("a body");
+    let mut cands: Vec<&mut Function> = m.bodies.iter_mut().enumerate().filter(|(g, _)| cands[*g] && !again[*g]).filter_map(|(_, b)| b.as_deref_mut()).collect();
+    forge_ir::threads::par_map_mut(&mut cands, 1, |_, f| {
         let cx = PassCtx { decls, level: crate::capped(level, f), attrs };
         resolve_aliases(f);
         if run_bounded(f, &cx) {
             crate::run_passes(BOUNDED_CLEANUP, f, &cx);
         }
-    }
+    });
 }
 
 /// Moves allocations of a size only known at run time to the stack when they

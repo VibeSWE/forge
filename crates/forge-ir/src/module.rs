@@ -2506,7 +2506,8 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
         true
     });
     let last = next.saturating_sub(1);
-    for body in m.bodies.iter_mut().flatten() {
+    crate::threads::par_map_mut(&mut m.bodies, 64, |_, body| {
+        let Some(body) = body else { return };
         for inst in body.insts.iter_mut() {
             match inst {
                 crate::InstData::SymbolAddr { sym: Symbol::Data(d), .. } => *d = DataId::new(dmap[d.index()].index().min(last)),
@@ -2519,7 +2520,7 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
             debug_assert!(!dead.contains(t.index()), "a catch type was removed");
             *t = DataId::new(dmap[t.index()].index().min(last));
         }
-    }
+    });
     n - next
 }
 

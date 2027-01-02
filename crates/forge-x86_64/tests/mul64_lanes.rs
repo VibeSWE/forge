@@ -134,7 +134,11 @@ fn run(name: &str, funcs: &Runs) {
         eprintln!("x86-64 programs do not run here: {name} only compiled");
         return;
     };
-    if name.contains("avx") && !std::is_x86_feature_detected!("avx2") {
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    if name.contains("avx") && !avx2 {
         eprintln!("no AVX2 here: {name} only compiled");
         return;
     }

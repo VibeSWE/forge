@@ -3355,6 +3355,7 @@ impl StagedOutput {
     /// Publishes, and returns the identity of the verified bytes. Where
     /// nothing proves that the published file has them, it is the one of the
     /// file before its rename, which a renamed file no longer has on Linux.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn publish_with_identity(self) -> io::Result<(PathBuf, Method, Option<FileIdentity>)> {
         let (dest, method, id) = self.publish_proven()?;
         Ok((dest, method, id.map(|(id, _)| id)))

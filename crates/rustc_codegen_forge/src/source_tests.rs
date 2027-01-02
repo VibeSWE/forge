@@ -4879,6 +4879,43 @@ fn incremental_cgu_reuse_survives_item_adding_edit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An edit of a crate attribute that codegen does not read leaves every unit
+/// as it is. `#![no_builtins]`, which it reads, compiles them all again.
+#[test]
+fn incremental_cgu_reuse_survives_crate_attribute_edit() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("incr-crate-attr");
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let src = dir.join("lib.rs");
+    let lowered = |attribute: &str| {
+        let mut s = format!("#![{attribute}]\n");
+        for i in 0..8 {
+            s.push_str(&format!("pub mod m{i} {{ #[inline(never)] pub fn f(x: u64) -> u64 {{ x.wrapping_mul({}) }} }}\n", i + 3));
+        }
+        std::fs::write(&src, s).unwrap();
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=incr_attr_fixture", "-Cpanic=abort"])
+            .arg(format!("-Cincremental={}", dir.join("incr").display()))
+            .arg("--out-dir")
+            .arg(dir.join("out"))
+            .arg(&src)
+            .env("FORGE_TIME", "1")
+            .env_remove("__FORGE_TIME_LOG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "rustc failed:\n{stderr}");
+        stderr.lines().filter(|l| l.contains("cgu ") && l.contains(": MIR->IR")).count()
+    };
+    let cold = lowered("allow(unused)");
+    assert!(cold >= 8, "{cold} units lowered by the first build");
+    assert_eq!(lowered("allow(unused_mut)"), 0);
+    assert_eq!(lowered("no_builtins"), cold);
+    assert_eq!(lowered("allow(unused)"), cold);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Per-CGU codegen joins `forge_ir::threads` (`threads: 0`) so straggler CGUs
 /// can fan out across free jobserver tokens (#1459). Compiling an incremental
 /// multi-function 2-CGU crate with `FORGE_CODEGEN_THREADS=1` vs `=8` must

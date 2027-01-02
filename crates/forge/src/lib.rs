@@ -1357,8 +1357,15 @@ pub fn release_free_pages() {
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> core::ffi::c_int;
         }
+        // One thread at a time. rustc brings jemalloc, so this can be the
+        // first use of glibc's own allocator, and up to some version
+        // `malloc_trim` then sets it up without a lock: a second thread got
+        // an arena that was half made, or both counted as its first user, and
+        // the process died here or when the second one ended.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: glibc `malloc_trim(0)` releases free top-of-heap memory back
-        // to the OS and is safe to call from any thread.
+        // to the OS, and no other call of ours runs beside it.
         unsafe {
             malloc_trim(0);
         }

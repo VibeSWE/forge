@@ -373,9 +373,13 @@ pub fn run(m: &mut Module) -> bool {
     let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
     let decls = &m.decls;
     let mut error_funcs = BitSet::new(decls.funcs.len());
-    for &(fid, f) in &funcs {
+    let errors = forge_ir::threads::par_map(funcs.len(), 64, |k| {
+        let (fid, f) = funcs[k];
         let d = decls.func(fid);
-        if !d.cold && !d.noreturn && crate::inline::returns_through_cold(f, decls) {
+        !d.cold && !d.noreturn && crate::inline::returns_through_cold(f, decls)
+    });
+    for (&(fid, _), error) in funcs.iter().zip(errors) {
+        if error {
             error_funcs.insert(fid.index());
         }
     }

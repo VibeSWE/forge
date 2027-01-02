@@ -20,8 +20,10 @@
 //! Run between inlining and the late pipeline, when the calls are final.
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::alias::{Base, decompose};
+use forge_ir::threads::par_map;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
@@ -29,6 +31,17 @@ enum State {
     /// Every call so far passes a private slot with this many bytes left.
     Slot(u32),
     Varies,
+}
+
+impl State {
+    fn merge(&mut self, next: State) {
+        *self = match (*self, next) {
+            (State::Varies, _) | (_, State::Varies) => State::Varies,
+            (State::Unseen, n) => n,
+            (State::Slot(a), State::Slot(b)) => State::Slot(a.min(b)),
+            (s, State::Unseen) => s,
+        }
+    }
 }
 
 /// Adds the facts; returns the number of parameters that gained one.
@@ -66,60 +79,73 @@ pub fn run(m: &mut Module) -> usize {
     // In the same walk, the params some call hands the address of a stack
     // slot: no other param can gain a fact, so no other needs the walk of
     // its body.
-    let mut gets_slot: Vec<Vec<bool>> = vec![Vec::new(); nf];
-    for b in m.bodies.iter().flatten() {
+    let seen = par_map(m.bodies.len(), 64, |h| {
+        let mut named: SmallVec<[FuncId; 4]> = SmallVec::new();
+        let mut slots: SmallVec<[(FuncId, usize); 4]> = SmallVec::new();
+        let Some(b) = &m.bodies[h] else { return (named, slots) };
         for (_, i) in b.layout_insts() {
             match *b.inst(i) {
-                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => eligible[g.index()] = false,
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => named.push(g),
                 InstData::Call { callee, args } if eligible[callee.index()] => {
                     for (k, &v) in b.list(args).iter().enumerate() {
                         if b.value_type(v) == ptr_ty && matches!(decompose(b, v, 0).0, Base::Slot(_)) {
-                            let g = &mut gets_slot[callee.index()];
-                            g.resize(g.len().max(k + 1), false);
-                            g[k] = true;
+                            slots.push((callee, k));
                         }
                     }
                 }
                 _ => {}
             }
         }
+        (named, slots)
+    });
+    let mut gets_slot: Vec<Vec<bool>> = vec![Vec::new(); nf];
+    for (named, slots) in seen {
+        for g in named {
+            eligible[g.index()] = false;
+        }
+        for (callee, k) in slots {
+            let g = &mut gets_slot[callee.index()];
+            g.resize(g.len().max(k + 1), false);
+            g[k] = true;
+        }
     }
     // Candidate parameters: pointers of those functions that receive a
     // slot and that the body never lets go.
-    let mut cand: Vec<Vec<State>> = (0..nf)
-        .map(|i| {
-            if !eligible[i] {
-                return Vec::new();
-            }
-            let (d, b) = (&m.decls.funcs[i], m.bodies[i].as_ref().unwrap());
-            let params = b.block_params(b.entry_block().unwrap());
-            let mut st = vec![State::Varies; params.len()];
-            let ks: Vec<usize> = (d.sig.params.iter().enumerate())
-                .filter(|&(k, p)| {
-                    p.ty == ptr_ty && matches!(p.purpose, ArgPurpose::Normal | ArgPurpose::StructReturn) && gets_slot[i].get(k) == Some(&true)
-                })
-                .map(|(k, _)| k)
-                .collect();
-            for chunk in ks.chunks(64) {
-                let ps: Vec<Value> = chunk.iter().map(|&k| params[k]).collect();
-                let captured = captured_params(b, &ps);
-                for (j, &k) in chunk.iter().enumerate() {
-                    if captured & (1 << j) == 0 {
-                        st[k] = State::Unseen;
-                    }
+    let mut cand: Vec<Vec<State>> = par_map(nf, 64, |i| {
+        if !eligible[i] {
+            return Vec::new();
+        }
+        let (d, b) = (&m.decls.funcs[i], m.bodies[i].as_ref().unwrap());
+        let params = b.block_params(b.entry_block().unwrap());
+        let mut st = vec![State::Varies; params.len()];
+        let ks: Vec<usize> = (d.sig.params.iter().enumerate())
+            .filter(|&(k, p)| {
+                p.ty == ptr_ty && matches!(p.purpose, ArgPurpose::Normal | ArgPurpose::StructReturn) && gets_slot[i].get(k) == Some(&true)
+            })
+            .map(|(k, _)| k)
+            .collect();
+        for chunk in ks.chunks(64) {
+            let ps: Vec<Value> = chunk.iter().map(|&k| params[k]).collect();
+            let captured = captured_params(b, &ps);
+            for (j, &k) in chunk.iter().enumerate() {
+                if captured & (1 << j) == 0 {
+                    st[k] = State::Unseen;
                 }
             }
-            st
-        })
-        .collect();
+        }
+        st
+    });
     if cand.iter().all(|c| !c.contains(&State::Unseen)) {
         return 0;
     }
     // Whether each param keeps its pointer to itself (fixed from here on,
     // whatever the calls pass).
     let nocapture: Vec<Vec<bool>> = cand.iter().map(|st| st.iter().map(|&s| s == State::Unseen).collect()).collect();
-    for b in m.bodies.iter().flatten() {
-        scan_caller(b, &nocapture, &mut cand);
+    // (The order of the calls does not matter: a param keeps the fewest
+    // bytes any of them leaves, and nothing once one passes something else.)
+    let passed = par_map(m.bodies.len(), 64, |h| m.bodies[h].as_ref().map_or_else(Vec::new, |b| scan_caller(b, &nocapture)));
+    for (g, k, next) in passed.into_iter().flatten() {
+        cand[g.index()][k].merge(next);
     }
     let mut added = 0;
     for (i, st) in cand.iter().enumerate() {
@@ -224,8 +250,9 @@ fn captured_params(f: &Function, ps: &[Value]) -> u64 {
     escaped | grew
 }
 
-/// Records, for each call of a candidate in `f`, what it passes.
-fn scan_caller(f: &Function, nocapture: &[Vec<bool>], cand: &mut [Vec<State>]) {
+/// What each call of a candidate in `f` passes: the callee, the param and
+/// the state it leaves the param in.
+fn scan_caller(f: &Function, nocapture: &[Vec<bool>]) -> Vec<(FuncId, usize, State)> {
     // The slot each value points into, by constant offsets.
     let slot_of = |v: Value| match decompose(f, v, 0) {
         (Base::Slot(s), off) => Some((s, off)),
@@ -299,22 +326,13 @@ fn scan_caller(f: &Function, nocapture: &[Vec<bool>], cand: &mut [Vec<State>]) {
             }
         }
     }
-    let merge = |st: &mut State, next: State| {
-        *st = match (*st, next) {
-            (State::Varies, _) | (_, State::Varies) => State::Varies,
-            (State::Unseen, n) => n,
-            (State::Slot(a), State::Slot(b)) => State::Slot(a.min(b)),
-            (s, State::Unseen) => s,
-        }
-    };
-    for (g, k) in varies {
-        merge(&mut cand[g.index()][k], State::Varies);
-    }
+    let mut passed: Vec<(FuncId, usize, State)> = varies.into_iter().map(|(g, k)| (g, k, State::Varies)).collect();
     for (g, k, s, off) in sites {
         let size = i64::from(f.slots[s.index()].size);
         let next = if escaped.contains(s.index()) || off < 0 || off > size { State::Varies } else { State::Slot((size - off) as u32) };
-        merge(&mut cand[g.index()][k], next);
+        passed.push((g, k, next));
     }
+    passed
 }
 
 #[cfg(test)]

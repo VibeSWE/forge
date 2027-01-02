@@ -1090,6 +1090,18 @@ impl Analyses {
     pub fn dt(&self) -> &DomTree {
         self.dt.get().expect("analyses fetched without the dominator tree")
     }
+    /// The dominator tree for `f`, computed on first use.
+    pub fn dom(&self, f: &Function) -> &DomTree {
+        self.dt.get_or_init(|| {
+            let old = self.old_dt.take().unwrap_or_default();
+            // The block order of `analyses_rpo`, if a pass asked for it, is
+            // the one the tree is built on.
+            match self.rpo.get() {
+                Some(rpo) => DomTree::compute_in_from_rpo(f, &self.cfg, rpo, old),
+                None => DomTree::compute_in(f, &self.cfg, old),
+            }
+        })
+    }
     /// The reachable blocks in reverse post-order (of [`analyses_rpo`], or
     /// with the dominator tree).
     #[inline]
@@ -1518,15 +1530,7 @@ pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
 /// [`analyses`] with the dominator tree.
 pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
-    let dt = a.dt.get_or_init(|| {
-        let old = a.old_dt.take().unwrap_or_default();
-        // The block order of `analyses_rpo`, if a pass asked for it, is the
-        // one the tree is built on.
-        match a.rpo.get() {
-            Some(rpo) => DomTree::compute_in_from_rpo(f, &a.cfg, rpo, old),
-            None => DomTree::compute_in(f, &a.cfg, old),
-        }
-    });
+    let dt = a.dom(f);
     note_rpo_reachability(f, dt.rpo.len());
     a
 }

@@ -140,24 +140,37 @@ pub(crate) fn run<'a>(m: &mut Module, level: OptLevel, waiting: &BitSet, attrs: 
     let mut calls = vec![0u32; nf];
     let mut sites: Vec<Vec<Site>> = (0..nf).map(|_| Vec::new()).collect();
     let mut addr_taken = BitSet::new(nf);
-    for (id, b) in m.bodies.iter().enumerate() {
-        let Some(f) = b else { continue };
+    let seen = forge_ir::threads::par_map(nf, 64, |id| {
+        let f = m.bodies[id].as_ref()?;
+        let (mut next, mut itself) = (Vec::new(), false);
+        let mut named: SmallVec<[FuncId; 4]> = SmallVec::new();
         for (_, i) in f.layout_insts() {
             match *f.inst(i) {
                 InstData::Call { callee, .. } => {
                     if callee.index() == id {
-                        recursive.insert(id);
-                    } else if m.bodies[callee.index()].is_some() && !succ[id].contains(&callee) {
-                        succ[id].push(callee);
+                        itself = true;
+                    } else if m.bodies[callee.index()].is_some() && !next.contains(&callee) {
+                        next.push(callee);
                     }
                 }
-                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
-                    addr_taken.insert(g.index());
-                }
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => named.push(g),
                 _ => {}
             }
         }
-        add_sites(f, FuncId::new(id), &m.decls, &mut calls, &mut sites);
+        Some((next, itself, named, sites_of(f, FuncId::new(id), &m.decls), crate::inline::inline_cost(f)))
+    });
+    let mut module_cost = 0;
+    for (id, x) in seen.into_iter().enumerate() {
+        let Some((next, itself, named, found, cost)) = x else { continue };
+        succ[id] = next;
+        if itself {
+            recursive.insert(id);
+        }
+        for g in named {
+            addr_taken.insert(g.index());
+        }
+        add_sites(found, &mut calls, &mut sites);
+        module_cost += cost;
     }
     if sites.iter().all(|s| s.is_empty()) {
         return done;
@@ -181,7 +194,6 @@ pub(crate) fn run<'a>(m: &mut Module, level: OptLevel, waiting: &BitSet, attrs: 
     let mut order: Vec<usize> = (0..nf).filter(|&g| !sites[g].is_empty()).collect();
     order.extend((0..nf).filter(|&g| sites[g].is_empty() && m.bodies[g].is_some()));
     order.sort_by_key(|&g| std::cmp::Reverse(family[g]));
-    let module_cost: usize = m.bodies.iter().flatten().map(|b| crate::inline::inline_cost(b)).sum();
     let mut budget = (module_cost / MODULE_SHARE).max(MODULE_MIN);
     let mut places: FxHashMap<FuncId, Places> = FxHashMap::default();
     for g in order {
@@ -301,7 +313,7 @@ pub(crate) fn run<'a>(m: &mut Module, level: OptLevel, waiting: &BitSet, attrs: 
             fix_params(&mut f, &x.consts);
             let cx = PassCtx { decls: &m.decls, level: crate::capped(level, &f), attrs: attrs(gid) };
             crate::run_passes(CLEANUP, &mut f, &cx);
-            add_sites(&f, id, &m.decls, &mut calls, &mut sites);
+            add_sites(sites_of(&f, id, &m.decls), &mut calls, &mut sites);
             m.bodies[id.index()] = Some(f);
             if in_place {
                 break;
@@ -327,12 +339,23 @@ struct Group {
     cost: usize,
 }
 
-/// Counts the calls of `f` and lists those that pass constants to a
+/// Adds what [`sites_of`] found in a function.
+fn add_sites((called, passing): (Vec<FuncId>, Vec<(FuncId, Site)>), calls: &mut [u32], sites: &mut [Vec<Site>]) {
+    for g in called {
+        calls[g.index()] += 1;
+    }
+    for (g, s) in passing {
+        sites[g.index()].push(s);
+    }
+}
+
+/// The callee of every call of `f`, and the calls that pass constants to a
 /// function with a body.
-fn add_sites(f: &Function, id: FuncId, decls: &ModuleDecls, calls: &mut [u32], sites: &mut [Vec<Site>]) {
+fn sites_of(f: &Function, id: FuncId, decls: &ModuleDecls) -> (Vec<FuncId>, Vec<(FuncId, Site)>) {
+    let (mut called, mut passing) = (Vec::new(), Vec::new());
     for (_, i) in f.layout_insts() {
         let InstData::Call { callee, args } = *f.inst(i) else { continue };
-        calls[callee.index()] += 1;
+        called.push(callee);
         let d = decls.func(callee);
         if callee == id || !d.linkage.is_strong_definition() || d.cold || d.noreturn {
             continue;
@@ -353,9 +376,10 @@ fn add_sites(f: &Function, id: FuncId, decls: &ModuleDecls, calls: &mut [u32], s
             })
             .collect();
         if !consts.is_empty() {
-            sites[callee.index()].push(Site { caller: id, call: i, consts });
+            passing.push((callee, Site { caller: id, call: i, consts }));
         }
     }
+    (called, passing)
 }
 
 /// Whether the body may be copied for some of its callers.

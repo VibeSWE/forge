@@ -9,6 +9,8 @@
 //! 50-100x, reduces total binary size, speeds up downstream codegen, and
 //! replaces indirect branches with O(1) loads or `select`s.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use forge_ir::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -381,27 +383,31 @@ impl DataRefInfo {
                 }
             }
         }
-        let mut scan_func = |f: &Function| {
+        // (Counted by several threads: a sum does not depend on the order.)
+        let counts: Vec<AtomicU32> = ref_counts.into_iter().map(AtomicU32::new).collect();
+        let count = |id: DataId| {
+            if let Some(c) = counts.get(id.index()) {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let scan_func = |f: &Function| {
             for &blk in &f.layout {
                 for &inst in f.block_insts(blk) {
-                    if let Some(id) = inst_data_ref(f.inst(inst))
-                        && id.index() < nd
-                    {
-                        ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
+                    if let Some(id) = inst_data_ref(f.inst(inst)) {
+                        count(id);
                     }
                 }
             }
             // A catch type is a reference too.
-            for &id in f.eh.iter().flat_map(|eh| &eh.types) {
-                if id.index() < nd {
-                    ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
-                }
-            }
+            f.eh.iter().flat_map(|eh| &eh.types).for_each(|&id| count(id));
         };
-        for f in other_bodies.iter().flatten() {
-            scan_func(f);
-        }
+        forge_ir::threads::par_map(other_bodies.len(), 64, |i| {
+            if let Some(f) = &other_bodies[i] {
+                scan_func(f);
+            }
+        });
         scan_func(cur_func);
+        let ref_counts = counts.into_iter().map(AtomicU32::into_inner).collect();
         Self { ref_counts, aliased, pooled_candidates: Vec::new() }
     }
 

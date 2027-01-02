@@ -94,16 +94,13 @@ pub(crate) fn run(m: &mut Module, level: OptLevel) -> Vec<FuncId> {
         touched.push(FuncId::new(i));
     }
     // The calls to replace, by caller.
-    let mut sites: Vec<(usize, Vec<(Inst, Need)>)> = Vec::new();
-    for (i, b) in m.bodies.iter().enumerate() {
-        let Some(f) = b else { continue };
-        if eligible(f, level) && may_have(f, &m.decls) {
-            let found = partial_calls(f, m, &allocates, level);
-            if !found.is_empty() {
-                sites.push((i, found));
-            }
-        }
-    }
+    let shared = &*m;
+    let sites = forge_ir::threads::par_map(m.bodies.len(), 64, |i| {
+        let f = shared.bodies[i].as_ref()?;
+        let found = (eligible(f, level) && may_have(f, &shared.decls)).then(|| partial_calls(f, shared, &allocates, level))?;
+        (!found.is_empty()).then_some((i, found))
+    });
+    let sites: Vec<(usize, Vec<(Inst, Need)>)> = sites.into_iter().flatten().collect();
     let mut clones: FxHashMap<Need, Option<FuncId>> = FxHashMap::default();
     let mut tried: FxHashMap<FuncId, usize> = FxHashMap::default();
     let mut kept = 0;

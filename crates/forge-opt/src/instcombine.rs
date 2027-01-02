@@ -2710,7 +2710,7 @@ impl DomUpperBounds {
         if raw_facts.is_empty() {
             return None;
         }
-        let dt = forge_ir::analysis::DomTree::compute(f, cfg);
+        let dt = ana.dom(f);
         let mut by_block: Vec<SmallVec<[BranchFact; 2]>> = vec![SmallVec::new(); f.blocks.len()];
         for (blk, fact) in raw_facts {
             if dt.idom(blk).is_some() {

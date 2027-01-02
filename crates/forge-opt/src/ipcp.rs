@@ -43,6 +43,66 @@ impl Arg {
     }
 }
 
+/// What a caller says of the parameters of a function.
+enum Seen {
+    /// All of them vary.
+    All(usize),
+    /// One is this.
+    Is(usize, usize, Arg),
+    /// One is a parameter of the caller's own.
+    Own(usize, usize, usize),
+}
+
+/// What `b`, the body of `caller`, says of the parameters in `cand`, in the
+/// order of its instructions.
+fn seen_by(b: &Function, caller: usize, cand: &[Option<Vec<Arg>>], ptr_ty: Type, ints: bool, syms: bool) -> Vec<Seen> {
+    let mut seen = Vec::new();
+    let entry = b.entry_block();
+    let track_entry = cand[caller].as_ref().is_some_and(|st| !st.is_empty());
+    for (_, i) in b.layout_insts() {
+        match *b.inst(i) {
+            InstData::SymbolAddr { sym: Symbol::Func(g), .. } if cand[g.index()].is_some() => seen.push(Seen::All(g.index())),
+            InstData::Call { callee, args } => {
+                let g = callee.index();
+                let Some(st) = &cand[g] else { continue };
+                let a = b.list(args);
+                if a.len() != st.len() {
+                    seen.push(Seen::All(g));
+                    continue;
+                }
+                for (k, (&v, state)) in a.iter().zip(st).enumerate() {
+                    if *state == Arg::Varies {
+                        continue;
+                    }
+                    let v = strip_nonnull(b, v);
+                    let fact = if let Some((ty, bits)) = iconst_of(b, v) {
+                        if ints { Arg::Const(ty, bits as i64) } else { Arg::Varies }
+                    } else if let Some(&InstData::SymbolAddr { sym, offset }) = b.value_inst_data(v)
+                        && b.value_type(v) == ptr_ty
+                    {
+                        if syms { Arg::Sym(sym, offset) } else { Arg::Varies }
+                    } else if track_entry && let ValueDef::Param(block, j) = b.value_def(v) && Some(block) == entry {
+                        seen.push(Seen::Own(g, k, j as usize));
+                        continue;
+                    } else {
+                        Arg::Varies
+                    };
+                    seen.push(Seen::Is(g, k, fact));
+                }
+            }
+            ref term if track_entry && term.is_terminator() => {
+                let mut reentered = false;
+                b.for_each_dest(i, |dest| reentered |= Some(dest.block) == entry);
+                if reentered {
+                    seen.push(Seen::All(caller));
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
 /// Returns the number of parameters replaced.
 pub fn propagate_constant_args(m: &mut Module) -> usize {
     let mut touched = forge_ir::BitSet::new(m.decls.funcs.len());
@@ -95,52 +155,20 @@ pub(crate) fn propagate_constant_args_marked(m: &mut Module, touched: &mut forge
     }
     type Param = (usize, usize);
     let mut forwarded: FxHashMap<Param, SmallVec<[Param; 2]>> = FxHashMap::default();
-    for (caller, body) in m.bodies.iter().enumerate() {
-        let Some(b) = body else { continue };
-        let entry = b.entry_block();
-        let track_entry = cand[caller].as_ref().is_some_and(|st| !st.is_empty());
-        for (_, i) in b.layout_insts() {
-            match *b.inst(i) {
-                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
-                    if let Some(st) = &mut cand[g.index()] {
-                        st.fill(Arg::Varies);
-                    }
+    let seen = forge_ir::threads::par_map(m.bodies.len(), 64, |i| {
+        m.bodies[i].as_ref().map_or_else(Vec::new, |b| seen_by(b, i, &cand, ptr_ty, ints, syms))
+    });
+    for (caller, seen) in seen.into_iter().enumerate() {
+        for x in seen {
+            let (Seen::All(g) | Seen::Is(g, ..) | Seen::Own(g, ..)) = x;
+            let st = cand[g].as_mut().unwrap();
+            match x {
+                Seen::All(_) => st.fill(Arg::Varies),
+                Seen::Is(_, k, fact) => {
+                    st[k].merge(fact);
                 }
-                InstData::Call { callee, args } => {
-                    let Some(st) = cand[callee.index()].as_mut() else { continue };
-                    let a = b.list(args);
-                    if a.len() != st.len() {
-                        st.fill(Arg::Varies);
-                        continue;
-                    }
-                    for (k, (&v, state)) in a.iter().zip(st).enumerate() {
-                        if *state == Arg::Varies {
-                            continue;
-                        }
-                        let v = strip_nonnull(b, v);
-                        let fact = if let Some((ty, bits)) = iconst_of(b, v) {
-                            if ints { Arg::Const(ty, bits as i64) } else { Arg::Varies }
-                        } else if let Some(&InstData::SymbolAddr { sym, offset }) = b.value_inst_data(v)
-                            && b.value_type(v) == ptr_ty
-                        {
-                            if syms { Arg::Sym(sym, offset) } else { Arg::Varies }
-                        } else if track_entry && let ValueDef::Param(block, j) = b.value_def(v) && Some(block) == entry {
-                            forwarded.entry((caller, j as usize)).or_default().push((callee.index(), k));
-                            continue;
-                        } else {
-                            Arg::Varies
-                        };
-                        state.merge(fact);
-                    }
-                }
-                ref term if track_entry && term.is_terminator() => {
-                    let mut reentered = false;
-                    b.for_each_dest(i, |dest| reentered |= Some(dest.block) == entry);
-                    if reentered {
-                        cand[caller].as_mut().unwrap().fill(Arg::Varies);
-                    }
-                }
-                _ => {}
+                Seen::Own(_, k, j) if st[k] != Arg::Varies => forwarded.entry((caller, j)).or_default().push((g, k)),
+                Seen::Own(..) => {}
             }
         }
     }
@@ -156,12 +184,17 @@ pub(crate) fn propagate_constant_args_marked(m: &mut Module, touched: &mut forge
         }
     }
     let returned = if syms { returned_symbols(m) } else { Vec::new() };
+    // (A body changes at its own turn only: each is as it will be then.)
+    let calls_returned = forge_ir::threads::par_map(nf, 64, |i| {
+        !returned.is_empty()
+            && m.bodies[i].as_ref().is_some_and(|b| b.layout_insts().any(|(_, x)| matches!(*b.inst(x), InstData::Call { callee, .. } if returned[callee.index()].iter().any(|r| r.is_some()))))
+    });
     let mut replaced = 0;
     for (i, st) in cand.into_iter().enumerate() {
         let Some(body) = m.bodies[i].as_mut() else { continue };
         let Some(entry) = body.entry_block() else { continue };
         let st = st.unwrap_or_default();
-        let any_ret = !returned.is_empty() && body.layout_insts().any(|(_, x)| matches!(*body.inst(x), InstData::Call { callee, .. } if returned[callee.index()].iter().any(|r| r.is_some())));
+        let any_ret = calls_returned[i];
         if !any_ret && !st.iter().any(|a| matches!(a, Arg::Const(..) | Arg::Sym(..))) {
             continue;
         }

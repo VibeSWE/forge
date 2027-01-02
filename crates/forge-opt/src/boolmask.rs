@@ -26,6 +26,7 @@
 //! runs may be another object's), an indirect call, the parameters of a
 //! function that is exported or whose address is taken.
 
+use forge_ir::threads::{par_map, par_map_mut};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -200,14 +201,27 @@ fn exact_body(m: &Module, i: usize) -> Option<&Function> {
 /// callee returned learns it one round after the callee. Every round only
 /// adds lanes proven from lanes already proven, so stopping early is sound.
 fn solve_returns(m: &Module, ret: &mut [RetBool], params: &[u64]) {
+    // The functions with a lane to look at. Most ask about no callee on the
+    // way: theirs are found here, whatever becomes of `ret`.
+    let known = &*ret;
+    let work: Vec<Option<(&Function, Option<RetBool>)>> = par_map(ret.len(), 64, |i| {
+        let b = exact_body(m, i)?;
+        if b.sig.returns.iter().take(MAX_LANES).all(|r| !r.ty.is_int()) {
+            return None;
+        }
+        let asked = std::cell::Cell::new(false);
+        let ask = |g: FuncId| {
+            asked.set(true);
+            known[g.index()]
+        };
+        let lanes = ret_bool_of(b, &ask, params[i]);
+        Some((b, (!asked.get()).then_some(lanes)))
+    });
     for _ in 0..4 {
         let mut changed = false;
-        for i in 0..ret.len() {
-            let Some(b) = exact_body(m, i) else { continue };
-            if b.sig.returns.iter().take(MAX_LANES).all(|r| !r.ty.is_int()) {
-                continue;
-            }
-            let lanes = ret_bool_of(b, &|g| ret[g.index()], params[i]) | ret[i];
+        for (i, w) in work.iter().enumerate() {
+            let Some((b, fixed)) = *w else { continue };
+            let lanes = fixed.unwrap_or_else(|| ret_bool_of(b, &|g| ret[g.index()], params[i])) | ret[i];
             if lanes != ret[i] {
                 ret[i] = lanes;
                 changed = true;
@@ -258,32 +272,43 @@ fn solve_params(m: &Module, ret: &[RetBool]) -> Vec<u64> {
     if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
         cand[p.index()] = 0;
     }
-    for b in m.bodies.iter().flatten() {
+    let named = par_map(m.bodies.len(), 64, |h| {
+        let mut named: SmallVec<[FuncId; 4]> = SmallVec::new();
+        let Some(b) = &m.bodies[h] else { return named };
         for (_, i) in b.layout_insts() {
             if let InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *b.inst(i) {
-                cand[g.index()] = 0;
+                named.push(g);
             }
         }
+        named
+    });
+    for g in named.into_iter().flatten() {
+        cand[g.index()] = 0;
     }
     let ret_of = |g: FuncId| ret[g.index()];
-    // Each round only drops facts; it ends when a round drops none.
+    // Each round only drops facts; it ends when a round drops none. What a
+    // caller passes depends on its own parameters only: past the first
+    // round, one that lost none of them drops nothing it has not dropped.
+    let mut callers: Vec<usize> = (0..m.bodies.len()).filter(|&h| m.bodies[h].is_some()).collect();
     loop {
         if cand.iter().all(|&c| c == 0) {
             return cand;
         }
-        let mut next = cand.clone();
-        for (h, b) in m.bodies.iter().enumerate() {
-            let Some(b) = b else { continue };
+        // The parameters left of each callee with an argument not proven.
+        let left = par_map(callers.len(), 64, |x| {
+            let h = callers[x];
+            let b = m.bodies[h].as_ref().unwrap();
+            let mut left: SmallVec<[(FuncId, u64); 4]> = SmallVec::new();
             let mut prover = Prover::new(b, &ret_of, cand[h]);
             for (_, i) in b.layout_insts() {
                 let InstData::Call { callee, args } = *b.inst(i) else { continue };
-                let want = next[callee.index()];
+                let want = cand[callee.index()];
                 if want == 0 {
                     continue;
                 }
                 let args = b.list(args);
                 if args.len() != m.decls.funcs[callee.index()].sig.params.len() {
-                    next[callee.index()] = 0;
+                    left.push((callee, 0));
                     continue;
                 }
                 let mut keep = want;
@@ -292,12 +317,21 @@ fn solve_params(m: &Module, ret: &[RetBool]) -> Vec<u64> {
                         keep &= !(1 << k);
                     }
                 }
-                next[callee.index()] = keep;
+                if keep != want {
+                    left.push((callee, keep));
+                }
             }
+            left
+        });
+        let mut next = cand.clone();
+        for (g, keep) in left.into_iter().flatten() {
+            next[g.index()] &= keep;
         }
         if next == cand {
             return cand;
         }
+        callers.clear();
+        callers.extend((0..m.bodies.len()).filter(|&h| next[h] != cand[h] && m.bodies[h].is_some()));
         cand = next;
     }
 }
@@ -332,13 +366,11 @@ pub fn run(m: &mut Module, touched: &mut BitSet) -> usize {
     if params.iter().any(|&p| p != 0) {
         solve_returns(m, &mut ret, &params);
     }
+    let changed = par_map_mut(&mut m.bodies, 64, |i, b| b.as_mut().is_some_and(|b| strip_with(b, &|g| ret[g.index()], params[i])));
     let mut n = 0;
-    for i in 0..nf {
-        let Some(b) = m.bodies[i].as_mut() else { continue };
-        if strip_with(b, &|g| ret[g.index()], params[i]) {
-            touched.insert(i);
-            n += 1;
-        }
+    for (i, _) in changed.into_iter().enumerate().filter(|c| c.1) {
+        touched.insert(i);
+        n += 1;
     }
     n
 }

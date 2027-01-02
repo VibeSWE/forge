@@ -1400,13 +1400,13 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
         }
         m.bodies[rep.index()] = Some(rep_body);
     }
-    for f in m.bodies.iter_mut().flatten() {
-        for d in &mut f.insts {
+    forge_ir::threads::par_map_mut(&mut m.bodies, 64, |_, f| {
+        for d in f.iter_mut().flat_map(|f| &mut f.insts) {
             if let InstData::Call { callee, .. } = d {
                 *callee = canonical[callee.index()];
             }
         }
-    }
+    });
     for (dup, rep) in thunks {
         let d = m.decls.func(dup);
         let old = m.body(dup).unwrap();
@@ -2519,12 +2519,10 @@ struct Uses {
 impl Uses {
     fn new(m: &Module) -> Self {
         let n = m.decls.funcs.len();
-        let cold_func: Vec<bool> = (0..n)
-            .map(|i| {
-                let d = &m.decls.funcs[i];
-                d.cold || d.noreturn || m.bodies[i].as_ref().is_some_and(|b| crate::inline::returns_through_cold(b, &m.decls))
-            })
-            .collect();
+        let cold_func = forge_ir::threads::par_map(n, 64, |i| {
+            let d = &m.decls.funcs[i];
+            d.cold || d.noreturn || m.bodies[i].as_ref().is_some_and(|b| crate::inline::returns_through_cold(b, &m.decls))
+        });
         let mut u = Uses { referenced: BitSet::new(n), in_data: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n), tail_targets: BitSet::new(n), cold_func };
         if let Some(id) = m.decls.personality {
             u.referenced.insert(id.index());

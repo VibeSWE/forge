@@ -227,7 +227,7 @@ impl<'tcx> ModuleCx<'tcx> {
         // crate that this one instantiates or inlined sets it too
         // ([`Self::note_no_builtins`]).
         module.decls.no_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
-            || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins);
+            || tcx.is_no_builtins(rustc_hir::def_id::LOCAL_CRATE);
         module.decls.commute_float_nans = true;
         module.decls.unordered_float_zeros = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
         if !crate::env_flag("FORGE_NO_DEBUGINFO") {

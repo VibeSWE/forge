@@ -2684,6 +2684,7 @@ Cached:          8000000 kB
         assert_eq!(mem::ru_maxrss_to_bytes_for(-5, true), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parse_proc_status_vmrss_reads_kib_and_ignores_missing() {
         let status = "Name:\trustc\nVmPeak:\t   512000 kB\nVmRSS:\t   123456 kB\nThreads:\t4\n";

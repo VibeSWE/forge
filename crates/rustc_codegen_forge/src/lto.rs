@@ -439,8 +439,9 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         return 0;
     }
     // Every use of each address must only read through it.
-    let mut bad = Vec::new();
-    for f in m.bodies.iter().enumerate().filter(|(i, _)| live_f[*i]).filter_map(|(_, b)| b.as_ref()) {
+    let bad = ir::threads::par_map(m.bodies.len(), 64, |i| {
+        let mut bad = Vec::new();
+        let Some(f) = m.bodies[i].as_ref().filter(|_| live_f[i]) else { return bad };
         let target = |v: ir::Value| match *f.inst(f.value_inst(v)?) {
             InstData::SymbolAddr { sym: Symbol::Data(d), .. } if frozen[d.index()] => Some(d),
             _ => None,
@@ -465,8 +466,9 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
                 }
             });
         }
-    }
-    for d in bad {
+        bad
+    });
+    for d in bad.into_iter().flatten() {
         frozen[d.index()] = false;
     }
     let mut count = 0;
@@ -491,7 +493,8 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     if m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS) {
         return count;
     }
-    for f in m.bodies.iter_mut().flatten() {
+    ir::threads::par_map_mut(&mut m.bodies, 64, |_, f| {
+        let Some(f) = f else { return };
         let loads: Vec<_> = f
             .layout_insts()
             .filter_map(|(_, inst)| match *f.inst(inst) {
@@ -505,7 +508,7 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         for (inst, ty, addr) in loads {
             *f.inst_mut(inst) = InstData::Load { ty, flags: MemFlags::NOTRAP.with(MemFlags::ALIGNED), addr, offset: 0 };
         }
-    }
+    });
     count
 }
 
@@ -529,15 +532,20 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
             work.push(Symbol::Data(ir::DataId::new(i)));
         }
     }
+    let named = ir::threads::par_map(m.bodies.len(), 64, |i| {
+        let mut named = Vec::new();
+        if let Some(f) = &m.bodies[i] {
+            // (The catch types of its landing pads included.)
+            f.for_each_symbol(|s| named.push(s));
+        }
+        named
+    });
     while let Some(sym) = work.pop() {
         match sym {
             Symbol::Func(g) => {
-                if std::mem::replace(&mut live_f[g.index()], true) {
-                    continue;
+                if !std::mem::replace(&mut live_f[g.index()], true) {
+                    work.extend(named.get(g.index()).into_iter().flatten().copied());
                 }
-                let Some(f) = m.bodies.get(g.index()).and_then(Option::as_ref) else { continue };
-                // (The catch types of its landing pads included.)
-                f.for_each_symbol(|s| work.push(s));
             }
             Symbol::Data(d) => {
                 if !std::mem::replace(&mut live_d[d.index()], true) {

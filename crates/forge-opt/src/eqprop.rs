@@ -21,6 +21,8 @@
 //! `n` elements is checked that way: with one value tested both for the
 //! bytes and for the count, `jump_thread` tells the empty case apart once.
 
+use std::rc::Rc;
+
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -389,33 +391,57 @@ fn nowrap_add_bound_once(f: &mut Function) -> bool {
     false
 }
 
-#[derive(Clone, Default)]
-struct RelFacts {
+#[derive(Clone, Default, PartialEq)]
+struct RelSet {
     /// `(a, b, strict)`: `a <u b` if `strict`, else `a <=u b`.
     rels: SmallVec<[(Value, Value, bool); 24]>,
     /// Values proven `!= 0`.
     nz: SmallVec<[Value; 8]>,
 }
 
+/// The facts that hold in a block. Most blocks add none to those of their
+/// dominator, so a copy shares the set until one of the two adds a fact
+/// (`None`: no fact).
+#[derive(Clone, Default)]
+struct RelFacts(Option<Rc<RelSet>>);
+
 impl RelFacts {
+    fn rels(&self) -> &[(Value, Value, bool)] {
+        self.0.as_ref().map_or(&[], |s| &s.rels)
+    }
+
+    fn nz(&self) -> &[Value] {
+        self.0.as_ref().map_or(&[], |s| &s.nz)
+    }
+
+    fn own(&mut self) -> &mut RelSet {
+        Rc::make_mut(self.0.get_or_insert_default())
+    }
+
+    fn same(&self, other: &RelFacts) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a == b,
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
     fn add_rel(&mut self, a: Value, b: Value, strict: bool) {
         if a == b && !strict {
             return;
         }
-        for e in &mut self.rels {
-            if e.0 == a && e.1 == b {
-                e.2 |= strict;
-                return;
+        let rels = self.rels();
+        if let Some(i) = rels.iter().position(|e| e.0 == a && e.1 == b) {
+            if strict && !rels[i].2 {
+                self.own().rels[i].2 = true;
             }
-        }
-        if self.rels.len() < 64 {
-            self.rels.push((a, b, strict));
+        } else if rels.len() < 64 {
+            self.own().rels.push((a, b, strict));
         }
     }
 
     fn add_nz(&mut self, v: Value) {
-        if !self.nz.contains(&v) && self.nz.len() < 16 {
-            self.nz.push(v);
+        if !self.nz().contains(&v) && self.nz().len() < 16 {
+            self.own().nz.push(v);
         }
     }
 }
@@ -593,7 +619,7 @@ fn expand_sub_edge_fact(f: &Function, pred: Block, x: Value, sub_v: Value, facts
     let Some((lim, ty, k)) = match_sub_const(f, sub_v) else {
         return;
     };
-    if !proves_const_ule(f, &facts.rels, ty, k, lim) {
+    if !proves_const_ule(f, facts.rels(), ty, k, lim) {
         return;
     }
     let m = mask(ty, u128::MAX);
@@ -667,7 +693,7 @@ fn apply_ule_block_insts(f: &Function, b: Block, cur: &mut RelFacts) {
                 if let Some((base, k)) = const_pair {
                     if k == 1 {
                         let mut to_add: SmallVec<[Value; 8]> = SmallVec::new();
-                        for &(lhs, rhs, strict) in &cur.rels {
+                        for &(lhs, rhs, strict) in cur.rels() {
                             if strict && lhs == base {
                                 to_add.push(rhs);
                             }
@@ -679,14 +705,14 @@ fn apply_ule_block_insts(f: &Function, b: Block, cur: &mut RelFacts) {
                     }
                     if k > 0 {
                         let mut found_lim: SmallVec<[Value; 4]> = SmallVec::new();
-                        for &(lhs, rhs, _) in &cur.rels {
+                        for &(lhs, rhs, _) in cur.rels() {
                             if lhs != base {
                                 continue;
                             }
                             if let Some((lim, sty, sk)) = match_sub_const(f, rhs)
                                 && sty == ty
                                 && sk == k
-                                && proves_const_ule(f, &cur.rels, ty, k, lim)
+                                && proves_const_ule(f, cur.rels(), ty, k, lim)
                             {
                                 found_lim.push(lim);
                             }
@@ -714,14 +740,14 @@ fn apply_ule_block_insts(f: &Function, b: Block, cur: &mut RelFacts) {
                         continue;
                     }
                     let nz_v = f.resolve(nz_v);
-                    if !cur.nz.contains(&nz_v) {
+                    if !cur.nz().contains(&nz_v) {
                         continue;
                     }
                     let Some((_, sh_raw)) = iconst_of(f, sh_v) else { continue };
                     let sh = sh_raw % (ctz_ty.bits() as u128);
                     let max_off = ((ctz_ty.bits() as u128) - 1) >> sh;
                     let mut lt_targets: SmallVec<[Value; 4]> = SmallVec::new();
-                    for &(lhs, rhs, _) in &cur.rels {
+                    for &(lhs, rhs, _) in cur.rels() {
                         if lhs != base {
                             continue;
                         }
@@ -867,9 +893,21 @@ fn ule_rel_run(f: &mut Function) -> bool {
         }
     }
 
-    let propagate = |active: &[(Block, usize, Value, Value)]| -> Vec<RelFacts> {
-        let mut out: Vec<RelFacts> = vec![RelFacts::default(); nb];
+    // The facts of every block given the candidates `active`. `out` holds the
+    // ones of an earlier call, whose candidates were `active` and some of the
+    // blocks marked in `dropped`: only a block that lost one, or that reads
+    // the facts of a block whose facts changed, is looked at again. Without
+    // `dropped`, every block is.
+    let propagate = |active: &[(Block, usize, Value, Value)], dropped: Option<&BitSet>, out: &mut Vec<RelFacts>| {
+        let mut changed = BitSet::new(nb);
         for &b in &dt.rpo {
+            if let Some(dropped) = dropped
+                && !dropped.contains(b.index())
+                && !dt.idom(b).is_some_and(|d| changed.contains(d.index()))
+                && !cfg.preds(b).iter().any(|p| changed.contains(p.index()))
+            {
+                continue;
+            }
             let mut cur = RelFacts::default();
             // Case 1: inherit facts from immediate dominator (`UleRelProp.dom_fact_preserved`).
             if let Some(idom) = dt.idom(b) {
@@ -908,7 +946,12 @@ fn ule_rel_run(f: &mut Function) -> bool {
                         expand_sub_edge_fact(f, ep, x, y, &mut cur);
                     }
                 }
-                if !f.block_params(b).is_empty() {
+                // (Only such a param gets a bound below.)
+                let bounded = |&p: &Value| {
+                    let ty = f.value_type(f.resolve(p));
+                    ty.is_int() && ty.bits() <= 64
+                };
+                if f.block_params(b).iter().any(bounded) {
                     let b_rpo = dt.rpo_index[b.index()];
                     let acyclic = preds.iter().all(|&p| dt.is_reachable(p) && dt.rpo_index[p.index()] < b_rpo);
                     if acyclic {
@@ -958,7 +1001,7 @@ fn ule_rel_run(f: &mut Function) -> bool {
                             if val_strictly_dominates_block(f, dt, &iblock, a0, b) {
                                 cand_us.push(a0);
                             }
-                            for &(_, y, _) in &edge_list[0].2.rels {
+                            for &(_, y, _) in edge_list[0].2.rels() {
                                 if f.value_type(y) == ty
                                     && val_strictly_dominates_block(f, dt, &iblock, y, b)
                                     && !cand_us.contains(&y)
@@ -968,10 +1011,10 @@ fn ule_rel_run(f: &mut Function) -> bool {
                                 }
                             }
                             for u in cand_us {
-                                if edge_list.iter().all(|(_, args, ef)| proves_rel(f, &ef.rels, args[pi], u, false)) {
+                                if edge_list.iter().all(|(_, args, ef)| proves_rel(f, ef.rels(), args[pi], u, false)) {
                                     let all_strict = edge_list
                                         .iter()
-                                        .all(|(_, args, ef)| proves_rel(f, &ef.rels, args[pi], u, true));
+                                        .all(|(_, args, ef)| proves_rel(f, ef.rels(), args[pi], u, true));
                                     cur.add_rel(pv, u, all_strict);
                                 }
                             }
@@ -986,28 +1029,36 @@ fn ule_rel_run(f: &mut Function) -> bool {
                 }
             }
             apply_ule_block_insts(f, b, &mut cur);
-            out[b.index()] = cur;
+            if !cur.same(&out[b.index()]) {
+                changed.insert(b.index());
+                out[b.index()] = cur;
+            }
         }
-        out
     };
 
     // Greatest-fixed-point pruning for inductive header bounds (Lean `UleRelProp.inductive_upper_bound`).
     const MAX_GFP_ROUNDS: usize = 8;
     let mut gfp_rounds = 0usize;
-    let mut facts = loop {
-        let cur_facts = propagate(&cands);
+    let mut facts: Vec<RelFacts> = vec![RelFacts::default(); nb];
+    let mut dropped: Option<BitSet> = None;
+    loop {
+        propagate(&cands, dropped.as_ref(), &mut facts);
+        if dropped.is_some() && (cfg!(test) || crate::options().verify_each) {
+            let mut fresh = vec![RelFacts::default(); nb];
+            propagate(&cands, None, &mut fresh);
+            assert!(facts.iter().zip(&fresh).all(|(a, b)| a.same(b)), "forge-opt: stale bounds kept in {}", f.name);
+        }
         if cands.is_empty() {
-            break cur_facts;
+            break;
         }
         gfp_rounds += 1;
-        let before = cands.len();
-        cands.retain(|&(b, pi, _, u)| {
+        let holds = |&(b, pi, _, u): &(Block, usize, Value, Value)| {
             for &p in cfg.preds(b) {
                 if !dt.is_reachable(p) {
                     continue;
                 }
                 let Some(t) = f.terminator(p) else { return false };
-                let mut ef = cur_facts[p.index()].clone();
+                let mut ef = facts[p.index()].clone();
                 let (rel, nz) = extract_ule_edge_fact(f, p, b);
                 if let Some(v) = nz {
                     ef.add_nz(v);
@@ -1022,29 +1073,41 @@ fn ule_rel_run(f: &mut Function) -> bool {
                         continue;
                     }
                     let Some(&arg) = f.list(bc.args).get(pi) else { return false };
-                    if !proves_rel(f, &ef.rels, arg, u, false) {
+                    if !proves_rel(f, ef.rels(), arg, u, false) {
                         return false;
                     }
                 }
             }
             true
+        };
+        let mut lost = BitSet::new(nb);
+        let before = cands.len();
+        cands.retain(|c| {
+            let keep = holds(c);
+            if !keep {
+                lost.insert(c.0.index());
+            }
+            keep
         });
         if cands.len() == before {
-            break cur_facts;
+            break;
         }
         if gfp_rounds >= MAX_GFP_ROUNDS {
             // Sound fallback: drop unverified inductive candidates and compute
             // acyclic / dominating facts in one final pass.
-            cands.clear();
-            break propagate(&cands);
+            for c in cands.drain(..) {
+                lost.insert(c.0.index());
+            }
         }
-    };
+        dropped = Some(lost);
+    }
 
     // Fold dominated unsigned ordered comparisons using the verified facts.
     let mut changed = false;
     let rpo = dt.rpo.clone();
     for b in rpo {
-        let cur_rels = std::mem::take(&mut facts[b.index()].rels);
+        let cur_facts = std::mem::take(&mut facts[b.index()]);
+        let cur_rels = cur_facts.rels();
         if cur_rels.is_empty() {
             continue;
         }
@@ -1063,36 +1126,36 @@ fn ule_rel_run(f: &mut Function) -> bool {
             }
             let want = match cc {
                 IntCC::Ult => {
-                    if proves_rel(f, &cur_rels, x, y, true) {
+                    if proves_rel(f, cur_rels, x, y, true) {
                         Some(true)
-                    } else if proves_rel(f, &cur_rels, y, x, false) {
+                    } else if proves_rel(f, cur_rels, y, x, false) {
                         Some(false)
                     } else {
                         None
                     }
                 }
                 IntCC::Ule => {
-                    if proves_rel(f, &cur_rels, x, y, false) {
+                    if proves_rel(f, cur_rels, x, y, false) {
                         Some(true)
-                    } else if proves_rel(f, &cur_rels, y, x, true) {
+                    } else if proves_rel(f, cur_rels, y, x, true) {
                         Some(false)
                     } else {
                         None
                     }
                 }
                 IntCC::Ugt => {
-                    if proves_rel(f, &cur_rels, y, x, true) {
+                    if proves_rel(f, cur_rels, y, x, true) {
                         Some(true)
-                    } else if proves_rel(f, &cur_rels, x, y, false) {
+                    } else if proves_rel(f, cur_rels, x, y, false) {
                         Some(false)
                     } else {
                         None
                     }
                 }
                 IntCC::Uge => {
-                    if proves_rel(f, &cur_rels, y, x, false) {
+                    if proves_rel(f, cur_rels, y, x, false) {
                         Some(true)
-                    } else if proves_rel(f, &cur_rels, x, y, true) {
+                    } else if proves_rel(f, cur_rels, x, y, true) {
                         Some(false)
                     } else {
                         None
@@ -2925,5 +2988,153 @@ block3:
             assert_eq!(a, b, "repro2 miscompiled for n={n} (changed={changed}): orig={a:?}, opt={b:?}");
         }
         assert!(!changed, "repro2 must not fold i <=u u for loop-varying header inst u");
+    }
+
+    /// Over random graphs of bounds, minima, steps and loops: a round that
+    /// only looks at what lost a candidate finds what a full one does (the
+    /// assertion in [`ule_rel_run`]).
+    #[test]
+    fn ule_later_rounds_match_a_full_one_on_random_bodies() {
+        use std::fmt::Write;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut changed = 0;
+        for _ in 0..12000 {
+            // Every block has an earlier one that goes to it; other edges go anywhere.
+            let n = 2 + next(6);
+            let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for b in 1..n {
+                let mut p = next(b);
+                while succs[p].len() == 2 {
+                    p = (p + 1) % b;
+                }
+                succs[p].push(b);
+            }
+            for s in &mut succs {
+                while s.len() < 2 && next(3) > 0 {
+                    s.push(1 + next(n - 1));
+                }
+            }
+            // `doms[b]`: the blocks every path to `b` goes through.
+            let mut doms = vec![(1u32 << n) - 1; n];
+            doms[0] = 1;
+            for _ in 0..n {
+                for b in 1..n {
+                    let over = (0..n).filter(|&p| succs[p].contains(&b)).fold(u32::MAX, |d, p| d & doms[p]);
+                    doms[b] = (over & ((1 << n) - 1)) | 1 << b;
+                }
+            }
+            let params: Vec<usize> = (0..n).map(|b| if b == 0 { 0 } else { next(3) }).collect();
+            let mut vals: Vec<Vec<String>> = (0..n).map(|b| (0..params[b]).map(|k| format!("p{b}x{k}")).collect()).collect();
+            vals[0] = ["a", "b", "c", "k0", "k1", "k7", "k8", "m8", "nz"].map(String::from).to_vec();
+            let mut body = vec![String::new(); n];
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&b| doms[b].count_ones());
+            for &b in &order {
+                let mut conds: Vec<String> = Vec::new();
+                for i in 0..next(7) {
+                    let seen: Vec<String> = (0..n).filter(|&d| doms[b] >> d & 1 == 1).flat_map(|d| vals[d].iter().cloned()).collect();
+                    let any = |next: &mut dyn FnMut(usize) -> usize| {
+                        // Mostly what is near: the values of this block and the last ones.
+                        let own = &vals[b];
+                        if next(2) == 0 && !own.is_empty() { own[next(own.len())].clone() } else { seen[next(seen.len())].clone() }
+                    };
+                    let (x, y, r) = (any(&mut next), any(&mut next), format!("v{b}x{i}"));
+                    let k = ["k1", "k7", "k8", "m8"][next(4)];
+                    let cc = ["ult", "ule", "ugt", "uge"][next(4)];
+                    let out = &mut body[b];
+                    match next(12) {
+                        0 => writeln!(out, "  {r} = umin {x}, {y}"),
+                        1 => writeln!(out, "  {r} = band {x}, {y}"),
+                        2 | 3 => writeln!(out, "  {r} = iadd {x}, {k}"),
+                        4 => writeln!(out, "  {r} = isub {x}, {k}"),
+                        5 => writeln!(out, "  {r}c = icmp {cc} {x}, {y}\n  {r} = select {r}c, {x}, {y}"),
+                        6 => writeln!(out, "  {r}z = ctz.i64 {x}\n  {r}s = ushr {r}z, k3\n  {r} = iadd {y}, {r}s"),
+                        _ => {
+                            conds.push(r.clone());
+                            writeln!(out, "  {r} = icmp {cc} {x}, {y}").unwrap();
+                            continue;
+                        }
+                    }
+                    .unwrap();
+                    vals[b].push(r);
+                }
+                let seen: Vec<String> = (0..n).filter(|&d| doms[b] >> d & 1 == 1).flat_map(|d| vals[d].iter().cloned()).collect();
+                let edge = |next: &mut dyn FnMut(usize) -> usize, to: usize| {
+                    let args: Vec<String> = (0..params[to]).map(|_| seen[next(seen.len())].clone()).collect();
+                    if args.is_empty() { format!("block{to}") } else { format!("block{to}({})", args.join(", ")) }
+                };
+                let out = &mut body[b];
+                match succs[b][..] {
+                    [] => writeln!(out, "  return a"),
+                    [s] => writeln!(out, "  jump {}", edge(&mut next, s)),
+                    [s, t] => {
+                        let c = conds.last().cloned().unwrap_or_else(|| seen[next(seen.len())].clone());
+                        writeln!(out, "  brif {c}, {}, {}", edge(&mut next, s), edge(&mut next, t))
+                    }
+                    _ => unreachable!(),
+                }
+                .unwrap();
+            }
+            let mut src = String::from(
+                "func @f(i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, c: i64):\n  k0 = iconst.i64 0\n  k1 = iconst.i64 1\n  \
+                 k3 = iconst.i64 3\n  k7 = iconst.i64 7\n  k8 = iconst.i64 8\n  m8 = iconst.i64 -8\n  nz = bor a, k1\n",
+            );
+            for b in 0..n {
+                if b > 0 {
+                    let list: Vec<String> = (0..params[b]).map(|k| format!("p{b}x{k}: i64")).collect();
+                    writeln!(src, "block{b}{}:", if list.is_empty() { String::new() } else { format!("({})", list.join(", ")) }).unwrap();
+                }
+                src.push_str(&body[b]);
+            }
+            src.push_str("}\n");
+            let m = parse_module(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let id = m.decls.func_by_name("f").unwrap();
+            let mut m = m;
+            changed += usize::from(ule_rel_run(m.bodies[id.index()].as_mut().unwrap()));
+        }
+        assert!(changed > 1000, "only {changed} bodies changed");
+    }
+
+    /// Both arms prove `p < u` on their own, so the facts of the blocks that
+    /// meet in `block6` stay the same when the candidate `p <= u` of the
+    /// header is dropped: only its dominator's change says to look again.
+    #[test]
+    fn ule_join_follows_its_dominator() {
+        let src = r#"func @f(i64, i64, i64) -> i64 export {
+block0(u: i64, c: i64, d: i64):
+  jump block1(u)
+block1(p: i64):
+  m = isub u, d
+  brif c, block2, block3
+block2:
+  a = icmp ult p, u
+  brif a, block4, block7
+block3:
+  b = icmp ult p, u
+  brif b, block5, block7
+block4:
+  jump block6
+block5:
+  jump block6
+block6:
+  t = icmp ule p, u
+  x = uext.i64 t
+  n = iadd p, x
+  brif d, block1(n), block7
+block7:
+  return p
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!ule_rel_run(m.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&m).unwrap();
     }
 }

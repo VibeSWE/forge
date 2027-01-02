@@ -6,19 +6,35 @@ use crate::{CrateInfo, CrateType, Session};
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_session::config::OptLevel;
 
-type Archive = (&'static str, [u8; 32], &'static [(usize, u8)]);
+use crate::elf_std_evidence::{self as evidence, Edit};
+
+/// The file name, [`evidence::digest`], its members and the edits.
+type Archive = (&'static str, [u8; 32], &'static [u32], &'static [Edit]);
 const ARCHIVES: &[Archive] = include!(concat!(env!("OUT_DIR"), "/elf-std.rs"));
 
-pub(super) fn apply(bytes: &mut [u8], id: &[u8; 32], edits: &[(usize, u8)]) -> bool {
-    if blake3::hash(bytes).as_bytes() != id {
+/// Writes `bytes` to `out` with `edits` (in order) made, if it is the archive
+/// they were planned for. Otherwise, or if `out` fails, the answer is `false`.
+pub(super) fn relax(bytes: &[u8], id: &[u8; 32], members: &[u32], edits: &[Edit], out: &mut impl std::io::Write) -> bool {
+    if evidence::digest(bytes, members, edits).as_ref() != Some(id)
+        || edits.iter().any(|e| bytes[e.0 as usize] != object::elf::R_X86_64_GOTPCREL as u8)
+    {
         return false;
     }
-    for &(at, kind) in edits {
-        let Some(byte) = bytes.get_mut(at) else { return false };
-        if *byte != object::elf::R_X86_64_GOTPCREL as u8 {
+    let mut piece = vec![0u8; bytes.len().min(256 << 10)];
+    let mut left = edits;
+    let mut start = 0;
+    for from in bytes.chunks(256 << 10) {
+        let to = &mut piece[..from.len()];
+        to.copy_from_slice(from);
+        let here = left.partition_point(|e| (e.0 as usize) < start + from.len());
+        for &(at, _, kind) in &left[..here] {
+            to[at as usize - start] = kind;
+        }
+        left = &left[here..];
+        start += from.len();
+        if out.write_all(to).is_err() {
             return false;
         }
-        *byte = kind;
     }
     true
 }
@@ -52,12 +68,15 @@ pub(super) fn link_inputs(sess: &Session, info: &mut CrateInfo) -> Option<impl D
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some((_, id, edits)) = ARCHIVES.iter().find(|entry| entry.0 == name) else {
+        let Some((_, id, members, edits)) = ARCHIVES.iter().find(|entry| entry.0 == name) else {
             continue;
         };
-        let Ok(mut bytes) = std::fs::read(path) else { continue };
+        let Ok(file) = std::fs::File::open(path) else { continue };
+        // SAFETY: an archive of the toolchain, which rustc maps the same way.
+        let Ok(bytes) = (unsafe { rustc_data_structures::memmap::Mmap::map(file) }) else { continue };
         let replacement = dir.path().join(name);
-        if apply(&mut bytes, id, edits) && std::fs::write(&replacement, bytes).is_ok() {
+        let Ok(mut out) = std::fs::File::create(&replacement) else { continue };
+        if relax(&bytes, id, members, edits, &mut out) {
             let original = path.to_string_lossy().into_owned();
             retarget_link_args(&mut info.used_libraries, &original, &replacement.to_string_lossy());
             std::sync::Arc::make_mut(src).rlib = Some(replacement);

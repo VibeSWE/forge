@@ -102,14 +102,9 @@ pub(crate) fn release_free_pages() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn release_free_pages() {
-    unsafe extern "C" {
-        fn malloc_trim(pad: usize) -> core::ffi::c_int;
-    }
-    // SAFETY: glibc `malloc_trim(0)` releases free top-of-heap pages back to
-    // the kernel and is safe to call from any thread.
-    unsafe {
-        malloc_trim(0);
-    }
+    // (Under one lock with the calls of `forge`.)
+    #[cfg(feature = "backend")]
+    forge::release_free_pages();
 }
 
 #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
